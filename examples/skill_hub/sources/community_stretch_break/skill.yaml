@@ -1,0 +1,22 @@
+skill_id: community.stretch_break
+name: 伸展放松互动
+description: 社区示例技能：机械臂做舒展律动动作陪伴用户做颈肩放松休息。
+version: 0.1.0
+author: rebot-community
+category: emotion
+implementation_mode: hybrid
+entry_point: skill:StretchBreakSkill
+tags:
+  - wellness
+  - office
+  - community
+trigger_keywords:
+  - 伸个懒腰
+  - 休息提醒
+  - 放松一下
+  - stretch
+supported_models:
+  - B601-DM
+  - B601-RS
+  - mock
+min_framework_version: 0.1.0

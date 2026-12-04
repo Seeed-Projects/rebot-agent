@@ -1,0 +1,90 @@
+# 办公桌面坐标分区、物理桌面尺寸、机械臂基座位置、工作空间边界与禁区配置（单位：米，坐标系：base_link）
+frame_id: "base_link"
+unit: "m"
+
+desk_surface:
+  width_m: 1.20   # 桌面左右宽度 (120 cm)
+  depth_m: 0.75   # 桌面前后深度 (75 cm)
+
+arm_base:
+  desk_x_m: 0.60  # B601 基座距桌面左边缘距离 (60 cm，水平居中)
+  desk_y_m: 0.08  # B601 基座距桌面前边缘距离 (8 cm)
+
+safe_workspace_bounds:
+  x_min: 0.12
+  x_max: 0.58
+  y_min: -0.42
+  y_max: 0.42
+  z_min: 0.02   # 桌面防撞保护下限（桌面上方 2cm）
+  z_max: 0.55
+
+keep_out_zones:
+  - zone_id: "monitor_screen"
+    label: "办公显示器禁区"
+    x_min: 0.52
+    x_max: 0.78
+    y_min: -0.35
+    y_max: 0.35
+    z_min: 0.05
+    z_max: 0.60
+  - zone_id: "user_torso_buffer"
+    label: "用户胸前安全缓冲区"
+    x_min: -0.35
+    x_max: 0.08
+    y_min: -0.30
+    y_max: 0.30
+    z_min: 0.05
+    z_max: 0.60
+
+# 互不重叠的办公桌面功能区（全部严格位于 safe_workspace_bounds 内、keep_out_zones 外）
+desk_zones:
+  left_storage:
+    label: "左侧收纳区"
+    center: [0.34, 0.30, 0.05]
+    bounds:
+      x_min: 0.24
+      x_max: 0.46
+      y_min: 0.22
+      y_max: 0.38
+      z_min: 0.02
+      z_max: 0.25
+  stationery_zone:
+    label: "文具区"
+    center: [0.44, 0.11, 0.04]
+    bounds:
+      x_min: 0.38
+      x_max: 0.50
+      y_min: 0.02
+      y_max: 0.20
+      z_min: 0.02
+      z_max: 0.20
+  drink_zone:
+    label: "右侧杯垫区"
+    center: [0.36, -0.27, 0.06]
+    bounds:
+      x_min: 0.24
+      x_max: 0.46
+      y_min: -0.38
+      y_max: -0.16
+      z_min: 0.02
+      z_max: 0.28
+  work_center:
+    label: "桌面中央工作区"
+    center: [0.32, 0.00, 0.05]
+    bounds:
+      x_min: 0.26
+      x_max: 0.37
+      y_min: -0.14
+      y_max: 0.14
+      z_min: 0.02
+      z_max: 0.25
+  user_handover:
+    label: "用户递送区"
+    center: [0.20, -0.05, 0.08]
+    bounds:
+      x_min: 0.14
+      x_max: 0.25
+      y_min: -0.15
+      y_max: 0.15
+      z_min: 0.02
+      z_max: 0.28

@@ -1,0 +1,265 @@
+"""Layered YAML + environment configuration models for rebot-agent."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in override.items():
+        if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+class SystemConfig(BaseModel):
+    name: str = "rebot-agent-desktop"
+    mode: str = "simulation"  # simulation | hardware
+    target_platform: str = "pc_mock"
+    host: str = "0.0.0.0"
+    port: int = 8000
+    data_dir: str = "data"
+    sqlite_path: str = "data/rebot_agent.db"
+    log_level: str = "INFO"
+
+
+class Layer1SafetyRecord(BaseModel):
+    verified: bool = False
+    estop_wiring: str = "UNVERIFIED"
+    sto_verified: bool = False
+    driver_torque_protection_verified: bool = False
+    mechanical_limits_verified: bool = False
+    tested_stop_time_ms: float | None = None
+    tested_stop_distance_mm: float | None = None
+    notes: str = ""
+
+
+class ArmLimitsConfig(BaseModel):
+    dof: int = 6
+    max_reach_m: float = 0.767
+    recommended_reach_m: float = 0.55
+    rated_payload_kg: float = 1.5
+    repeatability_mm: float = 0.2
+    joint_min_rad: list[float] = Field(
+        default_factory=lambda: [-2.96, -1.75, -2.62, -2.96, -2.09, -3.14]
+    )
+    joint_max_rad: list[float] = Field(
+        default_factory=lambda: [2.96, 1.75, 2.62, 2.96, 2.09, 3.14]
+    )
+    max_joint_velocity_rad_s: float = 1.8
+    max_ee_speed_m_s: float = 0.45
+    max_joint_torque_nm: float = 12.0
+
+
+class SettlingConfig(BaseModel):
+    velocity_threshold_rad_s: float = 0.02
+    hold_duration_sec: float = 0.08
+    confirm_timeout_sec: float = 1.5
+
+
+class HardwareConfig(BaseModel):
+    adapter: str = "mock"
+    model_name: str = "Seeed-reBot-Arm-B601-DM"
+    driver_version: str = "mock-sim-1.0"
+    transport: dict[str, Any] = Field(default_factory=dict)
+    simulation_only_unless_layer1_verified: bool = True
+    layer1_safety_record: Layer1SafetyRecord = Field(default_factory=Layer1SafetyRecord)
+    arm_limits: ArmLimitsConfig = Field(default_factory=ArmLimitsConfig)
+    settling: SettlingConfig = Field(default_factory=SettlingConfig)
+
+
+class CalibrationConfig(BaseModel):
+    camera_to_base_version: str = "desk-cam-calib-v1.0"
+    camera_frame: str = "camera_color_optical_frame"
+    base_frame: str = "base_link"
+    translation_m: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    rotation_rpy_rad: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    valid: bool = True
+
+
+class SafetyConfig(BaseModel):
+    monitor_hz: float = 60.0
+    watchdog_timeout_sec: float = 2.0
+    sensor_ttl_sec: float = 1.5
+    obstacle_warning_distance_m: float = 0.30
+    obstacle_stop_distance_m: float = 0.15
+    human_min_distance_m: float = 0.22
+    warning_speed_scale: float = 0.30
+    collision_torque_threshold_nm: float = 10.5
+    high_risk_payload_kg: float = 0.8
+    require_confirmation_for_fragile: bool = True
+
+
+class WorldConfig(BaseModel):
+    object_ttl_sec: float = 8.0
+    arm_ttl_sec: float = 1.0
+    obstacle_ttl_sec: float = 1.0
+    human_ttl_sec: float = 2.0
+
+
+class ModelProviderConfig(BaseModel):
+    provider_id: str
+    name: str
+    vendor: str = ""  # openai | anthropic | gemini | deepseek | dashscope | siliconflow | zhipu | volcengine | ollama | custom_openai
+    kind: str = "mock"  # mock | openai_compat | anthropic
+    base_url: str = ""
+    api_key_ref: str = ""
+    model_name: str = ""
+    capabilities: list[str] = Field(default_factory=list)
+    is_local: bool = True
+    priority: int = 10
+    timeout_sec: float = 10.0
+    max_retries: int = 1
+    enabled: bool = True
+    extra_params: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModelsConfig(BaseModel):
+    default_timeout_sec: float = 15.0
+    circuit_breaker_failures: int = 3
+    circuit_breaker_cooldown_sec: float = 30.0
+    providers: list[ModelProviderConfig] = Field(default_factory=list)
+    routing: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class VoiceConfig(BaseModel):
+    vad_provider: str = "mock_vad"
+    vad_rms_threshold: float = 450.0
+    vad_silence_sec: float = 0.9
+    wake_word_provider: str = "mock_wake"
+    wake_words: list[str] = Field(default_factory=lambda: ["小臂", "rebot", "你好机械臂"])
+    wake_word_enabled: bool = False
+    stt_vendor: str = "mock"
+    stt_provider: str = "mock_stt"
+    stt_model: str = "whisper-1"
+    tts_vendor: str = "mock"
+    tts_provider: str = "mock_tts"
+    tts_model: str = "tts-1"
+    tts_voice: str = "zh-CN-XiaoxiaoNeural"
+    barge_in_enabled: bool = True
+    soft_stop_keywords: list[str] = Field(
+        default_factory=lambda: ["停", "停止", "别动", "停下", "stop", "cancel"]
+    )
+    language: str = "zh-CN"
+    remote_stt_base_url: str = ""
+    remote_tts_base_url: str = ""
+    stt_api_key_ref: str = "VOICE_STT_API_KEY"
+    tts_api_key_ref: str = "VOICE_TTS_API_KEY"
+    audio_input_device: str = "auto"
+    audio_output_device: str = "auto"
+    hardware_playback_enabled: bool = True
+
+
+class BoundingBox3D(BaseModel):
+    x_min: float
+    x_max: float
+    y_min: float
+    y_max: float
+    z_min: float
+    z_max: float
+
+    def contains(self, x: float, y: float, z: float) -> bool:
+        return (
+            self.x_min <= x <= self.x_max
+            and self.y_min <= y <= self.y_max
+            and self.z_min <= z <= self.z_max
+        )
+
+
+class KeepOutZone(BoundingBox3D):
+    zone_id: str
+    label: str
+
+
+class DeskZone(BaseModel):
+    label: str
+    center: list[float]
+    bounds: BoundingBox3D
+
+
+class DeskSurfaceConfig(BaseModel):
+    width_m: float = Field(default=1.20, ge=0.40, le=3.00)  # Left-to-right physical desk width
+    depth_m: float = Field(default=0.75, ge=0.35, le=2.00)  # Front-to-back physical desk depth
+
+
+class ArmBasePlacement(BaseModel):
+    desk_x_m: float = Field(default=0.60, ge=0.0, le=3.00)  # Distance from desk left edge
+    desk_y_m: float = Field(default=0.08, ge=0.0, le=2.00)  # Distance from desk front edge
+
+
+class WorkspaceConfig(BaseModel):
+    frame_id: str = "base_link"
+    unit: str = "m"
+    desk_surface: DeskSurfaceConfig = Field(default_factory=DeskSurfaceConfig)
+    arm_base: ArmBasePlacement = Field(default_factory=ArmBasePlacement)
+    safe_workspace_bounds: BoundingBox3D = Field(
+        default_factory=lambda: BoundingBox3D(
+            x_min=0.12, x_max=0.58, y_min=-0.42, y_max=0.42, z_min=0.02, z_max=0.55
+        )
+    )
+    keep_out_zones: list[KeepOutZone] = Field(default_factory=list)
+    desk_zones: dict[str, DeskZone] = Field(default_factory=dict)
+
+
+class SkillsConfig(BaseModel):
+    installed_dir: str = "data/installed_skills"
+    allow_upload_install: bool = True
+    allow_remote_install: bool = True
+    max_package_size_mb: float = 10.0
+    registry_url: str = "examples/skill_hub/index.json"  # 可配置为 http(s)://skill-hub.example.com/index.json
+    registry_publish_url: str = ""  # 预留远端上传地址，如 https://skill-hub.example.com/api/v1/skills/publish
+    registry_api_key_ref: str = "SKILL_REGISTRY_TOKEN"
+
+
+class AppConfig(BaseModel):
+    system: SystemConfig = Field(default_factory=SystemConfig)
+    workspace_config: str = "configs/workspace_desk.yaml"
+    workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
+    hardware: HardwareConfig = Field(default_factory=HardwareConfig)
+    calibration: CalibrationConfig = Field(default_factory=CalibrationConfig)
+    safety: SafetyConfig = Field(default_factory=SafetyConfig)
+    world: WorldConfig = Field(default_factory=WorldConfig)
+    models: ModelsConfig = Field(default_factory=ModelsConfig)
+    voice: VoiceConfig = Field(default_factory=VoiceConfig)
+    skills: SkillsConfig = Field(default_factory=SkillsConfig)
+
+
+def _load_yaml_with_extends(path: Path, root_dir: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as fh:
+        raw: dict[str, Any] = yaml.safe_load(fh) or {}
+    extends = raw.pop("extends", None)
+    if extends:
+        parent_path = Path(extends)
+        if not parent_path.is_absolute():
+            parent_path = root_dir / parent_path
+        base = _load_yaml_with_extends(parent_path, root_dir)
+        return _deep_merge(base, raw)
+    return raw
+
+
+def load_config(config_path: str | Path | None = None, root_dir: str | Path | None = None) -> AppConfig:
+    """Load AppConfig from YAML with optional `extends` and workspace file."""
+    base_dir = Path(root_dir) if root_dir is not None else Path.cwd()
+    env_path = os.getenv("REBOT_CONFIG_PATH")
+    target = Path(config_path or env_path or "configs/default.yaml")
+    if not target.is_absolute():
+        target = base_dir / target
+
+    raw = _load_yaml_with_extends(target, base_dir)
+    ws_rel = raw.get("workspace_config", "configs/workspace_desk.yaml")
+    ws_path = Path(ws_rel)
+    if not ws_path.is_absolute():
+        ws_path = base_dir / ws_path
+    if ws_path.exists():
+        with ws_path.open("r", encoding="utf-8") as fh:
+            raw["workspace"] = yaml.safe_load(fh) or {}
+
+    return AppConfig.model_validate(raw)

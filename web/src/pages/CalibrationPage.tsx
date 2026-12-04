@@ -1,0 +1,955 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  Camera,
+  CheckCircle2,
+  Download,
+  Eye,
+  EyeOff,
+  History,
+  Play,
+  RefreshCw,
+  Save,
+  SlidersHorizontal,
+  Square,
+  Trash2,
+  Video,
+  XCircle,
+} from "lucide-react";
+import { api, type CalibrationStatusPayload, type CameraStreamConfig } from "../api/client";
+
+type CalibStep = "capture" | "mono" | "stereo" | "handeye" | "verify";
+
+const STEPS: Array<{ id: CalibStep; num: number; label: string }> = [
+  { id: "capture", num: 1, label: "采集数据" },
+  { id: "mono", num: 2, label: "单目内参标定" },
+  { id: "stereo", num: 3, label: "双目标定" },
+  { id: "handeye", num: 4, label: "手眼标定" },
+  { id: "verify", num: 5, label: "测试验证与保存" },
+];
+
+export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onRefreshGlobal }) => {
+  const [step, setStep] = useState<CalibStep>("capture");
+  const [status, setStatus] = useState<CalibrationStatusPayload | null>(null);
+  const [streamEnabled, setStreamEnabled] = useState(true);
+  const [streamKey, setStreamKey] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  // Camera stream config form
+  const [camCfg, setCamCfg] = useState<CameraStreamConfig>({
+    source_type: "mock_stereo",
+    left_device: 0,
+    right_device: 1,
+    width: 640,
+    height: 480,
+    fps: 12,
+    draw_corners_overlay: true,
+    board_cols: 9,
+    board_rows: 6,
+    square_size_m: 0.025,
+  });
+
+  // Capture parameters (user configurable!)
+  const [numSamples, setNumSamples] = useState(12);
+  const [handEyeMode, setHandEyeMode] = useState<"eye_in_hand" | "eye_to_hand">("eye_in_hand");
+  const [settleWaitSec, setSettleWaitSec] = useState(0.2);
+  const [speedScale, setSpeedScale] = useState(0.45);
+  const [handEyeMethod, setHandEyeMethod] = useState("PARK");
+  const [versionOverride, setVersionOverride] = useState("");
+  const [notes, setNotes] = useState("");
+
+  const loadStatus = useCallback(async () => {
+    try {
+      const data = await api.getCalibrationStatus();
+      setStatus(data);
+      setCamCfg(data.camera_config);
+    } catch (err) {
+      setBanner({ kind: "err", text: `加载标定状态失败：${String(err)}` });
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadStatus();
+  }, [loadStatus]);
+
+  // Poll faster while automated arm capture is running
+  useEffect(() => {
+    if (!status?.capturing) return;
+    const timer = setInterval(() => void loadStatus(), 600);
+    return () => clearInterval(timer);
+  }, [status?.capturing, loadStatus]);
+
+  const applyCameraConfig = async (override?: Partial<CameraStreamConfig>) => {
+    const next = { ...camCfg, ...(override || {}) };
+    setCamCfg(next);
+    try {
+      await api.updateCalibrationCamera(next);
+      setStreamKey((k) => k + 1);
+      setBanner({ kind: "ok", text: `摄像头配置已应用（${next.source_type}）。` });
+      await loadStatus();
+    } catch (err) {
+      setBanner({ kind: "err", text: `更新摄像头配置失败：${String(err)}` });
+    }
+  };
+
+  const handleStartAutoCapture = async () => {
+    setBanner(null);
+    try {
+      await api.startAutoCapture({
+        num_samples: numSamples,
+        board_cols: camCfg.board_cols,
+        board_rows: camCfg.board_rows,
+        square_size_m: camCfg.square_size_m,
+        hand_eye_mode: handEyeMode,
+        settle_wait_sec: settleWaitSec,
+        speed_scale: speedScale,
+      });
+      setBanner({
+        kind: "ok",
+        text: `已启动机械臂自动多角度采集（共 ${numSamples} 张，每姿态停稳并防抖 ${settleWaitSec}s 后拍照）。`,
+      });
+      await loadStatus();
+    } catch (err) {
+      setBanner({ kind: "err", text: `启动自动采集失败：${String(err)}` });
+    }
+  };
+
+  const handleCancelCapture = async () => {
+    await api.cancelAutoCapture();
+    setBanner({ kind: "ok", text: "已发送采集中止请求。" });
+    await loadStatus();
+  };
+
+  const handleManualSnap = async () => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      await api.captureSingleSample({
+        session_id: status?.current_session?.session_id,
+        board_cols: camCfg.board_cols,
+        board_rows: camCfg.board_rows,
+        square_size_m: camCfg.square_size_m,
+        hand_eye_mode: handEyeMode,
+      });
+      await loadStatus();
+    } catch (err) {
+      setBanner({ kind: "err", text: `手动拍照失败：${String(err)}` });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runAction = async (fn: () => Promise<unknown>, okText: string) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      await fn();
+      setBanner({ kind: "ok", text: okText });
+      await loadStatus();
+      onRefreshGlobal();
+    } catch (err) {
+      setBanner({ kind: "err", text: String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const curSession = status?.current_session || null;
+  const workingBundle = curSession?.bundle || status?.active_bundle || null;
+  const activeBundle = status?.active_bundle || null;
+
+  return (
+    <div className="space-y-5 text-xs">
+      {/* 1. Overall Calibration Status Banner */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-base font-semibold text-slate-100">双目相机内参、双目外参与手眼标定</h2>
+            {status?.is_calibrated ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/50 bg-emerald-500/15 px-3 py-0.5 text-xs font-semibold text-emerald-300">
+                <CheckCircle2 className="h-3.5 w-3.5" /> 已标定 · {activeBundle?.calibration_version}
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/50 bg-amber-500/15 px-3 py-0.5 text-xs font-semibold text-amber-200">
+                <XCircle className="h-3.5 w-3.5" /> 未标定（请完成下方五步标定流程）
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2 text-[11px]">
+            {[
+              ["采集数据", status?.stages.has_samples],
+              ["左目内参", status?.stages.mono_left_done],
+              ["右目内参", status?.stages.mono_right_done],
+              ["双目外参", status?.stages.stereo_done],
+              ["手眼标定", status?.stages.hand_eye_done],
+              ["测试验证", status?.stages.verified],
+            ].map(([label, ok]) => (
+              <span
+                key={String(label)}
+                className={`rounded border px-2 py-0.5 ${
+                  ok
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : "border-slate-700 bg-slate-800/70 text-slate-400"
+                }`}
+              >
+                {ok ? "✓" : "○"} {String(label)}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {status?.is_calibrated && (
+            <a
+              href="/api/v1/calibration/export"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-slate-200 hover:bg-slate-700"
+            >
+              <Download className="h-3.5 w-3.5" /> 导出标定 JSON
+            </a>
+          )}
+          <button
+            onClick={() => void loadStatus()}
+            className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-3 py-1.5 text-slate-200 hover:bg-slate-700"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> 刷新状态
+          </button>
+        </div>
+      </div>
+
+      {banner && (
+        <div
+          className={`rounded-lg border px-4 py-2.5 ${
+            banner.kind === "ok"
+              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+              : "border-rose-500/40 bg-rose-500/10 text-rose-200"
+          }`}
+        >
+          {banner.text}
+        </div>
+      )}
+
+      {/* 2. Live Stereo USB Camera Preview + Source Controls */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+        <div className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold">
+              <Video className="h-4 w-4 text-sky-400" />
+              USB 双目实时预览画面（左目 | 右目）
+            </div>
+            <div className="flex items-center gap-2">
+              <label className="flex items-center gap-1.5 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={camCfg.draw_corners_overlay}
+                  onChange={(e) => void applyCameraConfig({ draw_corners_overlay: e.target.checked })}
+                />
+                叠加棋盘格角点
+              </label>
+              <button
+                onClick={() => setStreamEnabled((v) => !v)}
+                className="inline-flex items-center gap-1 rounded bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
+              >
+                {streamEnabled ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                {streamEnabled ? "暂停预览" : "开启预览"}
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-hidden rounded-lg border border-slate-800 bg-slate-950 flex items-center justify-center min-h-[240px]">
+            {streamEnabled ? (
+              <img
+                key={streamKey}
+                src={`/api/v1/calibration/camera/stream?overlay=${camCfg.draw_corners_overlay}&v=${streamKey}`}
+                alt="Stereo USB Camera Live Feed"
+                className="w-full max-h-[340px] object-contain"
+              />
+            ) : (
+              <div className="text-slate-500 py-16">实时预览已暂停（点击右上角“开启预览”恢复）</div>
+            )}
+          </div>
+        </div>
+
+        {/* Camera & Chessboard Settings */}
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+          <h3 className="flex items-center gap-1.5 text-sm font-semibold">
+            <SlidersHorizontal className="h-4 w-4 text-sky-400" /> 双目 USB 摄像头与标定板设置
+          </h3>
+
+          <label className="block space-y-1">
+            <span className="text-slate-400">摄像头数据源</span>
+            <select
+              value={camCfg.source_type}
+              onChange={(e) =>
+                setCamCfg({
+                  ...camCfg,
+                  source_type: e.target.value as CameraStreamConfig["source_type"],
+                })
+              }
+              className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+            >
+              <option value="usb_sbs">USB 单口并排双目 (usb_sbs · 左右拼接画面)</option>
+              <option value="usb_dual">USB 双设备双目 (usb_dual · 左右独立设备)</option>
+              <option value="mock_stereo">仿真双目棋盘格相机 (mock_stereo · 离线测试)</option>
+            </select>
+          </label>
+
+          {camCfg.source_type !== "mock_stereo" && (
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="text-slate-400">
+                  {camCfg.source_type === "usb_sbs" ? "双目 USB 设备" : "左目设备"}
+                </span>
+                <select
+                  value={camCfg.left_device}
+                  onChange={(e) => setCamCfg({ ...camCfg, left_device: Number(e.target.value) })}
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+                >
+                  {(status?.usb_devices.length
+                    ? status.usb_devices
+                    : [
+                        { index: 0, path: "/dev/video0", label: "/dev/video0" },
+                        { index: 1, path: "/dev/video1", label: "/dev/video1" },
+                      ]
+                  ).map((d) => (
+                    <option key={d.index} value={d.index}>
+                      {d.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {camCfg.source_type === "usb_dual" && (
+                <label className="space-y-1">
+                  <span className="text-slate-400">右目设备</span>
+                  <select
+                    value={camCfg.right_device}
+                    onChange={(e) => setCamCfg({ ...camCfg, right_device: Number(e.target.value) })}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+                  >
+                    {(status?.usb_devices.length
+                      ? status.usb_devices
+                      : [
+                          { index: 0, path: "/dev/video0", label: "/dev/video0" },
+                          { index: 1, path: "/dev/video1", label: "/dev/video1" },
+                        ]
+                    ).map((d) => (
+                      <option key={d.index} value={d.index}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+          )}
+
+          <div className="grid grid-cols-3 gap-2">
+            <label className="space-y-1">
+              <span className="text-slate-400">棋盘格列数</span>
+              <input
+                type="number"
+                min={3}
+                max={20}
+                value={camCfg.board_cols}
+                onChange={(e) => setCamCfg({ ...camCfg, board_cols: Number(e.target.value) })}
+                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">棋盘格行数</span>
+              <input
+                type="number"
+                min={3}
+                max={20}
+                value={camCfg.board_rows}
+                onChange={(e) => setCamCfg({ ...camCfg, board_rows: Number(e.target.value) })}
+                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">方格(mm)</span>
+              <input
+                type="number"
+                min={5}
+                max={100}
+                step={0.5}
+                value={Number((camCfg.square_size_m * 1000).toFixed(1))}
+                onChange={(e) =>
+                  setCamCfg({ ...camCfg, square_size_m: Number(e.target.value) / 1000 })
+                }
+                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+              />
+            </label>
+          </div>
+
+          <button
+            onClick={() => void applyCameraConfig()}
+            className="w-full rounded-lg bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-500"
+          >
+            应用摄像头与棋盘格参数
+          </button>
+
+          <div className="text-[11px] text-slate-400">
+            检测到本机视频设备：{status?.usb_devices.length || 0} 个
+            {status?.usb_devices.length ? ` (${status.usb_devices.map((d) => d.path).join(", ")})` : ""}
+          </div>
+        </div>
+      </div>
+
+      {/* 3. Five-Step Calibration Stepper */}
+      <div className="flex flex-wrap gap-2 rounded-xl border border-slate-800 bg-slate-900/70 p-2.5">
+        {STEPS.map((s) => (
+          <button
+            key={s.id}
+            onClick={() => setStep(s.id)}
+            className={`flex items-center gap-2 rounded-lg px-3.5 py-2 font-medium transition ${
+              step === s.id
+                ? "bg-sky-500/20 text-sky-300 border border-sky-500/50"
+                : "text-slate-400 hover:bg-slate-800 hover:text-slate-200 border border-transparent"
+            }`}
+          >
+            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-slate-800 text-[11px]">
+              {s.num}
+            </span>
+            {s.label}
+          </button>
+        ))}
+      </div>
+
+      {/* STEP 1: Data Capture (Automated Multi-Angle Arm + Manual Shot) */}
+      {step === "capture" && (
+        <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
+            <label className="space-y-1">
+              <span className="text-slate-400">自动拍摄张数 (4 ~ 50)</span>
+              <input
+                type="number"
+                min={4}
+                max={50}
+                value={numSamples}
+                onChange={(e) => setNumSamples(Number(e.target.value))}
+                className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">手眼安装方式</span>
+              <select
+                value={handEyeMode}
+                onChange={(e) => setHandEyeMode(e.target.value as "eye_in_hand" | "eye_to_hand")}
+                className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+              >
+                <option value="eye_in_hand">眼在手上 (Eye-in-Hand · 相机装末端)</option>
+                <option value="eye_to_hand">眼在手外 (Eye-to-Hand · 相机固定)</option>
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">机械臂到位稳定延时 (秒)</span>
+              <input
+                type="number"
+                min={0}
+                max={5}
+                step={0.05}
+                value={settleWaitSec}
+                onChange={(e) => setSettleWaitSec(Number(e.target.value))}
+                className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">机械臂采集速度倍率</span>
+              <input
+                type="number"
+                min={0.1}
+                max={0.8}
+                step={0.05}
+                value={speedScale}
+                onChange={(e) => setSpeedScale(Number(e.target.value))}
+                className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {!status?.capturing ? (
+              <button
+                onClick={() => void handleStartAutoCapture()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-500"
+              >
+                <Play className="h-4 w-4" /> 启动机械臂自动多角度采集 ({numSamples} 张)
+              </button>
+            ) : (
+              <button
+                onClick={() => void handleCancelCapture()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 font-medium text-white hover:bg-rose-500"
+              >
+                <Square className="h-4 w-4" /> 中止自动采集
+              </button>
+            )}
+            <button
+              disabled={busy || status?.capturing}
+              onClick={() => void handleManualSnap()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-3.5 py-2 text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+            >
+              <Camera className="h-4 w-4" /> 手动单张拍照
+            </button>
+            {curSession && curSession.samples.length >= 4 && !status?.capturing && (
+              <button
+                onClick={() => setStep("mono")}
+                className="rounded-lg bg-emerald-600/80 px-3.5 py-2 font-medium text-white hover:bg-emerald-500"
+              >
+                下一步：单目内参标定 →
+              </button>
+            )}
+          </div>
+
+          {/* Capture Progress */}
+          {curSession && (
+            <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+              <div className="flex items-center justify-between text-slate-300">
+                <span>
+                  会话 <code className="text-sky-300">{curSession.session_id}</code> · {curSession.message}
+                </span>
+                <span className="font-mono">{Math.round(curSession.progress * 100)}%</span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full bg-sky-500 transition-all"
+                  style={{ width: `${Math.round(curSession.progress * 100)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Sample Gallery */}
+          {curSession && curSession.samples.length > 0 && (
+            <div className="space-y-2">
+              <div className="text-slate-400">
+                已采集样本 ({curSession.samples.length} 组，可删除异常/模糊帧)：
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 max-h-[340px] overflow-y-auto pr-1">
+                {curSession.samples.map((smp) => (
+                  <div
+                    key={smp.sample_id}
+                    className="rounded-lg border border-slate-800 bg-slate-950 p-2 space-y-1.5"
+                  >
+                    <img
+                      src={`/api/v1/calibration/sessions/${curSession.session_id}/samples/${smp.sample_id}/preview`}
+                      alt={`Sample ${smp.index}`}
+                      className="w-full rounded object-cover"
+                    />
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-mono text-slate-200">#{smp.index}</span>
+                      <span
+                        className={
+                          smp.left_corners_found && smp.right_corners_found
+                            ? "text-emerald-400"
+                            : "text-amber-300"
+                        }
+                      >
+                        L:{smp.left_corners_found ? "OK" : "×"} / R:{smp.right_corners_found ? "OK" : "×"}
+                      </span>
+                      <button
+                        title="删除样本"
+                        onClick={() =>
+                          void runAction(
+                            () => api.deleteCalibrationSample(curSession.session_id, smp.sample_id),
+                            `已删除样本 #${smp.index}`
+                          )
+                        }
+                        className="text-rose-400 hover:text-rose-300"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="font-mono text-[10px] text-slate-500 truncate">
+                      XYZ: ({smp.arm_ee_pose.x?.toFixed(2)}, {smp.arm_ee_pose.y?.toFixed(2)},{" "}
+                      {smp.arm_ee_pose.z?.toFixed(2)})
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* STEP 2: Monocular Intrinsics Calibration */}
+      {step === "mono" && (
+        <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold">步骤 2 · 左右单目内参标定 (cv2.calibrateCamera)</h3>
+              <p className="text-slate-400">独立计算左目与右目焦距 (fx, fy)、主点 (cx, cy) 及镜头畸变系数。</p>
+            </div>
+            <div className="flex gap-2">
+              <button
+                disabled={busy}
+                onClick={() =>
+                  void runAction(
+                    () => api.solveMonocular(curSession?.session_id, "both"),
+                    "左右单目内参标定计算完成！"
+                  )
+                }
+                className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+              >
+                {busy ? "计算中..." : "运行左右单目内参标定"}
+              </button>
+              {workingBundle?.mono_left && workingBundle?.mono_right && (
+                <button
+                  onClick={() => setStep("stereo")}
+                  className="rounded-lg bg-emerald-600/80 px-3.5 py-2 font-medium text-white hover:bg-emerald-500"
+                >
+                  下一步：双目标定 →
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            {[
+              ["左目相机内参 (Left)", workingBundle?.mono_left],
+              ["右目相机内参 (Right)", workingBundle?.mono_right],
+            ].map(([title, item]) => {
+              const m = item as CalibrationStatusPayload["active_bundle"] extends infer _
+                ? typeof workingBundle extends infer _2
+                  ? NonNullable<typeof workingBundle>["mono_left"]
+                  : never
+                : never;
+              return (
+                <div key={String(title)} className="rounded-lg border border-slate-800 bg-slate-950/80 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-200">{String(title)}</span>
+                    {m && (
+                      <span className={m.passed ? "text-emerald-400" : "text-rose-400"}>
+                        重投影误差: {m.reprojection_error_px} px ({m.passed ? "PASS" : "超阈值"})
+                      </span>
+                    )}
+                  </div>
+                  {m ? (
+                    <div className="space-y-1 font-mono text-[11px] text-slate-300">
+                      <div>
+                        分辨率: {m.image_width}×{m.image_height} · 有效样本: {m.used_samples} 张
+                      </div>
+                      <div>
+                        fx={m.fx} · fy={m.fy} · cx={m.cx} · cy={m.cy}
+                      </div>
+                      <div className="text-slate-400 break-all">
+                        畸变系数: [{m.dist_coeffs.map((v) => v.toFixed(5)).join(", ")}]
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-slate-500">尚未计算，请点击上方按钮运行单目内参标定。</div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* STEP 3: Stereo Extrinsics & Rectification */}
+      {step === "stereo" && (
+        <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold">步骤 3 · 双目外参与极线校正标定 (cv2.stereoCalibrate)</h3>
+              <p className="text-slate-400">基于同步左右图像对求解右目相对左目的旋转 R、平移 T、基线距离与极线校正矩阵。</p>
+            </div>
+            <div className="flex gap-2">
+              <button
+                disabled={busy}
+                onClick={() =>
+                  void runAction(
+                    () => api.solveStereo(curSession?.session_id),
+                    "双目外参与极线校正标定完成！"
+                  )
+                }
+                className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+              >
+                {busy ? "计算中..." : "运行双目标定"}
+              </button>
+              {workingBundle?.stereo && (
+                <button
+                  onClick={() => setStep("handeye")}
+                  className="rounded-lg bg-emerald-600/80 px-3.5 py-2 font-medium text-white hover:bg-emerald-500"
+                >
+                  下一步：手眼标定 →
+                </button>
+              )}
+            </div>
+          </div>
+
+          {workingBundle?.stereo ? (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3 rounded-lg border border-slate-800 bg-slate-950/80 p-4 font-mono text-[11px]">
+              <div>
+                <div className="text-slate-400">双目基线 (Baseline)</div>
+                <div className="mt-1 text-lg font-bold text-sky-300">
+                  {workingBundle.stereo.baseline_mm} mm
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400">双目重投影误差 (RMS)</div>
+                <div
+                  className={`mt-1 text-lg font-bold ${
+                    workingBundle.stereo.passed ? "text-emerald-400" : "text-rose-400"
+                  }`}
+                >
+                  {workingBundle.stereo.reprojection_error_px} px
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400">平移向量 T (m)</div>
+                <div className="mt-1 text-slate-200">
+                  [{workingBundle.stereo.translation_m.map((v) => v.toFixed(4)).join(", ")}]
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-slate-500">
+              尚未运行双目标定（如未完成单目内参，点击运行后将自动先计算单目内参）。
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* STEP 4: Hand-Eye Calibration */}
+      {step === "handeye" && (
+        <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold">步骤 4 · 手眼外参标定 (cv2.calibrateHandEye · AX=XB)</h3>
+              <p className="text-slate-400">
+                融合机械臂 6-DOF 稳定位姿与棋盘格 PnP 位姿，求解相机到末端 / 基座的外参变换矩阵。
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={handEyeMethod}
+                onChange={(e) => setHandEyeMethod(e.target.value)}
+                className="rounded border border-slate-700 bg-slate-950 px-2.5 py-2"
+              >
+                <option value="PARK">PARK (推荐)</option>
+                <option value="TSAI">TSAI</option>
+                <option value="HORAUD">HORAUD</option>
+                <option value="DANIILIDIS">DANIILIDIS</option>
+              </select>
+              <button
+                disabled={busy}
+                onClick={() =>
+                  void runAction(
+                    () => api.solveHandEye(curSession?.session_id, handEyeMethod),
+                    `手眼标定 (${handEyeMethod}) 计算完成！`
+                  )
+                }
+                className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+              >
+                {busy ? "求解中..." : "运行手眼标定"}
+              </button>
+              {workingBundle?.hand_eye && (
+                <button
+                  onClick={() => setStep("verify")}
+                  className="rounded-lg bg-emerald-600/80 px-3.5 py-2 font-medium text-white hover:bg-emerald-500"
+                >
+                  下一步：测试验证与保存 →
+                </button>
+              )}
+            </div>
+          </div>
+
+          {workingBundle?.hand_eye ? (
+            <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/80 p-4 font-mono text-[11px]">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <div>
+                  <div className="text-slate-400">变换方向 & 算法</div>
+                  <div className="mt-1 text-slate-100">
+                    {workingBundle.hand_eye.parent_frame} → {workingBundle.hand_eye.child_frame} (
+                    {workingBundle.hand_eye.method})
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400">位置一致性残差 (RMS)</div>
+                  <div
+                    className={`mt-1 text-base font-bold ${
+                      workingBundle.hand_eye.passed ? "text-emerald-400" : "text-rose-400"
+                    }`}
+                  >
+                    {workingBundle.hand_eye.translation_consistency_mm} mm
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400">姿态一致性残差</div>
+                  <div className="mt-1 text-base font-bold text-sky-300">
+                    {workingBundle.hand_eye.rotation_consistency_deg}°
+                  </div>
+                </div>
+              </div>
+              <div className="text-slate-300">
+                平移 [x, y, z] (m): [
+                {workingBundle.hand_eye.translation_m.map((v) => v.toFixed(4)).join(", ")}]
+              </div>
+              <div className="text-slate-300">
+                欧拉角 [roll, pitch, yaw] (rad): [
+                {workingBundle.hand_eye.rotation_rpy_rad.map((v) => v.toFixed(4)).join(", ")}]
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-slate-500">
+              尚未求解手眼外参，请选择算法并点击“运行手眼标定”。
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* STEP 5: Verification, Persistence & History */}
+      {step === "verify" && (
+        <div className="space-y-5">
+          <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold">步骤 5 · 标定测试验证、持久化保存与生效</h3>
+                <p className="text-slate-400">
+                  综合检验单目重投影、双目极线对齐、手眼多视角一致性与实时画面 3D 反投；通过后落盘并立即同步至 WorldStateStore。
+                </p>
+              </div>
+              <button
+                disabled={busy}
+                onClick={() =>
+                  void runAction(
+                    () => api.verifyCalibration(curSession?.session_id),
+                    "已完成全项标定测试验证。"
+                  )
+                }
+                className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+              >
+                {busy ? "验证中..." : "运行测试验证"}
+              </button>
+            </div>
+
+            {workingBundle?.verification && (
+              <div className="space-y-2">
+                <div
+                  className={`rounded-lg border px-3 py-2 font-medium ${
+                    workingBundle.verification.passed
+                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                      : "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                  }`}
+                >
+                  {workingBundle.verification.summary}
+                </div>
+                <table className="w-full text-left rounded-lg overflow-hidden border border-slate-800">
+                  <thead className="bg-slate-950 text-slate-400">
+                    <tr>
+                      <th className="p-2.5">验证项</th>
+                      <th className="p-2.5">实测值</th>
+                      <th className="p-2.5">验收阈值</th>
+                      <th className="p-2.5 text-right">结论</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800 bg-slate-950/60">
+                    {workingBundle.verification.checks.map((c) => (
+                      <tr key={c.name}>
+                        <td className="p-2.5 text-slate-200">{c.name}</td>
+                        <td className="p-2.5 font-mono text-sky-300">{c.value}</td>
+                        <td className="p-2.5 font-mono text-slate-400">{c.threshold}</td>
+                        <td className="p-2.5 text-right">
+                          <span className={c.passed ? "text-emerald-400 font-semibold" : "text-rose-400 font-semibold"}>
+                            {c.passed ? "PASS" : "FAIL"}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-2 md:grid-cols-3 border-t border-slate-800 pt-3">
+              <input
+                placeholder="自定义标定版本号（留空自动生成）"
+                value={versionOverride}
+                onChange={(e) => setVersionOverride(e.target.value)}
+                className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono"
+              />
+              <input
+                placeholder="备注（如：桌面重新固定相机后标定）"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+              />
+              <button
+                disabled={busy}
+                onClick={() =>
+                  void runAction(
+                    () =>
+                      api.activateCalibration({
+                        session_id: curSession?.session_id,
+                        version_override: versionOverride || undefined,
+                        notes,
+                      }),
+                    "标定数据已持久化保存并立即应用到 WorldStateStore！"
+                  )
+                }
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                <Save className="h-4 w-4" /> 保存并应用到系统
+              </button>
+            </div>
+          </div>
+
+          {/* Persisted Calibration History */}
+          <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+            <h3 className="flex items-center gap-1.5 text-sm font-semibold">
+              <History className="h-4 w-4 text-sky-400" /> 已存储的历史标定记录
+            </h3>
+            {!status?.history.length ? (
+              <div className="text-slate-500">暂无已存储的标定版本，完成保存后将自动归档在此。</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left">
+                  <thead className="border-b border-slate-800 text-slate-400">
+                    <tr>
+                      <th className="p-2">版本号</th>
+                      <th className="p-2">数据源 / 模式</th>
+                      <th className="p-2">左目误差</th>
+                      <th className="p-2">基线</th>
+                      <th className="p-2">手眼误差</th>
+                      <th className="p-2 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {status.history.map((h) => (
+                      <tr key={h.calibration_version}>
+                        <td className="p-2 font-mono text-slate-200">{h.calibration_version}</td>
+                        <td className="p-2 text-slate-400">
+                          {h.source_type} · {h.hand_eye_mode}
+                        </td>
+                        <td className="p-2 font-mono">{h.mono_left_err_px ?? "-"} px</td>
+                        <td className="p-2 font-mono">{h.stereo_baseline_mm ?? "-"} mm</td>
+                        <td className="p-2 font-mono">{h.hand_eye_err_mm ?? "-"} mm</td>
+                        <td className="p-2 text-right">
+                          {activeBundle?.calibration_version === h.calibration_version ? (
+                            <span className="text-emerald-400 font-semibold">当前生效</span>
+                          ) : (
+                            <button
+                              onClick={() =>
+                                void runAction(
+                                  () => api.activateHistoryCalibration(h.calibration_version),
+                                  `已切换生效标定版本：${h.calibration_version}`
+                                )
+                              }
+                              className="rounded bg-slate-800 px-2.5 py-1 text-sky-300 hover:bg-slate-700"
+                            >
+                              切换启用
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

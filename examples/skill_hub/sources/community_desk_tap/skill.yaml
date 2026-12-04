@@ -1,0 +1,22 @@
+skill_id: community.desk_tap
+name: 轻敲桌面提醒
+description: 社区示例技能：控制机械臂末端在安全工作空间内轻幅度上下点触，模拟轻敲桌面提醒用户休息或关注会议。
+version: 0.1.0
+author: rebot-community
+category: emotion
+implementation_mode: hybrid
+entry_point: skill:DeskTapSkill
+tags:
+  - reminder
+  - office
+  - community
+trigger_keywords:
+  - 敲桌子
+  - 敲两下
+  - 桌面提醒
+  - tap
+supported_models:
+  - B601-DM
+  - B601-RS
+  - mock
+min_framework_version: 0.1.0

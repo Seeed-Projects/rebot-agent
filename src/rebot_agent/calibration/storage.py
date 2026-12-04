@@ -1,0 +1,124 @@
+"""Persistent storage for calibration datasets, active calibration bundle, and capture sessions."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+from rebot_agent.calibration.models import CalibrationBundle, CalibrationSession
+
+
+class CalibrationStorage:
+    """Stores active calibration, versioned history, and raw stereo capture sessions on disk."""
+
+    def __init__(self, base_dir: str | Path) -> None:
+        self._root = Path(base_dir)
+        self._sessions_dir = self._root / "sessions"
+        self._history_dir = self._root / "history"
+        self._active_file = self._root / "active_calibration.json"
+        self._sessions_dir.mkdir(parents=True, exist_ok=True)
+        self._history_dir.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def root_dir(self) -> Path:
+        return self._root
+
+    def session_dir(self, session_id: str) -> Path:
+        d = self._sessions_dir / session_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def save_session(self, session: CalibrationSession) -> Path:
+        sdir = self.session_dir(session.session_id)
+        path = sdir / "session.json"
+        path.write_text(session.model_dump_json(indent=2), encoding="utf-8")
+        return path
+
+    def load_session(self, session_id: str) -> CalibrationSession | None:
+        path = self._sessions_dir / session_id / "session.json"
+        if not path.exists():
+            return None
+        return CalibrationSession.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def list_sessions(self, limit: int = 20) -> list[CalibrationSession]:
+        sessions: list[CalibrationSession] = []
+        if not self._sessions_dir.exists():
+            return sessions
+        for p in self._sessions_dir.iterdir():
+            sfile = p / "session.json"
+            if sfile.is_file():
+                try:
+                    sessions.append(CalibrationSession.model_validate_json(sfile.read_text(encoding="utf-8")))
+                except Exception:
+                    continue
+        sessions.sort(key=lambda s: s.created_at, reverse=True)
+        return sessions[:limit]
+
+    def delete_session(self, session_id: str) -> bool:
+        sdir = self._sessions_dir / session_id
+        if sdir.exists() and sdir.is_dir():
+            shutil.rmtree(sdir)
+            return True
+        return False
+
+    def save_active_bundle(self, bundle: CalibrationBundle) -> Path:
+        """Persist active calibration bundle and archive a versioned copy in history/."""
+        payload = bundle.model_dump_json(indent=2)
+        self._active_file.write_text(payload, encoding="utf-8")
+        hist_file = self._history_dir / f"{bundle.calibration_version}.json"
+        hist_file.write_text(payload, encoding="utf-8")
+        return self._active_file
+
+    def load_active_bundle(self) -> CalibrationBundle | None:
+        if not self._active_file.exists():
+            return None
+        try:
+            return CalibrationBundle.model_validate_json(self._active_file.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    def clear_active_bundle(self) -> None:
+        if self._active_file.exists():
+            self._active_file.unlink()
+
+    def list_history(self, limit: int = 30) -> list[dict[str, Any]]:
+        rows: list[CalibrationBundle] = []
+        if not self._history_dir.exists():
+            return []
+        for f in self._history_dir.glob("*.json"):
+            try:
+                rows.append(CalibrationBundle.model_validate_json(f.read_text(encoding="utf-8")))
+            except Exception:
+                continue
+        rows.sort(key=lambda b: b.updated_at, reverse=True)
+        return [
+            {
+                "calibration_version": b.calibration_version,
+                "created_at": b.created_at,
+                "updated_at": b.updated_at,
+                "source_type": b.source_type.value,
+                "is_simulation": b.is_simulation,
+                "hand_eye_mode": b.hand_eye_mode.value,
+                "is_calibrated": b.is_calibrated,
+                "mono_left_err_px": b.mono_left.reprojection_error_px if b.mono_left else None,
+                "mono_right_err_px": b.mono_right.reprojection_error_px if b.mono_right else None,
+                "stereo_baseline_mm": b.stereo.baseline_mm if b.stereo else None,
+                "hand_eye_err_mm": b.hand_eye.translation_consistency_mm if b.hand_eye else None,
+                "verified": b.verification.passed if b.verification else False,
+            }
+            for b in rows[:limit]
+        ]
+
+    def load_history_bundle(self, version: str) -> CalibrationBundle | None:
+        path = self._history_dir / f"{version}.json"
+        if not path.exists():
+            return None
+        return CalibrationBundle.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def export_active_json(self) -> str:
+        bundle = self.load_active_bundle()
+        if bundle is None:
+            raise FileNotFoundError("No active calibration bundle stored yet.")
+        return json.dumps(bundle.model_dump(), ensure_ascii=False, indent=2)

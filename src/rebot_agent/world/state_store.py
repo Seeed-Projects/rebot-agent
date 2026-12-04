@@ -1,0 +1,221 @@
+"""Thread-safe WorldStateStore with TTL validation, calibration transform enforcement,
+and separation of sensor observations from skill receipts.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from typing import Any
+
+from rebot_agent.core.config import AppConfig, DeskZone, WorkspaceConfig
+from rebot_agent.world.models import (
+    ActiveTaskSummary,
+    ArmState,
+    CalibrationTransform,
+    GripperFeedback,
+    HumanState,
+    ObstacleInfo,
+    PerceivedObject,
+    Pose3D,
+    SensorHealth,
+    SkillReceipt,
+    WorldSnapshot,
+)
+
+
+class WorldStateStore:
+    """Authoritative thread-safe store for physical world observations."""
+
+    def __init__(self, config: AppConfig) -> None:
+        self._config = config
+        self._lock = threading.RLock()
+        self._calibration = CalibrationTransform(
+            version=config.calibration.camera_to_base_version,
+            camera_frame=config.calibration.camera_frame,
+            base_frame=config.calibration.base_frame,
+            translation_m=list(config.calibration.translation_m),
+            rotation_rpy_rad=list(config.calibration.rotation_rpy_rad),
+            valid=config.calibration.valid,
+        )
+        self._desk_zones: dict[str, DeskZone] = dict(config.workspace.desk_zones)
+        self._objects: dict[str, PerceivedObject] = {}
+        self._objects_updated_at: float = 0.0
+        self._arm = ArmState(mode=config.system.mode)
+        self._gripper_feedback = GripperFeedback()
+        self._obstacles: list[ObstacleInfo] = []
+        self._human = HumanState()
+        self._sensors: dict[str, SensorHealth] = {
+            "rgbd_camera": SensorHealth(sensor_id="rgbd_camera", status="online", fps=30.0),
+            "obstacle_sensor": SensorHealth(sensor_id="obstacle_sensor", status="online", fps=60.0),
+            "arm_controller": SensorHealth(sensor_id="arm_controller", status="online", fps=100.0),
+        }
+        self._active_task: ActiveTaskSummary | None = None
+        self._receipts: deque[SkillReceipt] = deque(maxlen=100)
+
+    @property
+    def calibration(self) -> CalibrationTransform:
+        with self._lock:
+            return self._calibration.model_copy(deep=True)
+
+    def set_calibration(
+        self,
+        *,
+        version: str | None = None,
+        valid: bool | None = None,
+        translation_m: list[float] | None = None,
+        rotation_rpy_rad: list[float] | None = None,
+    ) -> CalibrationTransform:
+        with self._lock:
+            updates: dict[str, Any] = {}
+            if version is not None:
+                updates["version"] = version
+            if valid is not None:
+                updates["valid"] = valid
+            if translation_m is not None:
+                updates["translation_m"] = list(translation_m)
+            if rotation_rpy_rad is not None:
+                updates["rotation_rpy_rad"] = list(rotation_rpy_rad)
+            self._calibration = self._calibration.model_copy(update=updates)
+            return self._calibration.model_copy(deep=True)
+
+    def update_workspace(self, workspace: WorkspaceConfig) -> None:
+        """Hot-update desk surface, arm base placement, safe bounds, and desk zones."""
+        with self._lock:
+            self._config.workspace = workspace.model_copy(deep=True)
+            self._desk_zones = dict(workspace.desk_zones)
+            # Re-resolve every currently tracked object's zone label against updated zones
+            re_resolved: dict[str, PerceivedObject] = {}
+            for oid, obj in self._objects.items():
+                re_resolved[oid] = obj.model_copy(update={"zone": self.resolve_zone(obj.pose)})
+            self._objects = re_resolved
+
+    def resolve_zone(self, pose: Pose3D) -> str | None:
+        for zone_id, zone in self._desk_zones.items():
+            if zone.bounds.contains(pose.x, pose.y, pose.z):
+                return zone_id
+        return None
+
+    def get_zone_center(self, zone_id: str) -> Pose3D | None:
+        zone = self._desk_zones.get(zone_id)
+        if not zone:
+            for zid, z in self._desk_zones.items():
+                if zone_id in (zid, z.label):
+                    zone = z
+                    break
+        if not zone:
+            return None
+        cx, cy, cz = zone.center
+        return Pose3D(
+            x=cx,
+            y=cy,
+            z=cz,
+            frame_id=self._config.workspace.frame_id,
+            unit=self._config.workspace.unit,
+            source="desk_zone_config",
+            calibration_version=self.calibration.version,
+        )
+
+    def update_objects_from_observation(
+        self,
+        raw_objects: list[PerceivedObject],
+        *,
+        replace_all: bool = True,
+    ) -> list[PerceivedObject]:
+        """Validate & transform observed objects into base_link before storing."""
+        with self._lock:
+            calib = self._calibration
+            transformed: dict[str, PerceivedObject] = {} if replace_all else dict(self._objects)
+            now = time.monotonic()
+            for obj in raw_objects:
+                base_pose = calib.transform_to_base(obj.pose)
+                zone = self.resolve_zone(base_pose)
+                stored = obj.model_copy(
+                    update={
+                        "pose": base_pose,
+                        "zone": zone,
+                        "ttl_sec": self._config.world.object_ttl_sec,
+                    }
+                )
+                transformed[stored.object_id] = stored
+            self._objects = transformed
+            self._objects_updated_at = now
+            return list(transformed.values())
+
+    def update_arm_state(self, arm_state: ArmState) -> None:
+        with self._lock:
+            self._arm = arm_state.model_copy(deep=True)
+            self._sensors["arm_controller"] = SensorHealth(
+                sensor_id="arm_controller",
+                status="online",
+                fps=100.0,
+                last_heartbeat=arm_state.sampled_at,
+            )
+
+    def update_gripper_feedback(self, feedback: GripperFeedback) -> None:
+        with self._lock:
+            self._gripper_feedback = feedback.model_copy(deep=True)
+
+    def update_obstacles(self, obstacles: list[ObstacleInfo]) -> None:
+        with self._lock:
+            self._obstacles = [o.model_copy(deep=True) for o in obstacles]
+            self._sensors["obstacle_sensor"] = SensorHealth(
+                sensor_id="obstacle_sensor",
+                status="online",
+                fps=60.0,
+                last_heartbeat=time.monotonic(),
+            )
+
+    def update_human(self, human: HumanState) -> None:
+        with self._lock:
+            hand_pose = human.hand_pose
+            if hand_pose is not None and hand_pose.frame_id != self._calibration.base_frame:
+                hand_pose = self._calibration.transform_to_base(hand_pose)
+            self._human = human.model_copy(update={"hand_pose": hand_pose})
+
+    def update_sensor_health(self, health: SensorHealth) -> None:
+        with self._lock:
+            self._sensors[health.sensor_id] = health.model_copy(deep=True)
+
+    def set_active_task(self, summary: ActiveTaskSummary | None) -> None:
+        with self._lock:
+            self._active_task = summary.model_copy(deep=True) if summary else None
+
+    def record_skill_receipt(self, receipt: SkillReceipt) -> None:
+        """Record skill execution receipt separately from physical sensor observations."""
+        with self._lock:
+            self._receipts.append(receipt.model_copy(deep=True))
+
+    def snapshot(self) -> WorldSnapshot:
+        """Return an immutable snapshot safe for concurrent planner/verifier/UI readers."""
+        with self._lock:
+            now = time.monotonic()
+            # Filter out expired obstacles on read while keeping objects with explicit TTL check
+            active_obstacles = [
+                o.model_copy(deep=True)
+                for o in self._obstacles
+                if (now - o.sampled_at) <= max(o.ttl_sec, self._config.world.obstacle_ttl_sec)
+            ]
+            return WorldSnapshot(
+                captured_at=now,
+                calibration_version=self._calibration.version,
+                calibration_valid=self._calibration.valid,
+                objects={k: v.model_copy(deep=True) for k, v in self._objects.items()},
+                objects_updated_at=self._objects_updated_at,
+                arm=self._arm.model_copy(deep=True),
+                gripper_feedback=self._gripper_feedback.model_copy(deep=True),
+                obstacles=active_obstacles,
+                human=self._human.model_copy(deep=True),
+                sensors={k: v.model_copy(deep=True) for k, v in self._sensors.items()},
+                active_task=self._active_task.model_copy(deep=True) if self._active_task else None,
+                recent_receipts=[r.model_copy(deep=True) for r in self._receipts],
+                desk_zones={
+                    zid: {
+                        "label": z.label,
+                        "center": list(z.center),
+                        "bounds": z.bounds.model_dump(),
+                    }
+                    for zid, z in self._desk_zones.items()
+                },
+            )

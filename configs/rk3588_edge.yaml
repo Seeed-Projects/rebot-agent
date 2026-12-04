@@ -1,0 +1,38 @@
+# RK3588 + 算力棒 边缘部署配置（单进程低资源优化）
+extends: "configs/default.yaml"
+
+system:
+  name: "rebot-agent-rk3588-edge"
+  mode: "simulation"
+  target_platform: "rk3588_edge"
+  log_level: "INFO"
+
+safety:
+  monitor_hz: 50.0
+  watchdog_timeout_sec: 2.5
+
+models:
+  default_timeout_sec: 12.0
+  providers:
+    - provider_id: "rkllm-local-slm"
+      name: "RK3588 NPU 本地小模型 (RKLLM OpenAI 兼容)"
+      kind: "openai_compat"
+      base_url: "http://127.0.0.1:8080/v1"
+      api_key_ref: "LOCAL_SLM_API_KEY"
+      model_name: "qwen2.5-3b-rkllm"
+      capabilities: ["intent_fast", "chat", "planning", "replanning"]
+      is_local: true
+      priority: 15
+      timeout_sec: 8.0
+      enabled: false
+    - provider_id: "mock-local-slm"
+      name: "本地轻量模型回退 (Mock SLM)"
+      kind: "mock"
+      base_url: "mock://local-slm"
+      api_key_ref: ""
+      model_name: "rebot-mock-slm-1.5b"
+      capabilities: ["intent_fast", "chat", "planning", "replanning", "vision_local"]
+      is_local: true
+      priority: 10
+      timeout_sec: 5.0
+      enabled: true

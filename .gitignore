@@ -1,0 +1,45 @@
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Frontend dependencies & build artifacts
+web/node_modules/
+web/dist/
+web/.vite/
+
+# Runtime data, encrypted secrets, persisted user configs, calibrations & logs
+data/
+.env
+.env.local
+.env.*.local
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Local temporary / scratch / draft files
+TEST-*
+untitled.md
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

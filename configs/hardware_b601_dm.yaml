@@ -1,0 +1,43 @@
+# Seeed Studio reBot Arm B601-DM (达妙电机 24V USB-to-CAN) 硬件配置模板
+# 警告：启用真实运动前必须完成 Layer-1 硬件安全核验并将 verified 置为 true，否则框架拒绝下发真机运动指令。
+extends: "configs/default.yaml"
+
+system:
+  name: "rebot-agent-b601-dm"
+  mode: "hardware"
+  target_platform: "pc_b601_dm"
+
+hardware:
+  adapter: "rebot_b601_dm"
+  model_name: "Seeed-reBot-Arm-B601-DM"
+  driver_version: "reBotArm_control_py-dm"
+  transport:
+    serial_port: "/dev/ttyACM0"
+    can_bitrate: 1000000
+    motor_ids: [1, 2, 3, 4, 5, 6]
+    gripper_motor_id: 7
+    voltage_v: 24.0
+  simulation_only_unless_layer1_verified: true
+  layer1_safety_record:
+    verified: false
+    estop_wiring: "UNVERIFIED - 需接入串联 24V 主供电回路急停开关并核验"
+    sto_verified: false
+    driver_torque_protection_verified: false
+    mechanical_limits_verified: false
+    tested_stop_time_ms: null
+    tested_stop_distance_mm: null
+  arm_limits:
+    dof: 6
+    max_reach_m: 0.767
+    recommended_reach_m: 0.537  # 70% 臂展建议值
+    rated_payload_kg: 1.5       # B601-DM 不含夹爪标称负载
+    repeatability_mm: 0.2
+    joint_min_rad: [-2.96, -1.75, -2.62, -2.96, -2.09, -3.14]
+    joint_max_rad: [2.96, 1.75, 2.62, 2.96, 2.09, 3.14]
+    max_joint_velocity_rad_s: 1.2
+    max_ee_speed_m_s: 0.30
+    max_joint_torque_nm: 10.0
+  settling:
+    velocity_threshold_rad_s: 0.015
+    hold_duration_sec: 0.15
+    confirm_timeout_sec: 2.0

@@ -1,0 +1,42 @@
+# 真实机械臂接入与独立安全验证指南（Seeed Studio reBot Arm B601）
+
+> [!CAUTION]
+> **强制安全边界**：模拟环境（`MockRobotAdapter`）测试全部通过**仅验证软件框架逻辑与状态机正确性，绝不代表真实机械臂已满足物理实时性与人身安全要求**。在未完成下述 Layer-1 硬件核验前，框架默认禁止向真实硬件下发任何运动指令（`simulation_only_unless_layer1_verified: true`）。
+
+## 1. B601 双型号参数核对
+
+| 参数 | B601-DM（达妙电机） | B601-RS（灵足电机） | 配置模板 |
+|---|---|---|---|
+| 供电与通信 | DC 24V / USB-to-CAN (`/dev/ttyACM0`) | DC 48V / SocketCAN (`can0`) + MotorBridge | `hardware_b601_dm.yaml` / `hardware_b601_rs.yaml` |
+| 自由度 | 6-DOF 臂 + 1-DOF 夹爪 | 6-DOF 臂 + 1-DOF 夹爪 | 均一致 |
+| 标称负载 | 1.5 kg（不含夹爪，建议 70% 臂展） | 2.5 kg（按实装夹爪与姿态降额） | `arm_limits.rated_payload_kg` |
+| 重复定位精度 | ±0.2 mm | ±0.1 mm | `arm_limits.repeatability_mm` |
+
+## 2. 两种真机接入路径
+
+### 路径 A：直接对接官方 Python SDK（推荐，PC 与 RK3588 均适用）
+1. 按 Seeed 官方仓库安装 `reBotArm_control_py`（Pinocchio + MotorBridge）：
+   - `Seeed-Projects/reBotArm_control_py`
+2. 补全 `src/rebot_agent/hardware/rebot_b601.py` 中的 `connect`、`read_arm_state`、`move_pose`、`move_joints`、`set_gripper`、`soft_stop`、`emergency_stop` 对接调用。
+3. 使用 `configs/hardware_b601_dm.yaml` 或 `configs/hardware_b601_rs.yaml` 启动。
+
+### 路径 B：可选 ROS 2 桥接（需要 MoveIt 2 / RViz 时）
+1. 部署官方 `Seeed-Projects/reBotArmController_ROS2`（Ubuntu 22.04 Humble 或 Ubuntu 24.04 Jazzy）。
+2. 在 `src/rebot_agent/hardware/ros2_bridge.py` 中接入 `/joint_states`、`/rebotarm/arm_status`、`FollowJointTrajectory`、`GripperCommand`、`MoveToPose`。
+
+## 3. 传感器与手眼标定接入
+
+1. **双目 / RGB-D 相机内参、双目外参与手眼标定**：打开 Web 控制台 **「相机标定」** 页面，选择实际连接的 USB 双目摄像头（单口并排 `usb_sbs` 或双设备 `usb_dual`），设置标定板规格与自动拍摄张数，按五步向导依次完成 **机械臂自动多角度稳定采集 → 单目内参 → 双目标定 → 手眼标定（Eye-in-Hand / Eye-to-Hand） → 测试验证与保存**。保存后自动写入 `data/calibrations/active_calibration.json` 并立即同步至 `WorldStateStore`；每次相机移动或重新安装后必须重新标定。
+2. **低成本避障传感器**（ToF / 超声 / 红外）：在硬件适配层 `read_obstacles()` 中输出带单调时间戳的 `ObstacleInfo`，确保刷新频率不低于 20Hz。
+3. **深度抓取插件契约验收**：接入团队自研深度抓取插件前，使用真实输入输出样例运行 `validate_grasp_plugin_contract(..., from_real_plugin_samples=True)` 核验单位（`m`）、坐标系（`base_link`）、标定版本、错误码与取消语义。
+
+## 4. 真机启用前强制安全核验清单（Layer-1 + Layer-2）
+
+在空旷桌面、低速（`speed_scale <= 0.25`）且人员处于安全距离外逐项实测并记录结果，全部通过后方可将配置中的 `layer1_safety_record.verified` 改为 `true`：
+
+- [ ] **物理急停测试**：在机械臂低速运动时按下独立硬件急停开关，验证驱动器断电/STO 行为、记录实际停止时间（ms）、停止距离（mm）及夹爪持物跌落风险。
+- [ ] **主机失联 / CAN 断线测试**：拔掉 USB-CAN 或终止主进程，确认底层驱动在看门狗超时后安全停机而不失控飞车。
+- [ ] **桌面工作空间与禁区核验**：单步测试桌面下限 `z_min`、显示器禁区 `monitor_screen` 与用户胸前缓冲区 `user_torso_buffer`，确认 `MotionGuard` 100% 拦截越界目标。
+- [ ] **停稳确认实测**：在 `arm.move_pose` 运动中途发送取消指令，验证 `wait_until_settled` 准确等待实机关节速度归零并保持，且停稳前绝不下发第二条运动指令。
+- [ ] **障碍物停机实测**：手持泡沫挡板先后进入预警区（`0.30m`）和停机区（`0.15m`），确认限速与 `FAULT_STOP` 抢占生效，且移除障碍物后不会自动恢复运动，必须人工复位。
+- [ ] **分平台性能建档**：分别在 PC 真机与 RK3588 真机采集 `scripts/run_benchmarks.py` 对应 10 项指标并记录实测值。

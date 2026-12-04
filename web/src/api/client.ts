@@ -1,0 +1,842 @@
+export interface SystemOverview {
+  system: {
+    name: string;
+    mode: string;
+    target_platform: string;
+    adapter: string;
+    arm_online: boolean;
+    is_simulation: boolean;
+    hardware_model: string;
+    driver_version: string;
+    network_online: boolean;
+  };
+  safety: SafetyStatus;
+  active_tasks: TaskRecord[];
+  models_summary: {
+    total: number;
+    enabled: number;
+    healthy: number;
+    providers: ModelProviderItem[];
+  };
+  world_summary: {
+    objects_count: number;
+    calibration_version: string | null;
+    calibration_valid: boolean;
+    arm: ArmState;
+    gripper_feedback: GripperFeedback;
+    obstacles: ObstacleInfo[];
+    sensors: Record<string, SensorHealth>;
+  };
+  resources: {
+    uptime_sec: number;
+    process_cpu_percent: number;
+    process_rss_mb: number;
+    system_cpu_percent: number;
+    system_memory_percent: number;
+    system_memory_available_mb: number;
+  };
+  metrics: Record<string, MetricSummary>;
+  counters: Record<string, number>;
+  locks: Record<string, string | null>;
+  calibration?: {
+    is_calibrated: boolean;
+    active_bundle: CalibrationBundle | null;
+    stages: CalibrationStages;
+  };
+}
+
+export interface CalibrationStages {
+  has_samples: boolean;
+  mono_left_done: boolean;
+  mono_right_done: boolean;
+  stereo_done: boolean;
+  hand_eye_done: boolean;
+  verified: boolean;
+}
+
+export interface CameraStreamConfig {
+  source_type: "mock_stereo" | "usb_sbs" | "usb_dual";
+  left_device: number;
+  right_device: number;
+  width: number;
+  height: number;
+  fps: number;
+  draw_corners_overlay: boolean;
+  board_cols: number;
+  board_rows: number;
+  square_size_m: number;
+}
+
+export interface CapturedSample {
+  sample_id: string;
+  index: number;
+  captured_at: number;
+  left_corners_found: boolean;
+  right_corners_found: boolean;
+  left_corners_count: number;
+  right_corners_count: number;
+  arm_ee_pose: Record<string, number>;
+  settled_elapsed_ms: number;
+  notes: string;
+}
+
+export interface MonoIntrinsics {
+  camera_role: string;
+  image_width: number;
+  image_height: number;
+  camera_matrix: number[][];
+  dist_coeffs: number[];
+  fx: number;
+  fy: number;
+  cx: number;
+  cy: number;
+  reprojection_error_px: number;
+  used_samples: number;
+  passed: boolean;
+}
+
+export interface StereoResult {
+  rotation_matrix: number[][];
+  translation_m: number[];
+  baseline_mm: number;
+  reprojection_error_px: number;
+  used_samples: number;
+  passed: boolean;
+}
+
+export interface HandEyeResult {
+  mode: "eye_in_hand" | "eye_to_hand";
+  method: string;
+  parent_frame: string;
+  child_frame: string;
+  translation_m: number[];
+  rotation_rpy_rad: number[];
+  transform_4x4: number[][];
+  translation_consistency_mm: number;
+  rotation_consistency_deg: number;
+  used_samples: number;
+  passed: boolean;
+}
+
+export interface CalibrationVerification {
+  verified_at: number;
+  passed: boolean;
+  checks: Array<{ name: string; passed: boolean; value: string; threshold: string }>;
+  mono_left_error_px: number | null;
+  mono_right_error_px: number | null;
+  stereo_epipolar_error_px: number | null;
+  stereo_baseline_mm: number | null;
+  hand_eye_position_std_mm: number | null;
+  hand_eye_rotation_std_deg: number | null;
+  live_board_detected: boolean;
+  live_board_pose_base_m: number[] | null;
+  summary: string;
+}
+
+export interface CalibrationBundle {
+  calibration_version: string;
+  created_at: number;
+  updated_at: number;
+  session_id: string;
+  source_type: string;
+  is_simulation: boolean;
+  board_cols: number;
+  board_rows: number;
+  square_size_m: number;
+  hand_eye_mode: "eye_in_hand" | "eye_to_hand";
+  mono_left: MonoIntrinsics | null;
+  mono_right: MonoIntrinsics | null;
+  stereo: StereoResult | null;
+  hand_eye: HandEyeResult | null;
+  verification: CalibrationVerification | null;
+  is_calibrated: boolean;
+  notes: string;
+}
+
+export interface CalibrationSession {
+  session_id: string;
+  name: string;
+  created_at: number;
+  board_cols: number;
+  board_rows: number;
+  square_size_m: number;
+  hand_eye_mode: "eye_in_hand" | "eye_to_hand";
+  source_type: string;
+  target_samples: number;
+  status: string;
+  progress: number;
+  message: string;
+  samples: CapturedSample[];
+  bundle: CalibrationBundle | null;
+}
+
+export interface CalibrationStatusPayload {
+  is_calibrated: boolean;
+  active_bundle: CalibrationBundle | null;
+  stages: CalibrationStages;
+  capturing: boolean;
+  current_session: CalibrationSession | null;
+  camera_config: CameraStreamConfig;
+  usb_devices: Array<{ index: number; path: string; label: string }>;
+  history: Array<{
+    calibration_version: string;
+    updated_at: number;
+    source_type: string;
+    hand_eye_mode: string;
+    mono_left_err_px: number | null;
+    stereo_baseline_mm: number | null;
+    hand_eye_err_mm: number | null;
+    verified: boolean;
+  }>;
+  sessions: Array<{
+    session_id: string;
+    name: string;
+    created_at: number;
+    samples_count: number;
+    hand_eye_mode: string;
+    status: string;
+  }>;
+}
+
+export interface MetricSummary {
+  name: string;
+  unit: string;
+  count: number;
+  p50: number | null;
+  p95: number | null;
+  max: number | null;
+  mean: number | null;
+}
+
+export interface Pose3D {
+  x: number;
+  y: number;
+  z: number;
+  frame_id: string;
+  unit: string;
+  source: string;
+  calibration_version?: string | null;
+}
+
+export interface PerceivedObject {
+  object_id: string;
+  category: string;
+  label: string;
+  pose: Pose3D;
+  confidence: number;
+  fragile: boolean;
+  mass_kg: number;
+  zone: string | null;
+}
+
+export interface ArmState {
+  joint_positions_rad: number[];
+  joint_velocities_rad_s: number[];
+  joint_torques_nm: number[];
+  ee_pose: Pose3D;
+  gripper_open_ratio: number;
+  is_moving: boolean;
+  controller_stopped: boolean;
+  mode: string;
+}
+
+export interface GripperFeedback {
+  open_ratio: number;
+  contact_force_n: number;
+  is_holding_detected: boolean;
+  held_object_hint: string | null;
+}
+
+export interface ObstacleInfo {
+  obstacle_id: string;
+  source: string;
+  distance_m: number;
+  severity: string;
+}
+
+export interface SensorHealth {
+  sensor_id: string;
+  status: string;
+  fps: number;
+  error_message: string;
+}
+
+export interface DeskZoneConfig {
+  label: string;
+  center: number[];
+  bounds: { x_min: number; x_max: number; y_min: number; y_max: number; z_min: number; z_max: number };
+}
+
+export interface WorldSnapshot {
+  calibration_version: string | null;
+  calibration_valid: boolean;
+  objects: Record<string, PerceivedObject>;
+  arm: ArmState;
+  gripper_feedback: GripperFeedback;
+  obstacles: ObstacleInfo[];
+  sensors: Record<string, SensorHealth>;
+  desk_zones: Record<string, DeskZoneConfig>;
+}
+
+export interface WorldPayload {
+  snapshot: WorldSnapshot;
+  desk_surface: { width_m: number; depth_m: number };
+  arm_base: { desk_x_m: number; desk_y_m: number };
+  arm_reach: { recommended_reach_m: number; max_reach_m: number; deadzone_radius_m: number };
+  workspace_bounds: { x_min: number; x_max: number; y_min: number; y_max: number; z_min: number; z_max: number };
+  keep_out_zones: Array<{
+    zone_id: string;
+    label: string;
+    x_min: number;
+    x_max: number;
+    y_min: number;
+    y_max: number;
+  }>;
+  locks: Record<string, string | null>;
+}
+
+export interface LlmVendorPreset {
+  vendor_id: string;
+  label: string;
+  kind: string;
+  default_base_url: string;
+  url_optional: boolean;
+  requires_api_key: boolean;
+  is_local: boolean;
+  default_provider_id: string;
+  default_capabilities: string[];
+  models: string[];
+  note: string;
+}
+
+export interface SttVendorPreset {
+  vendor_id: string;
+  label: string;
+  stt_provider: string;
+  default_base_url: string;
+  url_optional: boolean;
+  requires_api_key: boolean;
+  models: string[];
+  note: string;
+}
+
+export interface TtsVendorPreset {
+  vendor_id: string;
+  label: string;
+  tts_provider: string;
+  default_base_url: string;
+  url_optional: boolean;
+  requires_api_key: boolean;
+  models: string[];
+  voices: Array<{ id: string; label: string }>;
+  note: string;
+}
+
+export interface AudioDeviceInfo {
+  name: string;
+  label: string;
+  state: string;
+  is_respeaker: boolean;
+}
+
+export interface VoiceHardwareStatus {
+  listening: boolean;
+  state: string;
+  session_id: string;
+  input_device: string;
+  output_device: string;
+  current_rms: number;
+  peak_rms: number;
+  last_transcript: string;
+  last_reply: string;
+  last_error: string;
+  turns_count: number;
+  updated_at: number;
+}
+
+export interface VoiceDevicesPayload {
+  supported: boolean;
+  tools: Record<string, boolean>;
+  respeaker_detected: boolean;
+  recommended_input: string;
+  recommended_output: string;
+  inputs: AudioDeviceInfo[];
+  outputs: AudioDeviceInfo[];
+  hardware: VoiceHardwareStatus;
+}
+
+export interface ModelProviderItem {
+  provider_id: string;
+  name: string;
+  vendor?: string;
+  kind: string;
+  base_url: string;
+  api_key_ref: string;
+  api_key_masked: string;
+  has_api_key: boolean;
+  model_name: string;
+  capabilities: string[];
+  is_local: boolean;
+  priority: number;
+  timeout_sec: number;
+  max_retries: number;
+  enabled: boolean;
+  health: {
+    healthy: boolean;
+    circuit_open: boolean;
+    consecutive_failures: number;
+    total_calls: number;
+    total_failures: number;
+    last_latency_ms: number | null;
+    last_error: string;
+  };
+}
+
+export interface SkillItem {
+  skill_id: string;
+  name: string;
+  description: string;
+  version: string;
+  category: string;
+  input_schema: Record<string, unknown>;
+  output_schema: Record<string, unknown>;
+  preconditions: string[];
+  expected_postconditions: string[];
+  required_resources: string[];
+  safety_level: string;
+  side_effect_level: string;
+  timeout_sec: number;
+  cancellable: boolean;
+  concurrent_allowed: boolean;
+  transport: string;
+  enabled: boolean;
+  implementation_mode: string; // mock | hardware | hybrid
+  origin: string; // builtin | uploaded | remote | local_dir
+  author: string;
+  tags: string[];
+  trigger_keywords: string[];
+  removable: boolean;
+  overrides_builtin: boolean;
+  runtime: {
+    status: string;
+    dispatch_count: number;
+    last_error: string;
+  };
+}
+
+export interface RemoteSkillCatalogItem {
+  skill_id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  category: string;
+  implementation_mode: string;
+  safety_level: string;
+  tags: string[];
+  trigger_keywords: string[];
+  supported_models: string[];
+  download_url: string;
+  sha256: string;
+  installed: boolean;
+  overrides_builtin: boolean;
+  installed_version: string | null;
+  update_available: boolean;
+}
+
+export interface RemoteRegistryConfig {
+  registry_url: string;
+  publish_url: string;
+  allow_remote_install: boolean;
+  allow_upload_install: boolean;
+  has_token: boolean;
+  token_masked: string;
+}
+
+export interface PlanStep {
+  step_id: string;
+  title: string;
+  skill_id: string;
+  params: Record<string, unknown>;
+  depends_on: string[];
+  condition?: string | null;
+  expected_postconditions: string[];
+  on_failure: string;
+}
+
+export interface StepRecord {
+  step_id: string;
+  title: string;
+  skill_id: string;
+  state: string;
+  attempts: number;
+  duration_ms: number | null;
+  error_code: string | null;
+  message: string;
+  verification_outcome: string | null;
+  output: Record<string, unknown>;
+}
+
+export interface TaskRecord {
+  task_id: string;
+  goal: string;
+  source: string;
+  priority: number;
+  state: string;
+  progress: number;
+  failure_reason: string;
+  confirmation_prompt: string;
+  replan_count: number;
+  created_at: number;
+  plan: {
+    plan_id: string;
+    goal: string;
+    steps: PlanStep[];
+  };
+  steps: Record<string, StepRecord>;
+}
+
+export interface SafetyIncident {
+  incident_id: string;
+  timestamp: number;
+  previous_state: string;
+  new_state: string;
+  severity: string;
+  source: string;
+  reason: string;
+  event_to_stop_cmd_ms?: number | null;
+  event_to_rest_ms?: number | null;
+  stopping_distance_mm?: number | null;
+}
+
+export interface SafetyStatus {
+  state: string;
+  reason: string;
+  estop_latched: boolean;
+  motion_blocked: boolean;
+  motion_block_reason: string;
+  hardware_estop_active: boolean;
+  monitor_hz_target: number;
+  last_monitor_interval_ms: number;
+  monitor_heartbeat_age_ms: number;
+  last_stop_metrics: {
+    event_to_stop_cmd_ms: number | null;
+    event_to_rest_ms: number | null;
+    stopping_distance_mm: number | null;
+  };
+  watchdog_ages_sec: Record<string, number>;
+  layer1_safety_record: {
+    verified: boolean;
+    estop_wiring: string;
+    sto_verified: boolean;
+    driver_torque_protection_verified: boolean;
+    mechanical_limits_verified: boolean;
+    notes?: string;
+  };
+  simulation_mode: boolean;
+  recent_incidents: SafetyIncident[];
+}
+
+export interface LogEntry {
+  timestamp: number;
+  level: string;
+  category: string;
+  logger_name: string;
+  message: string;
+  details: Record<string, unknown>;
+}
+
+async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { "Content-Type": "application/json", ...(options?.headers || {}) },
+    ...options,
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`HTTP ${res.status}: ${text}`);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  getOverview: () => request<SystemOverview>("/api/v1/system/overview"),
+  getWorld: () => request<WorldPayload>("/api/v1/world"),
+  updateWorkspace: (payload: {
+    desk_surface?: { width_m: number; depth_m: number };
+    arm_base?: { desk_x_m: number; desk_y_m: number };
+    safe_workspace_bounds?: {
+      x_min: number;
+      x_max: number;
+      y_min: number;
+      y_max: number;
+      z_min: number;
+      z_max: number;
+    };
+    desk_zones?: Record<string, DeskZoneConfig>;
+  }) =>
+    request<{ ok: boolean; world: WorldPayload }>("/api/v1/workspace", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  resetWorkspace: () =>
+    request<{ ok: boolean; world: WorldPayload }>("/api/v1/workspace/reset", {
+      method: "POST",
+    }),
+  getModels: () =>
+    request<{
+      network_online: boolean;
+      providers: ModelProviderItem[];
+      routing: Record<string, string[]>;
+      presets?: LlmVendorPreset[];
+    }>("/api/v1/models"),
+  upsertModel: (payload: Record<string, unknown>) =>
+    request<{ ok: boolean; providers: ModelProviderItem[]; routing: Record<string, string[]> }>(
+      "/api/v1/models",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  deleteModel: (id: string) => request(`/api/v1/models/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  testModel: (id: string) =>
+    request<{ ok: boolean; message: string; latency_ms: number }>(
+      `/api/v1/models/${encodeURIComponent(id)}/test`,
+      { method: "POST" }
+    ),
+  updateRouting: (routing: Record<string, string[]>) =>
+    request("/api/v1/models/routing", { method: "PUT", body: JSON.stringify({ routing }) }),
+  setNetworkMode: (online: boolean) =>
+    request("/api/v1/models/network-mode", { method: "POST", body: JSON.stringify({ online }) }),
+
+  getVoiceConfig: () =>
+    request<{
+      config: Record<string, unknown>;
+      stt_key_masked: string;
+      tts_key_masked: string;
+      has_stt_key?: boolean;
+      has_tts_key?: boolean;
+      is_speaking: boolean;
+      stt_presets?: SttVendorPreset[];
+      tts_presets?: TtsVendorPreset[];
+      hardware?: VoiceHardwareStatus;
+    }>("/api/v1/voice/config"),
+  updateVoiceConfig: (payload: Record<string, unknown>) =>
+    request<{
+      ok: boolean;
+      config: Record<string, unknown>;
+      stt_key_masked: string;
+      tts_key_masked: string;
+      has_stt_key?: boolean;
+      has_tts_key?: boolean;
+    }>("/api/v1/voice/config", { method: "PUT", body: JSON.stringify(payload) }),
+  getVoiceDevices: () => request<VoiceDevicesPayload>("/api/v1/voice/devices"),
+  getVoiceHardwareStatus: () => request<VoiceHardwareStatus>("/api/v1/voice/hardware/status"),
+  startVoiceHardware: (session_id = "respeaker_live") =>
+    request<{ ok: boolean; hardware: VoiceHardwareStatus }>("/api/v1/voice/hardware/start", {
+      method: "POST",
+      body: JSON.stringify({ session_id }),
+    }),
+  stopVoiceHardware: () =>
+    request<{ ok: boolean; hardware: VoiceHardwareStatus }>("/api/v1/voice/hardware/stop", {
+      method: "POST",
+    }),
+  recordTestVoiceHardware: (duration_sec = 3.5, run_agent = false) =>
+    request<{
+      ok: boolean;
+      error?: string;
+      transcript?: string;
+      provider?: string;
+      latency_ms?: number;
+      rms?: number;
+      audio_bytes?: number;
+      reply?: string;
+      tts_chunks?: Array<{ audio_b64: string; mime_type: string; text_segment: string }>;
+      first_voice_response_ms?: number | null;
+    }>("/api/v1/voice/hardware/record-test", {
+      method: "POST",
+      body: JSON.stringify({ duration_sec, run_agent }),
+    }),
+  testVoiceServices: () => request<Record<string, unknown>>("/api/v1/voice/test"),
+  testVoiceStt: (hint_text: string) =>
+    request<{ ok?: boolean; error?: string; text: string; latency_ms: number; provider: string }>(
+      "/api/v1/voice/test-stt",
+      {
+        method: "POST",
+        body: JSON.stringify({ hint_text }),
+      }
+    ),
+  testVoiceTts: (text: string, play_on_hardware = false) =>
+    request<{
+      ok: boolean;
+      error?: string;
+      chunks: Array<{ audio_b64: string; mime_type: string; text_segment: string }>;
+      first_voice_response_ms: number | null;
+    }>("/api/v1/voice/test-tts", {
+      method: "POST",
+      body: JSON.stringify({ text, play_on_hardware }),
+    }),
+
+  getSkills: () => request<{ skills: SkillItem[]; registry_config?: RemoteRegistryConfig }>("/api/v1/skills"),
+  toggleSkill: (skill_id: string, enabled: boolean) =>
+    request(`/api/v1/skills/${encodeURIComponent(skill_id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    }),
+  testSkill: (skill_id: string, params: Record<string, unknown>) =>
+    request<Record<string, unknown>>(`/api/v1/skills/${encodeURIComponent(skill_id)}/test`, {
+      method: "POST",
+      body: JSON.stringify({ params }),
+    }),
+  uploadInstallSkill: async (file: File, allowOverride = true) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("allow_override", String(allowOverride));
+    const res = await fetch("/api/v1/skills/install/upload", { method: "POST", body: fd });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    }
+    return (await res.json()) as { ok: boolean; skill: SkillItem; warnings: string[]; sha256: string };
+  },
+  uninstallSkill: (skill_id: string) =>
+    request<{ ok: boolean; skill_id: string; removed: boolean; restored_builtin: boolean }>(
+      `/api/v1/skills/${encodeURIComponent(skill_id)}`,
+      { method: "DELETE" }
+    ),
+  publishSkill: (skill_id: string) =>
+    request<{ ok: boolean; filename: string; server_response: unknown }>(
+      `/api/v1/skills/${encodeURIComponent(skill_id)}/publish`,
+      { method: "POST" }
+    ),
+  getRemoteSkillCatalog: () =>
+    request<{
+      registry_name?: string;
+      registry_url: string;
+      source_type: string;
+      message?: string;
+      skills: RemoteSkillCatalogItem[];
+      config: RemoteRegistryConfig;
+    }>("/api/v1/skills/remote/catalog"),
+  updateRemoteSkillConfig: (payload: { registry_url?: string; publish_url?: string; api_token?: string }) =>
+    request<{ ok: boolean; config: RemoteRegistryConfig }>("/api/v1/skills/remote/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  installRemoteSkill: (skill_id: string, allow_override = true) =>
+    request<{ ok: boolean; skill: SkillItem; warnings: string[] }>("/api/v1/skills/install/remote", {
+      method: "POST",
+      body: JSON.stringify({ skill_id, allow_override }),
+    }),
+
+  getTasks: () => request<{ tasks: TaskRecord[] }>("/api/v1/tasks"),
+  cancelTask: (id: string) => request<TaskRecord>(`/api/v1/tasks/${id}/cancel`, { method: "POST" }),
+  pauseTask: (id: string) => request<TaskRecord>(`/api/v1/tasks/${id}/pause`, { method: "POST" }),
+  resumeTask: (id: string) =>
+    request<{ ok: boolean; message: string; task: TaskRecord }>(`/api/v1/tasks/${id}/resume`, { method: "POST" }),
+  confirmTask: (id: string, approved: boolean) =>
+    request<TaskRecord>(`/api/v1/tasks/${id}/confirm`, {
+      method: "POST",
+      body: JSON.stringify({ approved }),
+    }),
+
+  interactText: (payload: { text: string; session_id: string; auto_confirm?: boolean; wait_for_completion?: boolean }) =>
+    request<Record<string, unknown>>("/api/v1/interact/text", { method: "POST", body: JSON.stringify(payload) }),
+  interactVoice: (payload: { transcript_hint: string; session_id: string; auto_confirm?: boolean; wait_for_completion?: boolean }) =>
+    request<Record<string, unknown>>("/api/v1/interact/voice", { method: "POST", body: JSON.stringify(payload) }),
+  getTraces: (session_id: string) =>
+    request<{ traces: Array<Record<string, unknown>>; history: Array<Record<string, unknown>> }>(
+      `/api/v1/interact/traces/${encodeURIComponent(session_id)}`
+    ),
+
+  getSafetyStatus: () => request<SafetyStatus>("/api/v1/safety/status"),
+  softStop: (reason = "Web 软停") =>
+    request("/api/v1/safety/soft-stop", { method: "POST", body: JSON.stringify({ operator: "web_user", reason }) }),
+  triggerEstop: (reason = "Web 紧急停止") =>
+    request("/api/v1/safety/estop", { method: "POST", body: JSON.stringify({ operator: "web_user", reason }) }),
+  resetSafety: (reason = "现场已确认安全，执行复位") =>
+    request<{ ok: boolean; message: string; safety: SafetyStatus }>("/api/v1/safety/reset", {
+      method: "POST",
+      body: JSON.stringify({ operator: "web_user", reason }),
+    }),
+  simObstacle: (action: "inject" | "clear", distance_m = 0.1) =>
+    request("/api/v1/safety/sim-obstacle", { method: "POST", body: JSON.stringify({ action, distance_m }) }),
+  simResetScene: () => request("/api/v1/safety/sim-reset-scene", { method: "POST" }),
+  getLogs: (params?: { category?: string; level?: string; search?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.category) qs.set("category", params.category);
+    if (params?.level) qs.set("level", params.level);
+    if (params?.search) qs.set("search", params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ logs: LogEntry[] }>(`/api/v1/logs${suffix}`);
+  },
+
+  // Stereo Camera & Hand-Eye Calibration
+  getCalibrationStatus: () => request<CalibrationStatusPayload>("/api/v1/calibration/status"),
+  updateCalibrationCamera: (payload: Partial<CameraStreamConfig>) =>
+    request<{ ok: boolean; camera_config: CameraStreamConfig }>("/api/v1/calibration/camera/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  startAutoCapture: (payload: {
+    num_samples: number;
+    board_cols: number;
+    board_rows: number;
+    square_size_m: number;
+    hand_eye_mode: "eye_in_hand" | "eye_to_hand";
+    settle_wait_sec: number;
+    speed_scale: number;
+    require_both_corners?: boolean;
+  }) =>
+    request<{ ok: boolean; session: CalibrationSession }>("/api/v1/calibration/capture/auto", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  cancelAutoCapture: () =>
+    request<{ ok: boolean; session: CalibrationSession | null }>("/api/v1/calibration/capture/cancel", {
+      method: "POST",
+    }),
+  captureSingleSample: (payload: {
+    session_id?: string;
+    board_cols: number;
+    board_rows: number;
+    square_size_m: number;
+    hand_eye_mode: "eye_in_hand" | "eye_to_hand";
+  }) =>
+    request<{ ok: boolean; session: CalibrationSession; sample: CapturedSample }>(
+      "/api/v1/calibration/capture/single",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  loadCalibrationSession: (session_id: string) =>
+    request<{ session: CalibrationSession }>(`/api/v1/calibration/sessions/${encodeURIComponent(session_id)}`),
+  deleteCalibrationSample: (session_id: string, sample_id: string) =>
+    request<{ ok: boolean; session: CalibrationSession }>(
+      `/api/v1/calibration/sessions/${encodeURIComponent(session_id)}/samples/${encodeURIComponent(sample_id)}`,
+      { method: "DELETE" }
+    ),
+  solveMonocular: (session_id?: string, eye: "left" | "right" | "both" = "both") =>
+    request<{ ok: boolean; mono_left?: MonoIntrinsics; mono_right?: MonoIntrinsics }>(
+      "/api/v1/calibration/solve/monocular",
+      { method: "POST", body: JSON.stringify({ session_id, eye }) }
+    ),
+  solveStereo: (session_id?: string) =>
+    request<{ ok: boolean; stereo: StereoResult }>("/api/v1/calibration/solve/stereo", {
+      method: "POST",
+      body: JSON.stringify({ session_id }),
+    }),
+  solveHandEye: (session_id?: string, method = "PARK") =>
+    request<{ ok: boolean; hand_eye: HandEyeResult }>("/api/v1/calibration/solve/hand-eye", {
+      method: "POST",
+      body: JSON.stringify({ session_id, method }),
+    }),
+  verifyCalibration: (session_id?: string) =>
+    request<{ ok: boolean; verification: CalibrationVerification }>("/api/v1/calibration/verify", {
+      method: "POST",
+      body: JSON.stringify({ session_id }),
+    }),
+  activateCalibration: (payload: { session_id?: string; version_override?: string; notes?: string }) =>
+    request<{ ok: boolean; saved_path: string; bundle: CalibrationBundle }>("/api/v1/calibration/activate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  activateHistoryCalibration: (version: string) =>
+    request<{ ok: boolean; bundle: CalibrationBundle }>(
+      `/api/v1/calibration/history/${encodeURIComponent(version)}/activate`,
+      { method: "POST" }
+    ),
+};

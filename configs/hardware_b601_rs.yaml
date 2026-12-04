@@ -1,0 +1,43 @@
+# Seeed Studio reBot Arm B601-RS (灵足时代电机 48V SocketCAN / MotorBridge) 硬件配置模板
+# 警告：启用真实运动前必须完成 Layer-1 硬件安全核验并将 verified 置为 true，否则框架拒绝下发真机运动指令。
+extends: "configs/default.yaml"
+
+system:
+  name: "rebot-agent-b601-rs"
+  mode: "hardware"
+  target_platform: "pc_b601_rs"
+
+hardware:
+  adapter: "rebot_b601_rs"
+  model_name: "Seeed-reBot-Arm-B601-RS"
+  driver_version: "reBotArm_control_py-rs-motorbridge"
+  transport:
+    can_interface: "can0"
+    can_bitrate: 1000000
+    motor_ids: [1, 2, 3, 4, 5, 6]
+    gripper_motor_id: 7
+    voltage_v: 48.0
+  simulation_only_unless_layer1_verified: true
+  layer1_safety_record:
+    verified: false
+    estop_wiring: "UNVERIFIED - 需接入 48V 动力回路硬件急停并核验断电/持载行为"
+    sto_verified: false
+    driver_torque_protection_verified: false
+    mechanical_limits_verified: false
+    tested_stop_time_ms: null
+    tested_stop_distance_mm: null
+  arm_limits:
+    dof: 6
+    max_reach_m: 0.767
+    recommended_reach_m: 0.56
+    rated_payload_kg: 2.5       # B601-RS 标称负载
+    repeatability_mm: 0.1
+    joint_min_rad: [-2.96, -1.75, -2.62, -2.96, -2.09, -3.14]
+    joint_max_rad: [2.96, 1.75, 2.62, 2.96, 2.09, 3.14]
+    max_joint_velocity_rad_s: 1.5
+    max_ee_speed_m_s: 0.35
+    max_joint_torque_nm: 14.0
+  settling:
+    velocity_threshold_rad_s: 0.015
+    hold_duration_sec: 0.15
+    confirm_timeout_sec: 2.0

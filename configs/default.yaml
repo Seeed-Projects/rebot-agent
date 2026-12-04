@@ -1,0 +1,137 @@
+# 默认启动配置（开箱即用桌面仿真模式）
+system:
+  name: "rebot-agent-desktop"
+  mode: "simulation" # simulation | hardware
+  target_platform: "pc_mock"
+  host: "0.0.0.0"
+  port: 8000
+  data_dir: "data"
+  sqlite_path: "data/rebot_agent.db"
+  log_level: "INFO"
+
+workspace_config: "configs/workspace_desk.yaml"
+
+hardware:
+  adapter: "mock" # mock | rebot_b601_dm | rebot_b601_rs | ros2
+  model_name: "Seeed-reBot-Arm-B601-DM"
+  driver_version: "mock-sim-1.0"
+  simulation_only_unless_layer1_verified: true
+  layer1_safety_record:
+    verified: false
+    estop_wiring: "SIMULATION_VIRTUAL_ESTOP"
+    sto_verified: false
+    driver_torque_protection_verified: false
+    mechanical_limits_verified: false
+    tested_stop_time_ms: null
+    tested_stop_distance_mm: null
+    notes: "模拟模式；接入真实 B601 前必须按 docs/real_hardware_integration.md 完成实机安全核验。"
+  arm_limits:
+    dof: 6
+    max_reach_m: 0.767
+    recommended_reach_m: 0.55
+    rated_payload_kg: 1.5
+    repeatability_mm: 0.2
+    joint_min_rad: [-2.96, -1.75, -2.62, -2.96, -2.09, -3.14]
+    joint_max_rad: [2.96, 1.75, 2.62, 2.96, 2.09, 3.14]
+    max_joint_velocity_rad_s: 1.8
+    max_ee_speed_m_s: 0.45
+    max_joint_torque_nm: 12.0
+  settling:
+    velocity_threshold_rad_s: 0.02
+    hold_duration_sec: 0.08
+    confirm_timeout_sec: 1.5
+
+calibration:
+  camera_to_base_version: "desk-cam-calib-v1.0"
+  camera_frame: "camera_color_optical_frame"
+  base_frame: "base_link"
+  translation_m: [0.0, 0.0, 0.0]
+  rotation_rpy_rad: [0.0, 0.0, 0.0]
+  valid: true
+
+safety:
+  monitor_hz: 60.0
+  watchdog_timeout_sec: 2.0
+  sensor_ttl_sec: 1.5
+  obstacle_warning_distance_m: 0.30
+  obstacle_stop_distance_m: 0.15
+  human_min_distance_m: 0.22
+  warning_speed_scale: 0.30
+  collision_torque_threshold_nm: 10.5
+  high_risk_payload_kg: 0.8
+  require_confirmation_for_fragile: true
+
+world:
+  object_ttl_sec: 8.0
+  arm_ttl_sec: 1.0
+  obstacle_ttl_sec: 1.0
+  human_ttl_sec: 2.0
+
+models:
+  default_timeout_sec: 15.0
+  circuit_breaker_failures: 3
+  circuit_breaker_cooldown_sec: 30.0
+  providers:
+    - provider_id: "mock-local-slm"
+      name: "本地轻量模型 (Mock SLM)"
+      kind: "mock"
+      base_url: "mock://local-slm"
+      api_key_ref: ""
+      model_name: "rebot-mock-slm-1.5b"
+      capabilities: ["intent_fast", "chat", "planning", "replanning", "vision_local"]
+      is_local: true
+      priority: 10
+      timeout_sec: 5.0
+      enabled: true
+    - provider_id: "mock-cloud-llm"
+      name: "远端规划大模型 (Mock Cloud)"
+      kind: "mock"
+      base_url: "mock://cloud-llm"
+      api_key_ref: "OPENAI_API_KEY"
+      model_name: "rebot-mock-planner-pro"
+      capabilities: ["planning", "replanning", "chat", "vision_semantic"]
+      is_local: false
+      priority: 20
+      timeout_sec: 15.0
+      enabled: true
+    - provider_id: "local-ollama-template"
+      name: "本地 Ollama / vLLM / RKLLM (OpenAI 兼容)"
+      kind: "openai_compat"
+      base_url: "http://127.0.0.1:11434/v1"
+      api_key_ref: "LOCAL_SLM_API_KEY"
+      model_name: "qwen2.5:3b"
+      capabilities: ["intent_fast", "chat", "planning", "replanning"]
+      is_local: true
+      priority: 5
+      timeout_sec: 10.0
+      enabled: false
+  routing:
+    intent_fast: ["local-ollama-template", "mock-local-slm"]
+    chat: ["local-ollama-template", "mock-local-slm", "mock-cloud-llm"]
+    planning: ["mock-cloud-llm", "local-ollama-template", "mock-local-slm"]
+    replanning: ["mock-cloud-llm", "local-ollama-template", "mock-local-slm"]
+    vision_local: ["mock-local-slm"]
+    vision_semantic: ["mock-cloud-llm", "mock-local-slm"]
+
+voice:
+  vad_provider: "mock_vad"
+  wake_word_provider: "mock_wake"
+  wake_words: ["小臂", "rebot", "你好机械臂"]
+  wake_word_enabled: false
+  stt_provider: "mock_stt"
+  tts_provider: "mock_tts"
+  barge_in_enabled: true
+  soft_stop_keywords: ["停", "停止", "别动", "停下", "stop", "cancel"]
+  language: "zh-CN"
+  remote_stt_base_url: ""
+  remote_tts_base_url: ""
+
+skills:
+  installed_dir: "data/installed_skills"
+  allow_upload_install: true
+  allow_remote_install: true
+  max_package_size_mb: 10.0
+  # 预留远端技能服务器目录地址（默认指向内置示例商店，可替换为 https://your-server/index.json）
+  registry_url: "examples/skill_hub/index.json"
+  registry_publish_url: ""
+  registry_api_key_ref: "SKILL_REGISTRY_TOKEN"

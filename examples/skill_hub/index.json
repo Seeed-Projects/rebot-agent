@@ -1,0 +1,64 @@
+{
+  "registry_name": "ReBot Skill Hub (内置本地示例商店)",
+  "protocol_version": "1.0",
+  "skills": [
+    {
+      "skill_id": "community.desk_tap",
+      "name": "轻敲桌面提醒",
+      "version": "0.1.0",
+      "description": "社区示例技能：控制机械臂末端在安全工作空间内轻幅度上下点触，模拟轻敲桌面提醒用户休息或关注会议。",
+      "author": "rebot-community",
+      "category": "emotion",
+      "implementation_mode": "hybrid",
+      "safety_level": "low_risk",
+      "tags": [
+        "reminder",
+        "office",
+        "community"
+      ],
+      "trigger_keywords": [
+        "敲桌子",
+        "敲两下",
+        "桌面提醒",
+        "tap"
+      ],
+      "supported_models": [
+        "B601-DM",
+        "B601-RS",
+        "mock"
+      ],
+      "download_url": "packages/community.desk_tap-0.1.0.zip",
+      "sha256": "477102f01a582a4b0ad79aefddd611ec9b0e5658a3d8a6de9fdb053983c458cb",
+      "min_framework_version": "0.1.0"
+    },
+    {
+      "skill_id": "community.stretch_break",
+      "name": "伸展放松互动",
+      "version": "0.1.0",
+      "description": "社区示例技能：机械臂做舒展律动动作陪伴用户做颈肩放松休息。",
+      "author": "rebot-community",
+      "category": "emotion",
+      "implementation_mode": "hybrid",
+      "safety_level": "low_risk",
+      "tags": [
+        "wellness",
+        "office",
+        "community"
+      ],
+      "trigger_keywords": [
+        "伸个懒腰",
+        "休息提醒",
+        "放松一下",
+        "stretch"
+      ],
+      "supported_models": [
+        "B601-DM",
+        "B601-RS",
+        "mock"
+      ],
+      "download_url": "packages/community.stretch_break-0.1.0.zip",
+      "sha256": "a0bfed1372cbd31b5561b645721b866fb9562fa5ff641b6946517f7f9304d83e",
+      "min_framework_version": "0.1.0"
+    }
+  ]
+}
