@@ -1,0 +1,219 @@
+[
+  {
+    "vendor_id": "openai",
+    "label": "OpenAI (官方)",
+    "kind": "openai_compat",
+    "default_base_url": "https://api.openai.com/v1",
+    "url_optional": true,
+    "requires_api_key": true,
+    "is_local": false,
+    "default_provider_id": "openai-gpt",
+    "default_capabilities": [
+      "intent_fast",
+      "chat",
+      "planning",
+      "replanning",
+      "vision_semantic"
+    ],
+    "models": [
+      "gpt-6.2-sol",
+      "gpt-6.2-astra",
+      "gpt-6-luna"
+    ],
+    "note": "默认使用 OpenAI 官方地址，如需走中转/代理可展开自定义 Base URL。"
+  },
+  {
+    "vendor_id": "anthropic",
+    "label": "Anthropic Claude (官方)",
+    "kind": "anthropic",
+    "default_base_url": "https://api.anthropic.com/v1",
+    "url_optional": true,
+    "requires_api_key": true,
+    "is_local": false,
+    "default_provider_id": "claude-main",
+    "default_capabilities": [
+      "chat",
+      "planning",
+      "replanning",
+      "vision_semantic"
+    ],
+    "models": [
+      "claude-sonnet-5-5",
+      "claude-haiku-5-5",
+      "claude-opus-5-5"
+    ],
+    "note": "内置原生 Anthropic Messages 协议，默认直连官方接口。"
+  },
+  {
+    "vendor_id": "gemini",
+    "label": "Google Gemini (官方)",
+    "kind": "openai_compat",
+    "default_base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "url_optional": true,
+    "requires_api_key": true,
+    "is_local": false,
+    "default_provider_id": "gemini-main",
+    "default_capabilities": [
+      "intent_fast",
+      "chat",
+      "planning",
+      "replanning",
+      "vision_semantic"
+    ],
+    "models": [
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+      "gemini-4-carbon"
+    ],
+    "note": "使用 Google Gemini 官方 OpenAI 兼容端点，直接填写 Gemini API Key 即可。"
+  },
+  {
+    "vendor_id": "deepseek",
+    "label": "DeepSeek (深度求索官方)",
+    "kind": "openai_compat",
+    "default_base_url": "https://api.deepseek.com/v1",
+    "url_optional": true,
+    "requires_api_key": true,
+    "is_local": false,
+    "default_provider_id": "deepseek-main",
+    "default_capabilities": [
+      "intent_fast",
+      "chat",
+      "planning",
+      "replanning"
+    ],
+    "models": [
+      "deepseek-flash",
+      "deepseek-v4-pro"
+    ],
+    "note": "使用 DeepSeek 官方 API Key。"
+  },
+  {
+    "vendor_id": "dashscope",
+    "label": "阿里云通义千问 (DashScope)",
+    "kind": "openai_compat",
+    "default_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "url_optional": true,
+    "requires_api_key": true,
+    "is_local": false,
+    "default_provider_id": "qwen-dashscope",
+    "default_capabilities": [
+      "intent_fast",
+      "chat",
+      "planning",
+      "replanning",
+      "vision_semantic"
+    ],
+    "models": [
+      "qwen3.7-plus",
+      "qwen3.8-flash",
+      "qwen4-max"
+    ],
+    "note": "填入阿里云百炼 / DashScope API Key 即可。"
+  },
+  {
+    "vendor_id": "siliconflow",
+    "label": "硅基流动 (SiliconFlow)",
+    "kind": "openai_compat",
+    "default_base_url": "https://api.siliconflow.cn/v1",
+    "url_optional": true,
+    "requires_api_key": true,
+    "is_local": false,
+    "default_provider_id": "siliconflow-llm",
+    "default_capabilities": [
+      "intent_fast",
+      "chat",
+      "planning",
+      "replanning"
+    ],
+    "models": [
+      "deepseek-ai/DeepSeek-V4.1-Flash",
+      "Qwen/Qwen3.6-27B",
+      "moonshotai/Kimi-K2.7-Code"
+    ],
+    "note": "一个 Key 可同时用于 LLM 与语音 STT/TTS。"
+  },
+  {
+    "vendor_id": "zhipu",
+    "label": "智谱清言 (GLM)",
+    "kind": "openai_compat",
+    "default_base_url": "https://open.bigmodel.cn/api/paas/v4",
+    "url_optional": true,
+    "requires_api_key": true,
+    "is_local": false,
+    "default_provider_id": "zhipu-glm",
+    "default_capabilities": [
+      "intent_fast",
+      "chat",
+      "planning",
+      "replanning"
+    ],
+    "models": [
+      "glm-5.3-flash",
+      "glm-5.4",
+      "glm-5.3"
+    ],
+    "note": "使用智谱开放平台 API Key。"
+  },
+  {
+    "vendor_id": "volcengine",
+    "label": "字节豆包 / 火山方舟",
+    "kind": "openai_compat",
+    "default_base_url": "https://ark.cn-beijing.volces.com/api/v3",
+    "url_optional": true,
+    "requires_api_key": true,
+    "is_local": false,
+    "default_provider_id": "doubao-ark",
+    "default_capabilities": [
+      "intent_fast",
+      "chat",
+      "planning",
+      "replanning"
+    ],
+    "models": [
+      "doubao-seed-2-1-lite-260915",
+      "doubao-seed-2-0-mini-260428"
+    ],
+    "note": "如使用接入点 ID (ep-xxxx)，请在模型处选择自定义并填写接入点 ID。"
+  },
+  {
+    "vendor_id": "ollama",
+    "label": "本地 Ollama (离线可用)",
+    "kind": "openai_compat",
+    "default_base_url": "http://127.0.0.1:11434/v1",
+    "url_optional": true,
+    "requires_api_key": false,
+    "is_local": true,
+    "default_provider_id": "local-ollama",
+    "default_capabilities": [
+      "intent_fast",
+      "chat",
+      "planning",
+      "replanning"
+    ],
+    "models": [
+      "qwen3.5:2b",
+      "qwen3.5:4b",
+      "qwen3.5:9b"
+    ],
+    "note": "选择已在本机 Ollama 安装的模型，也可自定义模型名称。"
+  },
+  {
+    "vendor_id": "custom_openai",
+    "label": "自定义 OpenAI 兼容服务 (中转 / vLLM / RKLLM)",
+    "kind": "openai_compat",
+    "default_base_url": "",
+    "url_optional": false,
+    "requires_api_key": false,
+    "is_local": false,
+    "default_provider_id": "custom-llm",
+    "default_capabilities": [
+      "intent_fast",
+      "chat",
+      "planning",
+      "replanning"
+    ],
+    "models": [],
+    "note": "适用于任意兼容 /v1/chat/completions 的 API 代理或自建推理服务。"
+  }
+]

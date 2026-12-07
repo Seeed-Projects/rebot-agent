@@ -81,10 +81,11 @@ class AnthropicProvider(BaseModelProvider):
         payload: dict[str, Any] = {
             "model": self.config.model_name,
             "max_tokens": request.max_tokens,
-            "temperature": request.temperature,
             "messages": messages,
-            **self.config.extra_params,
         }
+        if not self.config.model_name.startswith(("claude-opus-5-", "claude-sonnet-5-", "claude-haiku-5-")):
+            payload["temperature"] = request.temperature
+        payload.update(self.config.extra_params)
         if system_parts:
             payload["system"] = "\n\n".join(system_parts)
 

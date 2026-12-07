@@ -151,6 +151,7 @@ class HardwareAudioController:
         self._last_transcript: str = ""
         self._last_reply: str = ""
         self._last_error: str = ""
+        self._turn_history: deque[dict[str, Any]] = deque(maxlen=30)
         self._turns_count: int = 0
         self._updated_at: float = time.time()
 
@@ -167,6 +168,7 @@ class HardwareAudioController:
             "last_reply": self._last_reply,
             "last_error": self._last_error,
             "turns_count": self._turns_count,
+            "turn_history": list(self._turn_history),
             "updated_at": self._updated_at,
         }
 
@@ -189,10 +191,11 @@ class HardwareAudioController:
         """Record a fixed-duration 16kHz mono WAV clip from the selected microphone."""
         if shutil.which("parecord") is None:
             raise RuntimeError("未找到系统录音工具 parecord（pulseaudio-utils）。")
-        in_dev, _ = self.resolve_devices(input_device, "auto")
+        in_dev, _ = await asyncio.to_thread(self.resolve_devices, input_device, "auto")
         cmd = [
             "parecord",
             "--raw",
+            "--latency-msec=100",
             "--format=s16le",
             f"--rate={SAMPLE_RATE}",
             f"--channels={CHANNELS}",
@@ -206,25 +209,21 @@ class HardwareAudioController:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        buf = bytearray()
         try:
             assert proc.stdout is not None
-            deadline = time.monotonic() + duration_sec + 2.0
-            while len(buf) < target_bytes and time.monotonic() < deadline:
-                chunk = await asyncio.wait_for(
-                    proc.stdout.read(min(4096, target_bytes - len(buf))), timeout=1.5
-                )
-                if not chunk:
-                    break
-                buf.extend(chunk)
+            pcm = await asyncio.wait_for(proc.stdout.readexactly(target_bytes), timeout=duration_sec + 5)
+        except TimeoutError as exc:
+            raise RuntimeError("等待麦克风数据超时，请检查输入设备和音频服务。") from exc
+        except asyncio.IncompleteReadError as exc:
+            assert proc.stderr is not None
+            detail = (await proc.stderr.read()).decode(errors="replace").strip()
+            raise RuntimeError(f"麦克风采集提前结束：{detail or '录音长度不足'}") from exc
         finally:
             if proc.returncode is None:
-                proc.terminate()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(proc.wait(), timeout=1.0)
-        if len(buf) < 3200:
-            raise RuntimeError("录音采集数据为空，请检查 ReSpeaker 麦克风连接与系统权限。")
-        return pcm_to_wav_bytes(bytes(buf))
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+            await proc.communicate()
+        return pcm_to_wav_bytes(pcm)
 
     def stop_playback(self) -> bool:
         """Immediately halt any active speaker playback (used by Barge-in & stop)."""
@@ -239,70 +238,61 @@ class HardwareAudioController:
             setattr(self, attr, None)
         return stopped
 
-    def _play_sync(self, audio_bytes: bytes, mime_type: str, output_device: str) -> None:
-        if not audio_bytes or shutil.which("paplay") is None:
-            return
+    def _play_sync(self, audio_bytes: bytes, mime_type: str, output_device: str, volume_percent: int = 100) -> None:
+        if not audio_bytes:
+            raise RuntimeError("语音合成服务返回了空音频。")
+        if shutil.which("paplay") is None:
+            raise RuntimeError("未找到系统播放工具 paplay（pulseaudio-utils）。")
         self.stop_playback()
-        _, out_dev = self.resolve_devices("auto", output_device)
-        paplay_cmd = ["paplay"]
+        out_dev = output_device
+        if not out_dev or out_dev == "auto":
+            _, out_dev = self.resolve_devices("auto", output_device)
+        cmd = ["paplay", f"--volume={round(65536 * volume_percent / 100)}", "--latency-msec=60"]
         if out_dev:
-            paplay_cmd.append(f"--device={out_dev}")
+            cmd.append(f"--device={out_dev}")
 
-        if "wav" in mime_type.lower():
-            proc = subprocess.Popen(
-                paplay_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+        if "wav" not in mime_type.lower():
+            if shutil.which("ffmpeg") is None:
+                raise RuntimeError(f"播放 {mime_type} 需要系统工具 ffmpeg。")
+            # Feed explicit PCM to paplay. Streaming WAV headers can have an unknown length.
+            decode = subprocess.Popen(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+                 "-f", "s16le", "-ar", "24000", "-ac", "1", "pipe:1"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
-            self._play_proc = proc
+            self._ffmpeg_proc = decode
             try:
-                assert proc.stdin is not None
-                proc.stdin.write(audio_bytes)
-                proc.stdin.close()
-                proc.wait(timeout=30.0)
+                audio_bytes, err = decode.communicate(audio_bytes, timeout=30)
+                if decode.returncode or not audio_bytes:
+                    raise RuntimeError(f"音频解码失败：{err.decode(errors='replace').strip()}")
             finally:
-                self._play_proc = None
-            return
-
-        # Decode MP3 / other formats via ffmpeg -> raw WAV -> paplay
-        if shutil.which("ffmpeg") is None:
-            logger.warning("ffmpeg not installed; cannot play %s audio locally.", mime_type)
-            return
-        ff = subprocess.Popen(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-f", "wav", "pipe:1"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        assert ff.stdout is not None and ff.stdin is not None
-        play = subprocess.Popen(
-            paplay_cmd,
-            stdin=ff.stdout,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        ff.stdout.close()
-        self._ffmpeg_proc = ff
+                if decode.poll() is None:
+                    decode.kill()
+                    decode.communicate()
+                if self._ffmpeg_proc is decode:
+                    self._ffmpeg_proc = None
+            cmd.extend(["--raw", "--format=s16le", "--rate=24000", "--channels=1"])
+        play = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         self._play_proc = play
         try:
-            with contextlib.suppress(BrokenPipeError):
-                ff.stdin.write(audio_bytes)
-                ff.stdin.close()
-            play.wait(timeout=30.0)
-            ff.wait(timeout=5.0)
+            _, err = play.communicate(audio_bytes, timeout=30)
+            if play.returncode:
+                raise RuntimeError(f"扬声器播放失败：{err.decode(errors='replace').strip()}")
         finally:
-            self._play_proc = None
-            self._ffmpeg_proc = None
+            if play.poll() is None:
+                play.kill()
+                play.communicate()
+            if self._play_proc is play:
+                self._play_proc = None
 
     async def play_audio_bytes(
-        self, audio_bytes: bytes, *, mime_type: str = "audio/mpeg", output_device: str = "auto"
+        self, audio_bytes: bytes, *, mime_type: str = "audio/mpeg", output_device: str = "auto", volume_percent: int = 100
     ) -> None:
-        await asyncio.to_thread(self._play_sync, audio_bytes, mime_type, output_device)
+        await asyncio.to_thread(self._play_sync, audio_bytes, mime_type, output_device, volume_percent)
 
-    async def play_tts_chunks(self, chunks: list[dict[str, Any]], *, output_device: str = "auto") -> None:
+    async def play_tts_chunks(self, chunks: list[dict[str, Any]], *, output_device: str = "auto", volume_percent: int = 100) -> None:
         if not chunks:
-            return
+            raise RuntimeError("语音合成服务返回了空音频。")
         combined = bytearray()
         mime_type = "audio/wav"
         for ch in chunks:
@@ -311,8 +301,7 @@ class HardwareAudioController:
                 combined.extend(base64.b64decode(b64))
                 if ch.get("mime_type"):
                     mime_type = str(ch["mime_type"])
-        if combined:
-            await self.play_audio_bytes(bytes(combined), mime_type=mime_type, output_device=output_device)
+        await self.play_audio_bytes(bytes(combined), mime_type=mime_type, output_device=output_device, volume_percent=volume_percent)
 
     async def start_listening(
         self,
@@ -369,12 +358,66 @@ class HardwareAudioController:
         cmd = [
             "parecord",
             "--raw",
+            "--latency-msec=100",
             "--format=s16le",
             f"--rate={SAMPLE_RATE}",
             f"--channels={CHANNELS}",
         ]
         if in_dev:
             cmd.append(f"--device={in_dev}")
+
+        pending: asyncio.Queue[bytes] = asyncio.Queue(maxsize=2)
+        worker: asyncio.Task[None] | None = None
+        playing = False
+
+        def record_reply(transcript: str, reply: str) -> None:
+            self._turns_count += 1
+            self._last_transcript = transcript
+            self._last_reply = reply
+            self._turn_history.append(
+                {
+                    "id": self._turns_count,
+                    "transcript": self._last_transcript,
+                    "reply": self._last_reply,
+                }
+            )
+            self._last_error = ""
+
+        async def process_turns() -> None:
+            nonlocal playing
+            while True:
+                pcm = await pending.get()
+                self._set_state("processing")
+                try:
+                    turn = await voice_pipeline.process_voice_turn(
+                        runtime,
+                        audio_bytes=pcm_to_wav_bytes(pcm),
+                        session_id=session_id,
+                        wait_for_completion=False,
+                        on_reply=record_reply,
+                        synthesize=voice_pipeline.config.hardware_playback_enabled
+                        and voice_pipeline.config.playback_volume_percent > 0,
+                    )
+                    if not turn["woken"]:
+                        if not turn["transcript"]:
+                            self._set_state("listening", error="未识别到语音，请再说一次。")
+                        continue
+                    cfg = voice_pipeline.config
+                    if cfg.hardware_playback_enabled and cfg.playback_volume_percent and turn["tts_chunks"]:
+                        playing = True
+                        self._set_state("speaking")
+                        await self.play_tts_chunks(
+                            turn["tts_chunks"],
+                            output_device=out_dev,
+                            volume_percent=cfg.playback_volume_percent,
+                        )
+                except Exception as exc:
+                    self._set_state("listening", error=str(exc) or type(exc).__name__)
+                finally:
+                    playing = False
+                    pending.task_done()
+                    if self._listening:
+                        self._set_state("listening")
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -392,7 +435,7 @@ class HardwareAudioController:
             silence_frames = 0
             max_speech_frames = int(12.0 * 1000 / FRAME_MS)
             min_speech_bytes = int(SAMPLE_RATE * SAMPLE_WIDTH * 0.35)
-            speaking_task: asyncio.Task[None] | None = None
+            worker = asyncio.create_task(process_turns(), name="respeaker-turns")
 
             while self._listening:
                 frame = await proc.stdout.readexactly(FRAME_BYTES)
@@ -405,18 +448,11 @@ class HardwareAudioController:
                 silence_limit = max(6, int(float(cfg.vad_silence_sec) * 1000 / FRAME_MS))
 
                 # If currently playing back TTS, watch for user barge-in speech
-                is_playing_now = speaking_task is not None and not speaking_task.done()
-                if is_playing_now:
+                if playing and not in_speech:
                     if cfg.barge_in_enabled and rms >= threshold * 1.8:
                         onset_hits += 1
                         if onset_hits >= 3:
-                            voice_pipeline.interrupt_tts()
                             self.stop_playback()
-                            if speaking_task is not None:
-                                speaking_task.cancel()
-                                with contextlib.suppress(asyncio.CancelledError, Exception):
-                                    await speaking_task
-                                speaking_task = None
                             onset_hits = 0
                             in_speech = True
                             speech_buf = bytearray(b"".join(pre_roll))
@@ -446,40 +482,21 @@ class HardwareAudioController:
                         silence_frames = 0
 
                     if silence_frames >= silence_limit or len(speech_buf) >= max_speech_frames * FRAME_BYTES:
-                        utterance_pcm = bytes(speech_buf)
+                        # Endpoint silence has served its purpose. Keep just a short tail for ASR.
+                        trim_bytes = max(0, silence_frames - 3) * FRAME_BYTES
+                        utterance_pcm = bytes(speech_buf[:len(speech_buf) - trim_bytes])
                         speech_buf.clear()
+                        pre_roll.clear()
                         in_speech = False
                         onset_hits = 0
                         silence_frames = 0
-
-                        if len(utterance_pcm) < min_speech_bytes:
+                        if len(utterance_pcm) >= min_speech_bytes:
+                            try:
+                                pending.put_nowait(utterance_pcm)
+                            except asyncio.QueueFull:
+                                self._set_state("processing", error="前面的对话仍在处理，请稍后重复刚才的话。")
+                        elif pending.empty():
                             self._set_state("listening")
-                            continue
-
-                        wav_bytes = pcm_to_wav_bytes(utterance_pcm)
-                        self._set_state("processing")
-                        try:
-                            turn = await voice_pipeline.process_voice_turn(
-                                runtime,
-                                audio_bytes=wav_bytes,
-                                session_id=session_id,
-                                wait_for_completion=False,
-                            )
-                            self._turns_count += 1
-                            self._last_transcript = str(turn.get("transcript", ""))
-                            self._last_reply = str(turn.get("reply", ""))
-                            self._last_error = ""
-                            chunks = turn.get("tts_chunks") or []
-                            if cfg.hardware_playback_enabled and chunks:
-                                self._set_state("speaking")
-                                speaking_task = asyncio.create_task(
-                                    self._speak_then_listen(chunks, out_dev)
-                                )
-                            else:
-                                self._set_state("listening")
-                        except Exception as exc:
-                            logger.warning("ReSpeaker voice turn error: %s", exc)
-                            self._set_state("listening", error=str(exc))
         except asyncio.CancelledError:
             raise
         except asyncio.IncompleteReadError:
@@ -491,15 +508,13 @@ class HardwareAudioController:
             self._listening = False
             self._set_state("error", error=str(exc))
         finally:
+            if worker is not None:
+                worker.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker
+            self.stop_playback()
             if self._record_proc is not None and self._record_proc.returncode is None:
                 with contextlib.suppress(Exception):
                     self._record_proc.terminate()
                     await asyncio.wait_for(self._record_proc.wait(), timeout=1.0)
             self._record_proc = None
-
-    async def _speak_then_listen(self, chunks: list[dict[str, Any]], out_dev: str) -> None:
-        try:
-            await self.play_tts_chunks(chunks, output_device=out_dev)
-        finally:
-            if self._listening:
-                self._set_state("listening")

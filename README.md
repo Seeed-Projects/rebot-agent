@@ -21,7 +21,8 @@
 
 ```bash
 # 1. 安装 Python 后端与测试依赖
-uv sync --extra dev
+uv sync --locked --extra dev
+# 其他设备仅部署运行环境时使用 uv sync --locked（包含 SOCKS 代理支持）
 
 # 2. 复制环境变量模板（可选：默认模拟模式无需外部 API Key 即可完整运行）
 cp .env.example .env

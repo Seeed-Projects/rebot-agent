@@ -11,6 +11,7 @@ import {
   AlertCircle,
 } from "lucide-react";
 import { api, type LlmVendorPreset, type ModelProviderItem } from "../api/client";
+import catalog from "../../../src/rebot_agent/models/llm_presets.json";
 import { StatusBadge } from "../components/StatusBadge";
 
 const CAPABILITY_OPTIONS: Array<{ id: string; label: string }> = [
@@ -22,73 +23,8 @@ const CAPABILITY_OPTIONS: Array<{ id: string; label: string }> = [
   { id: "vision_semantic", label: "多模态语义" },
 ];
 
-const FALLBACK_PRESETS: LlmVendorPreset[] = [
-  {
-    vendor_id: "openai",
-    label: "OpenAI (官方)",
-    kind: "openai_compat",
-    default_base_url: "https://api.openai.com/v1",
-    url_optional: true,
-    requires_api_key: true,
-    is_local: false,
-    default_provider_id: "openai-gpt",
-    default_capabilities: ["intent_fast", "chat", "planning", "replanning", "vision_semantic"],
-    models: ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "o4-mini"],
-    note: "默认使用 OpenAI 官方地址，如需走中转/代理可展开自定义 Base URL。",
-  },
-  {
-    vendor_id: "anthropic",
-    label: "Anthropic Claude (官方)",
-    kind: "anthropic",
-    default_base_url: "https://api.anthropic.com/v1",
-    url_optional: true,
-    requires_api_key: true,
-    is_local: false,
-    default_provider_id: "claude-main",
-    default_capabilities: ["chat", "planning", "replanning", "vision_semantic"],
-    models: ["claude-sonnet-4-20250514", "claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"],
-    note: "内置原生 Anthropic Messages 协议，默认直连官方接口。",
-  },
-  {
-    vendor_id: "gemini",
-    label: "Google Gemini (官方)",
-    kind: "openai_compat",
-    default_base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
-    url_optional: true,
-    requires_api_key: true,
-    is_local: false,
-    default_provider_id: "gemini-main",
-    default_capabilities: ["intent_fast", "chat", "planning", "replanning", "vision_semantic"],
-    models: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
-    note: "使用 Google Gemini 官方 OpenAI 兼容端点，直接填写 Gemini API Key 即可。",
-  },
-  {
-    vendor_id: "deepseek",
-    label: "DeepSeek (深度求索官方)",
-    kind: "openai_compat",
-    default_base_url: "https://api.deepseek.com/v1",
-    url_optional: true,
-    requires_api_key: true,
-    is_local: false,
-    default_provider_id: "deepseek-main",
-    default_capabilities: ["intent_fast", "chat", "planning", "replanning"],
-    models: ["deepseek-chat", "deepseek-reasoner"],
-    note: "国内直连速度快、性价比高，推荐 deepseek-chat。",
-  },
-  {
-    vendor_id: "ollama",
-    label: "本地 Ollama (离线可用)",
-    kind: "openai_compat",
-    default_base_url: "http://127.0.0.1:11434/v1",
-    url_optional: true,
-    requires_api_key: false,
-    is_local: true,
-    default_provider_id: "local-ollama",
-    default_capabilities: ["intent_fast", "chat", "planning", "replanning"],
-    models: ["qwen2.5:3b", "qwen2.5:7b", "llama3.2:3b", "deepseek-r1:7b"],
-    note: "免 API Key，断网时仍可本地运行。",
-  },
-];
+const FALLBACK_PRESETS = catalog as LlmVendorPreset[];
+const defaultPreset = FALLBACK_PRESETS.find((p) => p.vendor_id === "deepseek")!;
 
 export const ModelsPage: React.FC = () => {
   const [providers, setProviders] = useState<ModelProviderItem[]>([]);
@@ -100,22 +36,17 @@ export const ModelsPage: React.FC = () => {
   const [saving, setSaving] = useState(false);
 
   // Add / Edit form state
-  const [vendorId, setVendorId] = useState("deepseek");
-  const [modelSelect, setModelSelect] = useState("deepseek-chat");
+  const [vendorId, setVendorId] = useState(defaultPreset.vendor_id);
+  const [modelSelect, setModelSelect] = useState(defaultPreset.models[0]);
   const [customModel, setCustomModel] = useState("");
   const [useCustomUrl, setUseCustomUrl] = useState(false);
   const [customBaseUrl, setCustomBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [editingExistingId, setEditingExistingId] = useState<string | null>(null);
   const [existingMaskedKey, setExistingMaskedKey] = useState("");
-  const [providerId, setProviderId] = useState("deepseek-main");
-  const [displayName, setDisplayName] = useState("DeepSeek (深度求索官方)");
-  const [capabilities, setCapabilities] = useState<string[]>([
-    "intent_fast",
-    "chat",
-    "planning",
-    "replanning",
-  ]);
+  const [providerId, setProviderId] = useState(defaultPreset.default_provider_id);
+  const [displayName, setDisplayName] = useState(defaultPreset.label);
+  const [capabilities, setCapabilities] = useState<string[]>(defaultPreset.default_capabilities);
   const [isLocal, setIsLocal] = useState(false);
   const [promoteToRouting, setPromoteToRouting] = useState(true);
   const [showAdvancedId, setShowAdvancedId] = useState(false);

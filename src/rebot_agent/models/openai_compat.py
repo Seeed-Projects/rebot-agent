@@ -31,6 +31,14 @@ class OpenAICompatibleProvider(BaseModelProvider):
         base = self.config.base_url.rstrip("/")
         return f"{base}{suffix}"
 
+    def _generation_params(self, max_tokens: int, temperature: float | None = None) -> dict[str, Any]:
+        if self.config.vendor == "openai" and self.config.model_name.startswith("gpt-6"):
+            return {"max_completion_tokens": max_tokens}
+        params: dict[str, Any] = {"max_tokens": max_tokens}
+        if temperature is not None:
+            params["temperature"] = temperature
+        return params
+
     async def complete(self, request: ModelRequest) -> ModelResponse:
         if not self.config.base_url:
             raise RuntimeError(f"Provider '{self.provider_id}' has empty base_url.")
@@ -38,8 +46,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
         payload: dict[str, Any] = {
             "model": self.config.model_name,
             "messages": [m.model_dump() for m in request.messages],
-            "temperature": request.temperature,
-            "max_tokens": request.max_tokens,
+            **self._generation_params(request.max_tokens, request.temperature),
             **self.config.extra_params,
         }
         if request.json_mode:
@@ -87,7 +94,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
                         json={
                             "model": self.config.model_name,
                             "messages": [{"role": "user", "content": "ping"}],
-                            "max_tokens": 4,
+                            **self._generation_params(4),
                         },
                     )
             latency_ms = round((time.monotonic() - t0) * 1000.0, 2)

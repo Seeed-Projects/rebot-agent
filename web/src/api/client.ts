@@ -351,6 +351,7 @@ export interface VoiceHardwareStatus {
   last_reply: string;
   last_error: string;
   turns_count: number;
+  turn_history?: Array<{ id: number; transcript: string; reply: string }>;
   updated_at: number;
 }
 

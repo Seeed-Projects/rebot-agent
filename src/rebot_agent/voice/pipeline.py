@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from rebot_agent.core.config import VoiceConfig
@@ -33,6 +34,7 @@ from rebot_agent.voice.providers import (
     OpenAICompatSttProvider,
     OpenAICompatTtsProvider,
 )
+from rebot_agent.voice.volcengine import VolcengineSttProvider, VolcengineTtsProvider
 
 logger = logging.getLogger("rebot_agent.voice")
 
@@ -92,7 +94,14 @@ class VoicePipeline:
         )
         self._wake = KeywordWakeWordProvider()
 
-        if self._config.stt_provider == "openai_compat_stt":
+        if self._config.stt_provider == "volcengine_stt":
+            self._stt = VolcengineSttProvider(
+                self._effective_stt_base_url(),
+                self._config.active_stt_key_ref,
+                self._secrets,
+                self._config.stt_model,
+            )
+        elif self._config.stt_provider == "openai_compat_stt":
             self._stt = OpenAICompatSttProvider(
                 self._effective_stt_base_url(),
                 self._config.stt_api_key_ref,
@@ -104,6 +113,14 @@ class VoicePipeline:
 
         if self._config.tts_provider == "edge_tts":
             self._tts = EdgeTtsProvider(voice=self._config.tts_voice)
+        elif self._config.tts_provider == "volcengine_tts":
+            self._tts = VolcengineTtsProvider(
+                self._effective_tts_base_url(),
+                self._config.active_tts_key_ref,
+                self._secrets,
+                self._config.tts_model,
+                self._config.tts_voice,
+            )
         elif self._config.tts_provider == "openai_compat_tts":
             self._tts = OpenAICompatTtsProvider(
                 self._effective_tts_base_url(),
@@ -118,14 +135,20 @@ class VoicePipeline:
     def update_config(self, updates: dict[str, Any]) -> VoiceConfig:
         merged = {**self._config.model_dump(), **updates}
         # Auto-sync stt_provider / tts_provider when vendor changes explicitly
-        if "stt_vendor" in updates and "stt_provider" not in updates:
-            preset = _STT_PRESET_MAP.get(str(updates["stt_vendor"]))
+        for kind, presets in (("stt", _STT_PRESET_MAP), ("tts", _TTS_PRESET_MAP)):
+            vendor = updates.get(f"{kind}_vendor")
+            preset = presets.get(vendor)
             if preset:
-                merged["stt_provider"] = preset["stt_provider"]
-        if "tts_vendor" in updates and "tts_provider" not in updates:
-            preset = _TTS_PRESET_MAP.get(str(updates["tts_vendor"]))
-            if preset:
-                merged["tts_provider"] = preset["tts_provider"]
+                provider_field = f"{kind}_provider"
+                merged[provider_field] = updates.get(provider_field, preset[provider_field])
+                if vendor != getattr(self._config, f"{kind}_vendor"):
+                    for field, default in (
+                        (f"{kind}_model", preset["models"][0]),
+                        (f"remote_{kind}_base_url", preset["default_base_url"]),
+                    ):
+                        merged[field] = updates.get(field, default)
+                    if kind == "tts":
+                        merged["tts_voice"] = updates.get("tts_voice", preset["voices"][0]["id"])
         self._config = VoiceConfig.model_validate(merged)
         self._rebuild_providers()
         return self.config
@@ -154,7 +177,7 @@ class VoicePipeline:
                 audio_bytes, language=self._config.language, hint_text=hint_text
             )
         except Exception as exc:
-            if strict:
+            if strict or self._config.stt_provider == "volcengine_stt":
                 raise
             logger.warning("Primary STT '%s' failed (%s); falling back to mock_stt.", self._stt.name, exc)
             return await MockSttProvider().transcribe(
@@ -185,7 +208,7 @@ class VoicePipeline:
                             self._metrics.observe("first_voice_response_ms", first_resp_ms, unit="ms")
                     chunks.append(chunk)
             except Exception as exc:
-                if strict:
+                if strict or self._config.tts_provider == "volcengine_tts":
                     raise
                 logger.warning("Primary TTS '%s' failed (%s); falling back to mock_tts.", self._tts.name, exc)
                 async for chunk in MockTtsProvider().synthesize_stream(
@@ -209,6 +232,8 @@ class VoicePipeline:
         session_id: str = "default",
         auto_confirm: bool = False,
         wait_for_completion: bool = False,
+        on_reply: Callable[[str, str], None] | None = None,
+        synthesize: bool = True,
     ) -> dict[str, Any]:
         """End-to-end voice turn: VAD/barge-in -> STT -> WakeWord -> AgentRuntime -> Streaming TTS."""
         speech_end_mono = time.monotonic()
@@ -216,7 +241,9 @@ class VoicePipeline:
             self.interrupt_tts()
 
         stt_res = await self.transcribe(audio_bytes, hint_text=transcript_hint)
-        text = stt_res.text
+        text = stt_res.text.strip()
+        if not text:
+            return {"woken": False, "transcript": "", "reply": "", "tts_chunks": [], "first_voice_response_ms": None}
 
         # Optional wake-word gating (bypassed for auxiliary soft-stop keywords!)
         is_soft_stop = any(k in text.lower() for k in self._config.soft_stop_keywords)
@@ -240,9 +267,11 @@ class VoicePipeline:
             wait_for_completion=wait_for_completion,
         )
         reply = interaction.get("reply", "")
-        tts_chunks, first_voice_ms = await self.synthesize_chunks(
-            reply, speech_end_monotonic=speech_end_mono
-        )
+        if on_reply is not None:
+            on_reply(text, reply)
+        tts_chunks, first_voice_ms = [], None
+        if synthesize:
+            tts_chunks, first_voice_ms = await self.synthesize_chunks(reply, speech_end_monotonic=speech_end_mono)
         await self._event_bus.publish(
             "voice.turn_completed",
             {

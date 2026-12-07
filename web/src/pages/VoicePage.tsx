@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -46,6 +46,14 @@ export const VoicePage: React.FC = () => {
 
   const [devices, setDevices] = useState<VoiceDevicesPayload | null>(null);
   const [hwStatus, setHwStatus] = useState<VoiceHardwareStatus | null>(null);
+  const historyPane = useRef<HTMLOListElement>(null);
+  const followLatest = useRef(true);
+
+  useEffect(() => {
+    const pane = historyPane.current;
+    if (pane && followLatest.current) pane.scrollTop = pane.scrollHeight;
+  }, [hwStatus?.turns_count]);
+
   const [healthStatus, setHealthStatus] = useState<Record<string, unknown> | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -54,7 +62,24 @@ export const VoicePage: React.FC = () => {
   const [ttsText, setTtsText] = useState("你好，ReSpeaker 语音交互和机械臂系统已连接成功。");
   const [playTtsOnHw, setPlayTtsOnHw] = useState(true);
   const [audioSrc, setAudioSrc] = useState<string | null>(null);
+  const previewAudio = useRef<HTMLAudioElement>(null);
+  useEffect(() => {
+    if (previewAudio.current) previewAudio.current.volume = Number(cfg.playback_volume_percent ?? 100) / 100;
+  }, [audioSrc, cfg.playback_volume_percent]);
   const [testLog, setTestLog] = useState("");
+
+  const updateHardwareStatus = (status: VoiceHardwareStatus) => {
+    setHwStatus((previous) => {
+      if (status.turn_history) return status;
+      // Older servers expose only the last turn. Keep the turns seen by this page.
+      const history = previous && previous.turns_count <= status.turns_count ? previous.turn_history ?? [] : [];
+      if (!status.last_transcript || history.at(-1)?.id === status.turns_count) {
+        return { ...status, turn_history: history };
+      }
+      const entry = { id: status.turns_count, transcript: status.last_transcript, reply: status.last_reply };
+      return { ...status, turn_history: [...history, entry].slice(-30) };
+    });
+  };
 
   const loadAll = async () => {
     try {
@@ -70,7 +95,7 @@ export const VoicePage: React.FC = () => {
       setSttPresets(sp);
       setTtsPresets(tp);
       setDevices(dev);
-      setHwStatus(dev.hardware || vc.hardware || null);
+      updateHardwareStatus(dev.hardware);
 
       const sttP = sp.find((x) => x.vendor_id === String(c.stt_vendor || "mock"));
       const ttsP = tp.find((x) => x.vendor_id === String(c.tts_vendor || "mock"));
@@ -98,7 +123,7 @@ export const VoicePage: React.FC = () => {
     const timer = window.setInterval(async () => {
       try {
         const s = await api.getVoiceHardwareStatus();
-        setHwStatus(s);
+        updateHardwareStatus(s);
       } catch {
         // ignore transient poll errors
       }
@@ -119,6 +144,8 @@ export const VoicePage: React.FC = () => {
       stt_model: p.models[0] || "whisper-1",
       remote_stt_base_url: p.url_optional ? "" : p.default_base_url,
     });
+    setSttApiKey("");
+    setHasSttKey(false);
     setUseCustomSttUrl(!p.url_optional);
     setSttCustomModel(false);
   };
@@ -134,6 +161,8 @@ export const VoicePage: React.FC = () => {
       tts_voice: p.voices[0]?.id || "alloy",
       remote_tts_base_url: p.url_optional ? "" : p.default_base_url,
     });
+    setTtsApiKey("");
+    setHasTtsKey(false);
     setUseCustomTtsUrl(!p.url_optional);
     setTtsCustomModel(false);
     setTtsCustomVoice(false);
@@ -163,8 +192,11 @@ export const VoicePage: React.FC = () => {
       setSttApiKey("");
       setTtsApiKey("");
       setNotice({ kind: "ok", text: "语音服务与 ReSpeaker 音频配置已保存并持久化！" });
-      const check = await api.testVoiceServices();
-      setHealthStatus(check);
+      if (cfg.stt_vendor === "volcengine" || cfg.tts_vendor === "volcengine") {
+        setHealthStatus(null);
+      } else {
+        setHealthStatus(await api.testVoiceServices());
+      }
     } catch (err) {
       setNotice({ kind: "err", text: `保存失败：${String(err)}` });
     } finally {
@@ -177,7 +209,7 @@ export const VoicePage: React.FC = () => {
     try {
       if (hwStatus?.listening) {
         const r = await api.stopVoiceHardware();
-        setHwStatus(r.hardware);
+        updateHardwareStatus(r.hardware);
         setNotice({ kind: "ok", text: "已停止 ReSpeaker 实时语音监听。" });
       } else {
         // Ensure latest device & VAD config is saved before starting
@@ -188,9 +220,10 @@ export const VoicePage: React.FC = () => {
           vad_rms_threshold: Number(cfg.vad_rms_threshold || 450),
           vad_silence_sec: Number(cfg.vad_silence_sec || 0.9),
           hardware_playback_enabled: Boolean(cfg.hardware_playback_enabled ?? true),
+          playback_volume_percent: Number(cfg.playback_volume_percent ?? 100),
         });
         const r = await api.startVoiceHardware("respeaker_live");
-        setHwStatus(r.hardware);
+        updateHardwareStatus(r.hardware);
         setNotice({
           kind: "ok",
           text: "ReSpeaker 实时语音对话已开启！现在可以直接对着麦克风说话。",
@@ -236,18 +269,23 @@ export const VoicePage: React.FC = () => {
   };
 
   const runTtsTest = async () => {
+    setAudioSrc(null);
     setTestLog("正在合成语音...");
-    const res = await api.testVoiceTts(ttsText, playTtsOnHw);
-    if (!res.ok) {
-      setTestLog(`TTS 合成失败：${res.error || "未知错误"}`);
-      setNotice({ kind: "err", text: res.error || "TTS 合成失败" });
-      return;
-    }
-    setTestLog(
-      `TTS 合成成功！首帧延迟 ${res.first_voice_response_ms ?? "-"} ms，共 ${res.chunks.length} 段音频${playTtsOnHw ? "（已尝试从本机扬声器播报）" : ""}。`
-    );
-    if (res.chunks[0]?.audio_b64) {
-      setAudioSrc(`data:${res.chunks[0].mime_type};base64,${res.chunks[0].audio_b64}`);
+    try {
+      const res = await api.testVoiceTts(ttsText, playTtsOnHw);
+      if (!res.ok) {
+        setTestLog(`TTS 试听失败：${res.error || "未知错误"}`);
+        setNotice({ kind: "err", text: res.error || "TTS 试听失败" });
+        return;
+      }
+      setTestLog(
+        `TTS 合成成功！首帧延迟 ${res.first_voice_response_ms ?? "-"} ms，共 ${res.chunks.length} 段音频${playTtsOnHw ? "（已从选定设备输出）" : ""}。`
+      );
+      if (res.chunks[0]?.audio_b64) {
+        setAudioSrc(`data:${res.chunks[0].mime_type};base64,${res.chunks[0].audio_b64}`);
+      }
+    } catch (err) {
+      setTestLog(`TTS 试听请求失败：${String(err)}`);
     }
   };
 
@@ -382,26 +420,51 @@ export const VoicePage: React.FC = () => {
               title="VAD 触发阈值"
             />
           </div>
-          {(hwStatus?.last_transcript || hwStatus?.last_reply || hwStatus?.last_error) && (
-            <div className="grid grid-cols-1 gap-1.5 pt-1 text-[11px] sm:grid-cols-2">
-              <div className="rounded bg-slate-900/90 px-2.5 py-1.5">
-                <span className="text-slate-400">你说：</span>
-                <span className="text-sky-200">{hwStatus?.last_transcript || "-"}</span>
-              </div>
-              <div className="rounded bg-slate-900/90 px-2.5 py-1.5">
-                <span className="text-slate-400">机械臂回：</span>
-                <span className="text-emerald-200">{hwStatus?.last_reply || "-"}</span>
-              </div>
-              {hwStatus?.last_error && (
-                <div className="sm:col-span-2 rounded bg-rose-500/15 px-2.5 py-1 text-rose-300">
-                  异常：{hwStatus.last_error}
-                </div>
-              )}
-            </div>
-          )}
+          <ol
+            ref={historyPane}
+            aria-label="最近对话"
+            tabIndex={0}
+            onScroll={(e) => {
+              const pane = e.currentTarget;
+              followLatest.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 12;
+            }}
+            className="h-28 min-h-0 overflow-y-scroll overscroll-y-contain [scrollbar-gutter:stable] [scrollbar-color:#64748b_#0f172a] divide-y divide-slate-800 text-xs leading-5"
+          >
+            {(hwStatus?.turn_history ?? []).map((turn) => (
+              <li key={turn.id} className="py-1">
+                <p className="flex gap-2"><span className="w-10 shrink-0 text-sky-400">你</span><span className="whitespace-pre-wrap break-words min-w-0">{turn.transcript}</span></p>
+                {turn.reply && <p className="flex gap-2"><span className="w-10 shrink-0 text-emerald-400">机械臂</span><span className="whitespace-pre-wrap break-words min-w-0">{turn.reply}</span></p>}
+              </li>
+            ))}
+          </ol>
+          {hwStatus?.last_error && <div className="text-xs text-rose-300">异常：{hwStatus.last_error}</div>}
         </div>
       </div>
 
+      <section aria-labelledby="voice-settings" className="space-y-3">
+        <header className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="voice-settings" className="text-base font-semibold">语音配置</h2>
+          <div className="flex flex-wrap gap-2">
+            <button
+              disabled={saving || !sttPresets.length}
+              onClick={() => void handleSave()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" /> {saving ? "保存中..." : "保存全部语音配置"}
+            </button>
+            <button
+              onClick={() => void runHealth()}
+              className="rounded-lg bg-slate-800 px-3 py-1.5 text-slate-200 hover:bg-slate-700"
+            >
+              服务连接检测
+            </button>
+          </div>
+        </header>
+          {healthStatus && (
+            <pre className="max-h-56 overflow-auto rounded bg-slate-950 p-2.5 font-mono text-[11px] text-emerald-300">
+              {JSON.stringify(healthStatus, null, 2)}
+            </pre>
+          )}
       {/* 2. STT & TTS Vendor Preset API Configuration */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         {/* STT Card */}
@@ -579,7 +642,7 @@ export const VoicePage: React.FC = () => {
                   )}
                 </label>
 
-                {activeTtsPreset.tts_provider === "openai_compat_tts" && (
+                {activeTtsPreset.default_base_url && (
                   <label className="space-y-1">
                     <span className="text-slate-300">TTS 模型</span>
                     {!ttsCustomModel && activeTtsPreset.models.length > 0 ? (
@@ -613,7 +676,7 @@ export const VoicePage: React.FC = () => {
                 )}
               </div>
 
-              {activeTtsPreset.tts_provider === "openai_compat_tts" && (
+              {activeTtsPreset.default_base_url && (
                 <>
                   <label className="block space-y-1">
                     <span className="text-slate-300">
@@ -670,8 +733,7 @@ export const VoicePage: React.FC = () => {
         </div>
       </div>
 
-      {/* 3. VAD / WakeWord / Save + Live Verification */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+      {/* VAD and playback settings share the configuration actions above. */}
         <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <h3 className="text-sm font-semibold">VAD 灵敏度、唤醒词与播报策略</h3>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
@@ -709,6 +771,13 @@ export const VoicePage: React.FC = () => {
             </label>
           </div>
 
+          <label className="flex items-center gap-3 text-slate-300">
+            播报音量
+            <input type="range" min="0" max="100" value={Number(cfg.playback_volume_percent ?? 100)}
+              onChange={(e) => setCfg({ ...cfg, playback_volume_percent: Number(e.target.value) })}
+              className="max-w-64 flex-1 accent-sky-500" />
+            <span className="w-10 text-right tabular-nums">{Number(cfg.playback_volume_percent ?? 100)}%</span>
+          </label>
           <div className="space-y-1.5 pt-1 text-slate-300">
             <label className="flex items-center gap-2">
               <input
@@ -736,28 +805,9 @@ export const VoicePage: React.FC = () => {
             </label>
           </div>
 
-          <div className="flex flex-wrap gap-2 pt-2">
-            <button
-              disabled={saving}
-              onClick={() => void handleSave()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
-            >
-              <Save className="h-3.5 w-3.5" /> {saving ? "保存中..." : "保存语音配置"}
-            </button>
-            <button
-              onClick={() => void runHealth()}
-              className="rounded-lg bg-slate-800 px-3 py-1.5 text-slate-200 hover:bg-slate-700"
-            >
-              服务连接检测
-            </button>
-          </div>
-
-          {healthStatus && (
-            <pre className="max-h-56 overflow-auto rounded bg-slate-950 p-2.5 font-mono text-[11px] text-emerald-300">
-              {JSON.stringify(healthStatus, null, 2)}
-            </pre>
-          )}
         </div>
+
+      </section>
 
         {/* Real Hardware Mic & TTS Verification */}
         <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
@@ -810,7 +860,7 @@ export const VoicePage: React.FC = () => {
                 <Volume2 className="h-3.5 w-3.5" /> 合成试听
               </button>
             </div>
-            {audioSrc && <audio controls autoPlay src={audioSrc} className="w-full pt-1" />}
+            {audioSrc && <audio ref={previewAudio} controls autoPlay src={audioSrc} className="w-full pt-1" />}
           </div>
 
           {testLog && (
@@ -819,7 +869,6 @@ export const VoicePage: React.FC = () => {
             </pre>
           )}
         </div>
-      </div>
     </div>
   );
 };

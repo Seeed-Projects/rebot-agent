@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from rebot_agent.core.config import load_config
 from rebot_agent.core.runtime import AgentRuntime
 from rebot_agent.models.base import ChatMessage, ModelCapability, ModelRequest
 from rebot_agent.models.mock_provider import MockModelProvider
@@ -33,9 +34,14 @@ def test_condition_eval_whitelist_blocks_unsafe_code() -> None:
     assert bad2 is False
 
 
+@pytest.fixture
+def rt(tmp_path: Path) -> AgentRuntime:
+    config = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    return AgentRuntime(config=config, root_dir=tmp_path)
+
+
 @pytest.mark.asyncio
-async def test_plan_validator_cycle_and_side_effect_retry_stripping() -> None:
-    rt = AgentRuntime(config_path="configs/default.yaml", root_dir=REPO_ROOT)
+async def test_plan_validator_cycle_and_side_effect_retry_stripping(rt: AgentRuntime) -> None:
     await rt.start()
     try:
         validator = PlanValidator(rt.config)
@@ -75,8 +81,7 @@ async def test_plan_validator_cycle_and_side_effect_retry_stripping() -> None:
 
 
 @pytest.mark.asyncio
-async def test_model_router_fallback_and_offline_mode() -> None:
-    rt = AgentRuntime(config_path="configs/default.yaml", root_dir=REPO_ROOT)
+async def test_model_router_fallback_and_offline_mode(rt: AgentRuntime) -> None:
     await rt.start()
     try:
         cloud = rt.models.get_provider("mock-cloud-llm")
@@ -111,8 +116,7 @@ async def test_model_router_fallback_and_offline_mode() -> None:
 
 
 @pytest.mark.asyncio
-async def test_all_skills_registered_and_mcp_readonly_boundary() -> None:
-    rt = AgentRuntime(config_path="configs/default.yaml", root_dir=REPO_ROOT)
+async def test_all_skills_registered_and_mcp_readonly_boundary(rt: AgentRuntime) -> None:
     await rt.start()
     try:
         skill_ids = {m.skill_id for m in rt.skills.list_manifests()}

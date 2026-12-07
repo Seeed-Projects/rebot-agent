@@ -93,6 +93,7 @@ class VoiceConfigUpdateBody(BaseModel):
     audio_input_device: str | None = None
     audio_output_device: str | None = None
     hardware_playback_enabled: bool | None = None
+    playback_volume_percent: int | None = Field(default=None, ge=0, le=100)
 
 
 class VoiceTestSttBody(BaseModel):
@@ -528,10 +529,10 @@ def create_app(
         cfg = voice.config
         return {
             "config": cfg.model_dump(),
-            "stt_key_masked": rt.secrets.get_masked(cfg.stt_api_key_ref),
-            "tts_key_masked": rt.secrets.get_masked(cfg.tts_api_key_ref),
-            "has_stt_key": rt.secrets.has_secret(cfg.stt_api_key_ref),
-            "has_tts_key": rt.secrets.has_secret(cfg.tts_api_key_ref),
+            "stt_key_masked": rt.secrets.get_masked(cfg.active_stt_key_ref),
+            "tts_key_masked": rt.secrets.get_masked(cfg.active_tts_key_ref),
+            "has_stt_key": rt.secrets.has_secret(cfg.active_stt_key_ref),
+            "has_tts_key": rt.secrets.has_secret(cfg.active_tts_key_ref),
             "is_speaking": voice.is_speaking,
             "stt_presets": STT_VENDOR_PRESETS,
             "tts_presets": TTS_VENDOR_PRESETS,
@@ -543,11 +544,11 @@ def create_app(
         updates = body.model_dump(exclude_none=True)
         stt_key = updates.pop("stt_api_key", None)
         tts_key = updates.pop("tts_api_key", None)
-        if stt_key is not None and stt_key.strip():
-            rt.secrets.set_secret(voice.config.stt_api_key_ref, stt_key.strip())
-        if tts_key is not None and tts_key.strip():
-            rt.secrets.set_secret(voice.config.tts_api_key_ref, tts_key.strip())
         updated = voice.update_config(updates)
+        if stt_key is not None and stt_key.strip():
+            rt.secrets.set_secret(updated.active_stt_key_ref, stt_key.strip())
+        if tts_key is not None and tts_key.strip():
+            rt.secrets.set_secret(updated.active_tts_key_ref, tts_key.strip())
         rt.save_voice_config(updated)
         rt.log_buffer.record(
             level="INFO",
@@ -560,10 +561,10 @@ def create_app(
         return {
             "ok": True,
             "config": updated.model_dump(),
-            "stt_key_masked": rt.secrets.get_masked(updated.stt_api_key_ref),
-            "tts_key_masked": rt.secrets.get_masked(updated.tts_api_key_ref),
-            "has_stt_key": rt.secrets.has_secret(updated.stt_api_key_ref),
-            "has_tts_key": rt.secrets.has_secret(updated.tts_api_key_ref),
+            "stt_key_masked": rt.secrets.get_masked(updated.active_stt_key_ref),
+            "tts_key_masked": rt.secrets.get_masked(updated.active_tts_key_ref),
+            "has_stt_key": rt.secrets.has_secret(updated.active_stt_key_ref),
+            "has_tts_key": rt.secrets.has_secret(updated.active_tts_key_ref),
         }
 
     @app.get("/api/v1/voice/devices")
@@ -613,10 +614,10 @@ def create_app(
                     wait_for_completion=False,
                 )
                 reply = str(interaction.get("reply", ""))
-                chunks, first_ms = await voice.synthesize_chunks(reply)
+                chunks, first_ms = await voice.synthesize_chunks(reply, strict=True)
                 chunk_dicts = [c.model_dump() for c in chunks]
-                if cfg.hardware_playback_enabled and chunk_dicts:
-                    await audio_hw.play_tts_chunks(chunk_dicts, output_device=cfg.audio_output_device)
+                if cfg.hardware_playback_enabled:
+                    await audio_hw.play_tts_chunks(chunk_dicts, output_device=cfg.audio_output_device, volume_percent=cfg.playback_volume_percent)
                 result["reply"] = reply
                 result["tts_chunks"] = chunk_dicts
                 result["first_voice_response_ms"] = first_ms
@@ -642,9 +643,9 @@ def create_app(
         try:
             chunks, first_ms = await voice.synthesize_chunks(body.text, strict=True)
             chunk_dicts = [c.model_dump() for c in chunks]
-            if body.play_on_hardware and chunk_dicts:
+            if body.play_on_hardware:
                 await audio_hw.play_tts_chunks(
-                    chunk_dicts, output_device=voice.config.audio_output_device
+                    chunk_dicts, output_device=voice.config.audio_output_device, volume_percent=voice.config.playback_volume_percent
                 )
             return {
                 "ok": True,

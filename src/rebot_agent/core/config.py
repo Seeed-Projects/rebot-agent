@@ -156,6 +156,15 @@ class VoiceConfig(BaseModel):
     audio_input_device: str = "auto"
     audio_output_device: str = "auto"
     hardware_playback_enabled: bool = True
+    playback_volume_percent: int = Field(default=100, ge=0, le=100)
+
+    @property
+    def active_stt_key_ref(self) -> str:
+        return "VOLCENGINE_STT_API_KEY" if self.stt_provider == "volcengine_stt" else self.stt_api_key_ref
+
+    @property
+    def active_tts_key_ref(self) -> str:
+        return "VOLCENGINE_TTS_API_KEY" if self.tts_provider == "volcengine_tts" else self.tts_api_key_ref
 
 
 class BoundingBox3D(BaseModel):

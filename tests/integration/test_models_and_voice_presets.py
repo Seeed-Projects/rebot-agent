@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from rebot_agent.api.app import create_app
@@ -11,6 +13,7 @@ from rebot_agent.core.config import load_config
 from rebot_agent.core.runtime import AgentRuntime
 from rebot_agent.models.anthropic_provider import extract_json_object
 from rebot_agent.voice.audio_io import _parse_pactl_blocks
+from rebot_agent.voice.providers import _check_voice_response
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -21,6 +24,21 @@ def _make_app(tmp_path: Path):
     cfg.system.sqlite_path = str(tmp_path / "data" / "presets_test.db")
     rt = AgentRuntime(config=cfg, root_dir=REPO_ROOT, motion_step_delay_sec=0.005)
     return create_app(runtime=rt, root_dir=REPO_ROOT)
+
+
+async def test_model_http_client_with_socks_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    # HTTPX loads its SOCKS transport while constructing the client, before any network I/O.
+    monkeypatch.setenv("HTTPS_PROXY", "socks5h://127.0.0.1:1080")
+    monkeypatch.setenv("NO_PROXY", "")
+    async with httpx.AsyncClient() as client:
+        assert not client.is_closed
+
+
+@pytest.mark.parametrize("service", ["STT", "TTS"])
+async def test_voice_quota_error_is_actionable(service: str) -> None:
+    resp = httpx.Response(429, json={"error": {"code": "credit_balance_exhausted"}})
+    with pytest.raises(RuntimeError, match=f"{service} 服务额度不足"):
+        await _check_voice_response(resp, service)
 
 
 def test_extract_json_object_and_pactl_respeaker_parser() -> None:
@@ -198,3 +216,56 @@ def test_voice_vendor_presets_api_keys_persistence_and_devices(tmp_path: Path) -
         assert vc_reloaded["config"]["tts_provider"] == "edge_tts"
         assert vc_reloaded["config"]["tts_voice"] == "zh-CN-XiaoxiaoNeural"
         assert vc_reloaded["has_stt_key"] is True
+
+
+def test_volcengine_speech_via_voice_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    import json
+
+    def speech_endpoint(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert request.url.host == "openspeech.bytedance.com"
+        assert request.headers["X-Api-Key"] == "speech-console-test-key"
+        if request.url.path == "/api/v3/auc/bigmodel/recognize/flash":
+            assert request.headers["X-Api-Resource-Id"] == "volc.bigasr.auc_turbo"
+            assert request.headers["X-Api-Sequence"] == "-1"
+            assert body["request"]["model_name"] == "bigmodel"
+            assert body["audio"]["data"]
+            return httpx.Response(
+                200, headers={"X-Api-Status-Code": "20000000"}, json={"result": {"text": "你好"}}
+            )
+        assert request.url.path == "/api/v3/tts/unidirectional/sse"
+        assert request.headers["X-Api-Resource-Id"] == "seed-tts-2.0"
+        assert body["req_params"]["speaker"] == "zh_female_vv_uranus_bigtts"
+        stream = 'event: 352\ndata: {"code":0,"data":"YQ=="}\n\ndata: {"code":0,"data":"Yg=="}\n\n'
+        if body["req_params"]["text"] != "截断":
+            stream += 'event: 152\ndata: {"code":20000000,"data":null}\n\n'
+        return httpx.Response(200, text=stream)
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: async_client(transport=httpx.MockTransport(speech_endpoint), **kw)
+    )
+    with TestClient(_make_app(tmp_path)) as client:
+        config_url = "/api/v1/voice/config"
+        client.put(config_url, json={"stt_vendor": "openai", "stt_api_key": "old-test-key"})
+        selected = client.put(
+            config_url, json={"stt_vendor": "volcengine", "stt_model": "volc.bigasr.auc_turbo", "tts_vendor": "volcengine"}
+        ).json()
+        assert selected["config"]["tts_model"] == "seed-tts-2.0"
+        assert not selected["has_stt_key"]
+        res = client.put(
+            config_url,
+            json={"stt_api_key": "speech-console-test-key", "tts_api_key": "speech-console-test-key"},
+        )
+        assert res.json()["has_stt_key"] and "speech-console-test-key" not in res.text
+
+    with TestClient(_make_app(tmp_path)) as client:
+        root = "/api/v1/voice"
+        assert client.post(root + "/test-stt", json={"audio_b64": "UklGRg=="}).json()["text"] == "你好"
+        chunks = client.post(root + "/test-tts", json={"text": "你好"}).json()["chunks"]
+        assert base64.b64decode(chunks[0]["audio_b64"]) == b"ab"
+        assert not client.post(root + "/test-tts", json={"text": "截断"}).json()["ok"]
+        health = client.get(root + "/test").json()
+        assert health["stt"]["ok"] and health["tts"]["ok"]
+        assert client.put(config_url, json={"stt_vendor": "openai"}).json()["has_stt_key"]

@@ -27,6 +27,8 @@
 
 ## 3. 语音服务管理与 ReSpeaker 硬件音频
 
+语音配置中的 `stt_vendor`、`tts_vendor` 可分别设为 `volcengine`。在豆包语音新版控制台开通流式识别 2.0（小时版 `volc.seedasr.sauc.duration`、并发版 `volc.seedasr.sauc.concurrent`，通过 WebSocket 一句话识别），或开通录音文件识别极速版（`volc.bigasr.auc_turbo`）或语音合成 2.0（`seed-tts-2.0`），将语音 API Key 填入相应密钥栏。两项均已授权时可填写同一把 Key。服务连接检测使用一秒合成静音和“测试”二字验证所选火山资源，会产生 API 调用。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/v1/voice/config` | 查询 VAD / 唤醒词 / STT / TTS 配置、脱敏密钥状态、厂商预设目录及 ReSpeaker 硬件监听状态 |

@@ -125,6 +125,21 @@ class MockSttProvider(SttProvider):
         return True, "Mock 本地 STT 就绪", 0.4
 
 
+async def _check_voice_response(resp: httpx.Response, service: str) -> None:
+    if resp.status_code == 429:
+        await resp.aread()
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        if code in ("credit_balance_exhausted", "insufficient_quota"):
+            raise RuntimeError(f"{service} 服务额度不足（HTTP 429，{code}），请检查该 Key 所属项目的余额和额度。")
+        raise RuntimeError(f"{service} 服务返回 HTTP 429，请检查请求频率和项目额度。")
+    resp.raise_for_status()
+
+
 class OpenAICompatSttProvider(SttProvider):
     """OpenAI-compatible `/audio/transcriptions` provider (OpenAI Whisper, SiliconFlow, Groq, local Whisper)."""
 
@@ -177,7 +192,7 @@ class OpenAICompatSttProvider(SttProvider):
                 files=files,
                 data=data,
             )
-            resp.raise_for_status()
+            await _check_voice_response(resp, "STT")
             payload = resp.json()
         return SttResult(
             text=str(payload.get("text", "")).strip(),
@@ -351,7 +366,7 @@ class OpenAICompatTtsProvider(TtsProvider):
                     "response_format": "mp3",
                 },
             ) as resp:
-                resp.raise_for_status()
+                await _check_voice_response(resp, "TTS")
                 ct = resp.headers.get("content-type", "")
                 if "wav" in ct:
                     mime_type = "audio/wav"
