@@ -141,6 +141,7 @@ class TaskExecutor:
         event_bus: EventBus,
         metrics: MetricsCollector | None = None,
         replan_callback: ReplanCallback | None = None,
+        vision_inspector: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None,
     ) -> None:
         self._config = config
         self._registry = registry
@@ -151,6 +152,7 @@ class TaskExecutor:
         self._event_bus = event_bus
         self._metrics = metrics
         self._replan_callback = replan_callback
+        self._vision_inspector = vision_inspector
 
         self._validator = PlanValidator(config)
         self._locks = ResourceLockManager()
@@ -634,6 +636,7 @@ class TaskExecutor:
                     task_id=record.task_id,
                     step_id=step.step_id,
                     step_outputs=step_outputs,
+                    vision_inspector=self._vision_inspector,
                 )
                 pre_ok, pre_msg = await skill.check_preconditions(ctx, parsed_or_err)
                 if not pre_ok:
@@ -916,14 +919,35 @@ class TaskExecutor:
     async def _publish_task_event(
         self, topic: str, record: TaskRecord, *, step_id: str | None = None
     ) -> None:
+        step_title = ""
+        step_skill_id = ""
+        step_index: int | None = None
+        if step_id is not None:
+            sr = record.steps.get(step_id)
+            if sr is not None:
+                step_title = sr.title
+                step_skill_id = sr.skill_id
+            for idx, plan_step in enumerate(record.plan.steps, start=1):
+                if plan_step.step_id == step_id:
+                    step_index = idx
+                    if not step_title:
+                        step_title = plan_step.title
+                    if not step_skill_id:
+                        step_skill_id = plan_step.skill_id
+                    break
         await self._event_bus.publish(
             topic,
             {
                 "task_id": record.task_id,
                 "goal": record.goal,
+                "source": record.source,
                 "state": record.state.value,
                 "progress": record.progress,
                 "step_id": step_id,
+                "step_title": step_title,
+                "step_skill_id": step_skill_id,
+                "step_index": step_index,
+                "total_steps": len(record.plan.steps),
                 "failure_reason": record.failure_reason,
             },
             source="task_executor",

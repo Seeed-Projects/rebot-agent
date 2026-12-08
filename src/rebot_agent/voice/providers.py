@@ -24,6 +24,8 @@ from rebot_agent.voice.base import (
     WakeWordProvider,
 )
 
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+
 
 def _generate_tone_wav_b64(duration_sec: float = 0.08, freq_hz: float = 520.0, rate: int = 16000) -> str:
     """Generate a valid minimal WAV tone clip (for offline/mock TTS browser playback & tests)."""
@@ -154,6 +156,21 @@ class OpenAICompatSttProvider(SttProvider):
         self._api_key_ref = api_key_ref
         self._secrets = secrets
         self._model = model or "whisper-1"
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_http_client(self, timeout: float = 25.0) -> tuple[httpx.AsyncClient, bool]:
+        cls = httpx.AsyncClient
+        if not isinstance(cls, type) or cls is not _REAL_ASYNC_CLIENT:
+            return cls(timeout=timeout), True
+        loop = asyncio.get_running_loop()
+        if self._http_client is None or self._http_client.is_closed or self._http_loop is not loop:
+            self._http_client = cls(
+                timeout=timeout,
+                limits=httpx.Limits(max_keepalive_connections=6, max_connections=12, keepalive_expiry=60.0),
+            )
+            self._http_loop = loop
+        return self._http_client, False
 
     @property
     def name(self) -> str:
@@ -185,15 +202,20 @@ class OpenAICompatSttProvider(SttProvider):
         data: dict[str, str] = {"model": self._model}
         if language:
             data["language"] = language.split("-")[0]
-        async with httpx.AsyncClient(timeout=25.0) as client:
+        client, should_close = self._get_http_client(25.0)
+        try:
             resp = await client.post(
                 f"{self._base_url}/audio/transcriptions",
                 headers=self._headers(),
                 files=files,
                 data=data,
+                timeout=25.0,
             )
             await _check_voice_response(resp, "STT")
             payload = resp.json()
+        finally:
+            if should_close:
+                await client.aclose()
         return SttResult(
             text=str(payload.get("text", "")).strip(),
             confidence=0.95,
@@ -265,25 +287,43 @@ class EdgeTtsProvider(TtsProvider):
     def name(self) -> str:
         return "edge_tts"
 
+    async def synthesize_audio_stream(
+        self,
+        text: str,
+        *,
+        preferred_format: str = "pcm",
+        cancel_event: threading.Event | None = None,
+    ) -> AsyncIterator[tuple[bytes, str]]:
+        import edge_tts
+
+        _ = preferred_format
+        clean = text.strip() or "收到"
+        communicate = edge_tts.Communicate(clean, voice=self._voice)
+        yielded = False
+        async for event in communicate.stream():
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            if event.get("type") == "audio":
+                chunk_bytes = event.get("data")
+                if isinstance(chunk_bytes, (bytes, bytearray)) and chunk_bytes:
+                    yielded = True
+                    yield bytes(chunk_bytes), "audio/mpeg"
+        if not yielded:
+            raise RuntimeError("Edge TTS 未返回音频数据。")
+
     async def synthesize_stream(
         self,
         text: str,
         *,
         cancel_event: threading.Event | None = None,
     ) -> AsyncIterator[TtsChunk]:
-        import edge_tts
-
         clean = text.strip() or "收到"
         t0 = time.monotonic()
-        communicate = edge_tts.Communicate(clean, voice=self._voice)
         buf = bytearray()
-        async for event in communicate.stream():
-            if cancel_event is not None and cancel_event.is_set():
-                return
-            if event.get("type") == "audio":
-                chunk_bytes = event.get("data")
-                if isinstance(chunk_bytes, (bytes, bytearray)):
-                    buf.extend(chunk_bytes)
+        async for raw, _mime in self.synthesize_audio_stream(clean, cancel_event=cancel_event):
+            buf.extend(raw)
+        if cancel_event is not None and cancel_event.is_set():
+            return
         if not buf:
             raise RuntimeError("Edge TTS 未返回音频数据。")
         first_ms = round((time.monotonic() - t0) * 1000.0, 3)
@@ -331,6 +371,21 @@ class OpenAICompatTtsProvider(TtsProvider):
         self._secrets = secrets
         self._model = model or "tts-1"
         self._voice = voice or "alloy"
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_http_client(self, timeout: float = 25.0) -> tuple[httpx.AsyncClient, bool]:
+        cls = httpx.AsyncClient
+        if not isinstance(cls, type) or cls is not _REAL_ASYNC_CLIENT:
+            return cls(timeout=timeout), True
+        loop = asyncio.get_running_loop()
+        if self._http_client is None or self._http_client.is_closed or self._http_loop is not loop:
+            self._http_client = cls(
+                timeout=timeout,
+                limits=httpx.Limits(max_keepalive_connections=6, max_connections=12, keepalive_expiry=60.0),
+            )
+            self._http_loop = loop
+        return self._http_client, False
 
     @property
     def name(self) -> str:
@@ -343,18 +398,19 @@ class OpenAICompatTtsProvider(TtsProvider):
             headers["Authorization"] = f"Bearer {key}"
         return headers
 
-    async def synthesize_stream(
+    async def synthesize_audio_stream(
         self,
         text: str,
         *,
+        preferred_format: str = "pcm",
         cancel_event: threading.Event | None = None,
-    ) -> AsyncIterator[TtsChunk]:
+    ) -> AsyncIterator[tuple[bytes, str]]:
         if not self._base_url:
             raise RuntimeError("TTS API Base URL 未配置，请在语音服务页选择厂商或填写地址。")
-        t0 = time.monotonic()
-        buf = bytearray()
+        _ = preferred_format
         mime_type = "audio/mpeg"
-        async with httpx.AsyncClient(timeout=25.0) as client:
+        client, should_close = self._get_http_client(25.0)
+        try:
             async with client.stream(
                 "POST",
                 f"{self._base_url}/audio/speech",
@@ -365,6 +421,7 @@ class OpenAICompatTtsProvider(TtsProvider):
                     "input": text,
                     "response_format": "mp3",
                 },
+                timeout=25.0,
             ) as resp:
                 await _check_voice_response(resp, "TTS")
                 ct = resp.headers.get("content-type", "")
@@ -372,10 +429,29 @@ class OpenAICompatTtsProvider(TtsProvider):
                     mime_type = "audio/wav"
                 elif "mpeg" in ct or "mp3" in ct:
                     mime_type = "audio/mpeg"
-                async for raw in resp.aiter_bytes(chunk_size=16384):
+                async for raw in resp.aiter_bytes(chunk_size=4096):
                     if cancel_event is not None and cancel_event.is_set():
                         return
-                    buf.extend(raw)
+                    if raw:
+                        yield raw, mime_type
+        finally:
+            if should_close:
+                await client.aclose()
+
+    async def synthesize_stream(
+        self,
+        text: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> AsyncIterator[TtsChunk]:
+        t0 = time.monotonic()
+        buf = bytearray()
+        mime_type = "audio/mpeg"
+        async for raw, ct in self.synthesize_audio_stream(text, cancel_event=cancel_event):
+            mime_type = ct
+            buf.extend(raw)
+        if cancel_event is not None and cancel_event.is_set():
+            return
         first_ms = round((time.monotonic() - t0) * 1000.0, 3)
         yield TtsChunk(
             seq=0,

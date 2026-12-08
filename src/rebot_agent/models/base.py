@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from enum import StrEnum
 from typing import Any
 
@@ -31,6 +32,7 @@ class ModelRequest(BaseModel):
     temperature: float = 0.2
     max_tokens: int = 1024
     json_mode: bool = False
+    images_b64: list[str] = Field(default_factory=list)
     context: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -58,6 +60,12 @@ class BaseModelProvider(ABC):
     @abstractmethod
     async def complete(self, request: ModelRequest) -> ModelResponse:
         ...
+
+    async def stream_complete(self, request: ModelRequest) -> AsyncIterator[str]:
+        """Yield incremental text deltas. Subclasses may override with native SSE streaming."""
+        resp = await self.complete(request)
+        if resp.content:
+            yield resp.content
 
     @abstractmethod
     async def test_connection(self) -> tuple[bool, str, float]:

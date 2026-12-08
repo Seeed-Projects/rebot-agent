@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
+from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+
+class WakeWordMatch(BaseModel):
+    detected: bool = False
+    model_name: str = ""
+    score: float = 0.0
+    threshold: float = 0.5
+    scores: dict[str, float] = Field(default_factory=dict)
 
 
 class SttResult(BaseModel):
@@ -43,9 +53,47 @@ class WakeWordProvider(ABC):
     def name(self) -> str:
         ...
 
+    @property
+    def supports_audio_stream(self) -> bool:
+        return False
+
     @abstractmethod
     def detect(self, transcript: str, wake_words: list[str]) -> tuple[bool, str]:
         """Return (detected, cleaned_command_without_wake_word)."""
+        ...
+
+    def detect_audio_chunk(self, pcm16_bytes: bytes) -> WakeWordMatch:
+        """Process a streaming 16kHz 16-bit mono PCM chunk (optional acoustic wake word)."""
+        return WakeWordMatch()
+
+    def detect_audio_clip(self, audio_bytes: bytes) -> WakeWordMatch:
+        """Detect wake word inside a complete WAV or raw 16kHz 16-bit mono PCM clip."""
+        return WakeWordMatch()
+
+    def reset_stream(self) -> None:  # noqa: B027
+        """Reset streaming audio/prediction state if applicable."""
+
+    def health_info(self) -> dict[str, Any]:
+        """Return diagnostic health summary for /api/v1/voice/test."""
+        return {"provider": self.name, "ok": True}
+
+
+class LiveSttSession(ABC):
+    """Streaming speech-to-text session that accepts live 16kHz int16 mono PCM frames."""
+
+    @abstractmethod
+    def feed_pcm(self, pcm16_16k: bytes) -> None:
+        """Enqueue a live PCM chunk without blocking the audio capture loop."""
+        ...
+
+    @abstractmethod
+    async def finish(self) -> SttResult:
+        """Signal end-of-speech and await the final transcription result."""
+        ...
+
+    @abstractmethod
+    async def abort(self) -> None:
+        """Cancel the live stream cleanly (e.g. utterance too short or barge-in)."""
         ...
 
 
@@ -54,6 +102,13 @@ class SttProvider(ABC):
     @abstractmethod
     def name(self) -> str:
         ...
+
+    @property
+    def supports_live_stream(self) -> bool:
+        return False
+
+    def start_live_stream(self, *, language: str = "zh-CN") -> LiveSttSession:
+        raise NotImplementedError(f"STT provider '{self.name}' does not support live streaming.")
 
     @abstractmethod
     async def transcribe(
@@ -80,6 +135,21 @@ class TtsProvider(ABC):
         cancel_event: threading.Event | None = None,
     ) -> AsyncIterator[TtsChunk]:
         ...
+
+    async def synthesize_audio_stream(
+        self,
+        text: str,
+        *,
+        preferred_format: str = "pcm",
+        cancel_event: threading.Event | None = None,
+    ) -> AsyncIterator[tuple[bytes, str]]:
+        """Yield incremental `(raw_audio_bytes, mime_type)` chunks as soon as audio arrives."""
+        _ = preferred_format
+        async for chunk in self.synthesize_stream(text, cancel_event=cancel_event):
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            if chunk.audio_b64:
+                yield base64.b64decode(chunk.audio_b64), chunk.mime_type
 
     @abstractmethod
     async def test_connection(self) -> tuple[bool, str, float]:

@@ -11,8 +11,9 @@ import {
   ShieldAlert,
   Wrench,
 } from "lucide-react";
-import { api, type SystemOverview, type WorldPayload } from "./api/client";
+import { api, type SystemOverview, type VoiceHardwareStatus, type WorldPayload } from "./api/client";
 import { StatusBadge } from "./components/StatusBadge";
+import { VoiceStateIndicator, getVoiceStateMeta } from "./components/VoiceStateIndicator";
 import { CalibrationPage } from "./pages/CalibrationPage";
 import { ModelsPage } from "./pages/ModelsPage";
 import { OverviewPage } from "./pages/OverviewPage";
@@ -39,6 +40,7 @@ export const App: React.FC = () => {
   const [tab, setTab] = useState<TabId>("overview");
   const [overview, setOverview] = useState<SystemOverview | null>(null);
   const [world, setWorld] = useState<WorldPayload | null>(null);
+  const [voiceHw, setVoiceHw] = useState<VoiceHardwareStatus | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
 
   const refresh = useCallback(async () => {
@@ -46,6 +48,9 @@ export const App: React.FC = () => {
       const [ov, w] = await Promise.all([api.getOverview(), api.getWorld()]);
       setOverview(ov);
       setWorld(w);
+      if (ov.voice_hw) {
+        setVoiceHw(ov.voice_hw);
+      }
     } catch {
       // Keep previous state during transient reconnect
     }
@@ -60,6 +65,13 @@ export const App: React.FC = () => {
     ws.onmessage = (evt) => {
       try {
         const msg = JSON.parse(evt.data);
+        if (msg.voice_hw) {
+          setVoiceHw(msg.voice_hw as VoiceHardwareStatus);
+        }
+        if (msg.type === "event" && msg.event?.topic === "voice.hardware_state" && msg.event?.payload) {
+          setVoiceHw(msg.event.payload as VoiceHardwareStatus);
+          return;
+        }
         if (msg.type === "telemetry" || msg.type === "event") {
           void refresh();
         }
@@ -95,7 +107,8 @@ export const App: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <VoiceStateIndicator hw={voiceHw} variant="pill" onClick={() => setTab("voice")} />
           {overview && <StatusBadge value={overview.safety.state} />}
           <button
             onClick={handleGlobalEstop}
@@ -124,7 +137,16 @@ export const App: React.FC = () => {
                   }`}
                 >
                   <Icon className="h-4 w-4" />
-                  {item.label}
+                  <span className="flex-1 text-left">{item.label}</span>
+                  {item.id === "voice" && voiceHw?.listening && (() => {
+                    const vm = getVoiceStateMeta(voiceHw);
+                    return (
+                      <span
+                        className={`inline-flex h-2 w-2 rounded-full ${vm.dotCls} ${vm.pulse ? "animate-pulse" : ""}`}
+                        title={vm.title}
+                      />
+                    );
+                  })()}
                 </button>
               );
             })}
@@ -135,7 +157,7 @@ export const App: React.FC = () => {
         <main className="flex-1 p-5 overflow-y-auto">
           {tab === "overview" && <OverviewPage overview={overview} world={world} onRefresh={refresh} />}
           {tab === "models" && <ModelsPage />}
-          {tab === "voice" && <VoicePage />}
+          {tab === "voice" && <VoicePage liveHwStatus={voiceHw} />}
           {tab === "skills" && <SkillsPage />}
           {tab === "calibration" && <CalibrationPage onRefreshGlobal={refresh} />}
           {tab === "tasks" && <TasksPage />}

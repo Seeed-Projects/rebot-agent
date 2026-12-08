@@ -115,12 +115,26 @@ models:
 
 voice:
   vad_provider: "mock_vad"
-  wake_word_provider: "mock_wake"
+  wake_word_provider: "mock_wake" # mock_wake | openwakeword
   wake_words: ["小臂", "rebot", "你好机械臂"]
+  wake_word_models: ["hey_jarvis"]
+  wake_word_threshold: 0.5
+  wake_word_cooldown_sec: 2.0
+  wake_word_session_timeout_sec: 10.0
+  wake_word_auto_download: true
+  wake_word_reply_enabled: true
+  wake_word_reply_text: "我在，请说。"
   wake_word_enabled: false
+  doa_enabled: true
+  doa_usb_vid: 0x2886
+  doa_usb_pid: null
+  doa_poll_interval_sec: 0.25
+  doa_angle_offset_deg: 0.0
   stt_provider: "mock_stt"
   tts_provider: "mock_tts"
   barge_in_enabled: true
+  task_step_announce_enabled: true
+  task_result_announce_enabled: true
   soft_stop_keywords: ["停", "停止", "别动", "停下", "stop", "cancel"]
   language: "zh-CN"
   remote_stt_base_url: ""

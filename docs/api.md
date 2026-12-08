@@ -36,9 +36,15 @@
 | `GET` | `/api/v1/voice/devices` | 枚举本机 PulseAudio/PipeWire 麦克风与扬声器设备（自动识别并优先推荐 `reSpeaker XVF3800`） |
 | `POST` | `/api/v1/voice/hardware/start` | 开启 ReSpeaker 实时持续监听 + VAD 自动断句 + STT/LLM/TTS 闭环播报 |
 | `POST` | `/api/v1/voice/hardware/stop` | 停止 ReSpeaker 监听与本机扬声器播报 |
-| `GET` | `/api/v1/voice/hardware/status` | 查询 ReSpeaker 实时收音 RMS 电平、当前状态、最近识别与回复 |
-| `POST` | `/api/v1/voice/hardware/record-test` | 从 ReSpeaker 录制数秒音频执行真实 STT 识别（可选触发完整 Agent 对话与扬声器播报） |
-| `GET` | `/api/v1/voice/test` | 批量检测 VAD / WakeWord / STT / TTS 服务健康与连通性 |
+| `GET` | `/api/v1/voice/hardware/status` | 查询 ReSpeaker 实时收音 RMS 电平、当前状态、声源方位角 DoA、唤醒词状态、最近识别与回复 |
+| `GET` | `/api/v1/voice/hardware/doa` | 通过 USB 控制接口实时读取 ReSpeaker XVF3800 声源方位角 (`DOA_VALUE` 0–359°)、`speech_detected`、固件版本与可选 4 路波束角 (`?include_azimuth=true`) |
+| `POST` | `/api/v1/voice/hardware/record-test` | 从 ReSpeaker 录制数秒音频执行真实 STT 识别（附带 DoA 方位，可选触发完整 Agent 对话与扬声器播报） |
+| `GET` | `/api/v1/voice/wakeword/models` | 列出 openWakeWord 内置预训练模型（含本地安装状态）、已上传自定义 `.onnx` 模型及当前唤醒词配置 |
+| `POST` | `/api/v1/voice/wakeword/models/download` | 下载 openWakeWord 共享 ONNX 特征模型及指定内置唤醒词模型至 `data/wakeword_models` |
+| `POST` | `/api/v1/voice/wakeword/models/upload` | 上传自定义训练的 `.onnx` 唤醒词模型（经 ONNX Runtime 格式校验后热生效） |
+| `DELETE` | `/api/v1/voice/wakeword/models/{filename}` | 删除已上传的自定义 `.onnx` 唤醒词模型 |
+| `POST` | `/api/v1/voice/wakeword/test` | 使用音频 Base64 或 ReSpeaker 现场录音测试本地 openWakeWord 唤醒词得分与触发状态 |
+| `GET` | `/api/v1/voice/test` | 批量检测 VAD / WakeWord / DoA / STT / TTS 服务健康与连通性 |
 | `POST` | `/api/v1/voice/test-stt` | 测试语音识别 |
 | `POST` | `/api/v1/voice/test-tts` | 测试流式语音合成（支持 `edge_tts` / OpenAI 兼容 TTS / Mock，并可选 `play_on_hardware` 直出扬声器） |
 | `POST` | `/api/v1/voice/barge-in` | 主动打断正在播报的 TTS 流及本机扬声器输出 |

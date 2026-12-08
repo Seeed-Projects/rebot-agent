@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -133,10 +133,23 @@ class ModelsConfig(BaseModel):
 class VoiceConfig(BaseModel):
     vad_provider: str = "mock_vad"
     vad_rms_threshold: float = 450.0
-    vad_silence_sec: float = 0.9
-    wake_word_provider: str = "mock_wake"
+    vad_silence_sec: float = 0.65
+    wake_word_provider: str = "mock_wake"  # mock_wake | openwakeword
     wake_words: list[str] = Field(default_factory=lambda: ["小臂", "rebot", "你好机械臂"])
+    wake_word_models: list[str] = Field(default_factory=lambda: ["hey_jarvis"])
+    wake_word_threshold: float = Field(default=0.5, ge=0.05, le=0.99)
+    wake_word_cooldown_sec: float = Field(default=2.0, ge=0.2, le=30.0)
+    wake_word_session_timeout_sec: float = Field(default=10.0, ge=2.0, le=60.0)
+    wake_word_models_dir: str = ""
+    wake_word_auto_download: bool = True
+    wake_word_reply_enabled: bool = True
+    wake_word_reply_text: str = "我在，请说。"
     wake_word_enabled: bool = False
+    doa_enabled: bool = True
+    doa_usb_vid: int = 0x2886
+    doa_usb_pid: int | None = None
+    doa_poll_interval_sec: float = Field(default=0.25, ge=0.05, le=5.0)
+    doa_angle_offset_deg: float = Field(default=0.0, ge=-360.0, le=360.0)
     stt_vendor: str = "mock"
     stt_provider: str = "mock_stt"
     stt_model: str = "whisper-1"
@@ -157,6 +170,15 @@ class VoiceConfig(BaseModel):
     audio_output_device: str = "auto"
     hardware_playback_enabled: bool = True
     playback_volume_percent: int = Field(default=100, ge=0, le=100)
+    task_step_announce_enabled: bool = True
+    task_result_announce_enabled: bool = True
+
+    @field_validator("vad_silence_sec", mode="before")
+    @classmethod
+    def _clamp_vad_silence_sec(cls, value: Any) -> float:
+        if value is None:
+            return 0.65
+        return max(0.3, min(3.0, float(value)))
 
     @property
     def active_stt_key_ref(self) -> str:

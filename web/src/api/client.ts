@@ -38,6 +38,7 @@ export interface SystemOverview {
   metrics: Record<string, MetricSummary>;
   counters: Record<string, number>;
   locks: Record<string, string | null>;
+  voice_hw?: VoiceHardwareStatus;
   calibration?: {
     is_calibrated: boolean;
     active_bundle: CalibrationBundle | null;
@@ -339,6 +340,61 @@ export interface AudioDeviceInfo {
   is_respeaker: boolean;
 }
 
+export interface ReSpeakerDoaReading {
+  available: boolean;
+  doa_deg: number | null;
+  adjusted_doa_deg: number | null;
+  speech_detected: boolean;
+  azimuth_rad: number[];
+  azimuth_deg: number[];
+  firmware_version: string | null;
+  vendor_id: string | null;
+  product_id: string | null;
+  sampled_at: number;
+  wall_time: number;
+  error: string;
+}
+
+export interface WakeWordLiveStatus {
+  mode: string;
+  awake: boolean;
+  awake_remaining_sec: number;
+  wake_count?: number;
+  peak_score?: number;
+  last_wake_word: string;
+  last_wake_score: number;
+  last_scores: Record<string, number>;
+  last_wake_at: number | null;
+  last_wake_doa_deg: number | null;
+  last_wake_reply?: string;
+}
+
+export interface WakeWordBuiltinModel {
+  id: string;
+  label: string;
+  phrase: string;
+  filename: string;
+  description: string;
+  installed: boolean;
+  path: string;
+  size_bytes: number;
+}
+
+export interface WakeWordCustomModel {
+  id: string;
+  filename: string;
+  path: string;
+  size_bytes: number;
+}
+
+export interface WakeWordModelsCatalog {
+  openwakeword_installed: boolean;
+  feature_models_ready: boolean;
+  models_dir: string;
+  builtin: WakeWordBuiltinModel[];
+  custom: WakeWordCustomModel[];
+}
+
 export interface VoiceHardwareStatus {
   listening: boolean;
   state: string;
@@ -351,7 +407,19 @@ export interface VoiceHardwareStatus {
   last_reply: string;
   last_error: string;
   turns_count: number;
-  turn_history?: Array<{ id: number; transcript: string; reply: string }>;
+  turn_history?: Array<{
+    id: number;
+    transcript: string;
+    reply: string;
+    kind?: "dialogue" | "task_step" | "task_result" | string;
+    task_id?: string;
+    doa_deg?: number | null;
+    wake_word?: string | null;
+    first_voice_response_ms?: number | null;
+    latencies_ms?: Record<string, number | null>;
+  }>;
+  doa?: ReSpeakerDoaReading;
+  wake_word?: WakeWordLiveStatus;
   updated_at: number;
 }
 
@@ -617,6 +685,7 @@ export const api = {
       stt_presets?: SttVendorPreset[];
       tts_presets?: TtsVendorPreset[];
       hardware?: VoiceHardwareStatus;
+      wakeword_models_catalog?: WakeWordModelsCatalog;
     }>("/api/v1/voice/config"),
   updateVoiceConfig: (payload: Record<string, unknown>) =>
     request<{
@@ -626,9 +695,71 @@ export const api = {
       tts_key_masked: string;
       has_stt_key?: boolean;
       has_tts_key?: boolean;
+      wakeword_models_catalog?: WakeWordModelsCatalog;
     }>("/api/v1/voice/config", { method: "PUT", body: JSON.stringify(payload) }),
   getVoiceDevices: () => request<VoiceDevicesPayload>("/api/v1/voice/devices"),
   getVoiceHardwareStatus: () => request<VoiceHardwareStatus>("/api/v1/voice/hardware/status"),
+  getVoiceHardwareDoa: (include_azimuth = false) =>
+    request<ReSpeakerDoaReading>(`/api/v1/voice/hardware/doa?include_azimuth=${include_azimuth ? "true" : "false"}`),
+  getWakeWordModels: () =>
+    request<
+      WakeWordModelsCatalog & {
+        wake_word_enabled: boolean;
+        wake_word_provider: string;
+        selected_models: string[];
+        threshold: number;
+        cooldown_sec: number;
+        session_timeout_sec: number;
+      }
+    >("/api/v1/voice/wakeword/models"),
+  downloadWakeWordModels: (models: string[] = []) =>
+    request<{
+      ok: boolean;
+      models_dir: string;
+      downloaded: string[];
+      skipped: string[];
+      unknown: string[];
+      catalog: WakeWordModelsCatalog;
+    }>("/api/v1/voice/wakeword/models/download", {
+      method: "POST",
+      body: JSON.stringify({ models }),
+    }),
+  uploadWakeWordModel: async (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await fetch("/api/v1/voice/wakeword/models/upload", { method: "POST", body: fd });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    }
+    return (await res.json()) as { ok: boolean; model: WakeWordCustomModel; catalog: WakeWordModelsCatalog };
+  },
+  deleteWakeWordModel: (filename: string) =>
+    request<{ ok: boolean; removed: string; catalog: WakeWordModelsCatalog }>(
+      `/api/v1/voice/wakeword/models/${encodeURIComponent(filename)}`,
+      { method: "DELETE" }
+    ),
+  testWakeWord: (payload: {
+    record_from_mic?: boolean;
+    duration_sec?: number;
+    audio_b64?: string;
+    models?: string[];
+    threshold?: number;
+  }) =>
+    request<{
+      ok: boolean;
+      error?: string;
+      detected?: boolean;
+      model_name?: string;
+      score?: number;
+      threshold?: number;
+      scores?: Record<string, number>;
+      rms?: number;
+      audio_bytes?: number;
+      doa?: ReSpeakerDoaReading;
+    }>("/api/v1/voice/wakeword/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   startVoiceHardware: (session_id = "respeaker_live") =>
     request<{ ok: boolean; hardware: VoiceHardwareStatus }>("/api/v1/voice/hardware/start", {
       method: "POST",
@@ -650,6 +781,7 @@ export const api = {
       reply?: string;
       tts_chunks?: Array<{ audio_b64: string; mime_type: string; text_segment: string }>;
       first_voice_response_ms?: number | null;
+      doa?: ReSpeakerDoaReading;
     }>("/api/v1/voice/hardware/record-test", {
       method: "POST",
       body: JSON.stringify({ duration_sec, run_agent }),

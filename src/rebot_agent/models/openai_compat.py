@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -12,6 +15,8 @@ from rebot_agent.core.secrets import SecretStore
 from rebot_agent.models.anthropic_provider import extract_json_object
 from rebot_agent.models.base import BaseModelProvider, ModelRequest, ModelResponse
 
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+
 
 class OpenAICompatibleProvider(BaseModelProvider):
     """Generic async OpenAI `/v1/chat/completions` provider for cloud & local endpoints."""
@@ -19,6 +24,26 @@ class OpenAICompatibleProvider(BaseModelProvider):
     def __init__(self, config: ModelProviderConfig, secrets: SecretStore) -> None:
         super().__init__(config)
         self._secrets = secrets
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_http_client(self, timeout: float) -> tuple[httpx.AsyncClient, bool]:
+        """Return (client, should_close), reusing a keep-alive pool unless httpx.AsyncClient is patched."""
+        cls = httpx.AsyncClient
+        if not isinstance(cls, type) or cls is not _REAL_ASYNC_CLIENT:
+            return cls(timeout=timeout), True
+        loop = asyncio.get_running_loop()
+        if self._http_client is None or self._http_client.is_closed or self._http_loop is not loop:
+            self._http_client = cls(
+                timeout=timeout,
+                limits=httpx.Limits(
+                    max_keepalive_connections=8,
+                    max_connections=16,
+                    keepalive_expiry=60.0,
+                ),
+            )
+            self._http_loop = loop
+        return self._http_client, False
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -39,13 +64,35 @@ class OpenAICompatibleProvider(BaseModelProvider):
             params["temperature"] = temperature
         return params
 
+    @staticmethod
+    def _serialize_messages(request: ModelRequest) -> list[dict[str, Any]]:
+        serialized: list[dict[str, Any]] = [m.model_dump() for m in request.messages]
+        if not request.images_b64:
+            return serialized
+        target_idx = next(
+            (idx for idx in range(len(serialized) - 1, -1, -1) if serialized[idx].get("role") == "user"),
+            None,
+        )
+        if target_idx is None:
+            serialized.append({"role": "user", "content": ""})
+            target_idx = len(serialized) - 1
+        text_content = str(serialized[target_idx].get("content") or "")
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": text_content}]
+        for b64 in request.images_b64:
+            if not b64:
+                continue
+            url = b64 if b64.startswith("data:") else f"data:image/jpeg;base64,{b64}"
+            blocks.append({"type": "image_url", "image_url": {"url": url}})
+        serialized[target_idx]["content"] = blocks
+        return serialized
+
     async def complete(self, request: ModelRequest) -> ModelResponse:
         if not self.config.base_url:
             raise RuntimeError(f"Provider '{self.provider_id}' has empty base_url.")
 
         payload: dict[str, Any] = {
             "model": self.config.model_name,
-            "messages": [m.model_dump() for m in request.messages],
+            "messages": self._serialize_messages(request),
             **self._generation_params(request.max_tokens, request.temperature),
             **self.config.extra_params,
         }
@@ -53,14 +100,19 @@ class OpenAICompatibleProvider(BaseModelProvider):
             payload["response_format"] = {"type": "json_object"}
 
         t0 = time.monotonic()
-        async with httpx.AsyncClient(timeout=self.config.timeout_sec) as client:
+        client, should_close = self._get_http_client(self.config.timeout_sec)
+        try:
             resp = await client.post(
                 self._endpoint("/chat/completions"),
                 headers=self._headers(),
                 json=payload,
+                timeout=self.config.timeout_sec,
             )
             resp.raise_for_status()
             data = resp.json()
+        finally:
+            if should_close:
+                await client.aclose()
         latency_ms = (time.monotonic() - t0) * 1000.0
 
         choices = data.get("choices") or []
@@ -78,6 +130,52 @@ class OpenAICompatibleProvider(BaseModelProvider):
             completion_tokens=int(usage.get("completion_tokens", 0)),
             is_local=self.config.is_local,
         )
+
+    async def stream_complete(self, request: ModelRequest) -> AsyncIterator[str]:
+        if not self.config.base_url:
+            raise RuntimeError(f"Provider '{self.provider_id}' has empty base_url.")
+
+        payload: dict[str, Any] = {
+            "model": self.config.model_name,
+            "messages": self._serialize_messages(request),
+            "stream": True,
+            **self._generation_params(request.max_tokens, request.temperature),
+            **self.config.extra_params,
+        }
+        if request.json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        client, should_close = self._get_http_client(self.config.timeout_sec)
+        try:
+            async with client.stream(
+                "POST",
+                self._endpoint("/chat/completions"),
+                headers=self._headers(),
+                json=payload,
+                timeout=self.config.timeout_sec,
+            ) as resp:
+                resp.raise_for_status()
+                async for raw_line in resp.aiter_lines():
+                    line = raw_line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    body = line[5:].strip()
+                    if not body or body == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(body)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    text = delta.get("content")
+                    if isinstance(text, str) and text:
+                        yield text
+        finally:
+            if should_close:
+                await client.aclose()
 
     async def test_connection(self) -> tuple[bool, str, float]:
         if not self.config.base_url:

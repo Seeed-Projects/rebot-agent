@@ -23,6 +23,8 @@ dependencies = [
     "numpy>=1.26.0",
     "opencv-python-headless>=4.10.0",
     "edge-tts>=7.4.2",
+    "pyusb>=1.2.1",
+    "openwakeword>=0.6.0",
 ]
 
 [project.optional-dependencies]

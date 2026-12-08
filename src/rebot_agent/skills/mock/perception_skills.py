@@ -22,12 +22,20 @@ from rebot_agent.skills.sdk import (
 
 class DetectObjectsInput(BaseModel):
     filter_category: str | None = Field(default=None, description="可选类别过滤，如 cup/pen/block")
+    analyze_with_vlm: bool = Field(
+        default=False,
+        description="是否结合实时摄像头画面调用视觉大模型生成桌面物品描述",
+    )
+    query: str = Field(default="", description="用户关于桌面的视觉查询问题")
 
 
 class DetectObjectsOutput(BaseModel):
     objects: list[dict[str, Any]]
     calibration_version: str | None
     sampled_at: float
+    vlm_description: str | None = None
+    vlm_model: str | None = None
+    vision_source: str = "world_observation"
 
 
 class DetectObjectsSkill(BaseSkill[DetectObjectsInput, DetectObjectsOutput]):
@@ -62,16 +70,33 @@ class DetectObjectsSkill(BaseSkill[DetectObjectsInput, DetectObjectsOutput]):
                 objects = [
                     o for o in objects if q in o.category.lower() or q in o.label.lower() or q in o.object_id.lower()
                 ]
+
+            vlm_description: str | None = None
+            vlm_model: str | None = None
+            vision_source = "world_observation"
+            if params.analyze_with_vlm and ctx.vision_inspector is not None:
+                try:
+                    vlm_info = await ctx.vision_inspector(params.query or "桌面上有什么东西？")
+                    if isinstance(vlm_info, dict) and str(vlm_info.get("description") or "").strip():
+                        vlm_description = str(vlm_info["description"]).strip()
+                        vlm_model = str(vlm_info.get("model_name") or "") or None
+                        vision_source = str(vlm_info.get("source") or "camera_vlm")
+                except Exception:
+                    vlm_description = None
+
             self._last_status = "idle"
             self._last_error = ""
             return SkillResult(
                 ok=True,
                 error_code=SkillErrorCode.OK,
-                message=f"Detected {len(objects)} object(s) on desk.",
+                message=vlm_description or f"Detected {len(objects)} object(s) on desk.",
                 output={
                     "objects": [o.model_dump() for o in objects],
                     "calibration_version": ctx.world.calibration.version,
                     "sampled_at": sampled_at,
+                    "vlm_description": vlm_description,
+                    "vlm_model": vlm_model,
+                    "vision_source": vision_source,
                 },
                 started_at=started,
                 finished_at=time.monotonic(),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -14,6 +15,8 @@ from rebot_agent.core.config import load_config
 from rebot_agent.core.event_bus import EventBus
 from rebot_agent.skills.package_manager import SkillPackageManager
 from rebot_agent.skills.registry import SkillRegistry
+from rebot_agent.voice.respeaker_doa import DEFAULT_VID, ReSpeakerDoaReader
+from rebot_agent.voice.wakeword import download_openwakeword_models
 
 
 def _handle_skill_cmd(args: argparse.Namespace) -> int:
@@ -119,6 +122,69 @@ def _handle_skill_cmd(args: argparse.Namespace) -> int:
     return 1
 
 
+def _handle_voice_cmd(args: argparse.Namespace) -> int:
+    root = Path.cwd()
+    cfg = load_config(args.config, root_dir=root)
+
+    if args.voice_cmd == "doa":
+        vid = args.vid if args.vid is not None else cfg.voice.doa_usb_vid
+        pid = args.pid if args.pid is not None else cfg.voice.doa_usb_pid
+        offset = args.offset if args.offset is not None else cfg.voice.doa_angle_offset_deg
+        reader = ReSpeakerDoaReader(vid=vid, pid=pid, angle_offset_deg=offset)
+        try:
+            first = True
+            while True:
+                reading = reader.read(include_azimuth=args.azimuth)
+                if not reading.available:
+                    print(reading.error, file=sys.stderr)
+                    if args.once:
+                        return 1
+                else:
+                    if first:
+                        print(
+                            f"Connected ReSpeaker VID={reading.vendor_id}, PID={reading.product_id}, "
+                            f"VERSION={reading.firmware_version or 'unknown'}"
+                        )
+                        first = False
+                    line = (
+                        f"SPEECH_DETECTED: {int(reading.speech_detected)}, "
+                        f"DOA_VALUE: {reading.doa_deg}°"
+                    )
+                    if reading.adjusted_doa_deg != reading.doa_deg:
+                        line += f" (adjusted: {reading.adjusted_doa_deg}°)"
+                    if args.azimuth and reading.azimuth_deg:
+                        line += f", AEC_AZIMUTH_DEG: {reading.azimuth_deg}"
+                    print(line, flush=True)
+                    if args.once:
+                        return 0
+                time.sleep(max(0.05, float(args.interval)))
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            reader.close()
+
+    if args.voice_cmd == "download-wakewords":
+        raw_dir = cfg.voice.wake_word_models_dir.strip()
+        if raw_dir:
+            mdir = Path(raw_dir) if Path(raw_dir).is_absolute() else (root / raw_dir)
+        else:
+            data_dir = Path(cfg.system.data_dir)
+            if not data_dir.is_absolute():
+                data_dir = root / data_dir
+            mdir = data_dir / "wakeword_models"
+        targets = args.models or list(cfg.voice.wake_word_models)
+        res = download_openwakeword_models(targets, mdir)
+        print(
+            f"openWakeWord models ready in {res['models_dir']}: "
+            f"downloaded={res['downloaded']}, skipped={res['skipped']}"
+        )
+        if res["unknown"]:
+            print(f"Unknown built-in model names ignored: {res['unknown']}", file=sys.stderr)
+        return 0
+
+    return 1
+
+
 def cli() -> None:
     parser = argparse.ArgumentParser(
         prog="rebot-agent",
@@ -165,6 +231,21 @@ def cli() -> None:
     pub_p.add_argument("--url", default="", help="Remote publish endpoint URL")
     pub_p.add_argument("--token", default="", help="Bearer auth token")
 
+    voice_p = sub.add_parser("voice", help="ReSpeaker DoA and openWakeWord local wake-word tools")
+    voice_p.add_argument("--config", default="configs/default.yaml", help="Config path")
+    voice_sub = voice_p.add_subparsers(dest="voice_cmd", required=True)
+
+    doa_p = voice_sub.add_parser("doa", help="Read Direction of Arrival (DoA) from ReSpeaker XVF3800 over USB")
+    doa_p.add_argument("--vid", type=lambda x: int(x, 0), default=None, help=f"USB VID (default: 0x{DEFAULT_VID:04x})")
+    doa_p.add_argument("--pid", type=lambda x: int(x, 0), default=None, help="Optional USB PID (auto-discover if omitted)")
+    doa_p.add_argument("--interval", type=float, default=0.5, help="Polling interval in seconds (default: 0.5)")
+    doa_p.add_argument("--offset", type=float, default=None, help="Mounting angle offset in degrees")
+    doa_p.add_argument("--azimuth", action="store_true", help="Also print 4-beam AEC_AZIMUTH_VALUES")
+    doa_p.add_argument("--once", action="store_true", help="Read once and exit")
+
+    dl_p = voice_sub.add_parser("download-wakewords", help="Download openWakeWord ONNX feature & wake-word models")
+    dl_p.add_argument("models", nargs="*", help="Model names (e.g. hey_jarvis alexa); omit to download configured models")
+
     args = parser.parse_args()
     if args.command == "serve":
         root = Path.cwd()
@@ -178,6 +259,8 @@ def cli() -> None:
         )
     elif args.command == "skill":
         sys.exit(_handle_skill_cmd(args))
+    elif args.command == "voice":
+        sys.exit(_handle_voice_cmd(args))
 
 
 if __name__ == "__main__":

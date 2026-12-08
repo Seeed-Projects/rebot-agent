@@ -36,6 +36,13 @@ from rebot_agent.models.presets import LLM_VENDOR_PRESETS, STT_VENDOR_PRESETS, T
 from rebot_agent.voice.audio_io import HardwareAudioController, list_audio_devices
 from rebot_agent.voice.pipeline import VoicePipeline
 from rebot_agent.voice.providers import pcm16_rms
+from rebot_agent.voice.wakeword import (
+    OpenWakeWordProvider,
+    delete_custom_wakeword_model,
+    download_openwakeword_models,
+    list_openwakeword_models,
+    save_custom_wakeword_model,
+)
 
 logger = logging.getLogger("rebot_agent.api")
 
@@ -73,10 +80,23 @@ class NetworkModeBody(BaseModel):
 class VoiceConfigUpdateBody(BaseModel):
     vad_provider: str | None = None
     vad_rms_threshold: float | None = None
-    vad_silence_sec: float | None = None
+    vad_silence_sec: float | None = Field(default=None, ge=0.3, le=3.0)
     wake_word_provider: str | None = None
     wake_words: list[str] | None = None
+    wake_word_models: list[str] | None = None
+    wake_word_threshold: float | None = Field(default=None, ge=0.05, le=0.99)
+    wake_word_cooldown_sec: float | None = Field(default=None, ge=0.2, le=30.0)
+    wake_word_session_timeout_sec: float | None = Field(default=None, ge=2.0, le=60.0)
+    wake_word_models_dir: str | None = None
+    wake_word_auto_download: bool | None = None
+    wake_word_reply_enabled: bool | None = None
+    wake_word_reply_text: str | None = None
     wake_word_enabled: bool | None = None
+    doa_enabled: bool | None = None
+    doa_usb_vid: int | None = None
+    doa_usb_pid: int | None = None
+    doa_poll_interval_sec: float | None = Field(default=None, ge=0.05, le=5.0)
+    doa_angle_offset_deg: float | None = Field(default=None, ge=-360.0, le=360.0)
     stt_vendor: str | None = None
     stt_provider: str | None = None
     stt_model: str | None = None
@@ -94,6 +114,20 @@ class VoiceConfigUpdateBody(BaseModel):
     audio_output_device: str | None = None
     hardware_playback_enabled: bool | None = None
     playback_volume_percent: int | None = Field(default=None, ge=0, le=100)
+    task_step_announce_enabled: bool | None = None
+    task_result_announce_enabled: bool | None = None
+
+
+class WakeWordDownloadBody(BaseModel):
+    models: list[str] = Field(default_factory=list)
+
+
+class WakeWordTestBody(BaseModel):
+    audio_b64: str = ""
+    record_from_mic: bool = False
+    duration_sec: float = Field(default=3.0, ge=1.0, le=10.0)
+    models: list[str] | None = None
+    threshold: float | None = Field(default=None, ge=0.05, le=0.99)
 
 
 class VoiceTestSttBody(BaseModel):
@@ -212,7 +246,14 @@ def create_app(
 ) -> FastAPI:
     base_dir = Path(root_dir) if root_dir is not None else Path.cwd()
     rt = runtime or AgentRuntime(config_path=config_path, root_dir=base_dir)
-    voice = VoicePipeline(rt.config.voice, rt.secrets, rt.event_bus, rt.metrics)
+    voice = VoicePipeline(
+        rt.config.voice,
+        rt.secrets,
+        rt.event_bus,
+        rt.metrics,
+        data_dir=rt.data_dir,
+        root_dir=base_dir,
+    )
     audio_hw = HardwareAudioController(rt.event_bus)
 
     sqlite_path = Path(rt.config.system.sqlite_path)
@@ -261,6 +302,7 @@ def create_app(
             yield
         finally:
             await audio_hw.stop_listening()
+            audio_hw.close()
             pusher_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await pusher_task
@@ -328,6 +370,7 @@ def create_app(
             "metrics": rt.metrics.all_summaries(),
             "counters": rt.metrics.counters(),
             "locks": rt.executor.resource_locks_snapshot(),
+            "voice_hw": audio_hw.status_snapshot(),
             "calibration": {
                 "is_calibrated": rt.calibration.status_summary()["is_calibrated"],
                 "active_bundle": rt.calibration.status_summary()["active_bundle"],
@@ -537,11 +580,14 @@ def create_app(
             "stt_presets": STT_VENDOR_PRESETS,
             "tts_presets": TTS_VENDOR_PRESETS,
             "hardware": audio_hw.status_snapshot(),
+            "wakeword_models_catalog": list_openwakeword_models(voice.wake_word_models_dir),
         }
 
     @app.put("/api/v1/voice/config")
     async def update_voice_config(body: VoiceConfigUpdateBody) -> dict[str, Any]:
         updates = body.model_dump(exclude_none=True)
+        if "doa_usb_pid" in body.model_fields_set and body.doa_usb_pid is None:
+            updates["doa_usb_pid"] = None
         stt_key = updates.pop("stt_api_key", None)
         tts_key = updates.pop("tts_api_key", None)
         updated = voice.update_config(updates)
@@ -555,7 +601,9 @@ def create_app(
             category="voice",
             message=(
                 f"Updated voice config: stt={updated.stt_vendor}/{updated.stt_model}, "
-                f"tts={updated.tts_vendor}/{updated.tts_voice}, vad={updated.vad_provider}"
+                f"tts={updated.tts_vendor}/{updated.tts_voice}, vad={updated.vad_provider}, "
+                f"wake={updated.wake_word_provider}(enabled={updated.wake_word_enabled}), "
+                f"doa={updated.doa_enabled}"
             ),
         )
         return {
@@ -565,6 +613,7 @@ def create_app(
             "tts_key_masked": rt.secrets.get_masked(updated.active_tts_key_ref),
             "has_stt_key": rt.secrets.has_secret(updated.active_stt_key_ref),
             "has_tts_key": rt.secrets.has_secret(updated.active_tts_key_ref),
+            "wakeword_models_catalog": list_openwakeword_models(voice.wake_word_models_dir),
         }
 
     @app.get("/api/v1/voice/devices")
@@ -575,6 +624,125 @@ def create_app(
     @app.get("/api/v1/voice/hardware/status")
     async def get_voice_hardware_status() -> dict[str, Any]:
         return audio_hw.status_snapshot()
+
+    @app.get("/api/v1/voice/hardware/doa")
+    async def get_voice_hardware_doa(
+        include_azimuth: bool = Query(default=False, description="是否同时读取 4 路波束方位角 AEC_AZIMUTH_VALUES"),
+    ) -> dict[str, Any]:
+        reading = await audio_hw.read_doa(cfg=voice.config, include_azimuth=include_azimuth)
+        return reading.model_dump()
+
+    @app.get("/api/v1/voice/wakeword/models")
+    async def get_wakeword_models() -> dict[str, Any]:
+        cfg = voice.config
+        return {
+            **list_openwakeword_models(voice.wake_word_models_dir),
+            "wake_word_enabled": cfg.wake_word_enabled,
+            "wake_word_provider": cfg.wake_word_provider,
+            "selected_models": list(cfg.wake_word_models),
+            "threshold": cfg.wake_word_threshold,
+            "cooldown_sec": cfg.wake_word_cooldown_sec,
+            "session_timeout_sec": cfg.wake_word_session_timeout_sec,
+        }
+
+    @app.post("/api/v1/voice/wakeword/models/download")
+    async def download_wakeword_models_endpoint(body: WakeWordDownloadBody) -> dict[str, Any]:
+        targets = body.models or list(voice.config.wake_word_models)
+        try:
+            res = await asyncio.to_thread(
+                download_openwakeword_models, targets, voice.wake_word_models_dir
+            )
+            rt.log_buffer.record(
+                level="INFO",
+                category="voice",
+                message=f"Downloaded openWakeWord models: downloaded={res['downloaded']}, skipped={res['skipped']}",
+            )
+            return {**res, "catalog": list_openwakeword_models(voice.wake_word_models_dir)}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"下载 openWakeWord 模型失败: {exc}") from exc
+
+    @app.post("/api/v1/voice/wakeword/models/upload")
+    async def upload_wakeword_model_endpoint(
+        file: Annotated[UploadFile, File(...)],
+    ) -> dict[str, Any]:
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="请提供 .onnx 唤醒词模型文件。")
+        content = await file.read()
+        try:
+            saved = await asyncio.to_thread(
+                save_custom_wakeword_model, voice.wake_word_models_dir, file.filename, content
+            )
+            rt.log_buffer.record(
+                level="INFO",
+                category="voice",
+                message=f"Uploaded custom openWakeWord model '{saved['filename']}' ({saved['size_bytes']} bytes)",
+            )
+            return {
+                "ok": True,
+                "model": saved,
+                "catalog": list_openwakeword_models(voice.wake_word_models_dir),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/v1/voice/wakeword/models/{filename}")
+    async def delete_wakeword_model_endpoint(filename: str) -> dict[str, Any]:
+        try:
+            removed = await asyncio.to_thread(
+                delete_custom_wakeword_model, voice.wake_word_models_dir, filename
+            )
+            if not removed:
+                raise HTTPException(status_code=404, detail=f"未找到自定义模型 '{filename}'。")
+            return {"ok": True, "removed": filename, "catalog": list_openwakeword_models(voice.wake_word_models_dir)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/voice/wakeword/test")
+    async def test_wakeword_endpoint(body: WakeWordTestBody) -> dict[str, Any]:
+        cfg = voice.config
+        try:
+            doa_dump: dict[str, Any] | None = None
+            if body.record_from_mic:
+                wav_bytes = await audio_hw.record_clip(
+                    duration_sec=body.duration_sec, input_device=cfg.audio_input_device
+                )
+                if cfg.doa_enabled:
+                    doa_dump = (await audio_hw.read_doa(cfg=cfg)).model_dump()
+            elif body.audio_b64:
+                wav_bytes = base64.b64decode(body.audio_b64)
+            else:
+                raise ValueError("请提供 audio_b64 或设置 record_from_mic=true。")
+
+            rms = round(pcm16_rms(wav_bytes[44:] if wav_bytes[:4] == b"RIFF" else wav_bytes), 1)
+            models = body.models if body.models is not None else list(cfg.wake_word_models)
+            threshold = body.threshold if body.threshold is not None else cfg.wake_word_threshold
+            if (
+                body.models is None
+                and body.threshold is None
+                and isinstance(voice.wake_provider, OpenWakeWordProvider)
+            ):
+                detector = voice.wake_provider
+            else:
+                detector = OpenWakeWordProvider(
+                    models=models,
+                    threshold=threshold,
+                    cooldown_sec=cfg.wake_word_cooldown_sec,
+                    models_dir=voice.wake_word_models_dir,
+                    root_dir=base_dir,
+                    auto_download=cfg.wake_word_auto_download,
+                )
+            match = await asyncio.to_thread(detector.detect_audio_clip, wav_bytes)
+            result: dict[str, Any] = {
+                "ok": True,
+                **match.model_dump(),
+                "rms": rms,
+                "audio_bytes": len(wav_bytes),
+            }
+            if doa_dump is not None:
+                result["doa"] = doa_dump
+            return result
+        except Exception as exc:
+            return {"ok": False, "error": rt.secrets.redact_text(str(exc))}
 
     @app.post("/api/v1/voice/hardware/start")
     async def start_voice_hardware(body: HardwareVoiceStartBody) -> dict[str, Any]:
@@ -597,6 +765,7 @@ def create_app(
                 duration_sec=body.duration_sec, input_device=cfg.audio_input_device
             )
             rms = round(pcm16_rms(wav_bytes[44:]), 1)
+            doa_dump = (await audio_hw.read_doa(cfg=cfg)).model_dump() if cfg.doa_enabled else None
             stt_res = await voice.transcribe(wav_bytes, strict=True)
             result: dict[str, Any] = {
                 "ok": True,
@@ -606,6 +775,8 @@ def create_app(
                 "rms": rms,
                 "audio_bytes": len(wav_bytes),
             }
+            if doa_dump is not None:
+                result["doa"] = doa_dump
             if body.run_agent and stt_res.text:
                 interaction = await rt.handle_user_input(
                     stt_res.text,
@@ -627,7 +798,12 @@ def create_app(
 
     @app.get("/api/v1/voice/test")
     async def test_voice_services() -> dict[str, Any]:
-        return await voice.test_services()
+        res = await voice.test_services()
+        if voice.config.doa_enabled:
+            res["doa"] = (await audio_hw.read_doa(cfg=voice.config)).model_dump()
+        else:
+            res["doa"] = {"available": False, "enabled": False, "message": "DoA 方位检测已关闭"}
+        return res
 
     @app.post("/api/v1/voice/test-stt")
     async def test_voice_stt(body: VoiceTestSttBody) -> dict[str, Any]:
@@ -1116,6 +1292,7 @@ def create_app(
                     "type": "init",
                     "safety": rt.safety.status_snapshot(),
                     "world": rt.world.snapshot().model_dump(),
+                    "voice_hw": audio_hw.status_snapshot(),
                     "recent_events": [e.model_dump() for e in rt.event_bus.recent_events(limit=30)],
                 }
             )

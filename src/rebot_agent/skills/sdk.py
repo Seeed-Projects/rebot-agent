@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
@@ -113,6 +114,7 @@ class SkillContext:
     task_id: str = "standalone"
     step_id: str = "step_0"
     step_outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    vision_inspector: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None
 
 
 class BaseSkill(ABC, Generic[InputT, OutputT]):

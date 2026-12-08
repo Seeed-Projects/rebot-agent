@@ -376,6 +376,24 @@ class StereoCameraManager:
         cv2.putText(img, tag, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (56, 189, 248), 1, cv2.LINE_AA)
         return img
 
+    def capture_single_frame_jpeg(
+        self, *, max_width: int = 640, jpeg_quality: int = 80
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Capture a single live RGB JPEG frame from the active USB camera (empty in mock_stereo)."""
+        left, _, meta = self.capture_stereo_frames()
+        if not meta.get("live") or meta.get("source") == "mock_stereo":
+            return b"", meta
+        frame = left
+        if max_width > 0 and frame.shape[1] > max_width:
+            scale = max_width / float(frame.shape[1])
+            frame = cv2.resize(
+                frame,
+                (max_width, max(1, int(round(frame.shape[0] * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality])
+        return (encoded.tobytes() if ok else b""), meta
+
     def render_preview_jpeg(self, *, draw_corners: bool | None = None) -> tuple[bytes, dict[str, Any]]:
         """Capture side-by-side stereo preview frame with optional chessboard corner overlay."""
         cfg = self.config

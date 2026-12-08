@@ -5,8 +5,12 @@ skills, intent routing, task planning, deterministic execution, and observabilit
 from __future__ import annotations
 
 import asyncio
+import base64
+import inspect
 import logging
+import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +33,7 @@ from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
 from rebot_agent.hardware.ros2_bridge import Ros2RobotAdapter
 from rebot_agent.intent.conversation import ConversationManager
 from rebot_agent.intent.router import IntentRouter
-from rebot_agent.intent.schemas import ConversationTurn, IntentType, PendingClarification
+from rebot_agent.intent.schemas import ConversationTurn, IntentResult, IntentType, PendingClarification
 from rebot_agent.models.base import ChatMessage, ModelCapability, ModelRequest
 from rebot_agent.models.router import ModelRouter
 from rebot_agent.planner.plan_schema import PlanStep, TaskPlan
@@ -129,8 +133,13 @@ class AgentRuntime:
             event_bus=self.event_bus,
             metrics=self.metrics,
             replan_callback=self._handle_dynamic_replan,
+            vision_inspector=self._inspect_desk_with_camera_and_vlm,
         )
         self._started = False
+
+    @property
+    def data_dir(self) -> Path:
+        return self._data_dir
 
     def _build_robot_adapter(self, motion_step_delay_sec: float) -> RobotAdapter:
         kind = self.config.hardware.adapter
@@ -306,6 +315,51 @@ class AgentRuntime:
             encoding="utf-8",
         )
 
+    async def _inspect_desk_with_camera_and_vlm(self, query: str) -> dict[str, Any] | None:
+        """Capture a live USB camera frame and analyze it with a configured vision LLM when available."""
+        cap: ModelCapability | None = None
+        for cand_cap in (ModelCapability.VISION_SEMANTIC, ModelCapability.VISION_LOCAL):
+            prov = self.models.primary_provider(cand_cap)
+            if prov is not None and prov.config.kind != "mock":
+                cap = cand_cap
+                break
+        if cap is None:
+            return None
+
+        jpeg_bytes, meta = await asyncio.to_thread(self.calibration.camera.capture_single_frame_jpeg)
+        if not jpeg_bytes:
+            return None
+
+        img_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        resp = await self.models.complete(
+            ModelRequest(
+                capability=cap,
+                messages=[
+                    ChatMessage(
+                        role="system",
+                        content=(
+                            "你正在通过桌面机械臂的摄像头实时观察桌面。"
+                            "请用1到2句简洁自然的中文口语直接说出画面里桌面上有哪些物品及大致位置，"
+                            "不要使用Markdown符号或列表。"
+                        ),
+                    ),
+                    ChatMessage(role="user", content=query or "请告诉我桌面上有什么东西？"),
+                ],
+                images_b64=[img_b64],
+                max_tokens=180,
+                temperature=0.2,
+            )
+        )
+        desc = resp.content.strip()
+        if not desc:
+            return None
+        return {
+            "source": "camera_vlm",
+            "description": desc,
+            "model_name": resp.model_name,
+            "camera_source": meta.get("source"),
+        }
+
     async def _handle_dynamic_replan(
         self,
         record: TaskRecord,
@@ -335,6 +389,7 @@ class AgentRuntime:
         modality: str = "text",
         auto_confirm: bool = False,
         wait_for_completion: bool = False,
+        on_reply_delta: Callable[[str], Any] | None = None,
     ) -> dict[str, Any]:
         """Full embodied interaction entry: Intent -> Fast Path / Planner -> Validator -> Executor."""
         submitted_mono = time.monotonic()
@@ -344,7 +399,27 @@ class AgentRuntime:
         world = self.world.snapshot()
         pending = self.conversations.get_pending(session_id)
 
-        intent = await self.intent_router.classify(text, world=world, pending=pending)
+        single_pass_reply: str | None = None
+        single_pass_streamed = False
+        first_token_ms: float | None = None
+
+        intent = self.intent_router.classify_fast_rules(text, world=world, pending=pending)
+        if intent is None:
+            if self._should_use_single_pass_chat():
+                (
+                    intent,
+                    single_pass_reply,
+                    single_pass_streamed,
+                    first_token_ms,
+                ) = await self._single_pass_intent_or_chat(
+                    session_id,
+                    text,
+                    modality=modality,
+                    on_reply_delta=on_reply_delta,
+                )
+            else:
+                intent = await self.intent_router.classify(text, world=world, pending=pending)
+
         trace: dict[str, Any] = {
             "timestamp": time.time(),
             "user_text": text,
@@ -354,6 +429,8 @@ class AgentRuntime:
             "task_id": None,
             "latencies_ms": {"intent_ms": intent.latency_ms},
         }
+        if first_token_ms is not None:
+            trace["latencies_ms"]["llm_first_token_ms"] = first_token_ms
 
         # 1. User soft-stop / cancel preemption (bypasses planner)
         if intent.intent_type == IntentType.STOP_CANCEL:
@@ -402,15 +479,49 @@ class AgentRuntime:
 
         # 4. Pure chat
         if intent.intent_type == IntentType.CHAT:
-            reply = await self._generate_chat_reply(session_id, text)
-            return self._finish_interaction(session_id, reply, intent, trace)
+            if single_pass_reply is not None:
+                return self._finish_interaction(
+                    session_id,
+                    single_pass_reply,
+                    intent,
+                    trace,
+                    reply_streamed=single_pass_streamed,
+                )
+            reply, streamed, chat_ttft = await self._generate_chat_reply_stream(
+                session_id,
+                text,
+                modality=modality,
+                on_reply_delta=on_reply_delta,
+            )
+            if chat_ttft is not None:
+                trace["latencies_ms"]["llm_first_token_ms"] = chat_ttft
+            return self._finish_interaction(
+                session_id,
+                reply,
+                intent,
+                trace,
+                reply_streamed=streamed,
+            )
 
         # 5. Fast Path simple control / emotion -> single-step TaskPlan -> SAME PlanValidator -> Executor
         if intent.intent_type in (IntentType.SIMPLE_CONTROL, IntentType.EMOTION):
             plan, fast_reply = self._build_fast_path_plan(intent)
             if plan is None:
-                reply = await self._generate_chat_reply(session_id, text)
-                return self._finish_interaction(session_id, reply, intent, trace)
+                reply, streamed, chat_ttft = await self._generate_chat_reply_stream(
+                    session_id,
+                    text,
+                    modality=modality,
+                    on_reply_delta=on_reply_delta,
+                )
+                if chat_ttft is not None:
+                    trace["latencies_ms"]["llm_first_token_ms"] = chat_ttft
+                return self._finish_interaction(
+                    session_id,
+                    reply,
+                    intent,
+                    trace,
+                    reply_streamed=streamed,
+                )
 
             task = await self.executor.submit_plan(
                 plan,
@@ -541,10 +652,10 @@ class AgentRuntime:
                     step_id="fast_detect",
                     title="检测桌面物体",
                     skill_id="perception.detect_objects",
-                    params={},
+                    params={"analyze_with_vlm": True, "query": intent.goal or "桌面上有什么东西？"},
                     priority=70,
                 ),
-                "正在扫描桌面物体。",
+                "好的，正在扫描桌面物体。",
             )
         if action == "track_hand" and self.skills.get("tracking.track_target") is not None:
             return (
@@ -560,34 +671,337 @@ class AgentRuntime:
             )
         return None, ""
 
-    async def _generate_chat_reply(self, session_id: str, text: str) -> str:
+    def _should_use_single_pass_chat(self) -> bool:
+        """Avoid double serial LLM calls when intent_fast would hit a remote or shared real LLM."""
+        primary_intent = self.models.primary_provider(ModelCapability.INTENT_FAST, prefer_local=True)
+        if primary_intent is None or primary_intent.config.kind == "mock":
+            return False
+        if not primary_intent.config.is_local:
+            return True
+        primary_chat = self.models.primary_provider(ModelCapability.CHAT, prefer_local=True)
+        return primary_chat is not None and primary_chat.provider_id == primary_intent.provider_id
+
+    def _build_chat_system_prompt(self, *, modality: str, include_action_router: bool = False) -> str:
+        custom_skills = [
+            m.name
+            for m in self.skills.list_manifests(enabled_only=True)
+            if m.origin != "builtin" and m.name
+        ]
+        cap_summary = "扫描定位桌面物体、抓取递送与整理放置、机械臂复位、手部追踪、点头摇头安慰等互动动作"
+        if custom_skills:
+            cap_summary += f"，以及已安装技能（{'、'.join(custom_skills[:6])}）"
+
+        parts = [f"你是友善、专业的桌面具身机械臂助手，实际支持的能力包括：{cap_summary}。"]
+        if modality == "voice":
+            parts.append(
+                "当前为实时语音对话，请用简洁自然的中文口语直接回复，控制在1到3句短话（约25到60字），"
+                "严禁使用Markdown格式、星号、编号或项目符号列表。"
+            )
+        else:
+            parts.append("回答简洁自然、条理清晰。")
+        if include_action_router:
+            parts.append(
+                "仅当用户明确指令你立刻控制机械臂执行物理动作（而非询问你能做什么或日常闲聊）时，"
+                "只输出一行动作标记且不要附带其他文字：[[ACTION:COMPLEX_TASK]]、"
+                "[[ACTION:SIMPLE_CONTROL:home]]、[[ACTION:SIMPLE_CONTROL:detect_objects]]、"
+                "[[ACTION:EMOTION:nod]]、[[ACTION:EMOTION:shake]] 或 [[ACTION:STOP_CANCEL]]；"
+                "否则直接输出自然回复，绝对不要输出方括号标记。"
+            )
+        return "".join(parts)
+
+    @staticmethod
+    async def _emit_delta(callback: Callable[[str], Any] | None, delta: str) -> None:
+        if callback is None or not delta:
+            return
+        res = callback(delta)
+        if inspect.isawaitable(res):
+            await res
+
+    @staticmethod
+    def _parse_action_tag(raw_tag: str, text: str, latency_ms: float) -> IntentResult | None:
+        match = re.search(r"\[\[ACTION:([A-Z_]+)(?::([a-zA-Z0-9_.\-]+))?\]\]", raw_tag.strip(), re.IGNORECASE)
+        if not match:
+            return None
+        kind = match.group(1).upper()
+        arg = (match.group(2) or "").strip().lower() or None
+        if kind == "STOP_CANCEL":
+            return IntentResult(
+                intent_type=IntentType.STOP_CANCEL,
+                confidence=0.95,
+                fast_path=True,
+                goal=text,
+                action="soft_stop",
+                priority=100,
+                route_source="cloud_single_pass",
+                latency_ms=latency_ms,
+            )
+        if kind == "SIMPLE_CONTROL" and arg in ("home", "detect_objects", "track_hand"):
+            return IntentResult(
+                intent_type=IntentType.SIMPLE_CONTROL,
+                confidence=0.9,
+                fast_path=True,
+                goal=text,
+                action=arg,
+                priority=75,
+                route_source="cloud_single_pass",
+                latency_ms=latency_ms,
+            )
+        if kind == "EMOTION" and arg:
+            return IntentResult(
+                intent_type=IntentType.EMOTION,
+                confidence=0.9,
+                fast_path=True,
+                goal=text,
+                emotion=arg,
+                priority=65,
+                route_source="cloud_single_pass",
+                latency_ms=latency_ms,
+            )
+        if kind in ("COMPLEX_TASK", "SIMPLE_CONTROL"):
+            return IntentResult(
+                intent_type=IntentType.COMPLEX_TASK,
+                confidence=0.88,
+                fast_path=False,
+                goal=text,
+                route_source="cloud_single_pass",
+                latency_ms=latency_ms,
+            )
+        return None
+
+    async def _single_pass_intent_or_chat(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        modality: str,
+        on_reply_delta: Callable[[str], Any] | None = None,
+    ) -> tuple[IntentResult, str | None, bool, float | None]:
+        """Classify open utterance & stream chat reply in ONE LLM round-trip."""
+        t0 = time.monotonic()
         history = self.conversations.get_history(session_id, limit=6)
         messages = [
-            ChatMessage(role="system", content="你是友善、专业的桌面具身机械臂助手，回答简洁自然。")
+            ChatMessage(
+                role="system",
+                content=self._build_chat_system_prompt(modality=modality, include_action_router=True),
+            )
         ]
         for turn in history:
             messages.append(ChatMessage(role=turn.role, content=turn.text))
+
+        req = ModelRequest(
+            capability=ModelCapability.CHAT,
+            messages=messages,
+            temperature=0.3,
+            max_tokens=220 if modality == "voice" else 512,
+        )
+        action_prefix = "[[ACTION:"
+        decided: str | None = None  # None | "chat" | "action"
+        head_buf = ""
+        full_parts: list[str] = []
+        first_token_ms: float | None = None
+
         try:
-            resp = await self.models.complete(
-                ModelRequest(capability=ModelCapability.CHAT, messages=messages),
-                prefer_local=True,
+            async for delta in self.models.stream_complete(req, prefer_local=True):
+                if not delta:
+                    continue
+                if decided == "chat":
+                    full_parts.append(delta)
+                    await self._emit_delta(on_reply_delta, delta)
+                elif decided == "action":
+                    head_buf += delta
+                    if "]]" in head_buf:
+                        break
+                else:
+                    head_buf += delta
+                    stripped = head_buf.lstrip()
+                    if not stripped:
+                        continue
+                    upper = stripped.upper()
+                    if upper.startswith(action_prefix):
+                        decided = "action"
+                        if "]]" in stripped:
+                            break
+                    elif action_prefix.startswith(upper):
+                        continue
+                    else:
+                        decided = "chat"
+                        first_token_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                        full_parts.append(stripped)
+                        await self._emit_delta(on_reply_delta, stripped)
+        except Exception as exc:
+            logger.warning("Single-pass streaming chat failed (%s); falling back to offline reply.", exc)
+            fallback = f"收到：{text}（当前离线模式，基础机械臂控制与本地技能仍可用）。"
+            dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            self.metrics.observe("intent_latency_ms", dur_ms, unit="ms")
+            return (
+                IntentResult(
+                    intent_type=IntentType.CHAT,
+                    confidence=0.7,
+                    fast_path=True,
+                    goal=text,
+                    route_source="rule_fallback",
+                    latency_ms=dur_ms,
+                ),
+                fallback,
+                False,
+                None,
             )
-            return resp.content
+
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        if decided == "action":
+            parsed_intent = self._parse_action_tag(head_buf, text, elapsed_ms)
+            if parsed_intent is not None:
+                self.metrics.observe("intent_latency_ms", elapsed_ms, unit="ms")
+                return parsed_intent, None, False, first_token_ms
+            # Unrecognized tag -> fall back to treating cleaned text as chat
+            cleaned = head_buf.strip()
+            if cleaned:
+                full_parts.append(cleaned)
+                await self._emit_delta(on_reply_delta, cleaned)
+        elif decided is None and head_buf.strip():
+            stripped = head_buf.strip()
+            first_token_ms = elapsed_ms
+            full_parts.append(stripped)
+            await self._emit_delta(on_reply_delta, stripped)
+
+        reply = "".join(full_parts).strip() or f"收到：{text}"
+        intent_ms = first_token_ms if first_token_ms is not None else elapsed_ms
+        self.metrics.observe("intent_latency_ms", intent_ms, unit="ms")
+        intent = IntentResult(
+            intent_type=IntentType.CHAT,
+            confidence=0.92,
+            fast_path=True,
+            goal=text,
+            route_source="cloud_single_pass",
+            latency_ms=intent_ms,
+        )
+        return intent, reply, bool(on_reply_delta is not None and full_parts), first_token_ms
+
+    async def _generate_chat_reply_stream(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        modality: str = "text",
+        on_reply_delta: Callable[[str], Any] | None = None,
+    ) -> tuple[str, bool, float | None]:
+        history = self.conversations.get_history(session_id, limit=6)
+        messages = [
+            ChatMessage(
+                role="system",
+                content=self._build_chat_system_prompt(modality=modality, include_action_router=False),
+            )
+        ]
+        for turn in history:
+            messages.append(ChatMessage(role=turn.role, content=turn.text))
+        req = ModelRequest(
+            capability=ModelCapability.CHAT,
+            messages=messages,
+            temperature=0.3,
+            max_tokens=220 if modality == "voice" else 512,
+        )
+        t0 = time.monotonic()
+        if on_reply_delta is None:
+            try:
+                resp = await self.models.complete(req, prefer_local=True)
+                return resp.content, False, round((time.monotonic() - t0) * 1000.0, 2)
+            except Exception:
+                return f"收到：{text}（当前离线模式，基础机械臂控制与本地技能仍可用）。", False, None
+
+        parts: list[str] = []
+        first_token_ms: float | None = None
+        try:
+            async for delta in self.models.stream_complete(req, prefer_local=True):
+                if not delta:
+                    continue
+                if first_token_ms is None:
+                    first_token_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                parts.append(delta)
+                await self._emit_delta(on_reply_delta, delta)
+            reply = "".join(parts).strip() or f"收到：{text}"
+            return reply, bool(parts), first_token_ms
         except Exception:
-            return f"收到：{text}（当前离线模式，基础机械臂控制与本地技能仍可用）。"
+            if parts:
+                return "".join(parts).strip(), True, first_token_ms
+            return f"收到：{text}（当前离线模式，基础机械臂控制与本地技能仍可用）。", False, None
+
+    async def _generate_chat_reply(self, session_id: str, text: str, *, modality: str = "text") -> str:
+        reply, _, _ = await self._generate_chat_reply_stream(session_id, text, modality=modality)
+        return reply
+
+    def summarize_task_result(self, task: TaskRecord, *, default_reply: str = "") -> str:
+        """Build a concise, natural spoken summary of a task's actual execution outcome."""
+        return self._summarize_task_reply(task, default_reply=default_reply)
+
+    def _zone_display_name(self, zone_id: str | None) -> str:
+        if not zone_id:
+            return "桌面"
+        zones = self.world.snapshot().desk_zones
+        z = zones.get(zone_id)
+        if isinstance(z, dict):
+            return str(z.get("label") or zone_id)
+        if z is not None and hasattr(z, "label"):
+            return str(z.label)
+        return zone_id
 
     def _summarize_task_reply(self, task: TaskRecord, *, default_reply: str) -> str:
         if task.state == TaskState.SUCCEEDED:
-            # Summarize locate result clearly if it was a single locate step
-            if len(task.steps) == 1:
-                sr = next(iter(task.steps.values()))
+            ordered_steps = [
+                task.steps[s.step_id]
+                for s in task.plan.steps
+                if s.step_id in task.steps
+            ] or list(task.steps.values())
+
+            # If any step captured a real camera + VLM description, speak that directly!
+            for sr in reversed(ordered_steps):
+                vlm_desc = str(sr.output.get("vlm_description") or "").strip()
+                if vlm_desc:
+                    return vlm_desc
+
+            if len(ordered_steps) == 1:
+                sr = ordered_steps[0]
+                if sr.skill_id == "perception.detect_objects":
+                    objs = sr.output.get("objects") or []
+                    if not objs:
+                        return "扫描完成，当前桌面上没有检测到明显物体。"
+                    labels: list[str] = []
+                    for obj in objs:
+                        if not isinstance(obj, dict):
+                            continue
+                        lbl = str(obj.get("label") or obj.get("object_id") or "").strip()
+                        if not lbl:
+                            continue
+                        if len(objs) <= 3 and obj.get("zone"):
+                            labels.append(f"{lbl}（{self._zone_display_name(str(obj['zone']))}）")
+                        else:
+                            labels.append(lbl)
+                    if not labels:
+                        return f"扫描完成，当前桌面上共检测到 {len(objs)} 件物品。"
+                    if len(labels) == 1:
+                        return f"扫描完成，当前桌面上有 1 件物品：{labels[0]}。"
+                    joined = "、".join(labels[:-1]) + f"和{labels[-1]}"
+                    return f"扫描完成，当前桌面上共有 {len(labels)} 件物品：{joined}。"
                 if sr.skill_id == "perception.locate_object" and sr.output.get("pose"):
                     p = sr.output["pose"]
+                    zone_name = self._zone_display_name(sr.output.get("zone"))
                     return (
                         f"已找到 {sr.output.get('label', sr.output.get('object_id'))}，"
-                        f"位于 ({p['x']:.2f}m, {p['y']:.2f}m, {p['z']:.2f}m)，区域：{sr.output.get('zone') or '桌面'}。"
+                        f"位于 ({p['x']:.2f}m, {p['y']:.2f}m, {p['z']:.2f}m)，区域：{zone_name}。"
                     )
-            return f"任务“{task.goal}”已执行完成并通过传感后置核验。"
+                if sr.skill_id == "arm.home":
+                    return "机械臂已回到初始复位位置。"
+                reminder = str(sr.output.get("reminder_text") or sr.output.get("summary") or "").strip()
+                msg = str(sr.message or "").strip()
+                has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in msg)
+                if has_cjk and reminder and reminder not in msg:
+                    return f"{msg}{reminder}"
+                if reminder:
+                    return reminder
+                if has_cjk:
+                    return msg
+                return f"已完成「{sr.title or task.goal}」。"
+
+            return f"任务“{task.goal}”已执行完成，共完成 {len(ordered_steps)} 个步骤并通过传感后置核验。"
         if task.state == TaskState.FAILED:
             return f"任务“{task.goal}”未能完成：{task.failure_reason}"
         if task.state == TaskState.PREEMPTED_BY_SAFETY:
@@ -606,6 +1020,7 @@ class AgentRuntime:
         task: TaskRecord | None = None,
         needs_confirmation: bool = False,
         needs_clarification: bool = False,
+        reply_streamed: bool = False,
     ) -> dict[str, Any]:
         trace["task_id"] = task.task_id if task else None
         trace["reply"] = reply
@@ -627,5 +1042,6 @@ class AgentRuntime:
             "task": task.model_dump() if task else None,
             "needs_confirmation": needs_confirmation,
             "needs_clarification": needs_clarification,
+            "reply_streamed": reply_streamed,
             "trace": trace,
         }

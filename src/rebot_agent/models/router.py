@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 from rebot_agent.core.config import AppConfig, ModelProviderConfig
@@ -158,6 +159,19 @@ class ModelRouter:
             candidates.sort(key=lambda p: (0 if p.config.is_local else 1))
         return candidates
 
+    def primary_provider(
+        self, capability: ModelCapability, *, prefer_local: bool = False
+    ) -> BaseModelProvider | None:
+        """Return the highest-priority currently healthy provider for a capability."""
+        for provider in self._candidate_chain(capability, prefer_local=prefer_local):
+            if self._health[provider.provider_id].is_available():
+                return provider
+        return None
+
+    def primary_is_local(self, capability: ModelCapability, *, prefer_local: bool = False) -> bool:
+        prov = self.primary_provider(capability, prefer_local=prefer_local)
+        return bool(prov is not None and prov.config.is_local)
+
     async def complete(
         self,
         request: ModelRequest,
@@ -217,6 +231,93 @@ class ModelRouter:
                         request.capability.value,
                         safe_err,
                     )
+                    if attempt + 1 < max_tries:
+                        await asyncio.sleep(0.05 * (attempt + 1))
+
+        raise RuntimeError(
+            f"All providers failed for '{request.capability.value}': " + "; ".join(errors)
+        )
+
+    async def stream_complete(
+        self,
+        request: ModelRequest,
+        *,
+        prefer_local: bool = False,
+    ) -> AsyncIterator[str]:
+        """Stream incremental text tokens from the highest-priority healthy provider."""
+        candidates = self._candidate_chain(request.capability, prefer_local=prefer_local)
+        if not candidates:
+            raise RuntimeError(
+                f"No available model provider for capability '{request.capability.value}' "
+                f"(network_online={self._network_online})."
+            )
+
+        errors: list[str] = []
+        primary_id = candidates[0].provider_id
+
+        for idx, provider in enumerate(candidates):
+            health = self._health[provider.provider_id]
+            if not health.is_available():
+                errors.append(f"{provider.provider_id}: circuit_open")
+                continue
+
+            max_tries = 1 + max(0, provider.config.max_retries)
+            for attempt in range(max_tries):
+                t0 = time.monotonic()
+                emitted_any = False
+                first_token_ms: float | None = None
+                try:
+                    async with asyncio.timeout(provider.config.timeout_sec):
+                        async for delta in provider.stream_complete(request):
+                            if not delta:
+                                continue
+                            if not emitted_any:
+                                emitted_any = True
+                                first_token_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                                if self._metrics is not None:
+                                    self._metrics.observe(
+                                        f"model_ttft_{request.capability.value}_ms",
+                                        first_token_ms,
+                                        unit="ms",
+                                    )
+                            yield delta
+                    dur_ms = (time.monotonic() - t0) * 1000.0
+                    health.record_success(dur_ms)
+                    fallback_used = provider.provider_id != primary_id or idx > 0
+                    if self._metrics is not None:
+                        self._metrics.observe(
+                            f"model_latency_{request.capability.value}_ms", dur_ms, unit="ms"
+                        )
+                    await self._event_bus.publish(
+                        "model.completed",
+                        {
+                            "provider_id": provider.provider_id,
+                            "model_name": provider.config.model_name,
+                            "capability": request.capability.value,
+                            "latency_ms": round(dur_ms, 2),
+                            "first_token_ms": first_token_ms,
+                            "is_local": provider.config.is_local,
+                            "fallback_used": fallback_used,
+                            "streamed": True,
+                        },
+                        source="model_router",
+                        priority=40,
+                    )
+                    return
+                except Exception as exc:
+                    safe_err = self._secrets.redact_text(str(exc))
+                    health.record_failure(safe_err)
+                    errors.append(f"{provider.provider_id}(try {attempt + 1}): {safe_err}")
+                    logger.warning(
+                        "Model provider %s stream failed for %s: %s",
+                        provider.provider_id,
+                        request.capability.value,
+                        safe_err,
+                    )
+                    if emitted_any:
+                        raise RuntimeError(
+                            f"Stream interrupted mid-response from '{provider.provider_id}': {safe_err}"
+                        ) from exc
                     if attempt + 1 < max_tries:
                         await asyncio.sleep(0.05 * (attempt + 1))
 

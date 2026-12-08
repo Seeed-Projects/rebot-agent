@@ -74,14 +74,16 @@ class IntentRouter:
                 return zid
         return None
 
-    async def classify(
+    def classify_fast_rules(
         self,
         text: str,
         *,
         world: WorldSnapshot,
         pending: PendingClarification | None = None,
-    ) -> IntentResult:
-        t0 = time.monotonic()
+        started_mono: float | None = None,
+    ) -> IntentResult | None:
+        """Zero-LLM deterministic rule classification (<1ms). Returns None if open/ambiguous."""
+        t0 = time.monotonic() if started_mono is None else started_mono
         clean = text.strip()
         low = clean.lower()
 
@@ -217,7 +219,23 @@ class IntentRouter:
                 latency_ms=self._record_latency(t0),
             )
 
-        if any(k in low for k in ("找到", "找一下", "在哪", "扫描桌面", "看看桌上")):
+        if any(
+            k in low
+            for k in (
+                "找到",
+                "找一下",
+                "在哪",
+                "扫描桌面",
+                "看看桌上",
+                "看一下桌面",
+                "看下桌面",
+                "看看桌面",
+                "查看桌面",
+                "桌面上有什么",
+                "桌面有什么",
+                "桌上有什么",
+            )
+        ):
             target = self._detect_object(clean)
             if target:
                 return IntentResult(
@@ -283,6 +301,21 @@ class IntentRouter:
                 latency_ms=self._record_latency(t0),
             )
 
+        return None
+
+    async def classify(
+        self,
+        text: str,
+        *,
+        world: WorldSnapshot,
+        pending: PendingClarification | None = None,
+    ) -> IntentResult:
+        t0 = time.monotonic()
+        fast = self.classify_fast_rules(text, world=world, pending=pending, started_mono=t0)
+        if fast is not None:
+            return fast
+
+        clean = text.strip()
         # 5. Local SLM intent classification fallback for open utterances
         try:
             resp = await self._model_router.complete(
@@ -291,10 +324,15 @@ class IntentRouter:
                     messages=[
                         ChatMessage(
                             role="system",
-                            content="将用户输入分类为 STOP_CANCEL/SIMPLE_CONTROL/EMOTION/COMPLEX_TASK/CHAT，输出JSON。",
+                            content=(
+                                "分类用户输入为 STOP_CANCEL/SIMPLE_CONTROL/EMOTION/COMPLEX_TASK/CHAT，"
+                                '只输出紧凑JSON，如 {"intent_type":"CHAT","confidence":0.9}。'
+                            ),
                         ),
                         ChatMessage(role="user", content=clean),
                     ],
+                    max_tokens=96,
+                    temperature=0.0,
                     json_mode=True,
                 ),
                 prefer_local=True,
