@@ -154,6 +154,17 @@
 | `POST` | `/api/v1/calibration/history/{version}/activate` | 切换启用历史标定版本 |
 | `GET` | `/api/v1/calibration/export` | 导出当前生效标定参数 JSON 文件 |
 
+## 7.6 机械臂各电机位置状态、安全校零与断线重连
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/v1/hardware/arm/motors` | 读取 6 轴关节 + 夹爪实时角度 (`deg`/`rad`)、速度、力矩、MOS/线圈温度、限位状态、串口列表与离线报错详情 |
+| `POST` | `/api/v1/hardware/arm/probe` | 零力矩只读探测电机总线（绝不使能电机；串口降级离线或 Layer-1 未核验时也可安全读取） |
+| `POST` | `/api/v1/hardware/arm/reconnect` | 指定或自动识别串口重新连接机械臂，并在安全自检通过后恢复 `SafetySupervisor` |
+| `POST` | `/api/v1/hardware/arm/torque` | 切换电机力矩使能状态（释放力矩进入自由手掰校零模式需 `confirm_arm_supported=true`；重新使能采用零跳变锁定） |
+| `POST` | `/api/v1/hardware/arm/zero` | 电机零力矩安全校零（需 `confirm_zero=true`；支持全 6 轴、单轴或夹爪写入硬件零点） |
+| `POST` | `/api/v1/hardware/arm/gripper-calibration` | 将当前实测（或指定）夹爪弧度标定为 `closed` (0%) 或 `open` (100%) 端点并持久化（原生支持正/负开合方向） |
+
 ## 8. WebSocket 实时通道
 
 - **`WS /ws/events`**：连接后推送 `init` 初始快照；随后实时广播全部 `EventBus` 事件（`task.*`、`safety.*`、`model.*`、`voice.*`、`agent.*`）及 2Hz 遥测快照（`type: "telemetry"`）。

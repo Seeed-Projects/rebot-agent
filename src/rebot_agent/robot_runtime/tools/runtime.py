@@ -251,6 +251,7 @@ class ToolRuntime:
                 "tool_name": spec.name,
                 "caller_id": caller.caller_id,
                 "session_id": caller.session_id,
+                "waited_inline": bool(should_wait),
             },
         )
 

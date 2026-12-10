@@ -171,3 +171,75 @@ class RobotAdapter(ABC):
     @abstractmethod
     def clear_estop_latch(self) -> None:
         ...
+
+    # --- Optional Per-Motor Diagnostics, Free-Drive & Zero Calibration Hooks ---
+
+    def read_motor_diagnostics(self) -> dict[str, Any]:
+        """Return per-joint/gripper motor position, torque, limits & connection diagnostics."""
+        arm = self.read_arm_state()
+        grip = self.read_gripper_feedback()
+        motors: list[dict[str, Any]] = []
+        for idx, pos in enumerate(arm.joint_positions_rad):
+            vel = arm.joint_velocities_rad_s[idx] if idx < len(arm.joint_velocities_rad_s) else 0.0
+            tau = arm.joint_torques_nm[idx] if idx < len(arm.joint_torques_nm) else 0.0
+            motors.append(
+                {
+                    "name": f"joint{idx + 1}",
+                    "label": f"J{idx + 1}",
+                    "motor_id": f"0x{idx + 1:02X}",
+                    "model": "sim",
+                    "online": self.is_online(),
+                    "status_code": 1 if self.is_online() else 0,
+                    "status_label": "ENABLED" if self.is_online() else "OFFLINE",
+                    "pos_rad": round(float(pos), 5),
+                    "pos_deg": round(float(pos) * 180.0 / 3.141592653589793, 2),
+                    "vel_rad_s": round(float(vel), 4),
+                    "torque_nm": round(float(tau), 3),
+                    "t_mos_c": None,
+                    "t_rotor_c": None,
+                    "min_rad": -3.14,
+                    "max_rad": 3.14,
+                    "within_limits": True,
+                }
+            )
+        return {
+            "adapter": self.adapter_name,
+            "is_simulation": self.is_simulation,
+            "connected": self.is_online(),
+            "torque_enabled": self.is_online(),
+            "zero_mode": False,
+            "connect_error": None,
+            "serial_port": None,
+            "available_ports": [],
+            "gripper_closed_rad": 0.0,
+            "gripper_open_rad": 1.0,
+            "gripper_open_ratio": grip.open_ratio,
+            "ee_pose": arm.ee_pose.model_dump(),
+            "motors": motors,
+        }
+
+    def probe_read_only(self, *, serial_port: str | None = None) -> dict[str, Any]:
+        """Zero-torque read-only bus telemetry refresh."""
+        return self.read_motor_diagnostics()
+
+    def set_torque_enabled(self, enabled: bool) -> dict[str, Any]:
+        """Enable or disable motor torque (disabled = free-drive for safe manual zeroing)."""
+        return {"ok": False, "message": f"Adapter '{self.adapter_name}' does not support torque toggling."}
+
+    def zero_joints(
+        self,
+        joint_names: list[str] | None = None,
+        *,
+        serial_port: str | None = None,
+    ) -> dict[str, Any]:
+        """Set current physical joint position(s) as motor software zero."""
+        return {"ok": False, "message": f"Adapter '{self.adapter_name}' does not support joint zeroing."}
+
+    def calibrate_gripper_endpoint(
+        self,
+        endpoint: str,
+        *,
+        rad: float | None = None,
+    ) -> dict[str, Any]:
+        """Record current (or provided) gripper motor angle as 'closed' or 'open' endpoint."""
+        return {"ok": False, "message": f"Adapter '{self.adapter_name}' does not support gripper calibration."}

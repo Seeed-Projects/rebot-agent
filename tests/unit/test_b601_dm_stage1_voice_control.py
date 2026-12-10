@@ -246,7 +246,7 @@ def test_b601_dm_adapter_zero_jump_min_jerk_fk_ik_cancel_park_and_estop() -> Non
     adapter2.connect()
     try:
         adapter2.emergency_stop("test_estop")
-        assert adapter2.is_hardware_estop_active() is True
+        assert adapter2.is_estop_latched is True
         assert fake_sdk2.estopped is True
         r_blocked = adapter2.home()
         assert r_blocked.ok is False
@@ -476,3 +476,155 @@ async def test_stage1_p0_voice_tools_and_skills_end_to_end(tmp_path: Path) -> No
         assert blocked_g.error_code == "HARDWARE_UNAVAILABLE"
     finally:
         await rt.stop()
+
+
+def test_b601_dm_degraded_startup_and_web_api_motor_zeroing(tmp_path: Path) -> None:
+    """Verify serve/Web API starts cleanly on Layer-1 unverified or serial failure, plus motor zero APIs."""
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from rebot_agent.api.app import create_app
+
+    # Part A: Degraded startup with unverified configs/hardware_b601_dm.yaml MUST NOT crash FastAPI!
+    cfg_hw = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg_hw.system.data_dir = str(tmp_path / "hw_data")
+    cfg_hw.system.sqlite_path = str(tmp_path / "hw_data" / "hw.db")
+    cfg_hw.skills.installed_dir = str(tmp_path / "hw_data" / "installed")
+    rt_hw = AgentRuntime(config=cfg_hw, root_dir=REPO_ROOT)
+    # Prevent probing real host serial devices during isolated unit test
+    rt_hw.robot.probe_read_only = lambda **_kw: rt_hw.robot.read_motor_diagnostics()  # type: ignore[method-assign]
+    app_hw = create_app(runtime=rt_hw, root_dir=REPO_ROOT, start_mcp_http=False)
+    with TestClient(app_hw) as client_hw:
+        ov = client_hw.get("/api/v1/system/overview").json()
+        assert ov["system"]["arm_online"] is False
+        assert "Layer-1" in (ov["system"]["arm_connect_error"] or "")
+        # SafetySupervisor MUST remain fail-closed (FAULT_STOP) while offline/unverified
+        assert ov["safety"]["state"] == "FAULT_STOP"
+
+        motors_resp = client_hw.get("/api/v1/hardware/arm/motors")
+        assert motors_resp.status_code == 200
+        diag = motors_resp.json()
+        assert diag["connected"] is False
+        assert len(diag["motors"]) == 7  # joint1..6 + gripper
+        assert "Layer-1" in (diag["connect_error"] or "")
+
+    # Part B: ReBotB601Adapter zero_joints + torque toggle + persisted gripper calibration on fake motor bus
+    cfg_b = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg_b.system.data_dir = str(tmp_path / "b601_zero")
+    cfg_b.hardware.layer1_safety_record.verified = True
+    cfg_b.hardware.transport["control_rate_hz"] = 100.0
+
+    class _ZeroableMotor:
+        def __init__(self, idx: int, pos_ref: list[float], status_ref: list[int]) -> None:
+            self._idx = idx
+            self._pos_ref = pos_ref
+            self._status_ref = status_ref
+            self.zero_called = False
+
+        def request_feedback(self) -> None:
+            pass
+
+        def get_state(self) -> Any:
+            return SimpleNamespace(
+                status_code=self._status_ref[0],
+                fault_code=0,
+                pos=self._pos_ref[self._idx],
+                vel=0.0,
+                torq=0.0,
+                t_mos=29.0,
+                t_rotor=27.0,
+            )
+
+        def set_zero_position(self) -> None:
+            self.zero_called = True
+            self._pos_ref[self._idx] = 0.0
+
+    class _ZeroableCtrl:
+        def poll_feedback_once(self) -> None:
+            pass
+
+    sdk_z = _FakeRebotArmSDK(initial_joints=[0.4, -0.5, -0.6, 0.2, 0.1, -0.1], initial_gripper=-2.4)
+    pos_buf = [0.4, -0.5, -0.6, 0.2, 0.1, -0.1, -2.4]
+    status_buf = [1]
+
+    orig_disable_all = sdk_z.disable_all
+    orig_enable_all = sdk_z.enable_all
+
+    def _disable_all() -> None:
+        status_buf[0] = 0
+        orig_disable_all()
+
+    def _enable_all() -> None:
+        status_buf[0] = 1
+        orig_enable_all()
+
+    sdk_z.disable_all = _disable_all  # type: ignore[method-assign]
+    sdk_z.enable_all = _enable_all  # type: ignore[method-assign]
+    sdk_z._all_joints = [  # type: ignore[attr-defined]
+        SimpleNamespace(name=f"joint{i}", motor_id=i, feedback_id=0x10 + i, model="4340P" if i <= 3 else "4310")
+        for i in range(1, 7)
+    ] + [SimpleNamespace(name="gripper", motor_id=7, feedback_id=0x17, model="4310")]
+    sdk_z._motor_map = {  # type: ignore[attr-defined]
+        j.name: _ZeroableMotor(idx, pos_buf, status_buf) for idx, j in enumerate(sdk_z._all_joints)  # type: ignore[attr-defined]
+    }
+    sdk_z._ctrl_map = {"damiao": _ZeroableCtrl()}  # type: ignore[attr-defined]
+
+    adapter_z = ReBotB601Adapter(cfg_b, root_dir=REPO_ROOT, sdk_arm_factory=lambda _hw: sdk_z, stream_hz=60.0)
+    adapter_z.connect()
+    try:
+        # Disable torque -> free-drive zero mode
+        t_off = adapter_z.set_torque_enabled(False)
+        assert t_off["ok"] is True
+        assert t_off["torque_enabled"] is False
+        assert t_off["zero_mode"] is True
+
+        # Zero joint1 & joint2 only
+        z_res = adapter_z.zero_joints(["joint1", "joint2"])
+        assert z_res["ok"] is True
+        assert z_res["zeroed_joints"] == ["joint1", "joint2"]
+        assert sdk_z._motor_map["joint1"].zero_called is True  # type: ignore[attr-defined]
+        assert sdk_z._motor_map["joint2"].zero_called is True  # type: ignore[attr-defined]
+        assert sdk_z._motor_map["joint3"].zero_called is False  # type: ignore[attr-defined]
+
+        # Calibrate gripper endpoints & verify persistence file inside tmp_path
+        c_open = adapter_z.calibrate_gripper_endpoint("open", rad=-2.4)
+        c_closed = adapter_z.calibrate_gripper_endpoint("closed", rad=0.05)
+        assert c_open["ok"] is True
+        assert c_closed["ok"] is True
+        assert (tmp_path / "b601_zero" / "b601_gripper_calibration.json").exists()
+
+        # Re-enable torque cleanly
+        t_on = adapter_z.set_torque_enabled(True)
+        assert t_on["ok"] is True
+        assert t_on["torque_enabled"] is True
+    finally:
+        adapter_z.disconnect(park_first=False)
+
+    # Part C: Web API confirmation gates & zeroing endpoints in simulation mode
+    cfg_sim = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    cfg_sim.system.data_dir = str(tmp_path / "sim_data")
+    cfg_sim.system.sqlite_path = str(tmp_path / "sim_data" / "sim.db")
+    cfg_sim.skills.installed_dir = str(tmp_path / "sim_data" / "installed")
+    rt_sim = AgentRuntime(config=cfg_sim, root_dir=REPO_ROOT, motion_step_delay_sec=0.002)
+    app_sim = create_app(runtime=rt_sim, root_dir=REPO_ROOT, start_mcp_http=False)
+    with TestClient(app_sim) as client_sim:
+        # Must reject disabling torque without confirm_arm_supported=True
+        r_bad_t = client_sim.post("/api/v1/hardware/arm/torque", json={"enabled": False, "confirm_arm_supported": False})
+        assert r_bad_t.status_code == 400
+        # Must reject zeroing without confirm_zero=True
+        r_bad_z = client_sim.post("/api/v1/hardware/arm/zero", json={"confirm_zero": False})
+        assert r_bad_z.status_code == 400
+
+        # Confirmed torque off -> zero -> gripper calib -> torque on
+        assert client_sim.post("/api/v1/hardware/arm/torque", json={"enabled": False, "confirm_arm_supported": True}).status_code == 200
+        z_ok = client_sim.post("/api/v1/hardware/arm/zero", json={"joints": ["joint1", "joint2"], "confirm_zero": True})
+        assert z_ok.status_code == 200
+        assert z_ok.json()["ok"] is True
+        g_ok = client_sim.post("/api/v1/hardware/arm/gripper-calibration", json={"endpoint": "open", "rad": -2.5})
+        assert g_ok.status_code == 200
+        assert g_ok.json()["gripper_open_rad"] == pytest.approx(-2.5, abs=1e-4)
+        assert client_sim.post("/api/v1/hardware/arm/torque", json={"enabled": True, "confirm_arm_supported": True}).status_code == 200
+        rec = client_sim.post("/api/v1/hardware/arm/reconnect", json={})
+        assert rec.status_code == 200
+        assert rec.json()["ok"] is True

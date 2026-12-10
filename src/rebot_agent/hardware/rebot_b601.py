@@ -20,6 +20,7 @@ Safety & engineering invariants strictly enforced by this adapter:
 from __future__ import annotations
 
 import atexit
+import json
 import logging
 import math
 import sys
@@ -521,14 +522,29 @@ class ReBotB601Adapter(RobotAdapter):
         self._motion_lock = threading.Lock()
         self._soft_stop_event = threading.Event()
         self._online = False
+        self._torque_enabled = False
+        self._zero_mode = False
+        self._resolved_serial_port: str | None = None
+        self._last_connect_error: str | None = None
+        self._motor_meta: dict[str, dict[str, Any]] = {}
         self._dispatch_count = 0
         self._estop_latched = False
+        self._hw_estop_active = False
         self._is_moving = False
         self._controller_stopped = True
 
         self._dof = int(self._config.hardware.arm_limits.dof)
         self._arm_sdk: Any | None = None
         self._kin: Any | None = None
+        self._zero_poll_stop = threading.Event()
+        self._zero_poll_thread: threading.Thread | None = None
+        self._last_meta_poll_at: float = 0.0
+
+        # Resolve isolated data_dir for persisting gripper stroke calibration (never touches repo root in tests)
+        data_path = Path(self._config.system.data_dir)
+        self._data_dir = data_path if data_path.is_absolute() else (self._root_dir / data_path)
+        self._gripper_calib_file = self._data_dir / "b601_gripper_calibration.json"
+        self._load_persisted_gripper_calibration()
 
         # Cached live telemetry updated by background control loop
         self._q_meas = np.zeros(self._dof, dtype=np.float64)
@@ -589,6 +605,34 @@ class ReBotB601Adapter(RobotAdapter):
 
     def _gripper_open_rad(self) -> float:
         return float(self._transport().get("gripper_open_rad", 1.0))
+
+    def _load_persisted_gripper_calibration(self) -> None:
+        if not self._gripper_calib_file.exists():
+            return
+        try:
+            raw = json.loads(self._gripper_calib_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            t = dict(self._config.hardware.transport or {})
+            if "gripper_closed_rad" in raw:
+                t["gripper_closed_rad"] = float(raw["gripper_closed_rad"])
+            if "gripper_open_rad" in raw:
+                t["gripper_open_rad"] = float(raw["gripper_open_rad"])
+            self._config.hardware.transport = t
+        except Exception as exc:
+            logger.debug("Failed to load persisted B601 gripper calibration: %s", exc)
+
+    def _save_persisted_gripper_calibration(self) -> None:
+        try:
+            self._gripper_calib_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "gripper_closed_rad": self._gripper_closed_rad(),
+                "gripper_open_rad": self._gripper_open_rad(),
+                "updated_at": time.time(),
+            }
+            self._gripper_calib_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.warning("Failed to persist B601 gripper calibration: %s", exc)
 
     def _home_joints(self) -> list[float]:
         raw = self._transport().get("home_joints_rad")
@@ -656,46 +700,92 @@ class ReBotB601Adapter(RobotAdapter):
     # --- Lifecycle & Dedicated Control / Heartbeat Loop ---
 
     def connect(self) -> None:
-        self._assert_layer1_verified()
-        with self._lock:
-            if self._online:
-                return
+        try:
+            self._connect_impl()
+        except Exception as exc:
+            with self._lock:
+                self._last_connect_error = str(exc)
+            raise
 
+    def _init_kinematics_if_needed(self, sdk_root: Path | None) -> None:
+        if self._kin is not None:
+            return
+        if self._kinematics_override is not None:
+            self._kin = self._kinematics_override
+            return
+        urdf_path = self._resolve_urdf_path(sdk_root)
+        if urdf_path is not None and urdf_path.exists():
+            try:
+                ee_frame = str(self._transport().get("end_effector_frame", "end_link"))
+                self._kin = _PinocchioKinematics(urdf_path, ee_frame=ee_frame, dof=self._dof)
+            except Exception as exc:
+                logger.warning("Pinocchio kinematics init failed (%s); move_pose IK unavailable.", exc)
+                self._kin = None
+
+    def _build_sdk_instance(
+        self,
+        *,
+        serial_port_override: str | None = None,
+    ) -> tuple[Any, str, str, list[SerialPortInfo]]:
         sdk_root = _ensure_sdk_on_path(
             Path(str(self._transport()["sdk_dir"])) if self._transport().get("sdk_dir") else None
         )
-
-        # 1. Initialize Pinocchio kinematics (optional if injected in tests)
-        if self._kinematics_override is not None:
-            self._kin = self._kinematics_override
-        else:
-            urdf_path = self._resolve_urdf_path(sdk_root)
-            if urdf_path is not None and urdf_path.exists():
-                try:
-                    ee_frame = str(self._transport().get("end_effector_frame", "end_link"))
-                    self._kin = _PinocchioKinematics(urdf_path, ee_frame=ee_frame, dof=self._dof)
-                except Exception as exc:
-                    logger.warning("Pinocchio kinematics init failed (%s); move_pose IK unavailable.", exc)
-                    self._kin = None
-
-        # 2. Construct and connect underlying RebotArm motor bus
+        self._init_kinematics_if_needed(sdk_root)
         hw_yaml = self._resolve_sdk_hw_yaml()
-        resolved_channel = str(self._transport().get("serial_port") or self._transport().get("channel") or "auto")
+        raw_channel = (
+            serial_port_override
+            or str(self._transport().get("serial_port") or self._transport().get("channel") or "auto")
+        )
         discovered_ports: list[SerialPortInfo] = []
         if self._sdk_arm_factory is not None:
-            arm_sdk = self._sdk_arm_factory(hw_yaml)
-        else:
+            return self._sdk_arm_factory(hw_yaml), hw_yaml, raw_channel, discovered_ports
+
+        try:
+            from reBotArm_control_py.actuator import RebotArm
+        except ImportError as exc:
+            raise RuntimeError(
+                "Seeed `reBotArm_control_py` SDK (or `pin`/`motorbridge`) is not installed. "
+                "Run `git submodule update --init --recursive` and `uv sync --extra hardware`."
+            ) from exc
+        resolved_channel, discovered_ports = resolve_dm_serial_port(raw_channel)
+        arm_sdk = RebotArm(hw_yaml=hw_yaml)
+        if hasattr(arm_sdk, "_channel"):
+            arm_sdk._channel = resolved_channel
+        return arm_sdk, hw_yaml, resolved_channel, discovered_ports
+
+    def _update_motor_meta_from_telemetry(self, telemetry: MotorBusTelemetry) -> None:
+        if not telemetry.per_motor:
+            return
+        with self._lock:
+            for row in telemetry.per_motor:
+                self._motor_meta[str(row["name"])] = dict(row)
+
+    def _stop_zero_poller(self) -> None:
+        self._zero_poll_stop.set()
+        t = self._zero_poll_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=1.5)
+        self._zero_poll_thread = None
+
+    def _connect_impl(self) -> None:
+        self._assert_layer1_verified()
+        with self._lock:
+            if self._online and self._torque_enabled:
+                return
+            existing_sdk = self._arm_sdk
+
+        self._stop_zero_poller()
+        if existing_sdk is not None:
+            # Close any prior read-only/zero-mode bus handle cleanly before full connect
             try:
-                from reBotArm_control_py.actuator import RebotArm
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Seeed `reBotArm_control_py` SDK (or `pin`/`motorbridge`) is not installed. "
-                    "Run `git submodule update --init --recursive` and `uv sync --extra hardware`."
-                ) from exc
-            resolved_channel, discovered_ports = resolve_dm_serial_port(resolved_channel)
-            arm_sdk = RebotArm(hw_yaml=hw_yaml)
-            if hasattr(arm_sdk, "_channel"):
-                arm_sdk._channel = resolved_channel
+                existing_sdk.disconnect()
+            except Exception:
+                pass
+            with self._lock:
+                self._arm_sdk = None
+
+        # 1-2. Initialize kinematics and connect underlying RebotArm motor bus
+        arm_sdk, hw_yaml, resolved_channel, discovered_ports = self._build_sdk_instance()
 
         arm_sdk.connect()
 
@@ -735,6 +825,7 @@ class ReBotB601Adapter(RobotAdapter):
                 pass
             raise
 
+        self._update_motor_meta_from_telemetry(telemetry)
         q_all, qd_all, tau_all = telemetry.q_all, telemetry.qd_all, telemetry.tau_all
         q_arm = np.asarray(q_all[: self._dof], dtype=np.float64).copy()
         qd_arm = np.asarray(qd_all[: self._dof], dtype=np.float64).copy()
@@ -747,6 +838,8 @@ class ReBotB601Adapter(RobotAdapter):
 
         with self._lock:
             self._arm_sdk = arm_sdk
+            self._resolved_serial_port = resolved_channel
+            self._last_connect_error = None
             self._q_meas = q_arm
             self._qd_meas = qd_arm
             self._tau_meas = tau_arm
@@ -774,6 +867,8 @@ class ReBotB601Adapter(RobotAdapter):
 
         with self._lock:
             self._online = True
+            self._torque_enabled = True
+            self._zero_mode = False
             self._controller_stopped = True
             self._is_moving = False
 
@@ -800,7 +895,7 @@ class ReBotB601Adapter(RobotAdapter):
     def _control_loop_cb(self, arm_sdk: Any, _dt: float) -> None:
         """High-frequency motor heartbeat callback running on RebotArm's dedicated thread."""
         with self._lock:
-            if self._estop_latched or not self._online:
+            if self._estop_latched or not self._online or not self._torque_enabled or self._zero_mode:
                 return
             q_tgt = self._q_target.copy()
             vlim = self._vlim_target.copy()
@@ -845,21 +940,65 @@ class ReBotB601Adapter(RobotAdapter):
                         self._gripper_vel_rad_s = float(qd_all[self._dof])
                         self._gripper_torq_nm = float(tau_all[self._dof])
                     self._last_telemetry_at = now
+                if now - self._last_meta_poll_at >= 0.25:
+                    self._last_meta_poll_at = now
+                    self._refresh_motor_meta_nonblocking(arm_sdk)
             except Exception as exc:
                 logger.debug("B601 telemetry poll error: %s", exc)
 
+    def _refresh_motor_meta_nonblocking(self, arm_sdk: Any) -> None:
+        """Read cached per-motor status/temp from motorbridge without issuing extra CAN TX."""
+        motor_map = getattr(arm_sdk, "_motor_map", None)
+        all_joints = getattr(arm_sdk, "_all_joints", None)
+        if not motor_map or not all_joints:
+            return
+        updated: dict[str, dict[str, Any]] = {}
+        for idx, jc in enumerate(all_joints):
+            mot = motor_map.get(jc.name)
+            st = mot.get_state() if mot is not None else None
+            if st is None:
+                updated[jc.name] = {
+                    "name": jc.name,
+                    "motor_id": getattr(jc, "motor_id", idx + 1),
+                    "model": getattr(jc, "model", ""),
+                    "online": False,
+                    "status_code": None,
+                    "status_label": "NO_RESPONSE",
+                    "t_mos": None,
+                    "t_rotor": None,
+                }
+            else:
+                sc = int(getattr(st, "status_code", 0))
+                fc = int(getattr(st, "fault_code", 0))
+                updated[jc.name] = {
+                    "name": jc.name,
+                    "motor_id": getattr(jc, "motor_id", idx + 1),
+                    "model": getattr(jc, "model", ""),
+                    "online": True,
+                    "status_code": sc,
+                    "status_label": decode_damiao_status(sc, fc),
+                    "t_mos": float(getattr(st, "t_mos", 0.0)),
+                    "t_rotor": float(getattr(st, "t_rotor", 0.0)),
+                }
+        with self._lock:
+            self._motor_meta.update(updated)
+
     def disconnect(self, *, park_first: bool = True) -> None:
         """Drop-proof disconnect: smoothly parks arm at <=0.5 rad/s BEFORE disabling torque."""
+        self._stop_zero_poller()
         with self._lock:
             arm_sdk = self._arm_sdk
             online = self._online
+            torque_en = self._torque_enabled
             estopped = self._estop_latched
-        if not online or arm_sdk is None:
+        if arm_sdk is None:
             with self._lock:
                 self._online = False
+                self._torque_enabled = False
+                self._zero_mode = False
             return
 
-        if park_first and not estopped:
+        if online and torque_en and park_first and not estopped:
             try:
                 logger.info("Parking B601 arm smoothly before disabling motor torque...")
                 self.park(speed_scale=0.6)
@@ -868,6 +1007,8 @@ class ReBotB601Adapter(RobotAdapter):
 
         with self._lock:
             self._online = False
+            self._torque_enabled = False
+            self._zero_mode = False
             self._is_moving = False
             self._controller_stopped = True
         try:
@@ -1009,6 +1150,11 @@ class ReBotB601Adapter(RobotAdapter):
         with self._lock:
             if not self._online or self._arm_sdk is None:
                 return MotionResult(ok=False, message="B601 hardware adapter is not connected.")
+            if not self._torque_enabled or self._zero_mode:
+                return MotionResult(
+                    ok=False,
+                    message="B601 motor torque is disabled (zero-calibration mode); re-enable torque first.",
+                )
             if self._estop_latched:
                 return MotionResult(ok=False, message="B601 E-Stop is latched; motion rejected.")
 
@@ -1165,6 +1311,11 @@ class ReBotB601Adapter(RobotAdapter):
         with self._lock:
             if not self._online or self._arm_sdk is None:
                 return MotionResult(ok=False, message="B601 hardware adapter is not connected.")
+            if not self._torque_enabled or self._zero_mode:
+                return MotionResult(
+                    ok=False,
+                    message="B601 motor torque is disabled (zero-calibration mode); re-enable torque first.",
+                )
             if self._estop_latched:
                 return MotionResult(ok=False, message="B601 E-Stop is latched; gripper command rejected.")
             if not getattr(self._arm_sdk, "has_gripper", False):
@@ -1310,8 +1461,14 @@ class ReBotB601Adapter(RobotAdapter):
         logger.error("B601 EMERGENCY STOP issued (%s)", reason)
         return ts, 0.0
 
+    @property
+    def is_estop_latched(self) -> bool:
+        with self._lock:
+            return self._estop_latched
+
     def is_hardware_estop_active(self) -> bool:
-        return self._estop_latched
+        with self._lock:
+            return self._hw_estop_active
 
     def clear_estop_latch(self) -> None:
         with self._lock:
@@ -1348,3 +1505,510 @@ class ReBotB601Adapter(RobotAdapter):
             with self._lock:
                 self._estop_latched = False
                 self._soft_stop_event.clear()
+
+    # --- Per-Motor Diagnostics, Read-Only Probe, Free-Drive & Zero Calibration ---
+
+    def _start_zero_mode_poller(self, arm_sdk: Any) -> None:
+        self._stop_zero_poller()
+        self._zero_poll_stop.clear()
+
+        def _poll_loop() -> None:
+            while not self._zero_poll_stop.is_set():
+                try:
+                    tel = poll_verified_motor_states(
+                        arm_sdk,
+                        arm_dof=self._dof,
+                        max_polls=3,
+                        poll_interval_s=0.02,
+                        require_gripper=False,
+                    )
+                    self._update_motor_meta_from_telemetry(tel)
+                    has_gripper = bool(getattr(arm_sdk, "has_gripper", False)) and self.is_peripheral_installed("gripper")
+                    with self._lock:
+                        self._q_meas = np.asarray(tel.q_all[: self._dof], dtype=np.float64).copy()
+                        self._qd_meas = np.asarray(tel.qd_all[: self._dof], dtype=np.float64).copy()
+                        self._tau_meas = np.asarray(tel.tau_all[: self._dof], dtype=np.float64).copy()
+                        if has_gripper and len(tel.q_all) > self._dof:
+                            self._gripper_pos_rad = float(tel.q_all[self._dof])
+                            self._gripper_vel_rad_s = float(tel.qd_all[self._dof])
+                            self._gripper_torq_nm = float(tel.tau_all[self._dof])
+                        self._last_telemetry_at = time.monotonic()
+                except Exception as exc:
+                    logger.debug("B601 zero-mode read-only poll error: %s", exc)
+                self._zero_poll_stop.wait(0.12)
+
+        self._zero_poll_thread = threading.Thread(
+            target=_poll_loop,
+            name="b601-zero-mode-poller",
+            daemon=True,
+        )
+        self._zero_poll_thread.start()
+
+    def read_motor_diagnostics(self) -> dict[str, Any]:
+        """Return live per-joint & gripper telemetry, temps, limits, and USB serial diagnostics."""
+        joint_labels = [
+            "J1 底座旋转",
+            "J2 肩部俯仰",
+            "J3 肘部俯仰",
+            "J4 腕部俯仰",
+            "J5 腕部偏航",
+            "J6 末端滚转",
+        ]
+        arm = self.read_arm_state()
+        grip = self.read_gripper_feedback()
+        limits = self._config.hardware.arm_limits
+        ports = discover_dm_serial_ports()
+
+        with self._lock:
+            online = self._online
+            torque_en = self._torque_enabled
+            zero_mode = self._zero_mode
+            connect_err = self._last_connect_error
+            resolved_port = self._resolved_serial_port or str(self._transport().get("serial_port", "auto"))
+            meta_copy = {k: dict(v) for k, v in self._motor_meta.items()}
+            g_pos = self._gripper_pos_rad
+            g_vel = self._gripper_vel_rad_s
+            g_tau = self._gripper_torq_nm
+            has_gripper_cfg = self.is_peripheral_installed("gripper")
+
+        closed_rad = self._gripper_closed_rad()
+        open_rad = self._gripper_open_rad()
+        motors: list[dict[str, Any]] = []
+        for idx in range(self._dof):
+            jname = f"joint{idx + 1}"
+            m = meta_copy.get(jname, {})
+            pos = float(arm.joint_positions_rad[idx]) if idx < len(arm.joint_positions_rad) else 0.0
+            vel = float(arm.joint_velocities_rad_s[idx]) if idx < len(arm.joint_velocities_rad_s) else 0.0
+            tau = float(arm.joint_torques_nm[idx]) if idx < len(arm.joint_torques_nm) else 0.0
+            lo = float(limits.joint_min_rad[idx]) if idx < len(limits.joint_min_rad) else -3.14
+            hi = float(limits.joint_max_rad[idx]) if idx < len(limits.joint_max_rad) else 3.14
+            m_online = bool(m.get("online", online))
+            m_status = str(
+                m.get("status_label")
+                or ("ENABLED" if (online and torque_en) else ("DISABLED" if zero_mode else "OFFLINE"))
+            )
+            mid_int = int(m.get("motor_id", idx + 1))
+            motors.append(
+                {
+                    "name": jname,
+                    "label": joint_labels[idx] if idx < len(joint_labels) else f"J{idx + 1}",
+                    "motor_id": f"0x{mid_int:02X}",
+                    "model": str(m.get("model") or ("4340P" if idx < 3 else "4310")),
+                    "online": m_online,
+                    "status_code": m.get("status_code"),
+                    "status_label": m_status,
+                    "pos_rad": round(pos, 5),
+                    "pos_deg": round(math.degrees(pos), 2),
+                    "vel_rad_s": round(vel, 4),
+                    "torque_nm": round(tau, 3),
+                    "t_mos_c": m.get("t_mos"),
+                    "t_rotor_c": m.get("t_rotor"),
+                    "min_rad": round(lo, 3),
+                    "max_rad": round(hi, 3),
+                    "within_limits": bool(lo - 0.06 <= pos <= hi + 0.06),
+                }
+            )
+
+        if has_gripper_cfg:
+            gm = meta_copy.get("gripper", {})
+            g_online = bool(gm.get("online", online))
+            g_status = str(
+                gm.get("status_label")
+                or ("ENABLED" if (online and torque_en) else ("DISABLED" if zero_mode else "OFFLINE"))
+            )
+            motors.append(
+                {
+                    "name": "gripper",
+                    "label": "Gripper 夹爪",
+                    "motor_id": f"0x{int(gm.get('motor_id', 7)):02X}",
+                    "model": str(gm.get("model") or "4310"),
+                    "online": g_online,
+                    "status_code": gm.get("status_code"),
+                    "status_label": g_status,
+                    "pos_rad": round(g_pos, 5),
+                    "pos_deg": round(math.degrees(g_pos), 2),
+                    "vel_rad_s": round(g_vel, 4),
+                    "torque_nm": round(g_tau, 3),
+                    "t_mos_c": gm.get("t_mos"),
+                    "t_rotor_c": gm.get("t_rotor"),
+                    "min_rad": round(min(closed_rad, open_rad), 3),
+                    "max_rad": round(max(closed_rad, open_rad), 3),
+                    "within_limits": True,
+                }
+            )
+
+        return {
+            "adapter": self.adapter_name,
+            "is_simulation": False,
+            "connected": online,
+            "torque_enabled": torque_en,
+            "zero_mode": zero_mode,
+            "layer1_verified": bool(self._config.hardware.layer1_safety_record.verified),
+            "connect_error": connect_err,
+            "serial_port": resolved_port,
+            "available_ports": [
+                {
+                    "device": p.device,
+                    "by_id": p.by_id,
+                    "vid": p.vid,
+                    "pid": p.pid,
+                    "manufacturer": p.manufacturer,
+                    "product": p.product,
+                    "is_dm_candidate": p.is_dm_candidate,
+                    "is_likely_non_can": p.is_likely_non_can,
+                }
+                for p in ports
+            ],
+            "gripper_closed_rad": round(closed_rad, 4),
+            "gripper_open_rad": round(open_rad, 4),
+            "gripper_open_ratio": grip.open_ratio,
+            "ee_pose": arm.ee_pose.model_dump(),
+            "motors": motors,
+        }
+
+    def probe_read_only(self, *, serial_port: str | None = None) -> dict[str, Any]:
+        """Zero-torque read-only bus telemetry refresh (safe even while Layer-1 unverified or offline)."""
+        with self._lock:
+            active_sdk = self._arm_sdk
+            online = self._online
+            torque_en = self._torque_enabled
+
+        if active_sdk is not None and online and torque_en:
+            # Already streaming at 200Hz; just refresh metadata from live cache without stalling bus
+            self._refresh_motor_meta_nonblocking(active_sdk)
+            return self.read_motor_diagnostics()
+
+        if active_sdk is not None:
+            tel = poll_verified_motor_states(
+                active_sdk,
+                arm_dof=self._dof,
+                max_polls=12,
+                poll_interval_s=0.025,
+                require_gripper=False,
+            )
+            self._update_motor_meta_from_telemetry(tel)
+            with self._lock:
+                self._q_meas = np.asarray(tel.q_all[: self._dof], dtype=np.float64).copy()
+                self._qd_meas = np.asarray(tel.qd_all[: self._dof], dtype=np.float64).copy()
+                self._tau_meas = np.asarray(tel.tau_all[: self._dof], dtype=np.float64).copy()
+                if len(tel.q_all) > self._dof:
+                    self._gripper_pos_rad = float(tel.q_all[self._dof])
+                    self._gripper_vel_rad_s = float(tel.qd_all[self._dof])
+                    self._gripper_torq_nm = float(tel.tau_all[self._dof])
+                self._last_telemetry_at = time.monotonic()
+            return self.read_motor_diagnostics()
+
+        # Disconnected: open a temporary zero-torque read-only connection, poll once, then close
+        temp_sdk, _hw_yaml, resolved_channel, _ports = self._build_sdk_instance(serial_port_override=serial_port)
+        temp_sdk.connect()
+        try:
+            tel = poll_verified_motor_states(
+                temp_sdk,
+                arm_dof=self._dof,
+                max_polls=20,
+                poll_interval_s=0.03,
+                require_gripper=False,
+            )
+            self._update_motor_meta_from_telemetry(tel)
+            with self._lock:
+                self._resolved_serial_port = resolved_channel
+                self._q_meas = np.asarray(tel.q_all[: self._dof], dtype=np.float64).copy()
+                self._qd_meas = np.asarray(tel.qd_all[: self._dof], dtype=np.float64).copy()
+                self._tau_meas = np.asarray(tel.tau_all[: self._dof], dtype=np.float64).copy()
+                if len(tel.q_all) > self._dof:
+                    self._gripper_pos_rad = float(tel.q_all[self._dof])
+                    self._gripper_vel_rad_s = float(tel.qd_all[self._dof])
+                    self._gripper_torq_nm = float(tel.tau_all[self._dof])
+                self._last_telemetry_at = time.monotonic()
+        finally:
+            try:
+                temp_sdk.disconnect()
+            except Exception:
+                pass
+        return self.read_motor_diagnostics()
+
+    def set_torque_enabled(self, enabled: bool) -> dict[str, Any]:
+        """Toggle motor torque: False enters zero-torque free-drive for manual zeroing; True re-locks."""
+        if not enabled:
+            with self._lock:
+                arm_sdk = self._arm_sdk
+            if arm_sdk is not None:
+                try:
+                    arm_sdk.stop_control_loop()
+                except Exception:
+                    pass
+                try:
+                    arm_sdk.disable_all()
+                except Exception as exc:
+                    logger.warning("B601 disable_all() warning: %s", exc)
+                with self._lock:
+                    self._torque_enabled = False
+                    self._zero_mode = True
+                    self._is_moving = False
+                    self._controller_stopped = True
+                self._start_zero_mode_poller(arm_sdk)
+                return {
+                    "ok": True,
+                    "torque_enabled": False,
+                    "zero_mode": True,
+                    "message": "已释放全部电机力矩（自由手掰校零模式），页面正实时刷新各关节与夹爪角度。",
+                    "diagnostics": self.read_motor_diagnostics(),
+                }
+
+            # Not connected yet: open a read-only zero-torque bus session (works even if Layer-1 unverified!)
+            ro_sdk, _hw_yaml, resolved_channel, _ports = self._build_sdk_instance()
+            ro_sdk.connect()
+            try:
+                ro_sdk.disable_all()
+            except Exception:
+                pass
+            tel = poll_verified_motor_states(
+                ro_sdk,
+                arm_dof=self._dof,
+                max_polls=20,
+                poll_interval_s=0.03,
+                require_gripper=False,
+            )
+            self._update_motor_meta_from_telemetry(tel)
+            with self._lock:
+                self._arm_sdk = ro_sdk
+                self._resolved_serial_port = resolved_channel
+                self._torque_enabled = False
+                self._zero_mode = True
+                self._q_meas = np.asarray(tel.q_all[: self._dof], dtype=np.float64).copy()
+                self._qd_meas = np.asarray(tel.qd_all[: self._dof], dtype=np.float64).copy()
+                self._tau_meas = np.asarray(tel.tau_all[: self._dof], dtype=np.float64).copy()
+                if len(tel.q_all) > self._dof:
+                    self._gripper_pos_rad = float(tel.q_all[self._dof])
+                    self._gripper_vel_rad_s = float(tel.qd_all[self._dof])
+                    self._gripper_torq_nm = float(tel.tau_all[self._dof])
+                self._last_telemetry_at = time.monotonic()
+            self._start_zero_mode_poller(ro_sdk)
+            return {
+                "ok": True,
+                "torque_enabled": False,
+                "zero_mode": True,
+                "message": f"已在 {resolved_channel} 建立零力矩手掰校零会话（未使能任何电机力矩）。",
+                "diagnostics": self.read_motor_diagnostics(),
+            }
+
+        # Re-enabling torque requires Layer-1 verification (Hard Invariant #8) and zero-jump target lock!
+        self._assert_layer1_verified()
+        self._stop_zero_poller()
+        with self._lock:
+            arm_sdk = self._arm_sdk
+        if arm_sdk is None:
+            self.connect()
+            return {
+                "ok": True,
+                "torque_enabled": True,
+                "zero_mode": False,
+                "message": "机械臂已重新连接并零跳变使能锁定。",
+                "diagnostics": self.read_motor_diagnostics(),
+            }
+
+        has_gripper = bool(getattr(arm_sdk, "has_gripper", False)) and self.is_peripheral_installed("gripper")
+        tel = poll_verified_motor_states(
+            arm_sdk,
+            arm_dof=self._dof,
+            max_polls=20,
+            poll_interval_s=0.03,
+            require_gripper=has_gripper,
+        )
+        if tel.missing_arm_motors or tel.faulted_motors:
+            raise RuntimeError(
+                "重新使能失败：电机反馈异常 "
+                f"(missing={tel.missing_arm_motors}, faulted={tel.faulted_motors})。"
+            )
+        self._update_motor_meta_from_telemetry(tel)
+        init_vlim = np.full(self._dof, self._default_safe_joint_vel(), dtype=np.float64)
+        with self._lock:
+            self._q_meas = np.asarray(tel.q_all[: self._dof], dtype=np.float64).copy()
+            self._qd_meas = np.asarray(tel.qd_all[: self._dof], dtype=np.float64).copy()
+            self._tau_meas = np.asarray(tel.tau_all[: self._dof], dtype=np.float64).copy()
+            self._q_target = self._q_meas.copy()  # Zero-jump lock!
+            self._vlim_target = init_vlim
+            if has_gripper and len(tel.q_all) > self._dof:
+                self._gripper_pos_rad = float(tel.q_all[self._dof])
+                self._gripper_target_rad = self._gripper_pos_rad
+            self._last_telemetry_at = time.monotonic()
+            self._last_connect_error = None
+
+        arm_sdk.arm.mode_pos_vel(vlim=init_vlim)
+        if has_gripper:
+            arm_sdk.gripper.mode_mit()
+        arm_sdk.arm.enable()
+        if has_gripper:
+            arm_sdk.gripper.enable()
+        ctrl_rate = float(self._transport().get("control_rate_hz", 200.0))
+        with self._lock:
+            self._online = True
+            self._torque_enabled = True
+            self._zero_mode = False
+            self._is_moving = False
+            self._controller_stopped = True
+        arm_sdk.start_control_loop(self._control_loop_cb, rate=ctrl_rate)
+        return {
+            "ok": True,
+            "torque_enabled": True,
+            "zero_mode": False,
+            "message": "电机已零跳变锁定当前姿态并重新使能。",
+            "diagnostics": self.read_motor_diagnostics(),
+        }
+
+    def zero_joints(
+        self,
+        joint_names: list[str] | None = None,
+        *,
+        serial_port: str | None = None,
+    ) -> dict[str, Any]:
+        """Write motor software zero position (`set_zero_position()`) while motors are disabled.
+
+        Works for all arm joints (default), a single joint (e.g. `['joint2']`), or `['gripper']`.
+        Motors are strictly kept disabled (zero torque) throughout zero calibration.
+        """
+        targets = joint_names or [f"joint{i}" for i in range(1, self._dof + 1)]
+        created_temp = False
+        with self._lock:
+            arm_sdk = self._arm_sdk
+            was_zero_mode = self._zero_mode
+
+        self._stop_zero_poller()
+        if arm_sdk is None:
+            arm_sdk, _hw_yaml, resolved_channel, _ports = self._build_sdk_instance(serial_port_override=serial_port)
+            arm_sdk.connect()
+            created_temp = True
+            with self._lock:
+                self._resolved_serial_port = resolved_channel
+        else:
+            try:
+                arm_sdk.stop_control_loop()
+            except Exception:
+                pass
+            with self._lock:
+                self._torque_enabled = False
+                self._zero_mode = True
+
+        zeroed: list[str] = []
+        errors: list[str] = []
+        try:
+            arm_sdk.disable_all()
+            time.sleep(0.25)
+
+            motor_map = getattr(arm_sdk, "_motor_map", None)
+            ctrl_map = getattr(arm_sdk, "_ctrl_map", None)
+            if not motor_map:
+                raise RuntimeError("Underlying SDK does not expose per-motor map for zero calibration.")
+
+            for jname in targets:
+                mot = motor_map.get(jname)
+                if mot is None:
+                    errors.append(f"{jname}: 未在电机配置中找到")
+                    continue
+                # Wait for motor to confirm DISABLED (status_code == 0) before writing zero
+                ready = False
+                for _ in range(25):
+                    try:
+                        mot.request_feedback()
+                    except Exception:
+                        pass
+                    time.sleep(0.025)
+                    for ctrl in (ctrl_map or {}).values():
+                        try:
+                            ctrl.poll_feedback_once()
+                        except Exception:
+                            pass
+                    st = mot.get_state()
+                    if st is not None and int(getattr(st, "status_code", -1)) == 0:
+                        ready = True
+                        break
+                if not ready:
+                    errors.append(f"{jname}: 未收到失能态(status=0)反馈，跳过校零")
+                    continue
+                try:
+                    mot.set_zero_position()
+                    zeroed.append(jname)
+                except Exception as exc:
+                    errors.append(f"{jname}: 写零失败 ({exc})")
+                time.sleep(0.1)
+
+            # Re-poll fresh encoder positions right after zeroing
+            tel = poll_verified_motor_states(
+                arm_sdk,
+                arm_dof=self._dof,
+                max_polls=15,
+                poll_interval_s=0.03,
+                require_gripper=False,
+            )
+            self._update_motor_meta_from_telemetry(tel)
+            with self._lock:
+                self._q_meas = np.asarray(tel.q_all[: self._dof], dtype=np.float64).copy()
+                self._qd_meas = np.asarray(tel.qd_all[: self._dof], dtype=np.float64).copy()
+                self._tau_meas = np.asarray(tel.tau_all[: self._dof], dtype=np.float64).copy()
+                self._q_target = self._q_meas.copy()
+                if len(tel.q_all) > self._dof:
+                    self._gripper_pos_rad = float(tel.q_all[self._dof])
+                    self._gripper_target_rad = self._gripper_pos_rad
+                self._last_telemetry_at = time.monotonic()
+        finally:
+            if created_temp:
+                try:
+                    arm_sdk.disconnect()
+                except Exception:
+                    pass
+            elif was_zero_mode or not self._torque_enabled:
+                self._start_zero_mode_poller(arm_sdk)
+
+        ok = len(zeroed) > 0 and len(errors) == 0
+        msg = (
+            f"校零完成：已将 {zeroed} 当前位置写入电机零点（电机保持失能状态，确认安全后可点击“重新使能锁定”）。"
+            if ok
+            else f"校零部分或全部失败（成功={zeroed}，异常={'; '.join(errors)}）。"
+        )
+        return {
+            "ok": ok,
+            "zeroed_joints": zeroed,
+            "errors": errors,
+            "message": msg,
+            "diagnostics": self.read_motor_diagnostics(),
+        }
+
+    def calibrate_gripper_endpoint(
+        self,
+        endpoint: str,
+        *,
+        rad: float | None = None,
+    ) -> dict[str, Any]:
+        """Record live (or explicit) gripper motor angle as 'closed' or 'open' endpoint & persist."""
+        if endpoint not in ("closed", "open"):
+            return {"ok": False, "message": "endpoint 必须为 'closed' 或 'open'。"}
+        if rad is None:
+            # Refresh live reading if disconnected or in zero mode
+            if not (self._online and self._torque_enabled):
+                try:
+                    self.probe_read_only()
+                except Exception:
+                    pass
+            with self._lock:
+                val = float(self._gripper_pos_rad)
+        else:
+            val = float(rad)
+
+        with self._lock:
+            t = dict(self._config.hardware.transport or {})
+            key = "gripper_closed_rad" if endpoint == "closed" else "gripper_open_rad"
+            t[key] = round(val, 4)
+            self._config.hardware.transport = t
+        self._save_persisted_gripper_calibration()
+        return {
+            "ok": True,
+            "endpoint": endpoint,
+            "value_rad": round(val, 4),
+            "gripper_closed_rad": round(self._gripper_closed_rad(), 4),
+            "gripper_open_rad": round(self._gripper_open_rad(), 4),
+            "message": (
+                f"已将夹爪 {endpoint} 端点标定为 {val:+.4f} rad 并持久化保存 "
+                f"（当前闭合={self._gripper_closed_rad():+.4f} rad，张开={self._gripper_open_rad():+.4f} rad）。"
+            ),
+            "diagnostics": self.read_motor_diagnostics(),
+        }

@@ -168,6 +168,7 @@ class RobotRuntime:
         register_builtin_runtime_tools(self, self.tool_registry)
 
         self._started = False
+        self.robot_connect_error: str | None = None
 
     @property
     def data_dir(self) -> Path:
@@ -236,7 +237,30 @@ class RobotRuntime:
             self.event_bus.bind_loop(asyncio.get_running_loop())
         except RuntimeError:
             pass
-        self.robot.connect()
+        try:
+            self.robot.connect()
+            self.robot_connect_error = None
+        except Exception as exc:
+            # Degraded startup: allow `rebot-agent serve` & Web UI to launch even if serial/CAN is
+            # unplugged, busy, or Layer-1 is not yet verified. SafetySupervisor enters fail-closed
+            # FAULT_STOP so NO physical motion can execute while offline or unverified.
+            self.robot_connect_error = str(exc)
+            logger.warning(
+                "Robot adapter '%s' failed to connect during startup; starting in degraded offline mode "
+                "(Web UI & diagnostics remain available, physical motion stays blocked): %s",
+                self.robot.adapter_name,
+                exc,
+            )
+            if "Layer-1" in str(exc):
+                logger.warning(
+                    "Hint: `configs/hardware_b601_dm.yaml` is the unverified repo template. "
+                    "For verified local B601-DM hardware, launch with `--config data/hardware_b601_dm_local.yaml`."
+                )
+                # Best-effort zero-torque read-only probe so Web UI immediately shows live joint telemetry
+                try:
+                    await asyncio.to_thread(self.robot.probe_read_only)
+                except Exception:
+                    pass
         self.safety.start()
         self.load_persisted_workspace()
         self.calibration.load_persisted_calibration()
@@ -268,8 +292,73 @@ class RobotRuntime:
             pass
         self.calibration.close()
         self.safety.stop()
-        self.robot.disconnect()
+        try:
+            self.robot.disconnect()
+        except Exception as exc:
+            logger.warning("Robot disconnect during shutdown raised error: %s", exc)
         self._started = False
+
+    async def reconnect_robot(self, *, serial_port: str | None = None) -> dict[str, Any]:
+        """Attempt to (re-)connect the robot adapter and recover SafetySupervisor if healthy."""
+        try:
+            await self.executor.soft_stop_all(reason="Reconnecting robot adapter")
+        except Exception:
+            pass
+        if serial_port is not None:
+            t = dict(self.config.hardware.transport or {})
+            t["serial_port"] = serial_port.strip() or "auto"
+            self.config.hardware.transport = t
+        try:
+            await asyncio.to_thread(self.robot.disconnect)
+        except Exception:
+            pass
+        try:
+            await asyncio.to_thread(self.robot.connect)
+            self.robot_connect_error = None
+        except Exception as exc:
+            self.robot_connect_error = str(exc)
+            self.hardware_profile.refresh_world_snapshot()
+            return {
+                "ok": False,
+                "connected": self.robot.is_online(),
+                "connect_error": self.robot_connect_error,
+                "message": f"机械臂重连失败：{exc}",
+                "diagnostics": self.robot.read_motor_diagnostics(),
+            }
+
+        # Re-run safety self-check so SafetySupervisor exits startup offline FAULT_STOP cleanly
+        reset_ok = False
+        reset_msg = "已连接"
+        try:
+            reset_ok, reset_msg = await asyncio.to_thread(
+                self.safety.reset_safety,
+                "hardware_reconnect",
+                "Operator reconnected robot arm from console",
+                operator_confirmed=True,
+            )
+        except Exception as exc:
+            reset_msg = str(exc)
+
+        self.hardware_profile.refresh_world_snapshot()
+        await self.event_bus.publish(
+            "hardware.reconnected",
+            {
+                "adapter": self.robot.adapter_name,
+                "connected": self.robot.is_online(),
+                "safety_state": self.safety.state.value,
+                "safety_reset_ok": reset_ok,
+            },
+            source="robot_runtime",
+        )
+        return {
+            "ok": True,
+            "connected": self.robot.is_online(),
+            "connect_error": None,
+            "safety_state": self.safety.state.value,
+            "safety_reset_ok": reset_ok,
+            "message": f"机械臂已成功连接（安全状态：{self.safety.state.value}，{reset_msg}）。",
+            "diagnostics": self.robot.read_motor_diagnostics(),
+        }
 
     async def call_tool(
         self,

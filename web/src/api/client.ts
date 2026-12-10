@@ -5,6 +5,9 @@ export interface SystemOverview {
     target_platform: string;
     adapter: string;
     arm_online: boolean;
+    arm_connect_error?: string | null;
+    torque_enabled?: boolean;
+    zero_mode?: boolean;
     is_simulation: boolean;
     hardware_model: string;
     driver_version: string;
@@ -1115,6 +1118,59 @@ export const api = {
       hardware_profile: HardwareProfileSnapshot;
       unavailable_tools: UnavailableToolItem[];
     }>("/api/v1/hardware/profile/reset", { method: "POST" }),
+  getArmMotors: () => request<ArmMotorsDiagnostics>("/api/v1/hardware/arm/motors"),
+  probeArmMotors: (serial_port?: string) =>
+    request<{ ok: boolean; diagnostics: ArmMotorsDiagnostics }>("/api/v1/hardware/arm/probe", {
+      method: "POST",
+      body: JSON.stringify({ serial_port: serial_port || null }),
+    }),
+  reconnectArm: (serial_port?: string) =>
+    request<{
+      ok: boolean;
+      connected: boolean;
+      connect_error?: string | null;
+      safety_state?: string;
+      message: string;
+      diagnostics: ArmMotorsDiagnostics;
+    }>("/api/v1/hardware/arm/reconnect", {
+      method: "POST",
+      body: JSON.stringify({ serial_port: serial_port || null }),
+    }),
+  setArmTorque: (enabled: boolean, confirm_arm_supported: boolean) =>
+    request<{
+      ok: boolean;
+      torque_enabled: boolean;
+      zero_mode: boolean;
+      message: string;
+      diagnostics: ArmMotorsDiagnostics;
+    }>("/api/v1/hardware/arm/torque", {
+      method: "POST",
+      body: JSON.stringify({ enabled, confirm_arm_supported }),
+    }),
+  zeroArmJoints: (joints: string[] | null, confirm_zero: boolean, serial_port?: string) =>
+    request<{
+      ok: boolean;
+      zeroed_joints: string[];
+      errors?: string[];
+      message: string;
+      diagnostics: ArmMotorsDiagnostics;
+    }>("/api/v1/hardware/arm/zero", {
+      method: "POST",
+      body: JSON.stringify({ joints, confirm_zero, serial_port: serial_port || null }),
+    }),
+  calibrateGripperEndpoint: (endpoint: "closed" | "open", rad?: number) =>
+    request<{
+      ok: boolean;
+      endpoint: string;
+      value_rad: number;
+      gripper_closed_rad: number;
+      gripper_open_rad: number;
+      message: string;
+      diagnostics: ArmMotorsDiagnostics;
+    }>("/api/v1/hardware/arm/gripper-calibration", {
+      method: "POST",
+      body: JSON.stringify({ endpoint, rad: rad ?? null }),
+    }),
   getMemory: (params?: { query?: string; category?: string }) => {
     const qs = new URLSearchParams();
     if (params?.query) qs.set("query", params.query);
@@ -1416,4 +1472,59 @@ export interface ContextPreviewPayload {
     dynamic_turn_context: number;
     tool_schemas_mcp: number;
   };
+}
+
+export interface SerialPortCandidate {
+  device: string;
+  by_id?: string | null;
+  vid: string;
+  pid: string;
+  manufacturer: string;
+  product: string;
+  is_dm_candidate: boolean;
+  is_likely_non_can: boolean;
+}
+
+export interface ArmMotorItem {
+  name: string;
+  label: string;
+  motor_id: string;
+  model: string;
+  online: boolean;
+  status_code?: number | null;
+  status_label: string;
+  pos_rad: number;
+  pos_deg: number;
+  vel_rad_s: number;
+  torque_nm: number;
+  t_mos_c?: number | null;
+  t_rotor_c?: number | null;
+  min_rad: number;
+  max_rad: number;
+  within_limits: boolean;
+}
+
+export interface ArmMotorsDiagnostics {
+  adapter: string;
+  is_simulation: boolean;
+  connected: boolean;
+  torque_enabled: boolean;
+  zero_mode: boolean;
+  layer1_verified?: boolean;
+  safety_state?: string;
+  connect_error?: string | null;
+  serial_port?: string | null;
+  available_ports: SerialPortCandidate[];
+  gripper_closed_rad: number;
+  gripper_open_rad: number;
+  gripper_open_ratio: number;
+  ee_pose: {
+    x: number;
+    y: number;
+    z: number;
+    roll: number;
+    pitch: number;
+    yaw: number;
+  };
+  motors: ArmMotorItem[];
 }

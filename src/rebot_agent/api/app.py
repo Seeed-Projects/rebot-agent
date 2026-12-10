@@ -320,6 +320,30 @@ class SkillWorkflowRunBody(BaseModel):
     auto_confirm: bool = False
 
 
+class ArmReconnectBody(BaseModel):
+    serial_port: str | None = None
+
+
+class ArmProbeBody(BaseModel):
+    serial_port: str | None = None
+
+
+class ArmTorqueBody(BaseModel):
+    enabled: bool
+    confirm_arm_supported: bool = False
+
+
+class ArmZeroBody(BaseModel):
+    joints: list[str] | None = None
+    confirm_zero: bool = False
+    serial_port: str | None = None
+
+
+class GripperCalibBody(BaseModel):
+    endpoint: str  # "closed" | "open"
+    rad: float | None = None
+
+
 def create_app(
     runtime: AgentRuntime | None = None,
     *,
@@ -426,6 +450,9 @@ def create_app(
                 "target_platform": rt.config.system.target_platform,
                 "adapter": rt.robot.adapter_name,
                 "arm_online": rt.robot.is_online(),
+                "arm_connect_error": rt.robot_runtime.robot_connect_error,
+                "torque_enabled": bool(getattr(rt.robot, "_torque_enabled", rt.robot.is_online())),
+                "zero_mode": bool(getattr(rt.robot, "_zero_mode", False)),
                 "is_simulation": rt.robot.is_simulation,
                 "hardware_model": rt.config.hardware.model_name,
                 "driver_version": rt.config.hardware.driver_version,
@@ -1099,6 +1126,109 @@ def create_app(
             "hardware_profile": snap.model_dump(),
             "unavailable_tools": rt.tool_registry.list_unavailable_for_hardware(),
         }
+
+    # --- 3.65 Per-Motor Telemetry, Zero Calibration & Reconnect ---
+
+    @app.get("/api/v1/hardware/arm/motors")
+    async def get_arm_motors() -> dict[str, Any]:
+        diag = await asyncio.to_thread(rt.robot.read_motor_diagnostics)
+        if not diag.get("connect_error") and rt.robot_runtime.robot_connect_error:
+            diag["connect_error"] = rt.robot_runtime.robot_connect_error
+        diag["safety_state"] = rt.safety.state.value
+        diag["layer1_verified"] = bool(rt.config.hardware.layer1_safety_record.verified)
+        return diag
+
+    @app.post("/api/v1/hardware/arm/probe")
+    async def probe_arm_motors(body: ArmProbeBody | None = None) -> dict[str, Any]:
+        port = body.serial_port if body is not None else None
+        try:
+            diag = await asyncio.to_thread(rt.robot.probe_read_only, serial_port=port)
+            if not diag.get("connect_error") and rt.robot_runtime.robot_connect_error:
+                diag["connect_error"] = rt.robot_runtime.robot_connect_error
+            diag["safety_state"] = rt.safety.state.value
+            diag["layer1_verified"] = bool(rt.config.hardware.layer1_safety_record.verified)
+            return {"ok": True, "diagnostics": diag}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"只读探测电机状态失败：{exc}") from exc
+
+    @app.post("/api/v1/hardware/arm/reconnect")
+    async def reconnect_arm(body: ArmReconnectBody | None = None) -> dict[str, Any]:
+        port = body.serial_port if body is not None else None
+        return await rt.robot_runtime.reconnect_robot(serial_port=port)
+
+    @app.post("/api/v1/hardware/arm/torque")
+    async def set_arm_torque(body: ArmTorqueBody) -> dict[str, Any]:
+        if not body.enabled and not body.confirm_arm_supported:
+            raise HTTPException(
+                status_code=400,
+                detail="释放电机力矩前必须确认机械臂已被扶稳或处于安全折叠位（confirm_arm_supported=true）。",
+            )
+        try:
+            if not body.enabled:
+                await rt.executor.soft_stop_all(reason="Operator disabled motor torque for zero calibration")
+                rt.safety.block_motion("Motor torque disabled for zero calibration")
+            res = await asyncio.to_thread(rt.robot.set_torque_enabled, body.enabled)
+            if body.enabled and res.get("ok"):
+                rt.robot_runtime.robot_connect_error = None
+                rt.safety.unblock_motion()
+                if rt.safety.state.value in ("FAULT_STOP", "RECOVERY_REQUIRED"):
+                    try:
+                        await asyncio.to_thread(
+                            rt.safety.reset_safety,
+                            "torque_reenable",
+                            "Operator re-enabled motor torque after zero calibration",
+                            operator_confirmed=True,
+                        )
+                    except Exception:
+                        pass
+            rt.hardware_profile.refresh_world_snapshot()
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/hardware/arm/zero")
+    async def zero_arm_joints(body: ArmZeroBody) -> dict[str, Any]:
+        if not body.confirm_zero:
+            raise HTTPException(
+                status_code=400,
+                detail="执行电机校零前必须显式确认（confirm_zero=true），并确保机械臂已摆正至零点姿态。",
+            )
+        try:
+            await rt.executor.soft_stop_all(reason="Operator requested joint zero calibration")
+            rt.safety.block_motion("Zero calibration in progress (motors disabled)")
+            res = await asyncio.to_thread(
+                rt.robot.zero_joints,
+                body.joints,
+                serial_port=body.serial_port,
+            )
+            rt.world.update_arm_state(rt.robot.read_arm_state())
+            rt.world.update_gripper_feedback(rt.robot.read_gripper_feedback())
+            await rt.event_bus.publish(
+                "hardware.zero_calibrated",
+                {
+                    "ok": res.get("ok", False),
+                    "zeroed_joints": res.get("zeroed_joints", []),
+                },
+                source="api",
+            )
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"校零失败：{exc}") from exc
+
+    @app.post("/api/v1/hardware/arm/gripper-calibration")
+    async def calibrate_gripper(body: GripperCalibBody) -> dict[str, Any]:
+        if body.endpoint not in ("closed", "open"):
+            raise HTTPException(status_code=400, detail="endpoint 必须为 'closed' 或 'open'。")
+        try:
+            res = await asyncio.to_thread(
+                rt.robot.calibrate_gripper_endpoint,
+                body.endpoint,
+                rad=body.rad,
+            )
+            rt.world.update_gripper_feedback(rt.robot.read_gripper_feedback())
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- 3.7 Persistent Markdown Memory (MEMORY.md) ---
 

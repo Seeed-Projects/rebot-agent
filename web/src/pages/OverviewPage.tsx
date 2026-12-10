@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Cpu, PlugZap, Plus, Radar, RefreshCw, RotateCcw, ShieldAlert, Trash2, Wrench } from "lucide-react";
 import { api, type SystemOverview, type WorldPayload } from "../api/client";
+import { ArmMotorsPanel } from "../components/ArmMotorsPanel";
 import { DeskMap } from "../components/DeskMap";
 import { StatusBadge } from "../components/StatusBadge";
 
@@ -125,6 +126,14 @@ export const OverviewPage: React.FC<Props> = ({ overview, world, onRefresh, onOp
           <div className="mt-1 text-xs text-slate-400">
             {overview.system.hardware_model} · {overview.system.adapter}
           </div>
+          {!overview.system.arm_online && overview.system.arm_connect_error && (
+            <div
+              className="mt-1 truncate text-[11px] text-rose-300"
+              title={overview.system.arm_connect_error}
+            >
+              离线原因：{overview.system.arm_connect_error}
+            </div>
+          )}
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
@@ -175,6 +184,9 @@ export const OverviewPage: React.FC<Props> = ({ overview, world, onRefresh, onOp
           </div>
         </div>
       </div>
+
+      {/* Per-Motor Live Positions, Torque Control, Zero Calibration & Reconnect */}
+      <ArmMotorsPanel onRefreshGlobal={onRefresh} />
 
       {/* Main Split: 2D Desk Map + Active Task / Arm Telemetry */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
