@@ -296,6 +296,22 @@ def _build_simulation_mcp_model(
                     ]
                 )
 
+            if tname == "read_memory":
+                entries = data.get("entries") or []
+                if not entries:
+                    return ModelResponse(parts=[TextPart(content="当前 MEMORY.md 中还没有保存长期记忆。")])
+                lines = [f"- [{e.get('memory_id')}] ({e.get('category')}) {e.get('content')}" for e in entries[:10]]
+                return ModelResponse(
+                    parts=[
+                        TextPart(
+                            content=f"已从 MEMORY.md 读取到 {len(entries)} 条持久化记忆：\n" + "\n".join(lines)
+                        )
+                    ]
+                )
+
+            if tname in ("save_memory", "delete_memory"):
+                return ModelResponse(parts=[TextPart(content=msg_text or "已更新持久化记忆 MEMORY.md。")])
+
             if tname == "submit_plan" or tname == "run_skill_workflow":
                 task_id = payload.get("task_id", "")
                 if status == "accepted":
@@ -348,6 +364,47 @@ def _build_simulation_mcp_model(
                                 tool_name=tname,
                                 args={"wait": wait_for_completion},
                                 tool_call_id="call_plugin_1",
+                            )
+                        ]
+                    )
+
+        # Persistent memory commands (MEMORY.md) -> Direct Tool Call
+        if any(k in low for k in ("查看记忆", "我的记忆", "你记得", "记住什么", "读记忆", "read memory", "my preferences")):
+            if "read_memory" in available_names:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name="read_memory", args={}, tool_call_id="call_mem_read_1")]
+                )
+
+        for prefix in ("请记住", "帮我记住", "记住：", "记住:", "记住", "remember that ", "remember "):
+            if low.startswith(prefix) and len(user_text.strip()) > len(prefix):
+                fact = user_text.strip()[len(prefix) :].strip(" ：:，,。")
+                if fact and "save_memory" in available_names:
+                    cat = "workspace" if any(k in fact.lower() for k in ("桌面", "杯", "笔", "积木", "易碎", "区")) else "preferences"
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="save_memory",
+                                args={"content": fact, "category": cat},
+                                tool_call_id="call_mem_save_1",
+                            )
+                        ]
+                    )
+
+        for prefix in ("删除记忆", "忘掉", "忘记", "清除记忆", "forget "):
+            if low.startswith(prefix) and len(user_text.strip()) > len(prefix):
+                target_q = user_text.strip()[len(prefix) :].strip(" ：:，,。")
+                if target_q and "delete_memory" in available_names:
+                    args = (
+                        {"memory_id": target_q}
+                        if target_q.startswith("mem-")
+                        else {"query": target_q}
+                    )
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="delete_memory",
+                                args=args,
+                                tool_call_id="call_mem_del_1",
                             )
                         ]
                     )

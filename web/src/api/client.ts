@@ -1115,6 +1115,35 @@ export const api = {
       hardware_profile: HardwareProfileSnapshot;
       unavailable_tools: UnavailableToolItem[];
     }>("/api/v1/hardware/profile/reset", { method: "POST" }),
+  getMemory: (params?: { query?: string; category?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.query) qs.set("query", params.query);
+    if (params?.category) qs.set("category", params.category);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<MemorySnapshotPayload>(`/api/v1/memory${suffix}`);
+  },
+  saveMemoryEntry: (payload: {
+    content: string;
+    category?: string;
+    pinned?: boolean;
+    memory_id?: string;
+  }) =>
+    request<{ ok: boolean; action: string; deduplicated: boolean; entry: MemoryEntryItem; memory: MemorySnapshotPayload }>(
+      "/api/v1/memory/entries",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  deleteMemoryEntry: (memory_id: string) =>
+    request<{ ok: boolean; deleted: boolean; removed_count: number; memory: MemorySnapshotPayload }>(
+      `/api/v1/memory/entries/${encodeURIComponent(memory_id)}`,
+      { method: "DELETE" }
+    ),
+  saveMemoryRaw: (raw_markdown: string) =>
+    request<{ ok: boolean; memory: MemorySnapshotPayload }>("/api/v1/memory/raw", {
+      method: "PUT",
+      body: JSON.stringify({ raw_markdown }),
+    }),
+  clearMemory: () =>
+    request<{ ok: boolean; memory: MemorySnapshotPayload }>("/api/v1/memory", { method: "DELETE" }),
   updateTool: (tool_name: string, payload: { enabled?: boolean; mcp_exposed?: boolean }) =>
     request<{ ok: boolean; tool: ToolItem }>(`/api/v1/tools/${encodeURIComponent(tool_name)}`, {
       method: "PATCH",
@@ -1333,6 +1362,29 @@ export interface SkillDocDetail extends SkillCatalogDocItem {
   resources: string[];
 }
 
+export interface MemoryEntryItem {
+  memory_id: string;
+  category: string;
+  content: string;
+  updated_date: string;
+  source: string;
+  pinned: boolean;
+  is_manual: boolean;
+}
+
+export interface MemorySnapshotPayload {
+  enabled: boolean;
+  path: string;
+  exists: boolean;
+  raw_markdown: string;
+  entries: MemoryEntryItem[];
+  total_entries: number;
+  total_lines: number;
+  total_chars: number;
+  categories: Record<string, string>;
+  mtime: number;
+}
+
 export interface ContextPreviewPayload {
   snapshot_id: string;
   built_at_wall: number;
@@ -1351,6 +1403,14 @@ export interface ContextPreviewPayload {
     "6_user_instruction": Record<string, unknown>;
   };
   skill_catalog: Array<Record<string, unknown>>;
+  persistent_memory?: {
+    enabled?: boolean;
+    path?: string;
+    total_entries?: number;
+    included_entries?: number;
+    truncated?: boolean;
+    markdown?: string;
+  };
   approx_tokens: {
     system_instructions: number;
     dynamic_turn_context: number;

@@ -384,6 +384,15 @@ class ContextConfig(BaseModel):
     system_prompt_override: str = ""
 
 
+class MemoryConfig(BaseModel):
+    enabled: bool = True
+    file_path: str = "memory/MEMORY.md"  # Relative to system.data_dir unless absolute
+    max_prompt_lines: int = Field(default=120, ge=10, le=500)
+    max_prompt_chars: int = Field(default=3600, ge=400, le=20000)
+    max_entries: int = Field(default=200, ge=20, le=2000)
+    auto_inject_into_context: bool = True
+
+
 class AppConfig(BaseModel):
     system: SystemConfig = Field(default_factory=SystemConfig)
     workspace_config: str = "configs/workspace_desk.yaml"
@@ -398,6 +407,7 @@ class AppConfig(BaseModel):
     agent: AgentConfig = Field(default_factory=AgentConfig)
     mcp: McpServerConfig = Field(default_factory=McpServerConfig)
     context: ContextConfig = Field(default_factory=ContextConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
 
 
 def _load_yaml_with_extends(path: Path, root_dir: Path) -> dict[str, Any]:

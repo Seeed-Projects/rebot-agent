@@ -19,6 +19,7 @@ class RobotStateSource(Protocol):
         include_safety_sim_tools: bool = False,
         max_recent_tasks: int = 5,
         max_recent_receipts: int = 8,
+        memory_query: str = "",
     ) -> dict[str, Any]: ...
 
 
@@ -35,6 +36,7 @@ class LocalRobotStateSource:
         include_safety_sim_tools: bool = False,
         max_recent_tasks: int = 5,
         max_recent_receipts: int = 8,
+        memory_query: str = "",
     ) -> dict[str, Any]:
         hw_snap = self._rt.hardware_profile.refresh_world_snapshot()
         world = self._rt.world.snapshot()
@@ -208,6 +210,7 @@ class LocalRobotStateSource:
             "robot_state": robot_state,
             "world_state": world_state,
             "task_context": task_context,
+            "persistent_memory": self._rt.memory.build_prompt_slice(query=memory_query),
         }
 
 
@@ -224,8 +227,9 @@ class McpRobotStateSource:
         include_safety_sim_tools: bool = False,
         max_recent_tasks: int = 5,
         max_recent_receipts: int = 8,
+        memory_query: str = "",
     ) -> dict[str, Any]:
-        snapshot = await self._client.fetch_runtime_state()
+        snapshot = await self._client.fetch_runtime_state(query=memory_query)
         tasks = list(snapshot.get("tasks") or [])[:max_recent_tasks]
         active = [
             t
@@ -243,4 +247,5 @@ class McpRobotStateSource:
                 "recent_tasks": tasks,
                 "recent_receipts": list(snapshot.get("recent_receipts") or [])[-max_recent_receipts:],
             },
+            "persistent_memory": dict(snapshot.get("persistent_memory") or {}),
         }

@@ -105,6 +105,7 @@ class AgentRuntime:
         self.tool_runtime = self.robot_runtime.tool_runtime
         self.skill_manager = self.robot_runtime.skill_manager
         self.hardware_profile = self.robot_runtime.hardware_profile
+        self.memory = self.robot_runtime.memory
         self.leases = self.robot_runtime.leases
         self.executor = self.robot_runtime.executor
 

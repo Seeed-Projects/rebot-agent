@@ -64,10 +64,13 @@ src/rebot_agent/
 │   └── client.py              # RobotMcpClient（跨进程 MCP + /runtime/* 异步客户端）
 │
 ├── context/                   # [显式 6 段式 Context Builder]
-│   ├── models.py              # AgentContextBundle（6 段结构、动态快照渲染、Token 估算预览）
-│   ├── prompts.py             # System Prompt 模板（双模控制 + 安全红线 + 语音/文本通道风格）
+│   ├── models.py              # AgentContextBundle（6 段结构、MEMORY.md 召回块、动态快照渲染、Token 估算预览）
+│   ├── prompts.py             # System Prompt 模板（双模控制 + 安全/硬件/记忆物理边界 + 语音/文本通道风格）
 │   ├── state_source.py        # LocalRobotStateSource 与 McpRobotStateSource 抽象状态源
-│   └── builder.py             # ContextBuilder（无状态按轮组装 6 段上下文 + Skill Catalog）
+│   └── builder.py             # ContextBuilder（无状态按轮组装 6 段上下文 + Skill Catalog + MEMORY.md 召回）
+│
+├── memory/                    # [纯 Markdown 持久化记忆层 (MEMORY.md)]
+│   └── store.py               # MemoryStore（人类可直接编辑热重载、CJK+英文混合召回、Token 预算裁剪、去重与密钥脱敏）
 │
 ├── agent/                     # [可插拔 Agent Harness 与编排网关]
 │   ├── models.py              # AgentStreamEvent、AgentTurnResult、HarnessHealth
@@ -83,7 +86,7 @@ src/rebot_agent/
 ├── channels/                  # [多通道统一适配层 · 无前端即可独立运行]
 │   ├── base.py                # ChannelMessage、AgentChannelTarget（本地直连 / 远程 HTTP+SSE）
 │   ├── voice_channel.py       # 独立 VoiceChannel（对接任意本地/外部 Agent、本地急停直达、DoA 绑定）
-│   ├── cli_channel.py         # 无前端 CliChannel（单次 cmd 与交互 REPL + /harness /hardware /context /stop 等斜杠命令）
+│   ├── cli_channel.py         # 无前端 CliChannel（单次 cmd 与交互 REPL + /harness /hardware /memory /context /stop 等命令）
 │   └── web_channel.py         # Web SSE 流式通道适配器
 │
 ├── world/                     # [真相源层] 世界状态、坐标变换与 UtteranceDoaRecord
@@ -113,7 +116,7 @@ web/src/
 │   └── StatusBadge.tsx        # 统一状态徽章组件
 └── pages/
     ├── OverviewPage.tsx       # 1. 系统概览（含实际硬件装配与能力档案 Hardware Profile 面板）
-    ├── AgentPage.tsx          # 2. Agent 与 MCP（Harness 切换 | 模型池 [Pydantic AI / 视觉 VLM] | MCP Token 与 6 段 Context 3 子页）
+    ├── AgentPage.tsx          # 2. Agent 与 MCP（Harness 切换 | 模型池 | MCP 与 6 段 Context | 持久化记忆 MEMORY.md 4 子页）
     ├── ModelsPage.tsx         #    └ 嵌入 AgentPage 子页的模型池组件（按当前 Harness 动态标注作用范围）
     ├── VoicePage.tsx          # 3. 语音服务（VoiceChannel / ReSpeaker / STT / TTS / 唤醒词）
     ├── SkillsPage.tsx         # 4. 工具与技能（原子工具含硬件依赖/MCP隐藏态 / 知识技能 SKILL.md / .zip 插件 3 标签页）
@@ -133,6 +136,7 @@ web/src/
 | `skills/builtin/*/SKILL.md` | 出厂默认 | 是 | 内置渐进式技能文档与 `workflow.json`（如 `pick-and-place`、`tidy-desk`、`desk-inspection`） |
 | `data/agent_custom.yaml` | 运行时热持久化 | **否** | 活跃 Agent Harness 与各 Harness 非敏感配置（API Key 仅存 `api_key_ref`） |
 | `data/hardware_profile_custom.yaml` | 运行时热持久化 | **否** | 实际硬件外设装配清单与自定义外设覆盖（含安装状态、安全关键标识与提供能力） |
+| `data/memory/MEMORY.md` | 运行时热持久化 | **否** | 人类可读/可直接编辑的跨 Harness 持久化记忆（用户偏好、桌面物品习惯、操作教训；自动脱敏零密钥） |
 | `data/mcp_tokens.yaml` | 运行时热持久化 | **否** | 外部 MCP Token 的 SHA-256 哈希元数据（**严禁落盘明文 Token**） |
 | `data/skills/{custom,learned}/` | 运行时热持久化 | **否** | 用户新建及未来示教生成的自定义 `SKILL.md` 与 `workflow.json` |
 | `data/secrets.enc` & `.master_key` | 运行时生成 | **否** | Fernet 加密密钥库（严禁提交或泄露） |

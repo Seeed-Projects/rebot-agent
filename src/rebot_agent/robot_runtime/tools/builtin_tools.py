@@ -111,6 +111,30 @@ class SoftStopAllInput(BaseModel):
     reason: str = Field(default="Soft stop requested", description="软停原因。")
 
 
+class ReadMemoryInput(BaseModel):
+    query: str = Field(default="", description="可选检索关键词（支持中英文混合匹配）；留空则返回全部记忆摘要。")
+    category: str = Field(
+        default="",
+        description="可选分类过滤：preferences | workspace | lessons | notes。",
+    )
+    limit: int = Field(default=30, ge=1, le=200, description="最多返回条数。")
+
+
+class SaveMemoryInput(BaseModel):
+    content: str = Field(min_length=1, max_length=500, description="要长期记住的简洁事实、用户偏好、桌面物品习惯或经验教训（严禁包含密钥或瞬时坐标）。")
+    category: str = Field(
+        default="preferences",
+        description="记忆分类：preferences（用户偏好）| workspace（桌面与物品）| lessons（经验教训）| notes（通用备注）。",
+    )
+    pinned: bool = Field(default=False, description="是否置顶固定注入到每轮上下文。")
+    memory_id: str | None = Field(default=None, description="可选：指定已有 memory_id 进行原地更新。")
+
+
+class DeleteMemoryInput(BaseModel):
+    memory_id: str = Field(default="", description="要删除的记忆 ID（如 mem-a1b2c3d4）。")
+    query: str = Field(default="", description="或按关键词匹配删除不再适用的旧记忆。")
+
+
 def register_builtin_runtime_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
     """Register all standard Robot Runtime native Tools into `registry`."""
 
@@ -863,6 +887,128 @@ def register_builtin_runtime_tools(rt: RobotRuntime, registry: ToolRegistry) -> 
         ),
         _soft_stop_all,
         input_model=SoftStopAllInput,
+    )
+
+    # --- 5. Persistent Markdown Memory (MEMORY.md) ---
+
+    async def _read_memory(args: dict[str, Any], _caller: CallerContext) -> ToolCallResult:
+        query = str(args.get("query") or "")
+        category = str(args.get("category") or "")
+        limit = int(args.get("limit", 30))
+        snap = rt.memory.snapshot()
+        entries = rt.memory.search(query=query, category=category, limit=limit)
+        return ToolCallResult(
+            ok=True,
+            status="success",
+            message=(
+                f"从 MEMORY.md 读取到 {len(entries)}/{snap.total_entries} 条持久化记忆。"
+                if entries
+                else "当前 MEMORY.md 中暂无匹配的持久化记忆。"
+            ),
+            data={
+                "path": snap.path,
+                "total_entries": snap.total_entries,
+                "matched_count": len(entries),
+                "entries": [e.model_dump() for e in entries],
+                "raw_markdown": snap.raw_markdown if not query and not category else "",
+            },
+        )
+
+    registry.register_native(
+        ToolSpec(
+            name="read_memory",
+            canonical_id="runtime.read_memory",
+            title="读取/检索持久化记忆 (MEMORY.md)",
+            description="从持久化 MEMORY.md 读取或按中英文关键词检索用户的长期偏好、桌面物品习惯与操作教训。",
+            category="memory",
+            execution_mode=ToolExecutionMode.REQUEST_RESPONSE,
+            safety_level=SafetyLevel.READ_ONLY,
+            side_effect_level=SideEffectLevel.NONE,
+        ),
+        _read_memory,
+        input_model=ReadMemoryInput,
+    )
+
+    async def _save_memory(args: dict[str, Any], caller: CallerContext) -> ToolCallResult:
+        try:
+            res = rt.memory.save_entry(
+                content=str(args.get("content") or ""),
+                category=str(args.get("category") or "preferences"),
+                source=caller.caller_id or "agent",
+                pinned=bool(args.get("pinned", False)),
+                memory_id=args.get("memory_id"),
+            )
+            action_zh = "更新" if res["action"] == "updated" else "记住"
+            return ToolCallResult(
+                ok=True,
+                status="success",
+                message=f"已{action_zh}并持久化到 MEMORY.md：[{res['entry']['memory_id']}] {res['entry']['content']}",
+                data=res,
+            )
+        except ValueError as exc:
+            return ToolCallResult(
+                ok=False,
+                status="rejected",
+                error_code="INVALID_MEMORY",
+                message=str(exc),
+            )
+
+    registry.register_native(
+        ToolSpec(
+            name="save_memory",
+            canonical_id="runtime.save_memory",
+            title="写入/更新持久化记忆 (MEMORY.md)",
+            description="将用户长期偏好、物体习惯或操作经验写入 MEMORY.md（自动去重合并并脱敏，严禁保存密钥或瞬时物理坐标）。",
+            category="memory",
+            execution_mode=ToolExecutionMode.REQUEST_RESPONSE,
+            safety_level=SafetyLevel.LOW_RISK,
+            side_effect_level=SideEffectLevel.REVERSIBLE,
+        ),
+        _save_memory,
+        input_model=SaveMemoryInput,
+    )
+
+    async def _delete_memory(args: dict[str, Any], _caller: CallerContext) -> ToolCallResult:
+        try:
+            res = rt.memory.delete_entry(
+                memory_id=str(args.get("memory_id") or ""),
+                query=str(args.get("query") or ""),
+            )
+            if not res["deleted"]:
+                return ToolCallResult(
+                    ok=False,
+                    status="not_found",
+                    error_code="MEMORY_NOT_FOUND",
+                    message="未在 MEMORY.md 中找到要删除的记忆条目。",
+                    data=res,
+                )
+            return ToolCallResult(
+                ok=True,
+                status="success",
+                message=f"已从 MEMORY.md 删除 {res['removed_count']} 条记忆。",
+                data=res,
+            )
+        except ValueError as exc:
+            return ToolCallResult(
+                ok=False,
+                status="rejected",
+                error_code="INVALID_MEMORY",
+                message=str(exc),
+            )
+
+    registry.register_native(
+        ToolSpec(
+            name="delete_memory",
+            canonical_id="runtime.delete_memory",
+            title="删除过时持久化记忆 (MEMORY.md)",
+            description="按 memory_id 或关键词从 MEMORY.md 移除不再适用的旧记忆。",
+            category="memory",
+            execution_mode=ToolExecutionMode.REQUEST_RESPONSE,
+            safety_level=SafetyLevel.LOW_RISK,
+            side_effect_level=SideEffectLevel.REVERSIBLE,
+        ),
+        _delete_memory,
+        input_model=DeleteMemoryInput,
     )
 
 

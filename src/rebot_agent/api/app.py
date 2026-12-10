@@ -302,6 +302,18 @@ class HardwareProfileUpdateBody(BaseModel):
     replace_all: bool = False
 
 
+class MemoryEntryUpsertBody(BaseModel):
+    content: str
+    category: str = "preferences"
+    pinned: bool = False
+    memory_id: str | None = None
+    source: str = "web"
+
+
+class MemoryRawUpdateBody(BaseModel):
+    raw_markdown: str
+
+
 class SkillWorkflowRunBody(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     wait: bool = False
@@ -1083,6 +1095,63 @@ def create_app(
             "hardware_profile": snap.model_dump(),
             "unavailable_tools": rt.tool_registry.list_unavailable_for_hardware(),
         }
+
+    # --- 3.7 Persistent Markdown Memory (MEMORY.md) ---
+
+    @app.get("/api/v1/memory")
+    async def get_memory(
+        query: str = Query(default=""),
+        category: str = Query(default=""),
+    ) -> dict[str, Any]:
+        snap = rt.memory.snapshot()
+        payload = snap.model_dump()
+        if query.strip() or category.strip():
+            payload["entries"] = [
+                e.model_dump() for e in rt.memory.search(query=query, category=category)
+            ]
+        return payload
+
+    @app.post("/api/v1/memory/entries")
+    async def upsert_memory_entry(body: MemoryEntryUpsertBody) -> dict[str, Any]:
+        try:
+            res = rt.memory.save_entry(
+                content=body.content,
+                category=body.category,
+                source=body.source or "web",
+                pinned=body.pinned,
+                memory_id=body.memory_id,
+            )
+            rt.log_buffer.record(
+                level="INFO",
+                category="memory",
+                message=f"Saved MEMORY.md entry '{res['entry']['memory_id']}' ({res['entry']['category']})",
+            )
+            return {"ok": True, **res, "memory": rt.memory.snapshot().model_dump()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/v1/memory/entries/{memory_id}")
+    async def delete_memory_entry(memory_id: str) -> dict[str, Any]:
+        res = rt.memory.delete_entry(memory_id=memory_id)
+        if not res["deleted"]:
+            raise HTTPException(status_code=404, detail=f"Memory entry '{memory_id}' not found.")
+        return {"ok": True, **res, "memory": rt.memory.snapshot().model_dump()}
+
+    @app.put("/api/v1/memory/raw")
+    async def save_memory_raw(body: MemoryRawUpdateBody) -> dict[str, Any]:
+        snap = rt.memory.save_raw_markdown(body.raw_markdown)
+        rt.log_buffer.record(
+            level="INFO",
+            category="memory",
+            message=f"Saved raw MEMORY.md ({snap.total_entries} entries, {snap.total_lines} lines)",
+        )
+        return {"ok": True, "memory": snap.model_dump()}
+
+    @app.delete("/api/v1/memory")
+    async def clear_memory_all() -> dict[str, Any]:
+        snap = rt.memory.clear_all()
+        rt.log_buffer.record(level="INFO", category="memory", message="Cleared MEMORY.md to default template")
+        return {"ok": True, "memory": snap.model_dump()}
 
     @app.get("/api/v1/tools")
     async def list_tools() -> dict[str, Any]:

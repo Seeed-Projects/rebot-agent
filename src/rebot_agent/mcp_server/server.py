@@ -234,6 +234,12 @@ class RobotMcpServer:
                         description="Actual attached robot peripherals, online status, and available hardware capabilities.",
                         mimeType="application/json",
                     ),
+                    mcp_types.Resource(
+                        uri="robot://memory",  # type: ignore[arg-type]
+                        name="Persistent Memory (MEMORY.md)",
+                        description="Human-editable persistent Agent memory (user preferences, object habits, workflow lessons).",
+                        mimeType="application/json",
+                    ),
                 ]
             )
 
@@ -254,6 +260,8 @@ class RobotMcpServer:
             elif uri == "robot://hardware":
                 res = await self._rt.call_tool("get_hardware_profile", {}, caller=caller)
                 data = res.data
+            elif uri == "robot://memory":
+                data = self._rt.memory.snapshot().model_dump()
             else:
                 raise ValueError(f"Unknown resource URI: {uri}")
             return mcp_types.ReadResourceResult(
@@ -327,6 +335,7 @@ class RobotMcpServer:
                     visibility_policy=policy,
                 )
             ]
+            query_hint = str(request.query_params.get("query") or "")
             return JSONResponse(
                 {
                     "robot_state": robot_res.data,
@@ -336,6 +345,7 @@ class RobotMcpServer:
                     "tools": tools,
                     "unavailable_tools": self._rt.tool_registry.list_unavailable_for_hardware(),
                     "recent_receipts": [r.model_dump() for r in self._rt.world.snapshot().recent_receipts[-8:]],
+                    "persistent_memory": self._rt.memory.build_prompt_slice(query=query_hint),
                 }
             )
 
@@ -373,6 +383,65 @@ class RobotMcpServer:
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
             res = self._rt.hardware_profile.probe_peripherals(camera_manager=self._rt.calibration.camera)
             return JSONResponse(res)
+
+        async def _runtime_memory_get(request: Request) -> JSONResponse:
+            if _require_auth(request) is None:
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            q = str(request.query_params.get("query") or "")
+            cat = str(request.query_params.get("category") or "")
+            snap = self._rt.memory.snapshot()
+            payload = snap.model_dump()
+            if q or cat:
+                payload["matched_entries"] = [
+                    e.model_dump() for e in self._rt.memory.search(query=q, category=cat)
+                ]
+            return JSONResponse(payload)
+
+        async def _runtime_memory_post(request: Request) -> JSONResponse:
+            caller = _require_auth(request)
+            if caller is None:
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            if not caller.trusted_internal and caller.scope == LeaseScope.READ_ONLY:
+                return JSONResponse({"error": "Forbidden"}, status_code=403)
+            body = await request.json()
+            try:
+                res = self._rt.memory.save_entry(
+                    content=str(body.get("content") or ""),
+                    category=str(body.get("category") or "preferences"),
+                    source=str(body.get("source") or caller.caller_id or "client"),
+                    pinned=bool(body.get("pinned", False)),
+                    memory_id=body.get("memory_id"),
+                )
+                return JSONResponse({"ok": True, **res})
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+        async def _runtime_memory_put(request: Request) -> JSONResponse:
+            caller = _require_auth(request)
+            if caller is None:
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            if not caller.trusted_internal and caller.scope == LeaseScope.READ_ONLY:
+                return JSONResponse({"error": "Forbidden"}, status_code=403)
+            body = await request.json()
+            snap = self._rt.memory.save_raw_markdown(str(body.get("raw_markdown") or ""))
+            return JSONResponse({"ok": True, "memory": snap.model_dump()})
+
+        async def _runtime_memory_delete(request: Request) -> JSONResponse:
+            caller = _require_auth(request)
+            if caller is None:
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            if not caller.trusted_internal and caller.scope == LeaseScope.READ_ONLY:
+                return JSONResponse({"error": "Forbidden"}, status_code=403)
+            mid = str(request.query_params.get("memory_id") or "")
+            q = str(request.query_params.get("query") or "")
+            if str(request.query_params.get("clear_all") or "").lower() in ("1", "true", "yes"):
+                snap = self._rt.memory.clear_all()
+                return JSONResponse({"ok": True, "cleared": True, "memory": snap.model_dump()})
+            try:
+                res = self._rt.memory.delete_entry(memory_id=mid, query=q)
+                return JSONResponse({"ok": True, **res})
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
         async def _runtime_soft_stop(request: Request) -> JSONResponse:
             caller = _require_auth(request)
@@ -487,6 +556,10 @@ class RobotMcpServer:
                 Route("/runtime/hardware-profile", _runtime_hardware_get, methods=["GET"]),
                 Route("/runtime/hardware-profile", _runtime_hardware_put, methods=["PUT"]),
                 Route("/runtime/hardware-probe", _runtime_hardware_probe, methods=["POST"]),
+                Route("/runtime/memory", _runtime_memory_get, methods=["GET"]),
+                Route("/runtime/memory", _runtime_memory_post, methods=["POST"]),
+                Route("/runtime/memory", _runtime_memory_put, methods=["PUT"]),
+                Route("/runtime/memory", _runtime_memory_delete, methods=["DELETE"]),
                 Route("/runtime/soft-stop", _runtime_soft_stop, methods=["POST"]),
                 Route("/runtime/estop", _runtime_estop, methods=["POST"]),
                 Route("/runtime/doa", _runtime_doa, methods=["POST"]),

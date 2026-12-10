@@ -23,6 +23,7 @@ from rebot_agent.hardware.base import RobotAdapter
 from rebot_agent.hardware.mock_robot import MockRobotAdapter
 from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
 from rebot_agent.hardware.ros2_bridge import Ros2RobotAdapter
+from rebot_agent.memory.store import MemoryStore
 from rebot_agent.robot_runtime.hardware_profile import HardwareProfileManager
 from rebot_agent.robot_runtime.lease import CallerContext, ControlLeaseManager
 from rebot_agent.robot_runtime.skills.manager import SkillManager
@@ -114,8 +115,14 @@ class RobotRuntime:
             root_dir=self._root_dir,
         )
 
-        # Control Lease Arbiter + HardwareProfileManager + Unified ToolManager + Unified SkillManager
+        # Control Lease Arbiter + HardwareProfileManager + Persistent MEMORY.md Store + Unified ToolManager + SkillManager
         self.leases = ControlLeaseManager()
+        self.memory = MemoryStore(
+            self.config.memory,
+            data_dir=self._data_dir,
+            secrets=self.secrets,
+            event_bus=self.event_bus,
+        )
         self.hardware_profile = HardwareProfileManager(
             self.config,
             self.robot,

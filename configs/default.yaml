@@ -246,3 +246,11 @@ context:
   max_recent_tasks: 5
   max_recent_receipts: 8
   system_prompt_override: ""
+
+memory:
+  enabled: true
+  file_path: "memory/MEMORY.md" # Relative to system.data_dir
+  max_prompt_lines: 120
+  max_prompt_chars: 3600
+  max_entries: 200
+  auto_inject_into_context: true
