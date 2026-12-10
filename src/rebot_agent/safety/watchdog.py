@@ -20,6 +20,11 @@ class WatchdogMonitor:
             self._heartbeats[name] = time.monotonic()
             self._timeouts[name] = timeout_sec if timeout_sec is not None else self._default_timeout
 
+    def unregister(self, name: str) -> None:
+        with self._lock:
+            self._heartbeats.pop(name, None)
+            self._timeouts.pop(name, None)
+
     def feed(self, name: str, sampled_at: float | None = None) -> None:
         with self._lock:
             self._heartbeats[name] = time.monotonic() if sampled_at is None else sampled_at

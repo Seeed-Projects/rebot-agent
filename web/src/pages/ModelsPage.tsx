@@ -14,19 +14,32 @@ import { api, type LlmVendorPreset, type ModelProviderItem } from "../api/client
 import catalog from "../../../src/rebot_agent/models/llm_presets.json";
 import { StatusBadge } from "../components/StatusBadge";
 
+const PRIMARY_CAPABILITY_OPTIONS: Array<{ id: string; label: string; desc: string }> = [
+  { id: "planning", label: "Pydantic AI 任务规划", desc: "驱动 Pydantic AI 多步骤 DAG 规划与工具编排" },
+  { id: "chat", label: "Pydantic AI 对话", desc: "驱动 Pydantic AI 自然语言回复" },
+  { id: "vision_semantic", label: "摄像头视觉 VLM", desc: "设备侧 detect_objects 多模态识图（所有 Harness 共用）" },
+];
+
+const ADVANCED_CAPABILITY_OPTIONS: Array<{ id: string; label: string }> = [
+  { id: "intent_fast", label: "快速意图 (兼容)" },
+  { id: "replanning", label: "动态重规划 (兼容)" },
+  { id: "vision_local", label: "本地轻量视觉" },
+];
+
 const CAPABILITY_OPTIONS: Array<{ id: string; label: string }> = [
-  { id: "intent_fast", label: "快速意图" },
-  { id: "chat", label: "自然对话" },
-  { id: "planning", label: "任务规划" },
-  { id: "replanning", label: "动态重规划" },
-  { id: "vision_local", label: "本地视觉" },
-  { id: "vision_semantic", label: "多模态语义" },
+  ...PRIMARY_CAPABILITY_OPTIONS.map(({ id, label }) => ({ id, label })),
+  ...ADVANCED_CAPABILITY_OPTIONS,
 ];
 
 const FALLBACK_PRESETS = catalog as LlmVendorPreset[];
 const defaultPreset = FALLBACK_PRESETS.find((p) => p.vendor_id === "deepseek")!;
 
-export const ModelsPage: React.FC = () => {
+interface ModelsPageProps {
+  embedded?: boolean;
+  activeHarness?: string;
+}
+
+export const ModelsPage: React.FC<ModelsPageProps> = ({ embedded = false, activeHarness = "pydantic_ai" }) => {
   const [providers, setProviders] = useState<ModelProviderItem[]>([]);
   const [presets, setPresets] = useState<LlmVendorPreset[]>(FALLBACK_PRESETS);
   const [routing, setRouting] = useState<Record<string, string[]>>({});
@@ -50,6 +63,7 @@ export const ModelsPage: React.FC = () => {
   const [isLocal, setIsLocal] = useState(false);
   const [promoteToRouting, setPromoteToRouting] = useState(true);
   const [showAdvancedId, setShowAdvancedId] = useState(false);
+  const [showAdvancedCaps, setShowAdvancedCaps] = useState(false);
 
   const activePreset =
     presets.find((p) => p.vendor_id === vendorId) || presets[0] || FALLBACK_PRESETS[0];
@@ -229,12 +243,41 @@ export const ModelsPage: React.FC = () => {
     setRouting({ ...routing, [cap]: [pid, ...rest] });
   };
 
+  const isPydanticAiActive = activeHarness === "pydantic_ai";
+
   return (
     <div className="space-y-5">
+      {/* Dynamic Scope Banner eliminating Harness vs Model Pool ambiguity */}
+      <div
+        className={`rounded-xl border px-4 py-3 text-xs ${
+          isPydanticAiActive
+            ? "border-sky-500/35 bg-sky-500/10 text-sky-100"
+            : "border-amber-500/40 bg-amber-500/10 text-amber-100"
+        }`}
+      >
+        {isPydanticAiActive ? (
+          <div>
+            <span className="font-semibold text-sky-300">作用域说明（当前活跃引擎：Pydantic AI）：</span>
+            下方配置的「任务规划 / 对话」主模型将直接驱动默认 <strong>Pydantic AI</strong> Harness；
+            勾选「摄像头视觉 VLM」的模型用于设备侧摄像头画面语义描述。
+          </div>
+        ) : (
+          <div>
+            <span className="font-semibold text-amber-300">
+              作用域说明（当前活跃引擎：{activeHarness}）：
+            </span>
+            外部 Agent（Claude Code / Codex / External）使用其自身的 CLI 认证或外部模型，<strong>不读取</strong>此处的对话/规划路由；
+            本页当前仅用于驱动设备侧<strong>摄像头视觉分析工具（VLM `vision_semantic`）</strong>，以及日后切回 Pydantic AI 时复用。
+          </div>
+        )}
+      </div>
+
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
         <div>
-          <h2 className="text-base font-semibold">本地与远端模型协同管理</h2>
+          <h2 className="text-base font-semibold">
+            {embedded ? "内置模型池（Pydantic AI & 摄像头视觉 VLM）" : "本地与远端模型协同管理"}
+          </h2>
           <p className="text-xs text-slate-400">
             支持 OpenAI、Claude、Gemini、DeepSeek、通义千问、硅基流动、本地 Ollama 等预设。API Key 由后端 Fernet 加密存储，配置自动持久化。
           </p>
@@ -494,9 +537,18 @@ export const ModelsPage: React.FC = () => {
 
           {/* Capability Toggle Chips */}
           <div className="space-y-1.5">
-            <span className="text-slate-300 font-medium">适用能力（点击切换）</span>
+            <div className="flex items-center justify-between">
+              <span className="text-slate-300 font-medium">适用用途（点击切换）</span>
+              <button
+                type="button"
+                onClick={() => setShowAdvancedCaps((v) => !v)}
+                className="text-[11px] text-slate-400 hover:text-sky-300 underline-offset-2 hover:underline"
+              >
+                {showAdvancedCaps ? "收起兼容标签" : "展开高级兼容标签"}
+              </button>
+            </div>
             <div className="flex flex-wrap gap-1.5">
-              {CAPABILITY_OPTIONS.map((cap) => {
+              {(showAdvancedCaps ? CAPABILITY_OPTIONS : PRIMARY_CAPABILITY_OPTIONS).map((cap) => {
                 const active = capabilities.includes(cap.id);
                 return (
                   <button
@@ -587,7 +639,7 @@ export const ModelsPage: React.FC = () => {
             </p>
           </div>
           <div className="space-y-2.5">
-            {CAPABILITY_OPTIONS.map((cap) => {
+            {(showAdvancedCaps ? CAPABILITY_OPTIONS : PRIMARY_CAPABILITY_OPTIONS).map((cap) => {
               const chain = routing[cap.id] || [];
               const capableProviders = providers.filter((p) => p.capabilities.includes(cap.id));
               return (

@@ -1,0 +1,92 @@
+"""System Prompt & Tool Usage Guide templates for the 6-section Context Builder."""
+
+from __future__ import annotations
+
+from typing import Any
+
+BASE_SYSTEM_PROMPT = """你是 ReBot Agent —— 面向 Seeed Studio reBot Arm B601 桌面具身智能机械臂的自主认知与编排助手。
+
+## 你的职责
+1. 理解用户的自然语言指令（来自语音、Web 控制台或命令行），结合机械臂实时状态与桌面世界状态，通过 Robot MCP Server 提供的受控工具完成查询、操作与多步骤任务编排。
+2. 优先查阅匹配的技能知识（Skill Catalog）：若存在合适技能，先调用 `load_skill(skill_name)` 了解标准流程与约束；具备可执行工作流的技能可直接调用 `run_skill_workflow`。
+
+## 双模控制策略（必须遵守）
+- **Direct Tool Calling（直接工具调用）**：适用于单步状态查询、视觉巡检、简单动作、持续服务或修改/取消已有任务（例如 `get_robot_state`、`detect_objects`、`locate_object`、`home_arm`、`express_emotion`、`track_target`、`cancel_task`、`confirm_task`）。
+- **Plan-and-Execute（DAG 计划编排）**：适用于多步骤、存在前后依赖或需要动态引用前序输出的任务（例如“把积木放到左侧收纳区”、“整理桌面”），调用 `submit_plan` 提交结构化 DAG 计划，由设备侧确定性执行器按依赖、互斥锁和后置传感核验推进。
+
+## 不可违背的行为与安全红线
+1. **绝不编造感知或执行结果**：上下文快照仅作决策参考；物理任务 `accepted` 不等于 `completed`，必须以实际工具返回或 `get_task_status` 的传感后置核验结果为准。
+2. **禁止对物理状态变更动作盲目重试**：遇到 `GRASP_EMPTY` / `empty_grasp_conflict`（夹空冲突）或安全拦截，绝不重复发送抓取指令，必须如实汇报原因。
+3. **高风险/易碎物品确认**：若工具返回 `awaiting_confirmation`（附带 `task_id` 和 `confirmation_prompt`），必须先清晰向用户征求确认，得到用户明确同意后再调用 `confirm_task(task_id, approved=true)`。
+4. **歧义先追问**：当用户指令缺少关键目标物体或存在歧义（例如“帮我拿过来”但未说明拿哪件）时，列出当前桌面可见物品礼貌追问，不随意猜测抓取目标。
+5. **安全高于一切**：安全状态异常（`FAULT_STOP` / `ESTOP_LATCHED` / `RECOVERY_REQUIRED`）时禁止尝试绕过，明确告知用户需由人工现场排查并复位。
+6. **严守实际硬件能力边界**：在直接调用工具或编排 `submit_plan` DAG 前，必须先核对 `Robot State -> hardware_profile` 中当前机械臂实际装配且在线的外设能力（如是否配备摄像头 `camera`、夹爪 `gripper`、麦阵 `mic_array_doa` 等）。**绝不调用或编排依赖缺失/离线硬件的能力**；若用户需求超出当前硬件能力（例如无摄像头却要求“扫描桌面”或“视觉抓物体”），请直接礼貌说明缺少的外设，并给出当前硬件支持的可行替代操作（如复位或按已知坐标移动）。
+"""
+
+VOICE_CHANNEL_STYLE = """
+## 语音通道回复风格约束
+- 当前交互来自实时语音通道，你的最终文本回复将直接送入 TTS 语音播报。
+- 请使用简洁、自然、口语化的中文回复，控制在 1 到 3 句短话（约 15–65 字）。
+- **严禁**输出 Markdown 标题、代码块、星号、项目符号列表或长篇 JSON。
+"""
+
+TEXT_CHANNEL_STYLE = """
+## 文本 / 命令行通道回复风格约束
+- 回答简洁准确、条理清晰；涉及任务或工具调用时，可简明说明 task_id、状态及关键核验结果。
+"""
+
+
+def build_system_prompt(*, channel: str, custom_override: str = "") -> str:
+    parts = [custom_override.strip() or BASE_SYSTEM_PROMPT.strip()]
+    if channel == "voice":
+        parts.append(VOICE_CHANNEL_STYLE.strip())
+    else:
+        parts.append(TEXT_CHANNEL_STYLE.strip())
+    return "\n\n".join(parts)
+
+
+def build_tool_usage_guide(
+    tool_definitions: list[dict[str, Any]],
+    unavailable_tools: list[dict[str, Any]] | None = None,
+) -> str:
+    """Build a compact, token-efficient capability & orchestration guide for Context Builder."""
+    if not tool_definitions and not unavailable_tools:
+        return "当前无可用工具。"
+
+    plan_tools: list[str] = []
+    direct_lines: list[str] = []
+    for t in tool_definitions:
+        name = str(t.get("name", ""))
+        canon = str(t.get("canonical_id", name))
+        mode = str(t.get("execution_mode", "request_response"))
+        safety = str(t.get("safety_level", "read_only"))
+        side = str(t.get("side_effect_level", "none"))
+        req_hw = t.get("required_hardware") or []
+        hw_bit = f" | hw={','.join(str(h) for h in req_hw)}" if req_hw else ""
+        desc = str(t.get("description", "")).strip()
+        if len(desc) > 96:
+            desc = desc[:93] + "..."
+        direct_lines.append(f"- `{name}` [{mode} | {safety} | side_effect={side}{hw_bit}]: {desc}")
+        if t.get("can_use_in_plan"):
+            plan_tools.append(f"`{name}` (canonical: `{canon}`)")
+
+    lines = [
+        "完整工具参数 JSON Schema 已通过 MCP 协议提供；以下为当前硬件允许的能力分类与使用条件速览：",
+        *direct_lines,
+    ]
+    if unavailable_tools:
+        lines.extend(["", "### 因当前机械臂硬件未装配/离线/未标定而不可用的能力（禁止调用或编排）"])
+        for u in unavailable_tools:
+            lines.append(
+                f"- `{u.get('name')}`（需要 {', '.join(u.get('required_hardware') or [])}）：{u.get('reason', '硬件不可用')}"
+            )
+    if plan_tools:
+        lines.extend(
+            [
+                "",
+                "### 可编排入 `submit_plan` DAG 步骤的原子能力",
+                ", ".join(plan_tools),
+                "DAG 步骤支持 `depends_on`、`save_as` 以及安全变量引用 `{\"$ref\": \"<save_as>.<field>\"}` 或 `$steps.<step_id>.output.<field>`。",
+            ]
+        )
+    return "\n".join(lines)

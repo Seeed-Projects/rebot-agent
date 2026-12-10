@@ -15,12 +15,14 @@ from rebot_agent.world.models import (
     ArmState,
     CalibrationTransform,
     GripperFeedback,
+    HardwareStatusSnapshot,
     HumanState,
     ObstacleInfo,
     PerceivedObject,
     Pose3D,
     SensorHealth,
     SkillReceipt,
+    UtteranceDoaRecord,
     WorldSnapshot,
 )
 
@@ -53,6 +55,9 @@ class WorldStateStore:
         }
         self._active_task: ActiveTaskSummary | None = None
         self._receipts: deque[SkillReceipt] = deque(maxlen=100)
+        self._utterance_doas: deque[UtteranceDoaRecord] = deque(maxlen=50)
+        self._latest_doa: UtteranceDoaRecord | None = None
+        self._hardware_profile: HardwareStatusSnapshot | None = None
 
     @property
     def calibration(self) -> CalibrationTransform:
@@ -187,6 +192,28 @@ class WorldStateStore:
         with self._lock:
             self._receipts.append(receipt.model_copy(deep=True))
 
+    def record_utterance_doa(self, record: UtteranceDoaRecord) -> None:
+        """Bind a ReSpeaker DoA measurement to an utterance_id."""
+        with self._lock:
+            copied = record.model_copy(deep=True)
+            self._utterance_doas.append(copied)
+            self._latest_doa = copied
+
+    def lookup_utterance_doa(self, utterance_id: str | None = None) -> UtteranceDoaRecord | None:
+        """Look up a bound DoA measurement by utterance_id (or return latest if omitted)."""
+        with self._lock:
+            if not utterance_id:
+                return self._latest_doa.model_copy(deep=True) if self._latest_doa else None
+            for rec in reversed(self._utterance_doas):
+                if rec.utterance_id == utterance_id:
+                    return rec.model_copy(deep=True)
+            return None
+
+    def update_hardware_profile(self, profile: HardwareStatusSnapshot) -> None:
+        """Update the authoritative hardware attachment & capability snapshot."""
+        with self._lock:
+            self._hardware_profile = profile.model_copy(deep=True)
+
     def snapshot(self) -> WorldSnapshot:
         """Return an immutable snapshot safe for concurrent planner/verifier/UI readers."""
         with self._lock:
@@ -218,4 +245,10 @@ class WorldStateStore:
                     }
                     for zid, z in self._desk_zones.items()
                 },
+                latest_doa=self._latest_doa.model_copy(deep=True) if self._latest_doa else None,
+                hardware_profile=(
+                    self._hardware_profile.model_copy(deep=True)
+                    if self._hardware_profile is not None
+                    else None
+                ),
             )

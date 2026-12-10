@@ -1,0 +1,526 @@
+"""HardwareProfileManager: authoritative real-time hardware attachment & capability manager.
+
+Fuses:
+1. Declarative peripheral inventory (`configs/default.yaml` -> `hardware.peripherals`
+   + hot-persisted `data/hardware_profile_custom.yaml`)
+2. Live `RobotAdapter.read_sensor_health()` and `RobotAdapter.is_online()`
+3. Live `WorldStateStore` calibration validity (`camera_calibrated` capability)
+4. Optional live OS/USB hardware probes (USB camera `/dev/video*` & ReSpeaker DoA)
+
+Guarantees that heterogeneous robot configurations (e.g., arm without camera, arm without
+gripper, custom suction cup / conveyor / force sensor) are accurately exposed to MCP,
+ContextBuilder, ToolRuntime, PlanValidator, and SkillManager.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+from rebot_agent.core.config import AppConfig, PeripheralConfig, default_hardware_peripherals
+from rebot_agent.core.event_bus import EventBus
+from rebot_agent.hardware.base import RobotAdapter
+from rebot_agent.world.models import HardwareStatusSnapshot, PeripheralStatus
+from rebot_agent.world.state_store import WorldStateStore
+
+logger = logging.getLogger("rebot_agent.robot_runtime.hardware_profile")
+
+CAPABILITY_LABELS: dict[str, str] = {
+    "arm": "机械臂本体",
+    "arm_motion": "机械臂运动",
+    "gripper": "末端夹爪",
+    "camera": "视觉摄像头",
+    "rgb_camera": "RGB 摄像头",
+    "depth_camera": "深度/双目摄像头",
+    "camera_calibrated": "相机-机械臂标定",
+    "mic_array": "麦克风阵列",
+    "mic_array_doa": "声源方位 (DoA)",
+    "obstacle_sensor": "近场避障传感器",
+    "force_sensor": "力矩/力控传感器",
+    "audio_out": "音频播报输出",
+}
+
+
+class HardwareRequirementCheck(BaseModel):
+    """Structured result of checking a Tool/Skill/Step's required hardware capabilities."""
+
+    satisfied: bool = True
+    has_not_installed: bool = False
+    has_offline_or_degraded: bool = False
+    has_uncalibrated_only: bool = False
+    missing_capabilities: list[str] = Field(default_factory=list)
+    not_installed_capabilities: list[str] = Field(default_factory=list)
+    offline_capabilities: list[str] = Field(default_factory=list)
+    uncalibrated_capabilities: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    details: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+class HardwareProfileManager:
+    """Thread-safe hardware peripheral & live capability registry inside RobotRuntime."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        robot: RobotAdapter,
+        world: WorldStateStore,
+        event_bus: EventBus,
+        *,
+        data_dir: Path,
+    ) -> None:
+        self._config = config
+        self._robot = robot
+        self._world = world
+        self._event_bus = event_bus
+        self._data_dir = data_dir
+        self._custom_file = data_dir / "hardware_profile_custom.yaml"
+        self._lock = threading.RLock()
+
+        # Keep clean copy of factory defaults for reset
+        self._factory_peripherals: list[PeripheralConfig] = [
+            p.model_copy(deep=True)
+            for p in (config.hardware.peripherals or default_hardware_peripherals())
+        ]
+        self._peripherals: dict[str, PeripheralConfig] = {
+            p.peripheral_id: p.model_copy(deep=True) for p in self._factory_peripherals
+        }
+        # Optional live OS/USB probe overrides: peripheral_id -> {"online": bool, "details": dict, "reason": str, "probed_at": float}
+        self._probe_results: dict[str, dict[str, Any]] = {}
+        self._load_persisted()
+        self._sync_to_robot()
+        self.refresh_world_snapshot()
+
+    def _load_persisted(self) -> None:
+        if not self._custom_file.exists():
+            return
+        try:
+            raw = yaml.safe_load(self._custom_file.read_text(encoding="utf-8")) or {}
+            items = raw.get("peripherals") or []
+            if not items:
+                return
+            loaded = [PeripheralConfig.model_validate(item) for item in items]
+            with self._lock:
+                self._peripherals = {p.peripheral_id: p for p in loaded}
+                self._config.hardware.peripherals = [p.model_copy(deep=True) for p in loaded]
+            logger.info("Loaded persisted custom hardware profile from %s", self._custom_file)
+        except Exception as exc:
+            logger.warning("Failed to load persisted hardware profile: %s", exc)
+
+    def _persist(self) -> None:
+        self._custom_file.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            rows = [p.model_dump(mode="json") for p in self._peripherals.values()]
+        self._custom_file.write_text(
+            yaml.safe_dump({"peripherals": rows}, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+
+    def _sync_to_robot(self) -> None:
+        with self._lock:
+            plist = [p.model_copy(deep=True) for p in self._peripherals.values()]
+            self._config.hardware.peripherals = plist
+        sync_fn = getattr(self._robot, "sync_peripherals", None)
+        if callable(sync_fn):
+            sync_fn(plist)
+
+    def list_peripheral_configs(self) -> list[PeripheralConfig]:
+        with self._lock:
+            return [p.model_copy(deep=True) for p in self._peripherals.values()]
+
+    def snapshot(self) -> HardwareStatusSnapshot:
+        """Compute live authoritative HardwareStatusSnapshot fusing config, sensors & calibration."""
+        now_m = time.monotonic()
+        now_w = time.time()
+        sensors = self._robot.read_sensor_health()
+        robot_online = self._robot.is_online()
+        calib = self._world.calibration
+
+        with self._lock:
+            periph_configs = [p.model_copy(deep=True) for p in self._peripherals.values()]
+            probe_copy = {k: dict(v) for k, v in self._probe_results.items()}
+
+        peripherals_out: dict[str, PeripheralStatus] = {}
+        installed_caps: set[str] = set()
+        available_caps: set[str] = set()
+        unavailable_caps: dict[str, dict[str, Any]] = {}
+
+        for cfg in periph_configs:
+            caps = list(cfg.capabilities) if cfg.capabilities else [cfg.peripheral_id]
+            label = cfg.label or CAPABILITY_LABELS.get(cfg.peripheral_id, cfg.peripheral_id)
+            details = dict(cfg.metadata)
+            source = "config"
+            reason = ""
+            status = "online"
+
+            if not cfg.installed:
+                status = "not_installed"
+                reason = f"当前机械臂未装配{label}"
+            else:
+                installed_caps.update(caps)
+                # 1. Check live RobotAdapter sensor health if mapped
+                sh = sensors.get(cfg.sensor_id) if cfg.sensor_id else None
+                if sh is not None:
+                    source = f"sensor:{sh.sensor_id}"
+                    details["fps"] = sh.fps
+                    if sh.status == "not_installed":
+                        status = "not_installed"
+                        reason = sh.error_message or f"{label}未装配"
+                    elif sh.status == "offline":
+                        status = "offline"
+                        reason = sh.error_message or f"{label}当前离线或未连接"
+                    elif sh.status == "degraded":
+                        status = "degraded"
+                        reason = sh.error_message or f"{label}处于降级状态"
+                    else:
+                        status = "online"
+                elif cfg.kind in ("arm", "gripper") and not robot_online:
+                    status = "offline"
+                    source = "robot_adapter"
+                    reason = f"{label}随机械臂控制器离线"
+
+                # 2. Overlay live OS/USB probe result if available (only on non-simulation or explicit probe)
+                probe = probe_copy.get(cfg.peripheral_id)
+                if probe is not None and status == "online":
+                    source = str(probe.get("source") or "live_probe")
+                    details.update(probe.get("details") or {})
+                    if probe.get("online") is False:
+                        status = "offline"
+                        reason = str(probe.get("reason") or f"{label}实时探测未发现设备")
+
+                # 3. Camera calibration note (camera itself can still be online; camera_calibrated tracked separately)
+                if cfg.kind == "camera" and status == "online" and not calib.valid:
+                    details["calibration_valid"] = False
+                    reason = "摄像头在线，但尚未完成相机-机械臂标定"
+
+            p_status = PeripheralStatus(
+                peripheral_id=cfg.peripheral_id,
+                kind=cfg.kind,
+                label=label,
+                installed=cfg.installed,
+                status=status,
+                safety_critical=cfg.safety_critical if cfg.installed else False,
+                capabilities=caps,
+                sensor_id=cfg.sensor_id,
+                driver=cfg.driver,
+                reason=reason,
+                details=details,
+                source=source,
+                sampled_at=now_m,
+            )
+            peripherals_out[cfg.peripheral_id] = p_status
+
+            if status in ("online", "degraded"):
+                available_caps.update(caps)
+            else:
+                for cap in caps:
+                    # Only mark capability unavailable if no other installed online peripheral provides it
+                    if cap not in available_caps:
+                        unavailable_caps[cap] = {
+                            "status": status,
+                            "reason": reason or f"{label}当前不可用 ({status})",
+                            "peripheral_id": cfg.peripheral_id,
+                            "label": CAPABILITY_LABELS.get(cap, label),
+                        }
+
+        # Remove any capability from unavailable_caps if another online peripheral provided it
+        for cap in available_caps:
+            unavailable_caps.pop(cap, None)
+
+        # Synthesize virtual capability `camera_calibrated`
+        if "camera" in installed_caps:
+            installed_caps.add("camera_calibrated")
+            if "camera" in available_caps and calib.valid:
+                available_caps.add("camera_calibrated")
+            elif "camera" not in available_caps:
+                cam_info = unavailable_caps.get("camera") or {}
+                unavailable_caps["camera_calibrated"] = {
+                    "status": cam_info.get("status", "offline"),
+                    "reason": cam_info.get("reason", "摄像头不可用，无法使用视觉坐标标定"),
+                    "peripheral_id": cam_info.get("peripheral_id", "camera"),
+                    "label": CAPABILITY_LABELS["camera_calibrated"],
+                }
+            else:
+                unavailable_caps["camera_calibrated"] = {
+                    "status": "uncalibrated",
+                    "reason": "摄像头在线，但相机-机械臂标定无效或尚未完成",
+                    "peripheral_id": "camera",
+                    "label": CAPABILITY_LABELS["camera_calibrated"],
+                }
+        else:
+            unavailable_caps["camera_calibrated"] = {
+                "status": "not_installed",
+                "reason": "当前机械臂未装配摄像头，无视觉标定能力",
+                "peripheral_id": "camera",
+                "label": CAPABILITY_LABELS["camera_calibrated"],
+            }
+
+        installed_sorted = sorted(installed_caps)
+        available_sorted = sorted(available_caps)
+
+        installed_labels = [
+            f"{p.label}({p.status})" for p in peripherals_out.values() if p.installed
+        ]
+        missing_labels = [
+            p.label for p in peripherals_out.values() if not p.installed
+        ]
+        summary = f"已装配外设：{('、'.join(installed_labels) if installed_labels else '无')}。"
+        if missing_labels:
+            summary += f" 未装配外设：{'、'.join(missing_labels)}。"
+
+        return HardwareStatusSnapshot(
+            hardware_model=self._config.hardware.model_name,
+            adapter=self._robot.adapter_name,
+            is_simulation=self._robot.is_simulation,
+            calibration_valid=calib.valid,
+            calibration_version=calib.version,
+            installed_capabilities=installed_sorted,
+            available_capabilities=available_sorted,
+            unavailable_capabilities=unavailable_caps,
+            peripherals=peripherals_out,
+            summary_text=summary,
+            captured_at=now_m,
+            wall_time=now_w,
+        )
+
+    def refresh_world_snapshot(self) -> HardwareStatusSnapshot:
+        """Compute live snapshot and write it into WorldStateStore."""
+        snap = self.snapshot()
+        self._world.update_hardware_profile(snap)
+        return snap
+
+    def evaluate_requirements(
+        self,
+        required_hardware: list[str],
+        snap: HardwareStatusSnapshot | None = None,
+    ) -> HardwareRequirementCheck:
+        """Evaluate whether all `required_hardware` capabilities are currently satisfied."""
+        if not required_hardware:
+            return HardwareRequirementCheck(satisfied=True)
+
+        cur = snap or self.snapshot()
+        avail = set(cur.available_capabilities)
+        missing: list[str] = []
+        not_installed: list[str] = []
+        offline: list[str] = []
+        uncalibrated: list[str] = []
+        reasons: list[str] = []
+        details: dict[str, dict[str, Any]] = {}
+
+        for raw_cap in required_hardware:
+            cap = str(raw_cap).strip()
+            if not cap or cap in avail:
+                continue
+            missing.append(cap)
+            info = cur.unavailable_capabilities.get(cap)
+            if info is None:
+                # Unknown custom capability not provided by any installed peripheral -> not_installed
+                lbl = CAPABILITY_LABELS.get(cap, cap)
+                info = {
+                    "status": "not_installed",
+                    "reason": f"当前机械臂未装配提供 '{cap}'（{lbl}）能力的外设",
+                    "peripheral_id": cap,
+                    "label": lbl,
+                }
+            st = str(info.get("status") or "not_installed")
+            reason = str(info.get("reason") or f"缺少硬件能力 '{cap}' ({st})")
+            details[cap] = dict(info)
+            if st == "not_installed":
+                not_installed.append(cap)
+            elif st == "uncalibrated":
+                uncalibrated.append(cap)
+            else:
+                offline.append(cap)
+            reasons.append(f"{reason} [{cap}: {st}]")
+
+        return HardwareRequirementCheck(
+            satisfied=len(missing) == 0,
+            has_not_installed=len(not_installed) > 0,
+            has_offline_or_degraded=len(offline) > 0,
+            has_uncalibrated_only=bool(uncalibrated) and not not_installed and not offline,
+            missing_capabilities=missing,
+            not_installed_capabilities=not_installed,
+            offline_capabilities=offline,
+            uncalibrated_capabilities=uncalibrated,
+            reasons=reasons,
+            details=details,
+        )
+
+    def _notify_changed(self, action: str, peripheral_ids: list[str]) -> HardwareStatusSnapshot:
+        self._sync_to_robot()
+        snap = self.refresh_world_snapshot()
+        self._event_bus.publish_threadsafe(
+            "runtime.hardware_profile_changed",
+            {
+                "action": action,
+                "peripheral_ids": peripheral_ids,
+                "installed_capabilities": snap.installed_capabilities,
+                "available_capabilities": snap.available_capabilities,
+            },
+            source="hardware_profile",
+            priority=65,
+        )
+        self._event_bus.publish_threadsafe(
+            "runtime.tools_changed",
+            {"action": "hardware_profile_changed", "peripheral_ids": peripheral_ids},
+            source="hardware_profile",
+            priority=60,
+        )
+        return snap
+
+    def set_peripheral_installed(
+        self,
+        peripheral_id: str,
+        installed: bool,
+        *,
+        safety_critical: bool | None = None,
+    ) -> HardwareStatusSnapshot:
+        """Toggle whether a declared peripheral is physically installed on this robot."""
+        pid = peripheral_id.strip()
+        with self._lock:
+            existing = self._peripherals.get(pid)
+            if existing is None:
+                raise KeyError(f"Unknown peripheral '{pid}'.")
+            updates: dict[str, Any] = {"installed": bool(installed)}
+            if safety_critical is not None:
+                updates["safety_critical"] = bool(safety_critical)
+            self._peripherals[pid] = existing.model_copy(update=updates)
+            self._probe_results.pop(pid, None)
+        self._persist()
+        return self._notify_changed("toggle_installed", [pid])
+
+    def update_peripherals(
+        self,
+        updates: list[dict[str, Any]],
+        *,
+        replace_all: bool = False,
+    ) -> HardwareStatusSnapshot:
+        """Batch update or upsert peripherals and persist to data/hardware_profile_custom.yaml."""
+        touched: list[str] = []
+        with self._lock:
+            if replace_all:
+                self._peripherals.clear()
+            for item in updates:
+                pid = str(item.get("peripheral_id") or "").strip()
+                if not pid:
+                    raise ValueError("peripheral_id is required.")
+                existing = self._peripherals.get(pid)
+                if existing is not None:
+                    merged = {**existing.model_dump(), **{k: v for k, v in item.items() if v is not None}}
+                    cfg = PeripheralConfig.model_validate(merged)
+                else:
+                    cfg = PeripheralConfig.model_validate(item)
+                if not cfg.capabilities:
+                    cfg = cfg.model_copy(update={"capabilities": [cfg.peripheral_id]})
+                self._peripherals[pid] = cfg
+                self._probe_results.pop(pid, None)
+                touched.append(pid)
+        self._persist()
+        return self._notify_changed("batch_update", touched)
+
+    def remove_peripheral(self, peripheral_id: str) -> HardwareStatusSnapshot:
+        """Remove a custom peripheral (core 'arm' cannot be deleted)."""
+        pid = peripheral_id.strip()
+        if pid == "arm":
+            raise ValueError("Core peripheral 'arm' cannot be removed.")
+        with self._lock:
+            if pid not in self._peripherals:
+                raise KeyError(f"Unknown peripheral '{pid}'.")
+            self._peripherals.pop(pid, None)
+            self._probe_results.pop(pid, None)
+        self._persist()
+        return self._notify_changed("removed", [pid])
+
+    def reset_to_default(self) -> HardwareStatusSnapshot:
+        """Reset peripheral inventory to factory config defaults and delete custom override file."""
+        with self._lock:
+            self._peripherals = {
+                p.peripheral_id: p.model_copy(deep=True) for p in self._factory_peripherals
+            }
+            self._probe_results.clear()
+        if self._custom_file.exists():
+            self._custom_file.unlink(missing_ok=True)
+        return self._notify_changed("reset", list(self._peripherals.keys()))
+
+    def probe_peripherals(
+        self,
+        *,
+        camera_manager: Any | None = None,
+        voice_config: Any | None = None,
+    ) -> dict[str, Any]:
+        """Actively probe local OS/USB peripherals (cameras & ReSpeaker DoA) without affecting mock mode."""
+        results: dict[str, Any] = {}
+        now_m = time.monotonic()
+
+        with self._lock:
+            periphs = [p.model_copy(deep=True) for p in self._peripherals.values()]
+
+        for p in periphs:
+            if not p.installed:
+                results[p.peripheral_id] = {"status": "not_installed", "probed": False}
+                continue
+
+            if p.kind == "camera":
+                if self._robot.is_simulation:
+                    results[p.peripheral_id] = {
+                        "status": "online",
+                        "probed": True,
+                        "source": "simulation_camera",
+                        "details": {"mode": "simulation"},
+                    }
+                    continue
+                devices: list[dict[str, Any]] = []
+                if camera_manager is not None and hasattr(camera_manager, "discover_devices"):
+                    try:
+                        devices = list(camera_manager.discover_devices())
+                    except Exception as exc:
+                        logger.warning("Camera probe failed: %s", exc)
+                online = len(devices) > 0
+                probe_info = {
+                    "online": online,
+                    "source": "usb_camera_probe",
+                    "reason": "" if online else "未在系统 /dev/video* 探测到可用 USB 摄像头",
+                    "details": {"detected_video_devices": len(devices)},
+                    "probed_at": now_m,
+                }
+                with self._lock:
+                    self._probe_results[p.peripheral_id] = probe_info
+                results[p.peripheral_id] = probe_info
+
+            elif p.kind == "mic_array":
+                if self._robot.is_simulation:
+                    results[p.peripheral_id] = {
+                        "status": "online",
+                        "probed": True,
+                        "source": "simulation_mic_array",
+                        "details": {"mode": "simulation"},
+                    }
+                    continue
+                found_dev = None
+                try:
+                    from rebot_agent.voice.respeaker_doa import find_respeaker_device
+
+                    vid = getattr(voice_config, "doa_usb_vid", 0x2886)
+                    pid = getattr(voice_config, "doa_usb_pid", None)
+                    found_dev = find_respeaker_device(vid=vid, pid=pid)
+                except Exception as exc:
+                    logger.debug("ReSpeaker USB probe skipped/failed: %s", exc)
+                online = found_dev is not None
+                probe_info = {
+                    "online": online,
+                    "source": "usb_respeaker_probe",
+                    "reason": "" if online else "未通过 USB 探测到 ReSpeaker XVF3800 麦阵设备",
+                    "details": {"found": online},
+                    "probed_at": now_m,
+                }
+                with self._lock:
+                    self._probe_results[p.peripheral_id] = probe_info
+                results[p.peripheral_id] = probe_info
+
+        snap = self._notify_changed("probe", list(results.keys()))
+        return {"ok": True, "probe_results": results, "hardware_profile": snap.model_dump()}

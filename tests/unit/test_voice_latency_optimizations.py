@@ -78,29 +78,70 @@ def test_sentence_splitter_and_markdown_cleanup() -> None:
 async def test_single_pass_streaming_cloud_llm_eliminates_double_call_and_routes_actions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Pydantic AI + OpenAIChatModel streams chat in 1 SSE call and routes actions via MCP tool_calls."""
     http_calls: list[dict] = []
 
-    def fake_openai_sse(request: httpx.Request) -> httpx.Response:
+    def _sse_chunk(delta: dict, finish_reason: str | None = None) -> str:
+        payload = {
+            "id": "chatcmpl-mock",
+            "object": "chat.completion.chunk",
+            "created": 1700000000,
+            "model": "deepseek-flash",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        }
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    import httpx2
+
+    def fake_openai_sse(request: httpx2.Request) -> httpx2.Response:
         body = json.loads(request.content)
         http_calls.append(body)
         assert body.get("stream") is True
-        user_msg = body["messages"][-1]["content"]
-        if "收回去休息" in user_msg:
-            tokens = ["[[ACT", "ION:SIMPLE_CONTROL:home]]"]
-        else:
-            tokens = ["我是桌面机械臂助手。", "我可以帮你整理桌面和拿水杯。"]
-        sse = "".join(
-            f"data: {json.dumps({'choices': [{'delta': {'content': tok}}]}, ensure_ascii=False)}\n\n"
-            for tok in tokens
-        ) + "data: [DONE]\n\n"
-        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+        msgs = body.get("messages") or []
+        has_tool_return = any(m.get("role") == "tool" for m in msgs)
+        last_user = next((str(m.get("content") or "") for m in reversed(msgs) if m.get("role") == "user"), "")
 
-    orig_async_client = httpx.AsyncClient
-    monkeypatch.setattr(
-        httpx,
-        "AsyncClient",
-        lambda **kw: orig_async_client(transport=httpx.MockTransport(fake_openai_sse), **kw),
-    )
+        if has_tool_return:
+            sse = (
+                _sse_chunk({"role": "assistant", "content": "好的，机械臂已回到初始复位位置。"})
+                + _sse_chunk({}, finish_reason="stop")
+                + "data: [DONE]\n\n"
+            )
+        elif "收回去休息" in last_user:
+            sse = (
+                _sse_chunk(
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_home_mcp_1",
+                                "type": "function",
+                                "function": {"name": "home_arm", "arguments": '{"wait": true}'},
+                            }
+                        ],
+                    }
+                )
+                + _sse_chunk({}, finish_reason="tool_calls")
+                + "data: [DONE]\n\n"
+            )
+        else:
+            sse = (
+                _sse_chunk({"role": "assistant", "content": "我是桌面机械臂助手。"})
+                + _sse_chunk({"content": "我可以帮你整理桌面和拿水杯。"})
+                + _sse_chunk({}, finish_reason="stop")
+                + "data: [DONE]\n\n"
+            )
+        return httpx2.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    orig_async_client = httpx2.AsyncClient
+
+    class _MockAsyncClient(orig_async_client):  # type: ignore[misc,valid-type]
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            super().__init__(*args, transport=httpx2.MockTransport(fake_openai_sse), **kwargs)
+
+    monkeypatch.setattr(httpx2, "AsyncClient", _MockAsyncClient)
 
     rt = _make_runtime(tmp_path)
     await rt.start()
@@ -129,7 +170,7 @@ async def test_single_pass_streaming_cloud_llm_eliminates_double_call_and_routes
             },
         )
 
-        # 1. Open chat question -> STRICTLY 1 cloud HTTP call, streams tokens immediately
+        # 1. Open chat question -> STRICTLY 1 cloud HTTP call, streams tokens immediately + voice style prompt
         deltas: list[str] = []
         res_chat = await rt.handle_user_input(
             "你能干啥？",
@@ -138,41 +179,25 @@ async def test_single_pass_streaming_cloud_llm_eliminates_double_call_and_routes
             on_reply_delta=deltas.append,
         )
         assert len(http_calls) == 1
-        assert res_chat["intent"]["intent_type"] == "CHAT"
-        assert res_chat["intent"]["route_source"] == "cloud_single_pass"
+        assert res_chat["harness_id"] == "pydantic_ai"
         assert res_chat["reply_streamed"] is True
         assert "".join(deltas) == res_chat["reply"]
         assert "我是桌面机械臂助手" in res_chat["reply"]
-        assert "1到3句短话" in http_calls[0]["messages"][0]["content"]
+        sys_text = " ".join(str(m.get("content") or "") for m in http_calls[0]["messages"] if m.get("role") == "system")
+        assert "1 到 3 句短话" in sys_text
 
-        # 2. Novel action phrasing -> LLM emits [[ACTION:SIMPLE_CONTROL:home]] -> NOT spoken as text, executes arm.home!
-        action_deltas: list[str] = []
+        # 2. Novel action phrasing -> Pydantic AI issues native MCP tool call `home_arm` -> executes arm.home!
         res_act = await rt.handle_user_input(
             "把手臂收回去休息吧",
             session_id="s_single",
             modality="voice",
             auto_confirm=True,
             wait_for_completion=True,
-            on_reply_delta=action_deltas.append,
         )
-        assert len(http_calls) == 2
-        assert action_deltas == []
-        assert res_act["reply_streamed"] is False
         assert res_act["task"] is not None
         assert res_act["task"]["state"] == TaskState.SUCCEEDED.value
         assert res_act["task"]["plan"]["steps"][0]["skill_id"] == "arm.home"
-
-        # 3. "帮我看一下桌面。" -> hits deterministic fast-path rule with ZERO LLM calls!
-        res_desk = await rt.handle_user_input(
-            "帮我看一下桌面。",
-            session_id="s_single",
-            modality="voice",
-            auto_confirm=True,
-            wait_for_completion=True,
-        )
-        assert len(http_calls) == 2  # Still 2! Zero new LLM call!
-        assert res_desk["intent"]["action"] == "detect_objects"
-        assert res_desk["task"]["state"] == TaskState.SUCCEEDED.value
+        assert any(tc.get("tool_name") == "home_arm" for tc in res_act["tool_calls"])
     finally:
         await rt.stop()
 

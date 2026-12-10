@@ -19,6 +19,7 @@ logger = logging.getLogger("rebot_agent.event_bus")
 
 class Event(BaseModel):
     event_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
+    sequence: int = 0
     topic: str
     source: str = "system"
     priority: int = 50  # Higher value = higher priority (safety = 100)
@@ -38,6 +39,11 @@ class EventBus:
         self._history: deque[Event] = deque(maxlen=history_size)
         self._lock = threading.RLock()
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._seq: int = 0
+
+    def _next_sequence_locked(self) -> int:
+        self._seq += 1
+        return self._seq
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -73,6 +79,8 @@ class EventBus:
 
     async def publish_event(self, event: Event) -> Event:
         with self._lock:
+            if event.sequence <= 0:
+                event = event.model_copy(update={"sequence": self._next_sequence_locked()})
             self._history.append(event)
             matched = [
                 handler
@@ -105,6 +113,7 @@ class EventBus:
             payload=payload or {},
         )
         with self._lock:
+            event = event.model_copy(update={"sequence": self._next_sequence_locked()})
             self._history.append(event)
         loop = self._loop
         if loop is not None and loop.is_running():

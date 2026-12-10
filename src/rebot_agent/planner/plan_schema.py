@@ -7,7 +7,7 @@ import uuid
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 
 class FailureAction(StrEnum):
@@ -19,11 +19,17 @@ class FailureAction(StrEnum):
 
 
 class PlanStep(BaseModel):
-    step_id: str
-    title: str
-    skill_id: str
-    params: dict[str, Any] = Field(default_factory=dict)
+    model_config = ConfigDict(populate_by_name=True)
+
+    step_id: str = Field(validation_alias=AliasChoices("step_id", "id"))
+    title: str = ""
+    skill_id: str = Field(validation_alias=AliasChoices("skill_id", "tool"))
+    params: dict[str, Any] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices("params", "args"),
+    )
     depends_on: list[str] = Field(default_factory=list)
+    save_as: str | None = None
     condition: str | None = None
     expected_postconditions: list[str] = Field(default_factory=list)
     on_failure: FailureAction = FailureAction.REPERCEIVE_AND_REPLAN
@@ -35,8 +41,9 @@ class PlanStep(BaseModel):
 
 class TaskPlan(BaseModel):
     plan_id: str = Field(default_factory=lambda: f"plan_{uuid.uuid4().hex[:10]}")
+    revision: int = 1
     goal: str
-    source: str = "llm_planner"  # fast_path | llm_planner | replan
+    source: str = "llm_planner"  # fast_path | direct_tool | llm_planner | mcp_plan | skill_workflow | replan
     priority: int = 50
     steps: list[PlanStep] = Field(default_factory=list)
     max_replan_attempts: int = 2

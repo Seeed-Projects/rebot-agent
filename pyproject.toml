@@ -25,6 +25,8 @@ dependencies = [
     "edge-tts>=7.4.2",
     "pyusb>=1.2.1",
     "openwakeword>=0.6.0",
+    "mcp>=1.9.0",
+    "pydantic-ai-slim[openai,anthropic,mcp]>=0.2.0",
 ]
 
 [project.optional-dependencies]

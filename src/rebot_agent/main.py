@@ -1,8 +1,24 @@
-"""CLI entry point for rebot-agent (serve / skill developer toolchain)."""
+"""CLI entry point for rebot-agent.
+
+Supports FULLY DECOUPLED HEADLESS operation (no Web frontend required!) as well as
+the optional Web Management Console:
+- `rebot-agent mcp-server`    : Standalone Robot Runtime + Safety + Robot MCP Server (:8001/mcp or stdio)
+- `rebot-agent gateway`       : Standalone Agent Gateway + 6-section Context Builder (:8002)
+- `rebot-agent voice-channel` : Standalone Voice Channel (ReSpeaker -> local or external Agent)
+- `rebot-agent run`           : Headless all-in-one CLI (RobotRuntime + MCP + Gateway + optional Voice + REPL, NO Web!)
+- `rebot-agent chat`          : Interactive CLI REPL connecting to Gateway/MCP or standalone
+- `rebot-agent cmd "..."`     : Single-shot CLI command control
+- `rebot-agent serve`         : Full-stack convenience mode (independent MCP Server :8001 + Web Console :8000)
+- `rebot-agent skill ...`     : Skill package developer toolchain
+- `rebot-agent voice ...`     : ReSpeaker DoA & openWakeWord utilities
+"""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -10,9 +26,24 @@ from pathlib import Path
 import httpx
 import uvicorn
 
+from rebot_agent.agent.gateway import AgentGateway
+from rebot_agent.agent.http_server import create_gateway_http_app
 from rebot_agent.api.app import create_app
+from rebot_agent.channels.base import HttpGatewayChannelTarget, LocalGatewayChannelTarget
+from rebot_agent.channels.cli_channel import CliChannel
+from rebot_agent.channels.voice_channel import VoiceChannel
+from rebot_agent.context.builder import ContextBuilder
+from rebot_agent.context.state_source import McpRobotStateSource
 from rebot_agent.core.config import load_config
 from rebot_agent.core.event_bus import EventBus
+from rebot_agent.core.metrics import MetricsCollector
+from rebot_agent.core.runtime import AgentRuntime
+from rebot_agent.core.secrets import SecretStore
+from rebot_agent.intent.conversation import ConversationManager
+from rebot_agent.mcp_server.client import RobotMcpClient
+from rebot_agent.mcp_server.server import RobotMcpServer
+from rebot_agent.models.router import ModelRouter
+from rebot_agent.robot_runtime.runtime import RobotRuntime
 from rebot_agent.skills.package_manager import SkillPackageManager
 from rebot_agent.skills.registry import SkillRegistry
 from rebot_agent.voice.respeaker_doa import DEFAULT_VID, ReSpeakerDoaReader
@@ -185,18 +216,260 @@ def _handle_voice_cmd(args: argparse.Namespace) -> int:
     return 1
 
 
+async def _run_mcp_server(args: argparse.Namespace) -> int:
+    root = Path.cwd()
+    cfg = load_config(args.config, root_dir=root)
+    robot_rt = RobotRuntime(config=cfg, root_dir=root)
+    mcp_srv = RobotMcpServer(
+        robot_rt,
+        host=args.host or cfg.mcp.host,
+        port=args.port if args.port is not None else cfg.mcp.port,
+    )
+    await robot_rt.start()
+    try:
+        if args.transport == "stdio":
+            await mcp_srv.serve_stdio()
+            return 0
+        url = await mcp_srv.start_background_http()
+        print(f"Robot Runtime + MCP Server listening at {url}", flush=True)
+        print(f"Internal bootstrap token (export REBOT_MCP_TOKEN): {mcp_srv.internal_token}", flush=True)
+        try:
+            while mcp_srv.running_http:
+                await asyncio.sleep(0.5)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            pass
+        return 0
+    finally:
+        await mcp_srv.stop_background_http()
+        await robot_rt.stop()
+
+
+async def _run_gateway(args: argparse.Namespace) -> int:
+    root = Path.cwd()
+    cfg = load_config(args.config, root_dir=root)
+    if args.harness:
+        cfg.agent.active_harness = args.harness
+    data_dir = Path(cfg.system.data_dir)
+    if not data_dir.is_absolute():
+        data_dir = root / data_dir
+    token = args.mcp_token or os.getenv("REBOT_MCP_TOKEN", "").strip()
+    mcp_url = args.mcp_url or f"http://{cfg.mcp.host}:{cfg.mcp.port}{cfg.mcp.mount_path}"
+    client = RobotMcpClient(mcp_url, token=token)
+    secrets = SecretStore(data_dir=data_dir)
+    bus = EventBus()
+    metrics = MetricsCollector()
+    models = ModelRouter(cfg, secrets, bus, metrics)
+    convs = ConversationManager()
+    ctx_builder = ContextBuilder(McpRobotStateSource(client), convs, cfg.context)
+    gw = AgentGateway(
+        config=cfg.agent,
+        context_builder=ctx_builder,
+        conversations=convs,
+        data_dir=data_dir,
+        secrets=secrets,
+        event_bus=bus,
+        model_router=models,
+        mcp_client=client,
+    )
+    app = create_gateway_http_app(gw)
+    host = args.host or cfg.agent.gateway_host
+    port = args.port if args.port is not None else cfg.agent.gateway_port
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level=cfg.system.log_level.lower()))
+    print(f"Standalone Agent Gateway listening on http://{host}:{port} -> MCP {mcp_url}", flush=True)
+    await server.serve()
+    return 0
+
+
+async def _run_voice_channel(args: argparse.Namespace) -> int:
+    root = Path.cwd()
+    cfg = load_config(args.config, root_dir=root)
+    data_dir = Path(cfg.system.data_dir)
+    if not data_dir.is_absolute():
+        data_dir = root / data_dir
+    secrets = SecretStore(data_dir=data_dir)
+    bus = EventBus()
+    bus.bind_loop(asyncio.get_running_loop())
+    metrics = MetricsCollector()
+
+    mcp_token = args.mcp_token or os.getenv("REBOT_MCP_TOKEN", "").strip()
+    mcp_client = RobotMcpClient(args.mcp_url, token=mcp_token) if args.mcp_url else None
+    target = HttpGatewayChannelTarget(
+        args.agent_url,
+        mcp_client=mcp_client,
+        api_token=args.agent_token or os.getenv("REBOT_AGENT_TOKEN", "").strip(),
+    )
+    vch = VoiceChannel(
+        config=cfg.voice,
+        secrets=secrets,
+        event_bus=bus,
+        target=target,
+        metrics=metrics,
+        data_dir=data_dir,
+        root_dir=root,
+    )
+    snap = await vch.start_hardware_listening(session_id=args.session)
+    print(
+        f"Standalone VoiceChannel listening (input={snap.get('input_device')}, "
+        f"agent_url={args.agent_url}, session={args.session})",
+        flush=True,
+    )
+    try:
+        while True:
+            await asyncio.sleep(1.0)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        return 0
+    finally:
+        await vch.close()
+
+
+async def _run_headless_all(args: argparse.Namespace) -> int:
+    """Headless full-system runner: RobotRuntime + MCP Server + AgentGateway + optional Voice + CLI (NO Web!)."""
+    root = Path.cwd()
+    cfg = load_config(args.config, root_dir=root)
+    if args.harness:
+        cfg.agent.active_harness = args.harness
+    if args.mcp_port is not None:
+        cfg.mcp.port = args.mcp_port
+
+    rt = AgentRuntime(config=cfg, root_dir=root)
+    await rt.start(start_mcp_http=True)
+    print(
+        f"ReBot Headless System started | harness={rt.agent_gateway.active_harness_id} "
+        f"| MCP={rt.mcp_server.mcp_url} | safety={rt.safety.state.value}",
+        flush=True,
+    )
+    try:
+        if args.with_voice:
+            await rt.voice_channel.start_hardware_listening(session_id=f"{args.session}_voice")
+            print("VoiceChannel hardware listening enabled.", flush=True)
+        cli_ch = CliChannel(LocalGatewayChannelTarget(rt.agent_gateway), session_id=args.session)
+        await cli_ch.run_repl(auto_confirm=args.auto_confirm, wait_for_completion=True)
+        return 0
+    finally:
+        await rt.stop()
+
+
+async def _run_chat_or_cmd(args: argparse.Namespace, *, one_shot_text: str | None = None) -> int:
+    root = Path.cwd()
+    cfg = load_config(args.config, root_dir=root)
+    if getattr(args, "harness", None):
+        cfg.agent.active_harness = args.harness
+
+    if args.gateway_url:
+        mcp_client = (
+            RobotMcpClient(args.mcp_url, token=args.mcp_token or os.getenv("REBOT_MCP_TOKEN", "").strip())
+            if getattr(args, "mcp_url", "")
+            else None
+        )
+        target = HttpGatewayChannelTarget(args.gateway_url, mcp_client=mcp_client)
+        cli_ch = CliChannel(target, session_id=args.session)
+        if one_shot_text is not None:
+            res = await cli_ch.execute_command(
+                one_shot_text,
+                auto_confirm=args.auto_confirm,
+                wait_for_completion=args.wait,
+                stream_to_stdout=not args.json,
+            )
+            if args.json:
+                print(json.dumps(res.model_dump(), ensure_ascii=False, indent=2))
+            return 0
+        await cli_ch.run_repl(auto_confirm=args.auto_confirm, wait_for_completion=True)
+        return 0
+
+    # Standalone self-contained headless execution (no external daemon, no Web frontend)
+    rt = AgentRuntime(config=cfg, root_dir=root)
+    need_http = cfg.agent.active_harness in ("claude_code", "codex", "external_mcp")
+    await rt.start(start_mcp_http=need_http)
+    try:
+        cli_ch = CliChannel(LocalGatewayChannelTarget(rt.agent_gateway), session_id=args.session)
+        if one_shot_text is not None:
+            res = await cli_ch.execute_command(
+                one_shot_text,
+                auto_confirm=args.auto_confirm,
+                wait_for_completion=args.wait,
+                stream_to_stdout=not args.json,
+            )
+            if args.json:
+                print(json.dumps(res.model_dump(), ensure_ascii=False, indent=2))
+            return 0
+        await cli_ch.run_repl(auto_confirm=args.auto_confirm, wait_for_completion=True)
+        return 0
+    finally:
+        await rt.stop()
+
+
 def cli() -> None:
     parser = argparse.ArgumentParser(
         prog="rebot-agent",
-        description="Seeed reBot Arm Embodied AI Agent Framework CLI",
+        description="Seeed reBot Arm Embodied AI Agent Framework CLI (Headless & Web)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    serve_p = sub.add_parser("serve", help="Start FastAPI backend & Web Management Console")
+    # 1. Full-stack convenience mode (independent MCP Server :8001 + optional Web Console :8000)
+    serve_p = sub.add_parser("serve", help="Start Robot MCP Server + Agent Gateway + Web Management Console")
     serve_p.add_argument("--config", default="configs/default.yaml", help="Path to YAML config file")
-    serve_p.add_argument("--host", default=None, help="Bind host override")
-    serve_p.add_argument("--port", type=int, default=None, help="Bind port override")
+    serve_p.add_argument("--host", default=None, help="Web Console bind host override")
+    serve_p.add_argument("--port", type=int, default=None, help="Web Console bind port override")
+    serve_p.add_argument("--mcp-port", type=int, default=None, help="Standalone Robot MCP Server port override")
 
+    # 2. Headless all-in-one runner (ZERO Web frontend!)
+    run_p = sub.add_parser("run", help="Run full headless system (RobotRuntime + MCP + AgentGateway + CLI; NO Web)")
+    run_p.add_argument("--config", default="configs/default.yaml", help="Config path")
+    run_p.add_argument("--harness", default=None, help="Active harness: pydantic_ai | claude_code | codex | external_mcp")
+    run_p.add_argument("--mcp-port", type=int, default=None, help="Robot MCP Server port (default 8001)")
+    run_p.add_argument("--with-voice", action="store_true", help="Also start ReSpeaker VoiceChannel listening")
+    run_p.add_argument("--session", default="cli_headless", help="Session ID")
+    run_p.add_argument("--auto-confirm", action="store_true", help="Auto-confirm fragile/high-risk tasks")
+
+    # 3. Decoupled standalone Robot Runtime + MCP Server daemon
+    mcp_p = sub.add_parser("mcp-server", help="Run standalone headless Robot Runtime + Robot MCP Server (HTTP or stdio)")
+    mcp_p.add_argument("--config", default="configs/default.yaml", help="Config path")
+    mcp_p.add_argument("--host", default=None, help="Bind host (default 127.0.0.1)")
+    mcp_p.add_argument("--port", type=int, default=None, help="Bind port (default 8001)")
+    mcp_p.add_argument("--transport", choices=["http", "stdio"], default="http", help="MCP transport")
+
+    # 4. Decoupled standalone Agent Gateway daemon
+    gw_p = sub.add_parser("gateway", help="Run standalone headless Agent Gateway + Context Builder connected over MCP")
+    gw_p.add_argument("--config", default="configs/default.yaml", help="Config path")
+    gw_p.add_argument("--host", default=None, help="Gateway bind host (default 127.0.0.1)")
+    gw_p.add_argument("--port", type=int, default=None, help="Gateway bind port (default 8002)")
+    gw_p.add_argument("--mcp-url", default="", help="Standalone Robot MCP URL (e.g. http://127.0.0.1:8001/mcp)")
+    gw_p.add_argument("--mcp-token", default="", help="Bearer token for Robot MCP Server (or env REBOT_MCP_TOKEN)")
+    gw_p.add_argument("--harness", default=None, help="Initial active harness")
+
+    # 5. Decoupled standalone Voice Channel daemon
+    vc_p = sub.add_parser("voice-channel", help="Run standalone VoiceChannel connected to local or external Agent")
+    vc_p.add_argument("--config", default="configs/default.yaml", help="Config path")
+    vc_p.add_argument("--agent-url", default="http://127.0.0.1:8002", help="Agent Gateway or External Bridge URL")
+    vc_p.add_argument("--agent-token", default="", help="Optional Bearer token for Agent endpoint")
+    vc_p.add_argument("--mcp-url", default="", help="Optional direct Robot MCP URL for fast local stop/DoA")
+    vc_p.add_argument("--mcp-token", default="", help="Optional Bearer token for Robot MCP Server")
+    vc_p.add_argument("--session", default="respeaker_live", help="Voice session ID")
+
+    # 6. CLI interactive chat & single-shot cmd
+    chat_p = sub.add_parser("chat", help="Interactive headless CLI chat controlling the Agent")
+    chat_p.add_argument("--config", default="configs/default.yaml", help="Config path")
+    chat_p.add_argument("--gateway-url", default="", help="Connect to running Agent Gateway URL (omit for standalone)")
+    chat_p.add_argument("--mcp-url", default="", help="Optional Robot MCP URL for direct /stop & /estop")
+    chat_p.add_argument("--mcp-token", default="", help="Optional MCP Bearer token")
+    chat_p.add_argument("--harness", default=None, help="Harness override in standalone mode")
+    chat_p.add_argument("--session", default="cli_default", help="Session ID")
+    chat_p.add_argument("--auto-confirm", action="store_true", help="Auto-confirm high-risk tasks")
+
+    cmd_p = sub.add_parser("cmd", help="Send a single command to the Agent from CLI")
+    cmd_p.add_argument("instruction", help="Natural language instruction to send")
+    cmd_p.add_argument("--config", default="configs/default.yaml", help="Config path")
+    cmd_p.add_argument("--gateway-url", default="", help="Connect to running Agent Gateway URL (omit for standalone)")
+    cmd_p.add_argument("--mcp-url", default="", help="Optional Robot MCP URL")
+    cmd_p.add_argument("--mcp-token", default="", help="Optional MCP Bearer token")
+    cmd_p.add_argument("--harness", default=None, help="Harness override in standalone mode")
+    cmd_p.add_argument("--session", default="cli_cmd", help="Session ID")
+    cmd_p.add_argument("--wait", action="store_true", default=True, help="Wait for task completion (default true)")
+    cmd_p.add_argument("--no-wait", dest="wait", action="store_false", help="Return immediately after task submission")
+    cmd_p.add_argument("--auto-confirm", action="store_true", help="Auto-confirm high-risk tasks")
+    cmd_p.add_argument("--json", action="store_true", help="Output structured JSON result")
+
+    # 7. Skill package developer toolchain
     skill_p = sub.add_parser("skill", help="Skill package developer toolchain (init/validate/pack/install/uninstall)")
     skill_p.add_argument("--config", default="configs/default.yaml", help="Config path")
     skill_sub = skill_p.add_subparsers(dest="skill_cmd", required=True)
@@ -231,32 +504,48 @@ def cli() -> None:
     pub_p.add_argument("--url", default="", help="Remote publish endpoint URL")
     pub_p.add_argument("--token", default="", help="Bearer auth token")
 
+    # 8. Voice hardware utilities
     voice_p = sub.add_parser("voice", help="ReSpeaker DoA and openWakeWord local wake-word tools")
     voice_p.add_argument("--config", default="configs/default.yaml", help="Config path")
     voice_sub = voice_p.add_subparsers(dest="voice_cmd", required=True)
 
     doa_p = voice_sub.add_parser("doa", help="Read Direction of Arrival (DoA) from ReSpeaker XVF3800 over USB")
     doa_p.add_argument("--vid", type=lambda x: int(x, 0), default=None, help=f"USB VID (default: 0x{DEFAULT_VID:04x})")
-    doa_p.add_argument("--pid", type=lambda x: int(x, 0), default=None, help="Optional USB PID (auto-discover if omitted)")
-    doa_p.add_argument("--interval", type=float, default=0.5, help="Polling interval in seconds (default: 0.5)")
+    doa_p.add_argument("--pid", type=lambda x: int(x, 0), default=None, help="Optional USB PID")
+    doa_p.add_argument("--interval", type=float, default=0.5, help="Polling interval in seconds")
     doa_p.add_argument("--offset", type=float, default=None, help="Mounting angle offset in degrees")
     doa_p.add_argument("--azimuth", action="store_true", help="Also print 4-beam AEC_AZIMUTH_VALUES")
     doa_p.add_argument("--once", action="store_true", help="Read once and exit")
 
     dl_p = voice_sub.add_parser("download-wakewords", help="Download openWakeWord ONNX feature & wake-word models")
-    dl_p.add_argument("models", nargs="*", help="Model names (e.g. hey_jarvis alexa); omit to download configured models")
+    dl_p.add_argument("models", nargs="*", help="Model names (e.g. hey_jarvis alexa)")
 
     args = parser.parse_args()
     if args.command == "serve":
         root = Path.cwd()
         cfg = load_config(args.config, root_dir=root)
-        app = create_app(config_path=args.config, root_dir=root)
+        if args.mcp_port is not None:
+            cfg.mcp.port = args.mcp_port
+        rt = AgentRuntime(config=cfg, root_dir=root)
+        app = create_app(runtime=rt, root_dir=root, start_mcp_http=True)
         uvicorn.run(
             app,
             host=args.host or cfg.system.host,
             port=args.port or cfg.system.port,
             log_level=cfg.system.log_level.lower(),
         )
+    elif args.command == "run":
+        sys.exit(asyncio.run(_run_headless_all(args)))
+    elif args.command == "mcp-server":
+        sys.exit(asyncio.run(_run_mcp_server(args)))
+    elif args.command == "gateway":
+        sys.exit(asyncio.run(_run_gateway(args)))
+    elif args.command == "voice-channel":
+        sys.exit(asyncio.run(_run_voice_channel(args)))
+    elif args.command == "chat":
+        sys.exit(asyncio.run(_run_chat_or_cmd(args, one_shot_text=None)))
+    elif args.command == "cmd":
+        sys.exit(asyncio.run(_run_chat_or_cmd(args, one_shot_text=args.instruction)))
     elif args.command == "skill":
         sys.exit(_handle_skill_cmd(args))
     elif args.command == "voice":

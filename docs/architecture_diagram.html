@@ -1,1863 +1,253 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ReBot Agent 分层功能模块架构图 (TCP/IP 分层模型风格)</title>
+  <title>ReBot Agent — Interactive Software Architecture Viewer</title>
   <style>
     :root {
-      --bg-page: #f1f5f9;
-      --bg-sheet: #ffffff;
-      --bg-card: #ffffff;
-      --bg-muted: #f8fafc;
-      --text-primary: #0f172a;
-      --text-secondary: #475569;
-      --text-muted: #64748b;
-      --border-subtle: #e2e8f0;
-      --border-strong: #cbd5e1;
-      --shadow-sheet: 0 12px 36px rgba(15, 23, 42, 0.08);
-      --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06);
-      --shadow-hover: 0 6px 16px rgba(15, 23, 42, 0.12);
-
-      /* Layer palette */
-      --l1-accent: #4f46e5;
-      --l1-bg: #eef2ff;
-      --l1-border: #c7d2fe;
-
-      --l2-accent: #0284c7;
-      --l2-bg: #f0f9ff;
-      --l2-border: #bae6fd;
-
-      --l3-accent: #2563eb;
-      --l3-bg: #eff6ff;
-      --l3-border: #bfdbfe;
-
-      --l4-accent: #0d9488;
-      --l4-bg: #f0fdfa;
-      --l4-border: #99f6e4;
-
-      --l5-accent: #059669;
-      --l5-bg: #ecfdf5;
-      --l5-border: #a7f3d0;
-
-      --l6-accent: #d97706;
-      --l6-bg: #fffbeb;
-      --l6-border: #fde68a;
-
-      --safety-accent: #dc2626;
-      --safety-bg: #fef2f2;
-      --safety-border: #fca5a5;
-      --safety-card-bg: #ffffff;
-
-      --core-accent: #334155;
-      --core-bg: #f1f5f9;
-      --core-border: #cbd5e1;
-
-      --if-bg: #f8fafc;
-      --if-border: #cbd5e1;
-      --if-text: #475569;
-
-      --highlight-ring: #2563eb;
-      --dim-opacity: 0.24;
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #e2e8f0;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
     }
-
-    [data-theme="dark"] {
-      --bg-page: #0b1120;
-      --bg-sheet: #0f172a;
-      --bg-card: #1e293b;
-      --bg-muted: #162033;
-      --text-primary: #f1f5f9;
-      --text-secondary: #cbd5e1;
-      --text-muted: #94a3b8;
-      --border-subtle: #334155;
-      --border-strong: #475569;
-      --shadow-sheet: 0 16px 40px rgba(0, 0, 0, 0.45);
-      --shadow-card: 0 2px 6px rgba(0, 0, 0, 0.28);
-      --shadow-hover: 0 8px 20px rgba(0, 0, 0, 0.45);
-
-      --l1-accent: #818cf8;
-      --l1-bg: rgba(79, 70, 229, 0.14);
-      --l1-border: rgba(129, 140, 248, 0.35);
-
-      --l2-accent: #38bdf8;
-      --l2-bg: rgba(2, 132, 199, 0.14);
-      --l2-border: rgba(56, 189, 248, 0.35);
-
-      --l3-accent: #60a5fa;
-      --l3-bg: rgba(37, 99, 235, 0.14);
-      --l3-border: rgba(96, 165, 250, 0.35);
-
-      --l4-accent: #2dd4bf;
-      --l4-bg: rgba(13, 148, 136, 0.14);
-      --l4-border: rgba(45, 212, 191, 0.35);
-
-      --l5-accent: #34d399;
-      --l5-bg: rgba(5, 150, 105, 0.14);
-      --l5-border: rgba(52, 211, 153, 0.35);
-
-      --l6-accent: #fbbf24;
-      --l6-bg: rgba(217, 119, 6, 0.14);
-      --l6-border: rgba(251, 191, 36, 0.35);
-
-      --safety-accent: #f87171;
-      --safety-bg: rgba(220, 38, 38, 0.14);
-      --safety-border: rgba(248, 113, 113, 0.42);
-      --safety-card-bg: #1e1b24;
-
-      --core-accent: #94a3b8;
-      --core-bg: #162033;
-      --core-border: #334155;
-
-      --if-bg: #162033;
-      --if-border: #334155;
-      --if-text: #94a3b8;
-    }
-
-    * {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-    }
-
+    * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      font-family: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg-page);
-      color: var(--text-primary);
-      line-height: 1.45;
-      padding: 20px;
+      font-family: "Inter", "Noto Sans CJK SC", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
       min-height: 100vh;
-      transition: background-color 0.2s ease, color 0.2s ease;
+      display: flex;
+      flex-direction: column;
     }
-
-    .page-wrap {
-      max-width: 1420px;
-      margin: 0 auto;
-    }
-
-    /* Top Control Bar */
-    .toolbar {
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 24px;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      margin-bottom: 16px;
-      padding: 12px 16px;
-      background: var(--bg-sheet);
-      border: 1px solid var(--border-subtle);
-      border-radius: 12px;
-      box-shadow: var(--shadow-card);
     }
-
-    .toolbar-group {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .toolbar-label {
-      font-size: 12px;
-      font-weight: 700;
-      color: var(--text-muted);
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      margin-right: 4px;
-    }
-
-    .btn {
-      appearance: none;
-      border: 1px solid var(--border-strong);
-      background: var(--bg-card);
-      color: var(--text-primary);
-      padding: 6px 12px;
-      border-radius: 8px;
-      font-size: 12.5px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all 0.16s ease;
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .btn:hover {
-      border-color: var(--l3-accent);
-      color: var(--l3-accent);
-      transform: translateY(-1px);
-    }
-
-    .btn.active {
-      background: var(--l3-accent);
-      border-color: var(--l3-accent);
-      color: #ffffff;
-    }
-
-    .btn.active.safety-btn {
-      background: var(--safety-accent);
-      border-color: var(--safety-accent);
-      color: #ffffff;
-    }
-
-    /* Main Diagram Sheet */
-    .sheet {
-      background: var(--bg-sheet);
-      border: 1px solid var(--border-subtle);
-      border-radius: 16px;
-      padding: 24px 26px 22px;
-      box-shadow: var(--shadow-sheet);
-    }
-
-    .sheet-header {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: flex-end;
-      justify-content: space-between;
-      gap: 12px;
-      padding-bottom: 16px;
-      margin-bottom: 18px;
-      border-bottom: 2px solid var(--border-subtle);
-    }
-
-    .sheet-title {
-      font-size: 22px;
-      font-weight: 800;
-      letter-spacing: -0.01em;
+    .brand {
       display: flex;
       align-items: center;
       gap: 10px;
     }
-
-    .title-badge {
-      font-size: 11px;
-      font-weight: 700;
-      padding: 3px 9px;
-      border-radius: 999px;
-      background: var(--l1-bg);
-      color: var(--l1-accent);
-      border: 1px solid var(--l1-border);
-      letter-spacing: 0.04em;
-    }
-
-    .sheet-subtitle {
-      font-size: 13px;
-      color: var(--text-secondary);
-      margin-top: 4px;
-    }
-
-    .legend {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 14px;
-      font-size: 11.5px;
-      color: var(--text-secondary);
-      align-items: center;
-    }
-
-    .legend-item {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .legend-line {
-      width: 22px;
-      height: 0;
-      border-top: 2px solid var(--text-muted);
-    }
-
-    .legend-line.safety {
-      border-top: 3px solid var(--safety-accent);
-    }
-
-    .legend-line.dashed {
-      border-top: 2px dashed var(--l5-accent);
-    }
-
-    .legend-dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 3px;
-      background: var(--safety-accent);
-    }
-
-    /* TCP/IP Unified Stack Grid */
-    /* Columns:
-       1: Layer Index Band (132px)
-       2: Main Protocol/Module Stack (1fr)
-       3: Inter-Plane Connector Track (68px)
-       4: Independent Safety Plane (295px)
-    */
-    .arch-grid {
-      display: grid;
-      grid-template-columns: 132px minmax(0, 1fr) 68px 312px;
-      grid-template-rows:
-        auto /* row 1: L1 */
-        auto /* row 2: IF 1-2 */
-        auto /* row 3: L2 */
-        auto /* row 4: IF 2-3 */
-        auto /* row 5: L3 */
-        auto /* row 6: IF 3-4 */
-        auto /* row 7: L4 */
-        auto /* row 8: IF 4-5 */
-        auto /* row 9: L5 */
-        auto /* row 10: IF 5-6 */
-        auto; /* row 11: L6 */
-      row-gap: 6px;
-      column-gap: 0;
-      align-items: stretch;
-    }
-
-    /* Layer Index Cell (Col 1) */
-    .layer-tag {
-      display: flex;
-      flex-direction: column;
-      justify-content: center;
-      padding: 10px 12px;
-      border-radius: 10px 0 0 10px;
-      border: 1.5px solid var(--layer-border);
-      border-right: none;
-      background: var(--layer-bg);
-      position: relative;
-      overflow: hidden;
-    }
-
-    .layer-tag::before {
-      content: "";
-      position: absolute;
-      left: 0;
-      top: 0;
-      bottom: 0;
-      width: 5px;
-      background: var(--layer-accent);
-    }
-
-    .layer-num {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 12px;
-      font-weight: 800;
-      color: var(--layer-accent);
-      letter-spacing: 0.05em;
-    }
-
-    .layer-name {
-      font-size: 13.5px;
-      font-weight: 800;
-      color: var(--text-primary);
-      margin-top: 2px;
-    }
-
-    .layer-en {
-      font-size: 10.5px;
-      color: var(--text-muted);
-      margin-top: 2px;
-    }
-
-    /* Layer Body Cell (Col 2) */
-    .layer-body {
-      padding: 10px 12px;
-      border-radius: 0 10px 10px 0;
-      border: 1.5px solid var(--layer-border);
-      background: var(--layer-bg);
-      display: grid;
-      gap: 10px;
-      align-items: stretch;
-    }
-
-    .cols-3 {
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-    }
-
-    .cols-2 {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-
-    .cols-1 {
-      grid-template-columns: 1fr;
-    }
-
-    .cols-l2 {
-      grid-template-columns: 1fr 2.15fr;
-    }
-
-    /* Theme bindings per layer */
-    .l1 { --layer-accent: var(--l1-accent); --layer-bg: var(--l1-bg); --layer-border: var(--l1-border); }
-    .l2 { --layer-accent: var(--l2-accent); --layer-bg: var(--l2-bg); --layer-border: var(--l2-border); }
-    .l3 { --layer-accent: var(--l3-accent); --layer-bg: var(--l3-bg); --layer-border: var(--l3-border); }
-    .l4 { --layer-accent: var(--l4-accent); --layer-bg: var(--l4-bg); --layer-border: var(--l4-border); }
-    .l5 { --layer-accent: var(--l5-accent); --layer-bg: var(--l5-bg); --layer-border: var(--l5-border); }
-    .l6 { --layer-accent: var(--l6-accent); --layer-bg: var(--l6-bg); --layer-border: var(--l6-border); }
-
-    /* Module Card inside Layer */
-    .mod-card {
-      background: var(--bg-card);
-      border: 1px solid var(--border-subtle);
-      border-top: 3px solid var(--layer-accent);
-      border-radius: 8px;
-      padding: 9px 11px;
-      box-shadow: var(--shadow-card);
-      cursor: pointer;
-      transition: transform 0.16s ease, box-shadow 0.16s ease, opacity 0.2s ease, border-color 0.2s ease;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-
-    .mod-card:hover {
-      transform: translateY(-2px);
-      box-shadow: var(--shadow-hover);
-      border-color: var(--layer-accent);
-    }
-
-    .mod-card.selected {
-      outline: 2.5px solid var(--layer-accent);
-      outline-offset: 1px;
-    }
-
-    .mod-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-
-    .mod-title {
-      font-size: 13px;
-      font-weight: 750;
-      color: var(--text-primary);
-    }
-
-    .mod-pkg {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 10.5px;
-      font-weight: 700;
-      padding: 1.5px 6px;
-      border-radius: 5px;
-      background: var(--layer-bg);
-      color: var(--layer-accent);
-      border: 1px solid var(--layer-border);
-    }
-
-    .mod-chips {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 4px;
-    }
-
-    .chip {
-      font-size: 11px;
-      color: var(--text-secondary);
-      background: var(--bg-muted);
-      border: 1px solid var(--border-subtle);
-      border-radius: 4px;
-      padding: 1.5px 6px;
-      line-height: 1.35;
-    }
-
-    .chip.em {
-      font-weight: 600;
-      color: var(--text-primary);
-    }
-
-    /* Special audio bypass tunnel inside L2 left slot */
-    .audio-bypass {
-      border: 1.5px dashed var(--l3-accent);
-      border-radius: 8px;
-      background: repeating-linear-gradient(
-        -45deg,
-        transparent,
-        transparent 8px,
-        rgba(37, 99, 235, 0.04) 8px,
-        rgba(37, 99, 235, 0.04) 16px
-      );
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      padding: 8px 10px;
-      text-align: center;
-      color: var(--l3-accent);
-      font-size: 11.5px;
-      font-weight: 700;
-      gap: 3px;
-      transition: opacity 0.2s ease;
-    }
-
-    .audio-bypass span {
-      font-size: 10.5px;
-      font-weight: 500;
-      color: var(--text-muted);
-    }
-
-    /* Inter-layer Protocol Interface Strip (SAP Strip) */
-    .if-spacer {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 10px;
-      font-weight: 700;
-      color: var(--text-muted);
-      letter-spacing: 0.04em;
-    }
-
-    .if-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 4px 14px;
-      border-radius: 6px;
-      background: var(--if-bg);
-      border: 1px dashed var(--if-border);
-      font-size: 11px;
-      color: var(--if-text);
-      transition: opacity 0.2s ease, border-color 0.2s ease;
-    }
-
-    .if-bar .if-item {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      font-weight: 600;
-    }
-
-    .if-bar .arrow {
-      font-weight: 800;
-      color: var(--l3-accent);
-    }
-
-    .if-bar .warn-tag {
-      color: var(--safety-accent);
-      font-weight: 700;
-      background: var(--safety-bg);
-      border: 1px solid var(--safety-border);
-      padding: 1px 7px;
-      border-radius: 4px;
-    }
-
-    /* Hardware sub-grid inside L6 */
-    .hw-grid {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 8px;
-      margin-top: 2px;
-    }
-
-    .hw-pill {
-      background: var(--bg-muted);
-      border: 1px solid var(--border-subtle);
-      border-left: 3px solid var(--l6-accent);
-      border-radius: 6px;
-      padding: 6px 8px;
-      font-size: 11.5px;
-    }
-
-    .hw-pill strong {
-      display: block;
-      font-size: 12px;
-      color: var(--text-primary);
-    }
-
-    .hw-pill span {
-      font-size: 10.5px;
-      color: var(--text-muted);
-    }
-
-    /* Column 3: Connector arrows between Stack and Safety Plane */
-    .conn-cell {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      padding: 0 4px;
-      position: relative;
-      transition: opacity 0.2s ease;
-    }
-
-    .conn-arrow {
-      width: 100%;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 2px;
-    }
-
-    .conn-label {
-      font-size: 10px;
-      font-weight: 800;
-      text-align: center;
-      line-height: 1.2;
-      color: var(--safety-accent);
-      background: var(--safety-bg);
-      border: 1px solid var(--safety-border);
-      padding: 2px 4px;
-      border-radius: 4px;
-      white-space: nowrap;
-    }
-
-    .conn-svg {
-      width: 60px;
-      height: 16px;
-      overflow: visible;
-    }
-
-    /* Column 4: Independent Safety Plane (subgrid aligns cards pixel-perfectly to L1-L6!) */
-    .safety-plane {
-      grid-column: 4;
-      grid-row: 1 / 12;
-      border: 2px solid var(--safety-accent);
-      border-radius: 12px;
-      background: var(--safety-bg);
-      padding: 10px 11px;
-      display: grid;
-      grid-template-rows: subgrid;
-      position: relative;
-      --layer-accent: var(--safety-accent);
-      --layer-bg: var(--safety-bg);
-      --layer-border: var(--safety-border);
-    }
-
-    .safety-header {
-      grid-row: 1 / 3;
-      border-bottom: 1.5px solid var(--safety-border);
-      padding-bottom: 8px;
-      display: flex;
-      flex-direction: column;
-      justify-content: center;
-    }
-
-    .safety-badge-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      flex-wrap: nowrap;
-    }
-
-    .safety-kicker {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 10.5px;
-      font-weight: 800;
-      color: #ffffff;
-      background: var(--safety-accent);
-      padding: 2px 7px;
-      border-radius: 4px;
-      letter-spacing: 0.03em;
-      white-space: nowrap;
-    }
-
-    .safety-freq {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 10.5px;
-      font-weight: 700;
-      color: var(--safety-accent);
-      white-space: nowrap;
-    }
-
-    .safety-title {
-      font-size: 14px;
-      font-weight: 800;
-      color: var(--text-primary);
-      margin-top: 6px;
-    }
-
-    .safety-rule {
-      font-size: 10.5px;
-      color: var(--safety-accent);
-      font-weight: 600;
-      margin-top: 2px;
-    }
-
-    .safety-card {
-      background: var(--safety-card-bg);
-      border: 1px solid var(--safety-border);
-      border-left: 4px solid var(--safety-accent);
-      border-radius: 8px;
-      padding: 9px 10px;
-      cursor: pointer;
-      display: flex;
-      flex-direction: column;
-      justify-content: center;
-      transition: transform 0.16s ease, box-shadow 0.16s ease, opacity 0.2s ease;
-    }
-
-    .safety-slot-sup { grid-row: 3 / 6; }
-    .safety-slot-preempt { grid-row: 7 / 8; }
-    .safety-slot-guard { grid-row: 9 / 10; }
-    .safety-slot-l1 { grid-row: 11 / 12; }
-
-    .safety-divider {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 10px;
-      font-weight: 700;
-      color: var(--safety-accent);
-      opacity: 0.85;
-    }
-
-    .safety-card:hover {
-      transform: translateY(-2px);
-      box-shadow: var(--shadow-hover);
-    }
-
-    .safety-card.selected {
-      outline: 2.5px solid var(--safety-accent);
-      outline-offset: 1px;
-    }
-
-    .safety-card.layer1-hw {
-      background: linear-gradient(135deg, rgba(220, 38, 38, 0.09), rgba(217, 119, 6, 0.08));
-      border: 1.5px dashed var(--safety-accent);
-      border-left: 4px solid var(--safety-accent);
-    }
-
-    /* Bottom Cross-Cutting Foundation (Core) */
-    .core-connector {
-      display: flex;
-      align-items: center;
-      justify-content: space-around;
-      padding: 4px 40px 2px 150px;
-      color: var(--text-muted);
-      font-size: 11px;
-      font-weight: 700;
-    }
-
-    .core-band {
-      margin-top: 2px;
-      border: 1.5px solid var(--core-border);
-      border-radius: 12px;
-      background: var(--core-bg);
-      display: grid;
-      grid-template-columns: 132px minmax(0, 1fr);
-      overflow: hidden;
-      --layer-accent: var(--core-accent);
-      --layer-bg: var(--core-bg);
-      --layer-border: var(--core-border);
-    }
-
-    .core-tag {
-      padding: 12px;
-      display: flex;
-      flex-direction: column;
-      justify-content: center;
-      border-right: 1.5px solid var(--core-border);
-      position: relative;
-    }
-
-    .core-tag::before {
-      content: "";
-      position: absolute;
-      left: 0;
-      top: 0;
-      bottom: 0;
-      width: 5px;
-      background: var(--core-accent);
-    }
-
-    .core-grid {
-      padding: 10px 12px;
-      display: grid;
-      grid-template-columns: repeat(6, minmax(0, 1fr));
-      gap: 8px;
-    }
-
-    .core-card {
-      background: var(--bg-card);
-      border: 1px solid var(--border-subtle);
-      border-top: 2.5px solid var(--core-accent);
-      border-radius: 7px;
-      padding: 7px 9px;
-      cursor: pointer;
-      transition: transform 0.16s ease, box-shadow 0.16s ease, opacity 0.2s ease;
-    }
-
-    .core-card:hover {
-      transform: translateY(-2px);
-      box-shadow: var(--shadow-hover);
-      border-color: var(--core-accent);
-    }
-
-    .core-card.selected {
-      outline: 2px solid var(--core-accent);
-    }
-
-    .core-card strong {
-      display: block;
-      font-size: 12px;
-      color: var(--text-primary);
-    }
-
-    .core-card span {
-      display: block;
-      font-size: 10.5px;
-      color: var(--text-muted);
-      margin-top: 2px;
-    }
-
-    /* Path Highlighting State */
-    .path-active [data-node],
-    .path-active [data-edge] {
-      opacity: var(--dim-opacity);
-    }
-
-    .path-active .is-lit {
-      opacity: 1 !important;
-      box-shadow: 0 0 0 2.5px var(--highlight-ring), var(--shadow-hover) !important;
-    }
-
-    .path-active .safety-card.is-lit,
-    .path-active .conn-cell.is-lit .conn-label {
-      box-shadow: 0 0 0 2.5px var(--safety-accent), var(--shadow-hover) !important;
-    }
-
-    .path-active .if-bar.is-lit {
-      opacity: 1 !important;
-      border-color: var(--highlight-ring);
-      border-style: solid;
-      background: var(--l3-bg);
-      color: var(--text-primary);
-    }
-
-    .path-active .conn-cell.is-lit {
-      opacity: 1 !important;
-    }
-
-    .path-banner {
-      display: none;
-      margin-bottom: 14px;
-      padding: 9px 14px;
-      border-radius: 9px;
-      background: var(--l3-bg);
-      border: 1px solid var(--l3-border);
-      font-size: 12.5px;
-      color: var(--text-primary);
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-    }
-
-    .path-banner.visible {
-      display: flex;
-    }
-
-    .path-banner.safety-mode {
-      background: var(--safety-bg);
-      border-color: var(--safety-border);
-    }
-
-    /* Module Detail Drawer */
-    .detail-panel {
-      margin-top: 16px;
-      background: var(--bg-sheet);
-      border: 1px solid var(--border-subtle);
-      border-radius: 12px;
-      padding: 16px 20px;
-      box-shadow: var(--shadow-card);
-      display: grid;
-      grid-template-columns: 1.2fr 1.6fr 1.2fr;
-      gap: 18px;
-      align-items: start;
-    }
-
-    .detail-col h4 {
-      font-size: 11px;
-      font-weight: 800;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--text-muted);
-      margin-bottom: 6px;
-    }
-
-    .detail-title {
+    .brand h1 {
       font-size: 16px;
-      font-weight: 800;
-      color: var(--text-primary);
+      font-weight: 700;
     }
-
-    .detail-path {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 11.5px;
-      color: var(--l3-accent);
-      margin-top: 4px;
-      word-break: break-all;
+    .brand span {
+      font-size: 12px;
+      color: var(--muted);
+      background: var(--bg);
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
     }
-
-    .detail-desc {
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .btn-group {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--surface);
+    }
+    button {
+      border: none;
+      background: transparent;
+      color: var(--muted);
       font-size: 12.5px;
-      color: var(--text-secondary);
-      margin-top: 6px;
+      font-weight: 600;
+      padding: 6px 12px;
+      cursor: pointer;
+      transition: all 0.15s ease;
     }
-
-    .detail-list {
-      list-style: none;
+    button:hover {
+      background: var(--bg);
+      color: var(--text);
+    }
+    button.active {
+      background: var(--accent);
+      color: #ffffff;
+    }
+    .btn-single {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+    }
+    main {
+      flex: 1;
+      padding: 20px 24px 36px;
       display: flex;
       flex-direction: column;
-      gap: 4px;
-      font-size: 12px;
-      color: var(--text-secondary);
+      align-items: center;
+      gap: 20px;
     }
-
-    .detail-list li::before {
-      content: "▪ ";
-      color: var(--l3-accent);
-      font-weight: 800;
+    .diagram-shell {
+      width: 100%;
+      max-width: 1560px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.06);
+      overflow: auto;
+      padding: 16px;
+      text-align: center;
     }
-
-    .detail-invariant {
-      font-size: 12px;
-      color: var(--safety-accent);
-      background: var(--safety-bg);
-      border: 1px solid var(--safety-border);
-      border-radius: 7px;
-      padding: 8px 10px;
-      font-weight: 600;
+    #arch-img {
+      display: inline-block;
+      height: auto;
+      transition: width 0.18s ease;
+      border-radius: 8px;
     }
-
-    /* Footer Invariants Strip */
-    .invariants-strip {
-      margin-top: 14px;
-      padding-top: 12px;
-      border-top: 1px solid var(--border-subtle);
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px 18px;
+    .summary-grid {
+      width: 100%;
+      max-width: 1560px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 14px;
+    }
+    .info-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .info-card h2 {
+      font-size: 13.5px;
+      font-weight: 700;
+      margin-bottom: 6px;
+      color: var(--accent);
+    }
+    .info-card p {
+      font-size: 12.5px;
+      line-height: 1.6;
+      color: var(--muted);
+    }
+    code {
+      font-family: "JetBrains Mono", "Fira Code", monospace;
       font-size: 11.5px;
-      color: var(--text-secondary);
-    }
-
-    .inv-item strong {
-      color: var(--text-primary);
-    }
-
-    /* Responsive fallback */
-    @media (max-width: 1120px) {
-      .arch-grid {
-        grid-template-columns: 112px minmax(0, 1fr);
-      }
-      .conn-cell {
-        display: none;
-      }
-      .safety-plane {
-        grid-column: 1 / 3;
-        grid-row: auto;
-        margin-top: 10px;
-        grid-template-rows: auto;
-        gap: 10px;
-      }
-      .safety-header,
-      .safety-slot-sup,
-      .safety-slot-preempt,
-      .safety-slot-guard,
-      .safety-slot-l1 {
-        grid-row: auto;
-      }
-      .safety-divider {
-        display: none;
-      }
-      .core-grid {
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-      }
-      .detail-panel {
-        grid-template-columns: 1fr;
-      }
-    }
-
-    @media (max-width: 760px) {
-      .cols-3, .cols-2, .cols-l2, .hw-grid {
-        grid-template-columns: 1fr;
-      }
-      .core-band {
-        grid-template-columns: 1fr;
-      }
-      .core-tag {
-        border-right: none;
-        border-bottom: 1px solid var(--core-border);
-      }
-      .core-grid {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-      }
-    }
-
-    /* Print / PDF Poster Export */
-    @media print {
-      body {
-        background: #ffffff;
-        padding: 0;
-      }
-      .toolbar, .detail-panel, .path-banner {
-        display: none !important;
-      }
-      .sheet {
-        box-shadow: none;
-        border: none;
-        padding: 8px;
-      }
-      * {
-        -webkit-print-color-adjust: exact !important;
-        print-color-adjust: exact !important;
-      }
+      background: var(--bg);
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: var(--text);
     }
   </style>
 </head>
 <body>
-  <div class="page-wrap">
-    <!-- Interactive Toolbar -->
-    <div class="toolbar">
-      <div class="toolbar-group">
-        <span class="toolbar-label">运行通路高亮</span>
-        <button class="btn active" data-path="all">全览视图</button>
-        <button class="btn" data-path="complex">① 复杂任务主通路</button>
-        <button class="btn" data-path="fast">② FastPath &amp; 软停</button>
-        <button class="btn" data-path="verify">③ 物理观测闭环</button>
-        <button class="btn safety-btn" data-path="safety">④ 安全旁路急停</button>
-        <button class="btn" data-path="calib">⑤ 标定与桌面热更新</button>
+  <header>
+    <div class="brand">
+      <h1 id="hdr-title">ReBot Agent — Software Architecture</h1>
+      <span>v0.2 Decoupled MCP + Hardware-Aware</span>
+    </div>
+    <div class="controls">
+      <div class="btn-group" aria-label="Language">
+        <button id="btn-en" class="active" onclick="setLang('en')">English</button>
+        <button id="btn-zh" onclick="setLang('zh')">简体中文</button>
       </div>
-      <div class="toolbar-group">
-        <button class="btn" id="themeToggle">🌙 暗色模式</button>
-        <button class="btn" onclick="window.print()">🖨️ 打印 / 导出 PDF</button>
+      <div class="btn-group" aria-label="Zoom">
+        <button id="z-fit" class="active" onclick="setZoom('fit')">Fit</button>
+        <button id="z-100" onclick="setZoom('100')">100%</button>
+        <button id="z-125" onclick="setZoom('125')">125%</button>
+        <button id="z-150" onclick="setZoom('150')">150%</button>
       </div>
+      <a id="open-raw" href="./assets/architecture_en.svg" target="_blank" style="text-decoration:none">
+        <button class="btn-single" id="btn-raw">Open Raw SVG</button>
+      </a>
+    </div>
+  </header>
+
+  <main>
+    <div class="diagram-shell">
+      <img id="arch-img" src="./assets/architecture_en.svg" alt="ReBot Agent Software Architecture" style="width: 100%; max-width: 1500px;" />
     </div>
 
-    <!-- Architecture Diagram Sheet -->
-    <div class="sheet" id="diagramSheet">
-      <div class="sheet-header">
-        <div>
-          <div class="sheet-title">
-            ReBot Agent 分层功能模块架构图
-            <span class="title-badge">TCP/IP 分层模型风格 · L1–L6 + 独立安全面</span>
-          </div>
-          <div class="sheet-subtitle">
-            面向办公桌面与 Seeed reBot Arm B601 (DM 24V / RS 48V) · 三大严格解耦：LLM 推理 ⊥ 确定性执行 ⊥ 60Hz 独立安全监督
-          </div>
-        </div>
-        <div class="legend">
-          <span class="legend-item"><span class="legend-line"></span>层间标准接口 (SAP)</span>
-          <span class="legend-item"><span class="legend-line dashed"></span>观测/遥测上行</span>
-          <span class="legend-item"><span class="legend-line safety"></span>安全门禁 / 旁路急停</span>
-          <span class="legend-item"><span class="legend-dot"></span>点击任意模块查看详情</span>
-        </div>
+    <section class="summary-grid" id="cards-en">
+      <div class="info-card">
+        <h2>1. Pluggable Harnesses &amp; MCP Boundary</h2>
+        <p>Hot-switch between <code>Pydantic AI</code> (default), <code>Claude Code</code>, <code>Codex</code>, and external BYOA MCP clients over <code>RobotMcpServer</code> (<code>:8001/mcp</code> or <code>stdio</code>), fenced by <code>ControlLeaseManager</code> epochs.</p>
       </div>
-
-      <!-- Active Path Description Banner -->
-      <div class="path-banner" id="pathBanner">
-        <div id="pathDesc"></div>
-        <button class="btn" onclick="selectPath('all')" style="padding: 3px 9px; font-size: 11.5px;">清除高亮</button>
+      <div class="info-card">
+        <h2>2. Dynamic Hardware Capability Gating</h2>
+        <p><code>HardwareProfileManager</code> tracks installed/online peripherals (arm, gripper, optional camera, ReSpeaker, custom suction/force). Uninstalled tools are dynamically hidden via <code>hide_not_installed</code> and blocked with <code>HARDWARE_UNAVAILABLE</code>; camera-less arms still run pure-motion DAGs safely.</p>
       </div>
-
-      <!-- Main TCP/IP Layered Stack + Right Independent Safety Plane -->
-      <div class="arch-grid">
-
-        <!-- ==================== ROW 1: L1 ==================== -->
-        <div class="layer-tag l1" style="grid-row: 1; grid-column: 1;">
-          <span class="layer-num">LAYER 1</span>
-          <span class="layer-name">交互入口层</span>
-          <span class="layer-en">Presentation &amp; I/O</span>
-        </div>
-        <div class="layer-body l1 cols-3" style="grid-row: 1; grid-column: 2;">
-          <div class="mod-card" data-node="respeaker" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">ReSpeaker 音频硬件</span>
-              <span class="mod-pkg">XVF3800</span>
-            </div>
-            <div class="mod-chips">
-              <span class="chip em">硬件麦阵 / 扬声器</span>
-              <span class="chip">硬件 AEC 回声消除</span>
-              <span class="chip">PulseAudio / PipeWire</span>
-            </div>
-          </div>
-          <div class="mod-card" data-node="web" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">Web 管理调试台</span>
-              <span class="mod-pkg">web/src/</span>
-            </div>
-            <div class="mod-chips">
-              <span class="chip em">8大功能页面</span>
-              <span class="chip em">1:1 交互式 DeskMap</span>
-              <span class="chip">React + TS + Vite</span>
-            </div>
-          </div>
-          <div class="mod-card" data-node="cli" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">文本与 CLI 工具链</span>
-              <span class="mod-pkg">main.py</span>
-            </div>
-            <div class="mod-chips">
-              <span class="chip em">rebot-agent serve</span>
-              <span class="chip">skill init / pack</span>
-              <span class="chip">install / publish</span>
-            </div>
-          </div>
-        </div>
-        <div class="conn-cell" style="grid-row: 1; grid-column: 3;"></div>
-
-        <!-- ==================== ROW 2: IF L1-L2 ==================== -->
-        <div class="if-spacer" style="grid-row: 2; grid-column: 1;">L1 ↔ L2</div>
-        <div class="if-bar" data-edge="if-1-2" style="grid-row: 2; grid-column: 2;">
-          <span class="if-item"><span class="arrow">↕</span> 硬件音频低延迟直连 L3 voice/</span>
-          <span class="if-item"><span class="arrow">↕</span> HTTP REST (/api/v1/*) &amp; WebSocket (/ws/events, /ws/audio)</span>
-          <span class="if-item"><span class="arrow">↓</span> CLI 服务启动与插件管理</span>
-        </div>
-        <div class="conn-cell" style="grid-row: 2; grid-column: 3;"></div>
-
-        <!-- ==================== ROW 3: L2 ==================== -->
-        <div class="layer-tag l2" style="grid-row: 3; grid-column: 1;">
-          <span class="layer-num">LAYER 2</span>
-          <span class="layer-name">服务通信层</span>
-          <span class="layer-en">Service &amp; Storage</span>
-        </div>
-        <div class="layer-body l2 cols-l2" style="grid-row: 3; grid-column: 2;">
-          <div class="audio-bypass" data-edge="audio-bypass">
-            ↕ ReSpeaker 硬件音频直连通道
-            <span>parecord / paplay 子进程毫秒级打断 (不经 HTTP)</span>
-          </div>
-          <div class="mod-card" data-node="api" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">FastAPI 服务网关 · 实时推送 · 本地持久化</span>
-              <span class="mod-pkg">api/</span>
-            </div>
-            <div class="mod-chips">
-              <span class="chip em">FastAPI App &amp; 前端静态托管 (app.py)</span>
-              <span class="chip em">WebSocketHub 连接池广播 (ws_hub.py)</span>
-              <span class="chip">SQLite WAL 任务/安全事件仓储 (storage.py)</span>
-            </div>
-          </div>
-        </div>
-        <div class="conn-cell" style="grid-row: 3; grid-column: 3;"></div>
-
-        <!-- ==================== ROW 4: IF L2-L3 ==================== -->
-        <div class="if-spacer" style="grid-row: 4; grid-column: 1;">L2 ↔ L3</div>
-        <div class="if-bar" data-edge="if-2-3" style="grid-row: 4; grid-column: 2;">
-          <span class="if-item"><span class="arrow">↓</span> 语音控制 / 文本指令 / 多轮交互请求</span>
-          <span class="if-item"><span class="arrow">↕</span> 标定控制 &amp; 技能商店接口直达 L5</span>
-          <span class="if-item"><span class="arrow">↑</span> 实时事件流 &amp; TTS 音频推流</span>
-        </div>
-        <div class="conn-cell" style="grid-row: 4; grid-column: 3;"></div>
-
-        <!-- ==================== ROW 5: L3 ==================== -->
-        <div class="layer-tag l3" style="grid-row: 5; grid-column: 1;">
-          <span class="layer-num">LAYER 3</span>
-          <span class="layer-name">认知模型层</span>
-          <span class="layer-en">Voice · Intent · LLM</span>
-        </div>
-        <div class="layer-body l3 cols-3" style="grid-row: 5; grid-column: 2;">
-          <div class="mod-card" data-node="voice" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">实时语音交互链路</span>
-              <span class="mod-pkg">voice/</span>
-            </div>
-            <div class="mod-chips">
-              <span class="chip em">VAD / 唤醒词 / Barge-in</span>
-              <span class="chip">OpenAI · 硅基流动 · Groq</span>
-              <span class="chip em">豆包 V3 (volcengine.py)</span>
-              <span class="chip">Edge-TTS / Mock</span>
-            </div>
-          </div>
-          <div class="mod-card" data-node="intent" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">多轮对话与双轨意图</span>
-              <span class="mod-pkg">intent/</span>
-            </div>
-            <div class="mod-chips">
-              <span class="chip em">ConversationManager</span>
-              <span class="chip em">IntentRouter 双轨路由</span>
-              <span class="chip">歧义槽位追问 &amp; 确认</span>
-              <span class="chip">软停抢占 / FastPath</span>
-            </div>
-          </div>
-          <div class="mod-card" data-node="models" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">多模型能力路由</span>
-              <span class="mod-pkg">models/</span>
-            </div>
-            <div class="mod-chips">
-              <span class="chip em">ModelRouter &amp; 熔断降级</span>
-              <span class="chip">OpenAI 兼容 (云/Ollama)</span>
-              <span class="chip">原生 Anthropic Claude</span>
-              <span class="chip">厂商预设 / 断网离线 Mock</span>
-            </div>
-          </div>
-        </div>
-        <div class="conn-cell" style="grid-row: 5; grid-column: 3;"></div>
-
-        <!-- ==================== ROW 6: IF L3-L4 ==================== -->
-        <div class="if-spacer" style="grid-row: 6; grid-column: 1;">L3 → L4</div>
-        <div class="if-bar" data-edge="if-3-4" style="grid-row: 6; grid-column: 2;">
-          <span class="if-item"><span class="arrow">↓</span> 复杂目标 → TaskPlanner 生成 DAG</span>
-          <span class="if-item"><span class="arrow">↓</span> 简单指令/热装技能 (FastPath) → 单步 Plan 必经 PlanValidator</span>
-          <span class="if-item"><span class="arrow">⚡</span> 软停指令直接抢占 TaskExecutor</span>
-        </div>
-        <div class="conn-cell" style="grid-row: 6; grid-column: 3;"></div>
-
-        <!-- ==================== ROW 7: L4 ==================== -->
-        <div class="layer-tag l4" style="grid-row: 7; grid-column: 1;">
-          <span class="layer-num">LAYER 4</span>
-          <span class="layer-name">规划执行层</span>
-          <span class="layer-en">Plan · Validate · FSM</span>
-        </div>
-        <div class="layer-body l4 cols-2" style="grid-row: 7; grid-column: 2;">
-          <div class="mod-card" data-node="planner" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">自主任务规划与静态校验</span>
-              <span class="mod-pkg">planner/</span>
-            </div>
-            <div class="mod-chips">
-              <span class="chip em">TaskPlanner (DAG 生成 / 位移重规划)</span>
-              <span class="chip em">PlanValidator (DAG 判环 / Schema / 标定预检)</span>
-              <span class="chip">白名单 AST 条件求值 (禁 eval)</span>
-              <span class="chip">物理副作用禁盲目重试</span>
-            </div>
-          </div>
-          <div class="mod-card" data-node="executor" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">确定性任务执行与闭环核验</span>
-              <span class="mod-pkg">executor/</span>
-            </div>
-            <div class="mod-chips">
-              <span class="chip em">TaskExecutor (Task/Step FSM · 优先级队列)</span>
-              <span class="chip em">停稳确认取消 (CANCELLING → wait_settled)</span>
-              <span class="chip">ResourceLock (臂/爪/相机/音频互斥锁)</span>
-              <span class="chip em">PostConditionVerifier (空抓冲突 / 位移重规划)</span>
-            </div>
-          </div>
-        </div>
-        <!-- Connector L4 <-> Safety: Preemption -->
-        <div class="conn-cell" data-edge="conn-preempt" style="grid-row: 7; grid-column: 3;">
-          <div class="conn-arrow">
-            <span class="conn-label">同步抢占<br/>中止任务</span>
-            <svg class="conn-svg" viewBox="0 0 60 16">
-              <line x1="58" y1="8" x2="10" y2="8" stroke="var(--safety-accent)" stroke-width="3" />
-              <polygon points="2,8 12,3 12,13" fill="var(--safety-accent)" />
-            </svg>
-          </div>
-        </div>
-
-        <!-- ==================== ROW 8: IF L4-L5 ==================== -->
-        <div class="if-spacer" style="grid-row: 8; grid-column: 1;">L4 ↔ L5</div>
-        <div class="if-bar" data-edge="if-4-5" style="grid-row: 8; grid-column: 2;">
-          <span class="if-item"><span class="arrow">↓</span> BaseSkill.execute() 技能调度</span>
-          <span class="if-item"><span class="arrow">↑</span> ObservationAdapter 动作后独立采样 (SkillReceipt ≠ 物理观测)</span>
-          <span class="if-item"><span class="arrow">↕</span> WorldSnapshot (TTL 新鲜度 &amp; 标定版本校验)</span>
-        </div>
-        <div class="conn-cell" style="grid-row: 8; grid-column: 3;"></div>
-
-        <!-- ==================== ROW 9: L5 ==================== -->
-        <div class="layer-tag l5" style="grid-row: 9; grid-column: 1;">
-          <span class="layer-num">LAYER 5</span>
-          <span class="layer-name">能力状态层</span>
-          <span class="layer-en">Skills · World · Calib</span>
-        </div>
-        <div class="layer-body l5 cols-3" style="grid-row: 9; grid-column: 2;">
-          <div class="mod-card" data-node="skills" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">技能生态与独立观测</span>
-              <span class="mod-pkg">skills/</span>
-            </div>
-            <div class="mod-chips">
-              <span class="chip em">SkillRegistry &amp; BaseSkill SDK</span>
-              <span class="chip em">.zip 热装 / AST 安全审计 / Hub</span>
-              <span class="chip">11内置 / HTTP-RPC / 只读MCP</span>
-              <span class="chip em">ObservationAdapter 独立采样</span>
-            </div>
-          </div>
-          <div class="mod-card" data-node="world" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">世界状态真相源</span>
-              <span class="mod-pkg">world/</span>
-            </div>
-            <div class="mod-chips">
-              <span class="chip em">WorldStateStore (线程安全 TTL)</span>
-              <span class="chip">动态桌面尺寸 / 基座 / 分区</span>
-              <span class="chip">base_link(m) 坐标 &amp; 标定版本</span>
-              <span class="chip em">回执与传感观测严格分离</span>
-            </div>
-          </div>
-          <div class="mod-card" data-node="calibration" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">双目与手眼标定</span>
-              <span class="mod-pkg">calibration/</span>
-            </div>
-            <div class="mod-chips">
-              <span class="chip em">USB 双目流 &amp; MJPEG 预览</span>
-              <span class="chip">自动多角度停稳采图</span>
-              <span class="chip">OpenCV 单目/双目/手眼求解</span>
-              <span class="chip">JSON 归档并同步 World</span>
-            </div>
-          </div>
-        </div>
-        <!-- Connector L5 -> Safety: MotionGuard Gate -->
-        <div class="conn-cell" data-edge="conn-guard" style="grid-row: 9; grid-column: 3;">
-          <div class="conn-arrow">
-            <span class="conn-label">运动原语<br/>必经门禁</span>
-            <svg class="conn-svg" viewBox="0 0 60 16">
-              <line x1="2" y1="8" x2="50" y2="8" stroke="var(--safety-accent)" stroke-width="3" />
-              <polygon points="58,8 48,3 48,13" fill="var(--safety-accent)" />
-            </svg>
-          </div>
-        </div>
-
-        <!-- ==================== ROW 10: IF L5-L6 ==================== -->
-        <div class="if-spacer" style="grid-row: 10; grid-column: 1;">L5 ← L6</div>
-        <div class="if-bar" data-edge="if-5-6" style="grid-row: 10; grid-column: 2;">
-          <span class="if-item"><span class="arrow" style="color: var(--l5-accent);">↑</span> 关节位姿 / 夹爪反馈 / 视觉遥测上行至 ObservationAdapter &amp; WorldState</span>
-          <span class="if-item"><span class="warn-tag">禁止下行直连：所有运动原语必须右转经 MotionGuard 放行</span></span>
-        </div>
-        <div class="conn-cell" style="grid-row: 10; grid-column: 3;"></div>
-
-        <!-- ==================== ROW 11: L6 ==================== -->
-        <div class="layer-tag l6" style="grid-row: 11; grid-column: 1;">
-          <span class="layer-num">LAYER 6</span>
-          <span class="layer-name">硬件抽象层</span>
-          <span class="layer-en">Hardware Abstraction</span>
-        </div>
-        <div class="layer-body l6 cols-1" style="grid-row: 11; grid-column: 2;">
-          <div class="mod-card" data-node="hardware" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">统一机械臂与传感适配接口 (RobotAdapter ABC)</span>
-              <span class="mod-pkg">hardware/</span>
-            </div>
-            <div class="hw-grid">
-              <div class="hw-pill">
-                <strong>MockRobotAdapter</strong>
-                <span>桌面仿真 · 空抓/位移/障碍/急停故障注入</span>
-              </div>
-              <div class="hw-pill">
-                <strong>ReBotB601Adapter</strong>
-                <span>Seeed B601-DM (24V) / B601-RS (48V) · Layer-1 门禁</span>
-              </div>
-              <div class="hw-pill">
-                <strong>Ros2RobotAdapter</strong>
-                <span>可选 MoveIt 2 / ROS 2 Actions 零侵入桥接</span>
-              </div>
-            </div>
-          </div>
-        </div>
-        <!-- Connector Safety -> L6: Guarded Motion + Bypass E-Stop -->
-        <div class="conn-cell" data-edge="conn-estop" style="grid-row: 11; grid-column: 3;">
-          <div class="conn-arrow">
-            <span class="conn-label">放行运动<br/>旁路急停</span>
-            <svg class="conn-svg" viewBox="0 0 60 16">
-              <line x1="58" y1="8" x2="10" y2="8" stroke="var(--safety-accent)" stroke-width="3.2" />
-              <polygon points="2,8 12,3 12,13" fill="var(--safety-accent)" />
-            </svg>
-          </div>
-        </div>
-
-        <!-- ==================== COL 4: INDEPENDENT SAFETY PLANE ==================== -->
-        <aside class="safety-plane">
-          <div class="safety-header">
-            <div class="safety-badge-row">
-              <span class="safety-kicker">SAFETY · safety/</span>
-              <span class="safety-freq">60Hz (50–100Hz)</span>
-            </div>
-            <div class="safety-title">独立安全监督面（最高优先级）</div>
-            <div class="safety-rule">严禁导入 models / intent / planner / executor / voice / api</div>
-          </div>
-
-          <div class="safety-card safety-slot-sup" data-node="supervisor" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">SafetySupervisor 监督器</span>
-              <span class="mod-pkg">supervisor.py</span>
-            </div>
-            <div class="mod-chips" style="margin-top: 6px;">
-              <span class="chip em">8 态安全状态机 (states.py)</span>
-              <span class="chip">wait_until_settled 停稳确认</span>
-              <span class="chip">旁路直调 emergency_stop()</span>
-              <span class="chip">人工显式授权 + 自检复位</span>
-            </div>
-            <div class="mod-chips" style="margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--safety-border);">
-              <span class="chip em">独立高优线程监控循环</span>
-              <span class="chip">障碍侵入 / 碰撞超矩 / 传感失联</span>
-            </div>
-          </div>
-
-          <div class="safety-divider" style="grid-row: 6;">▼ 心跳与停稳联动 ▼</div>
-
-          <div class="safety-card safety-slot-preempt" data-node="watchdog" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">Watchdog &amp; 抢占控制</span>
-              <span class="mod-pkg">watchdog.py</span>
-            </div>
-            <div class="mod-chips" style="margin-top: 6px;">
-              <span class="chip em">多源心跳监控 (Fail-Closed)</span>
-              <span class="chip em">同步抢占中止 TaskExecutor</span>
-              <span class="chip">取消停稳超时 → FAULT_STOP</span>
-            </div>
-          </div>
-
-          <div class="safety-divider" style="grid-row: 8;">▼ 同步运动准入校验 ▼</div>
-
-          <div class="safety-card safety-slot-guard" data-node="motion_guard" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">MotionGuard 运动门禁</span>
-              <span class="mod-pkg">motion_guard.py</span>
-            </div>
-            <div class="mod-chips" style="margin-top: 6px;">
-              <span class="chip em">execute_guarded_motion()</span>
-              <span class="chip">工作空间 / 禁区 / 关节负载</span>
-              <span class="chip">人机距离 / 标定版本校验</span>
-              <span class="chip em">Layer-1 实机核验阻断门禁</span>
-            </div>
-          </div>
-
-          <div class="safety-divider" style="grid-row: 10;">▼ 放行指令 &amp; 旁路急停 ▼</div>
-
-          <div class="safety-card safety-slot-l1 layer1-hw" data-node="layer1" tabindex="0">
-            <div class="mod-head">
-              <span class="mod-title">Layer-1 物理安全边界</span>
-              <span class="mod-pkg">Hardware</span>
-            </div>
-            <div class="mod-chips" style="margin-top: 6px;">
-              <span class="chip em">实体急停 / STO 断电</span>
-              <span class="chip">电机限流 &amp; 硬件限位</span>
-              <span class="chip">软件绝不替代硬件保护</span>
-            </div>
-          </div>
-        </aside>
+      <div class="info-card">
+        <h2>3. Dual Control Modes &amp; 6-Section Context</h2>
+        <p>Supports both <strong>Direct Tool Calling</strong> and deterministic <strong>Plan-and-Execute DAG</strong> (<code>$ref</code>, resource locks, optimistic-lock replanning, post-condition sensor verification) powered by an explicit 6-section <code>ContextBuilder</code>.</p>
       </div>
+      <div class="info-card">
+        <h2>4. Independent 60Hz Safety &amp; Headless CLI</h2>
+        <p><code>safety/</code> runs on an isolated 60Hz thread with zero upper-layer imports and never exposes <code>reset_safety</code> to MCP. Run fully headless via <code>rebot-agent run</code> / <code>mcp-server</code> / <code>gateway</code> / <code>voice-channel</code> or with the optional 8-page Web Console.</p>
+      </div>
+    </section>
 
-      <!-- Cross-Cutting Core Connector -->
-      <div class="core-connector">
-        <span>▲ 配置与生命周期装配</span>
-        <span>▲ 线程安全事件广播</span>
-        <span>▲ 密钥加密与脱敏日志</span>
-        <span>▲ 单调时钟 10 项指标</span>
-        <span>▲ 独立安全监控指标</span>
+    <section class="summary-grid" id="cards-zh" style="display:none">
+      <div class="info-card">
+        <h2>1. 可插拔 Agent Harness 与 MCP 协议边界</h2>
+        <p>支持在 <code>Pydantic AI</code>（默认）、<code>Claude Code</code>、<code>Codex</code> 与外部 BYOA 客户端间热切换，统一经 <code>RobotMcpServer</code>（<code>:8001/mcp</code> 或 <code>stdio</code>）调用受控工具，并由 <code>ControlLeaseManager</code> Epoch 围栏防止旧 Harness 越权。</p>
       </div>
-
-      <!-- Bottom Full-Width Cross-Cutting Foundation -->
-      <div class="core-band">
-        <div class="core-tag">
-          <span class="layer-num">FOUNDATION</span>
-          <span class="layer-name">横切公共底座</span>
-          <span class="layer-en">core/ · configs/ · data/</span>
-        </div>
-        <div class="core-grid">
-          <div class="core-card" data-node="runtime" tabindex="0">
-            <strong>AgentRuntime</strong>
-            <span>顶层生命周期装配 · 热重载调度</span>
-          </div>
-          <div class="core-card" data-node="config" tabindex="0">
-            <strong>分层 YAML 配置</strong>
-            <span>configs/ 出厂模板 + data/*_custom</span>
-          </div>
-          <div class="core-card" data-node="secrets" tabindex="0">
-            <strong>SecretStore 脱敏</strong>
-            <span>Fernet 静态加密 · 日志/响应零明文</span>
-          </div>
-          <div class="core-card" data-node="eventbus" tabindex="0">
-            <strong>EventBus 总线</strong>
-            <span>异步 + 线程安全发布/订阅枢纽</span>
-          </div>
-          <div class="core-card" data-node="metrics" tabindex="0">
-            <strong>Metrics &amp; Logging</strong>
-            <span>单调时钟延迟直方图 · 环形脱敏日志</span>
-          </div>
-          <div class="core-card" data-node="data" tabindex="0">
-            <strong>data/ 运行时隔离</strong>
-            <span>SQLite / 标定 / 插件 · 测试用 tmp_path</span>
-          </div>
-        </div>
+      <div class="info-card">
+        <h2>2. 动态硬件装配与能力门控</h2>
+        <p><code>HardwareProfileManager</code> 实时管理外设装配（机械臂、夹爪、可选摄像头/麦阵、自定义力控或吸盘）。未装外设依赖的工具按 <code>hide_not_installed</code> 动态从 MCP 隐藏并硬拦截（<code>HARDWARE_UNAVAILABLE</code>）；无摄像头机械臂安全不误报且可免标定执行纯运动。</p>
       </div>
-
-      <!-- Bottom Hard Invariants Quick Strip -->
-      <div class="invariants-strip">
-        <span class="inv-item"><strong>铁律 1：</strong>安全层零依赖业务/LLM</span>
-        <span class="inv-item"><strong>铁律 2：</strong>运动必经 MotionGuard 同步门禁</span>
-        <span class="inv-item"><strong>铁律 3：</strong>非幂等物理动作禁盲重 &amp; 回执观测分离</span>
-        <span class="inv-item"><strong>铁律 4：</strong>运动中取消必经停稳确认 (超时进 FAULT_STOP)</span>
-        <span class="inv-item"><strong>铁律 5：</strong>仿真与实机诚实隔离 (Layer-1 未核验拒绝实机运动)</span>
+      <div class="info-card">
+        <h2>3. 双模控制与显式 6 段式 Context Builder</h2>
+        <p>同时支持<strong>直接工具调用（Direct Tool Calling）</strong>与确定性 <strong>DAG 编排（Plan-and-Execute）</strong>（<code>$ref</code>、资源互斥锁、乐观锁重规划、后置传感核验），每轮由 <code>ContextBuilder</code> 显式注入 6 段结构化上下文。</p>
       </div>
-    </div>
-
-    <!-- Interactive Module Inspector Drawer -->
-    <div class="detail-panel" id="detailPanel">
-      <div class="detail-col">
-        <h4>当前选中模块</h4>
-        <div class="detail-title" id="dTitle">点击上方任意模块卡片查看详细信息</div>
-        <div class="detail-path" id="dPath">src/rebot_agent/ · web/src/</div>
-        <div class="detail-desc" id="dDesc">
-          本图采用经典 TCP/IP 分层模型布局：L1–L6 自顶向下单向依赖，右侧红色安全监督面以 60Hz 独立高优先级线程纵贯管控执行层、能力层与硬件层，底部横切公共底座为全部层级提供配置、密钥、事件与度量支撑。
-        </div>
+      <div class="info-card">
+        <h2>4. 独立 60Hz 安全监督与无前端运行</h2>
+        <p><code>safety/</code> 运行于独立 60Hz 线程、严禁导入任何上层包，且 <code>reset_safety</code> 严禁暴露给 Agent/MCP。既可通过 <code>rebot-agent run</code> / <code>mcp-server</code> / <code>gateway</code> / <code>voice-channel</code> 完全无前端运行，也可一键启用 8 页面 Web 控制台。</p>
       </div>
-      <div class="detail-col">
-        <h4>核心文件与组件职责</h4>
-        <ul class="detail-list" id="dItems">
-          <li>点击工具栏「运行通路高亮」可逐一追踪五大核心运行链路</li>
-          <li>L1–L6 层间虚线带标明每一层的接口契约与数据方向（SAP）</li>
-          <li>点击「打印 / 导出 PDF」可直接输出高清晰度单页横版架构图</li>
-        </ul>
-      </div>
-      <div class="detail-col">
-        <h4>架构约束与红线</h4>
-        <div class="detail-invariant" id="dInv">
-          单向分层依赖禁止循环引用；所有机械臂运动原语必须经 SafetySupervisor.execute_guarded_motion() 门禁放行，严禁直调 RobotAdapter。
-        </div>
-      </div>
-    </div>
-  </div>
+    </section>
+  </main>
 
   <script>
-    const MODULE_DETAILS = {
-      respeaker: {
-        title: "ReSpeaker XVF3800 音频硬件",
-        path: "src/rebot_agent/voice/audio_io.py",
-        desc: "板载硬件回声消除 (AEC) 麦克风阵列与扬声器，通过 PulseAudio/PipeWire 与语音链路低延迟直连。",
-        items: [
-          "HardwareAudioController 通过 parecord/paplay/pactl 采集与播放",
-          "避免独占 ALSA 锁冲突，支持毫秒级子进程抢占打断 (Barge-in)",
-          "音频采集直接送入 L3 voice/，无需绕行 HTTP"
-        ],
-        inv: "播放打断必须快速终止子进程并释放音频资源锁，防止自激回声触发误唤醒。"
-      },
-      web: {
-        title: "Web 管理调试控制台",
-        path: "web/src/ (App.tsx, DeskMap.tsx, pages/*, api/client.ts)",
-        desc: "单进程静态托管的 React + TypeScript + Vite 控制台，提供全生命周期可视化观测、标定与调试。",
-        items: [
-          "8 大页面：概览(1:1桌面编辑器)、模型管理、语音服务、技能管理、相机标定、任务DAG、交互调试、安全日志",
-          "全局顶栏实时 WebSocket 状态同步与一键急停入口",
-          "唯一后端调用入口收敛在 web/src/api/client.ts"
-        ],
-        inv: "前端不保存明文 API Key，所有敏感凭据仅单向提交由后端 Fernet 加密存储。"
-      },
-      cli: {
-        title: "文本与 CLI 工具链",
-        path: "src/rebot_agent/main.py",
-        desc: "命令行入口，负责启动服务以及第三方技能插件的脚手架生成、校验、打包、热安装与发布。",
-        items: [
-          "rebot-agent serve --config configs/default.yaml 启动后端与 Web",
-          "rebot-agent skill {init, validate, pack, install, uninstall, list, publish}",
-          "与 Web 技能管理共享同一套 AST 审计与包管理内核"
-        ],
-        inv: "技能安装与校验不可绕过 Zip-Slip 防护及 AST 安全审计。"
-      },
-      api: {
-        title: "服务通信与持久化层",
-        path: "src/rebot_agent/api/{app.py, ws_hub.py, storage.py}",
-        desc: "FastAPI REST 接口、WebSocket 事件/音频实时推流中心以及 SQLite WAL 异步持久化仓储。",
-        items: [
-          "app.py：全部 REST/WS 路由工厂与 web/dist 静态文件托管",
-          "ws_hub.py：广播 /ws/events (状态/日志/安全事件) 与 /ws/audio",
-          "storage.py：SQLite WAL 持久化任务记录与安全审计事件"
-        ],
-        inv: "非 api/ 层严禁依赖 FastAPI / HTTP Request 对象；响应内容必须经过 SecretStore 脱敏。"
-      },
-      voice: {
-        title: "实时语音交互链路",
-        path: "src/rebot_agent/voice/{pipeline.py, providers.py, volcengine.py, audio_io.py, base.py}",
-        desc: "端到端流式语音流水线，涵盖能量 VAD、唤醒词检测、STT 转写、流式 TTS 合成与 Barge-in 语音打断。",
-        items: [
-          "多服务商支持：OpenAI Whisper/TTS、硅基流动、Groq、豆包 V3 (volcengine.py)、Edge-TTS、离线 Mock",
-          "支持语音辅助软停指令与异常自动降级回退",
-          "与 ReSpeaker 硬件音频回路无缝对接"
-        ],
-        inv: "语音服务 API Key 仅通过 api_key_ref 从 SecretStore 解析，绝不落盘明文。"
-      },
-      intent: {
-        title: "多轮对话与双轨意图路由",
-        path: "src/rebot_agent/intent/{router.py, conversation.py, schemas.py}",
-        desc: "管理多轮上下文与待澄清槽位，并按延迟与复杂度执行双轨路由：软停抢占、FastPath 与复杂规划。",
-        items: [
-          "软停指令最高优先：直接抢占 TaskExecutor 进入停稳确认流程",
-          "规则 / 热装技能 trigger_keywords / 本地 SLM 走 FastPath 单步 Plan",
-          "复杂多步目标转交 TaskPlanner 进行 DAG 规划"
-        ],
-        inv: "FastPath 单步计划同样强制经过 PlanValidator 与 MotionGuard，绝不允许绕过校验。"
-      },
-      models: {
-        title: "多模型能力路由与熔断",
-        path: "src/rebot_agent/models/{router.py, presets.py, health.py, openai_compat.py, anthropic_provider.py, mock_provider.py}",
-        desc: "屏蔽云端与本地大模型差异，基于能力优先级路由，具备失败重试、熔断器保护与断网离线降级能力。",
-        items: [
-          "OpenAI 兼容适配器：支持 OpenAI / Gemini / DeepSeek / Qwen / Ollama 等",
-          "原生 Anthropic Claude Messages API 适配器 + 零依赖离线 MockProvider",
-          "内置厂商官方预设目录 (llm_presets.json)，Web 可一键热切换"
-        ],
-        inv: "大模型只产出结构化文本/DAG，严禁直接接触硬件句柄或执行任意代码。"
-      },
-      planner: {
-        title: "自主任务规划与静态校验",
-        path: "src/rebot_agent/planner/{planner.py, validator.py, plan_schema.py, condition_eval.py}",
-        desc: "将用户目标编译为结构化有向无环图 (TaskPlan DAG)，在进入执行引擎前完成严格静态安全校验。",
-        items: [
-          "TaskPlanner：结合 WorldState 与技能 Schema 生成 DAG，并在物体位移时动态重规划",
-          "PlanValidator：DAG 判环、参数 Schema 校验、标定有效门禁、副作用禁盲重检查",
-          "condition_eval.py：白名单 AST 条件求值器，彻底禁用 Python eval()"
-        ],
-        inv: "PHYSICAL_STATE_CHANGE 副作用步骤禁止配置盲目自动重试；未经 Validator 通过的计划不得执行。"
-      },
-      executor: {
-        title: "确定性任务执行与闭环核验",
-        path: "src/rebot_agent/executor/{engine.py, resource_lock.py, verifier.py}",
-        desc: "完全独立于 LLM 的确定性 DAG + 层级 FSM 调度器，负责互斥锁、停稳取消、安全抢占与动作后核验。",
-        items: [
-          "Task/Step 状态机与优先级队列调度，支持暂停/恢复/取消",
-          "ResourceLockManager：管理 ARM_MOTION / GRIPPER / RGBD_CAMERA / AUDIO_OUT 互斥锁",
-          "PostConditionVerifier：仅依据动作后新观测判定成功、空抓冲突 (禁重试) 或物体位移 (触发重规划)"
-        ],
-        inv: "运动中取消必经 CANCELLING → block_motion → soft_stop → wait_until_settled → 放锁，超时强制进入 FAULT_STOP。"
-      },
-      skills: {
-        title: "技能生态、热安装与独立观测",
-        path: "src/rebot_agent/skills/{sdk.py, registry.py, package_manager.py, remote_registry.py, observation.py, mock/, bridges/}",
-        desc: "统一 BaseSkill 抽象、.zip 第三方插件热安装、远端 Skill Hub 商店及动作后独立传感采样适配器。",
-        items: [
-          "11 个内置桌面技能 + HTTP-RPC 异构桥接 + 只读信息 MCP (严禁 MCP 接入运动)",
-          "SkillPackageManager：Zip-Slip 防护、AST 静态安全审计、热启停与版本回退",
-          "ObservationAdapter：动作后独立视觉与夹爪采样，与技能回执严格分离"
-        ],
-        inv: "AST 审计器强制拦截任何直接调用 RobotAdapter 运动方法或越权系统调用的插件代码。"
-      },
-      world: {
-        title: "世界状态真相源",
-        path: "src/rebot_agent/world/{state_store.py, models.py}",
-        desc: "线程安全的桌面物体、机械臂、夹爪、障碍物、人体距离、标定版本与动态桌面分区状态库。",
-        items: [
-          "强制 TTL 新鲜度校验与标定版本绑定校验",
-          "支持 Web 1:1 DeskMap 热更新桌面尺寸、基座位置与功能分区",
-          "全部 base_link 坐标单位统一为米 (m)，严格执行 2D ↔ 3D 换算公式"
-        ],
-        inv: "world/ 严禁导入 executor / planner / skills / api / hardware；SkillReceipt 绝不替代传感观测。"
-      },
-      calibration: {
-        title: "双目相机与手眼标定服务",
-        path: "src/rebot_agent/calibration/{service.py, camera.py, solvers.py, storage.py, models.py}",
-        desc: "管理 USB 双目/仿真视频流与 MJPEG 实时预览，驱动 5 阶段自动多角度停稳采图与 OpenCV 标定求解。",
-        items: [
-          "自动采图移动机械臂时同样强制经 SafetySupervisor.execute_guarded_motion()",
-          "支持单目内参、双目外参极线、Eye-in-Hand / Eye-to-Hand 求解与精度验证",
-          "验证通过后持久化至 data/calibrations/ 并同步刷新 WorldStateStore"
-        ],
-        inv: "Eye-to-Hand 更新静态 camera_to_base，Eye-in-Hand 仅更新版本号与有效标记；未通过标定验证禁止实机抓取。"
-      },
-      hardware: {
-        title: "硬件抽象与实机适配层",
-        path: "src/rebot_agent/hardware/{base.py, mock_robot.py, rebot_b601.py, ros2_bridge.py}",
-        desc: "定义统一的 RobotAdapter 接口，平滑切换桌面仿真、Seeed B601 实机与可选 ROS 2 MoveIt 2 桥接。",
-        items: [
-          "MockRobotAdapter：完整桌面仿真及空抓、物体位移、减速、障碍、急停故障注入",
-          "ReBotB601Adapter：适配 B601-DM (达妙 24V) 与 B601-RS (灵足 48V) 底层控制 SDK",
-          "Ros2RobotAdapter：可选非强依赖 MoveIt 2 桥接，保障无 ROS 环境 CI"
-        ],
-        inv: "hardware/ 只依赖 core/config.py 与 world/models.py；layer1_safety_record.verified == False 时拒绝实机运动。"
-      },
-      supervisor: {
-        title: "SafetySupervisor 独立安全监督器",
-        path: "src/rebot_agent/safety/{supervisor.py, states.py}",
-        desc: "运行于独立高优先级 60Hz (50–100Hz) 监控线程，维护 8 态安全状态机并负责最高优先级旁路急停。",
-        items: [
-          "检测障碍物停机区侵入、碰撞超矩、传感器失联、停稳超时或急停信号",
-          "直接旁路 EventBus 与任务队列调用 RobotAdapter.emergency_stop() 并同步抢占 TaskExecutor",
-          "故障解除后必须人工显式授权复位并通过自检方可回到 SAFE_IDLE"
-        ],
-        inv: "safety/ 严禁导入 models / intent / planner / executor / voice / api，确保安全链路与 LLM 彻底物理/逻辑隔离。"
-      },
-      watchdog: {
-        title: "WatchdogMonitor 多源看门狗",
-        path: "src/rebot_agent/safety/watchdog.py",
-        desc: "持续监测关键子系统与传感器心跳时间戳，任一关键源超时即触发 Fail-Closed 保护停机。",
-        items: [
-          "无锁/低开销单调时钟超时检测",
-          "与 SafetySupervisor 联动进入安全故障态，阻止陈旧状态下的盲动"
-        ],
-        inv: "严格遵循 Fail-Closed 原则：失联即停机，绝不假设环境仍然安全。"
-      },
-      motion_guard: {
-        title: "MotionGuard 同步运动门禁",
-        path: "src/rebot_agent/safety/motion_guard.py",
-        desc: "所有机械臂运动原语进入硬件前的唯一同步校验关口，逐项拦截越界、碰撞或未核验的实机指令。",
-        items: [
-          "核验工作空间包络、桌面禁区、关节限位与负载上限",
-          "核验人机安全距离、标定版本匹配与 Layer-1 实机安全核验记录",
-          "skills/ 与 calibration/ 发起的所有运动均须经此同步门禁"
-        ],
-        inv: "同步拦截、无旁路例外：任何未通过 execute_guarded_motion() 的运动命令均属系统红线违规。"
-      },
-      layer1: {
-        title: "Layer-1 物理急停与底层驱动安全边界",
-        path: "docs/real_hardware_integration.md",
-        desc: "位于软件栈之外的物理级硬件安全保护，包括实体急停拍钮、STO 安全扭矩关断、驱动限流与机械限位。",
-        items: [
-          "硬急停状态实时回传 SafetySupervisor 触发软件同步急停",
-          "实机启用前必须完成 Layer-1 物理安全核验清单并记录 verified=True"
-        ],
-        inv: "软件安全层绝不可替代 Layer-1 硬件物理保护；仿真测试通过绝不代表实机安全已核验。"
-      },
-      runtime: {
-        title: "AgentRuntime 顶层装配总控",
-        path: "src/rebot_agent/core/runtime.py",
-        desc: "负责整个后端 6 层模块与独立安全线程的依赖注入、有序启动、健康检查、配置热持久与优雅关停。",
-        items: [
-          "高冲突集成枢纽文件之一，统一装配全部服务实例",
-          "协调 workspace/models/voice 自定义 YAML 热更新"
-        ],
-        inv: "启动顺序保证安全监督层先于执行器就绪；关停时确保安全停稳并释放硬件句柄。"
-      },
-      config: {
-        title: "分层 YAML 配置与热持久化",
-        path: "src/rebot_agent/core/config.py · configs/",
-        desc: "基于 Pydantic v2 的分层配置体系，出厂静态模板位于 configs/，Web 热修改落盘至 data/*_custom.yaml。",
-        items: [
-          "出厂模板：default / workspace_desk / hardware_b601_dm / hardware_b601_rs / rk3588_edge",
-          "支持零重启热覆盖工作区尺寸、模型路由表与语音设备配置"
-        ],
-        inv: "configs/ 与 data/*_custom.yaml 中严禁出现任何明文 API Key。"
-      },
-      secrets: {
-        title: "SecretStore 静态加密与脱敏",
-        path: "src/rebot_agent/core/secrets.py",
-        desc: "使用 Fernet 对称加密存储全部外部模型与语音 API 密钥，并提供全局文本脱敏过滤器。",
-        items: [
-          "密文存于 data/secrets.enc，主密钥独立存储于 .master_key (Git 忽略)",
-          "日志、API 响应与前端展示自动抹除敏感 Token"
-        ],
-        inv: "密钥零明文泄露：任何配置、日志、异常堆栈与 HTTP 响应中均不得出现明文密钥。"
-      },
-      eventbus: {
-        title: "EventBus 线程安全事件总线",
-        path: "src/rebot_agent/core/event_bus.py",
-        desc: "连接异步 asyncio 业务协程与独立同步安全线程的轻量发布/订阅总线，驱动 WebSocket 实时推送。",
-        items: [
-          "支持跨线程安全 publish 与多订阅者解耦消费",
-          "安全状态变更、任务步骤状态、标定进度统一事件化"
-        ],
-        inv: "紧急急停绝不依赖 EventBus 异步队列，由 SafetySupervisor 直接同步旁路调用硬件急停。"
-      },
-      metrics: {
-        title: "Metrics 单调时钟度量与脱敏日志",
-        path: "src/rebot_agent/core/{metrics.py, logging.py}",
-        desc: "基于单调时钟 (time.monotonic) 采集 10 项核心延迟/周期基线指标，并维护环形内存脱敏日志缓冲。",
-        items: [
-          "覆盖安全监控周期、急停响应、停稳耗时、语音首字延迟与规划耗时等 10 项指标",
-          "供 Web 概览页与 scripts/run_benchmarks.py 实时核验性能基线"
-        ],
-        inv: "所有延迟与超时计算必须使用单调时钟，严禁受系统墙钟校时跳变影响。"
-      },
-      data: {
-        title: "data/ 运行时持久化与测试隔离",
-        path: "data/ (Git 忽略)",
-        desc: "统一承载运行时生成的 SQLite 数据库、加密密钥、用户热配置、标定归档与热装第三方技能包。",
-        items: [
-          "包含 rebot_agent.db、secrets.enc、*_custom.yaml、calibrations/、installed_skills/",
-          "生产运行目录与出厂只读模板 configs/ 严格分离"
-        ],
-        inv: "测试红线：所有自动化测试必须使用 tmp_path / mkdtemp 隔离 data_dir，严禁读写仓库根目录 data/。"
-      }
-    };
-
-    const PATHS = {
-      all: null,
-      complex: {
-        label: "① 复杂任务主通路：ReSpeaker/Web → API → Voice/Intent → ModelRouter → TaskPlanner → PlanValidator → TaskExecutor → Skills → MotionGuard → RobotAdapter → ObservationAdapter → PostConditionVerifier",
-        safety: false,
-        nodes: ["respeaker", "web", "api", "voice", "intent", "models", "planner", "executor", "skills", "world", "motion_guard", "hardware"],
-        edges: ["if-1-2", "audio-bypass", "if-2-3", "if-3-4", "if-4-5", "conn-guard", "if-5-6", "conn-estop"]
-      },
-      fast: {
-        label: "② Fast Path & 软停快路径：命中规则/热装技能关键词跳过远端复杂规划，构造单步 Plan 仍强制经 PlanValidator 与 MotionGuard；软停直接抢占 TaskExecutor 并经停稳确认。",
-        safety: false,
-        nodes: ["respeaker", "web", "api", "voice", "intent", "planner", "executor", "skills", "motion_guard", "supervisor", "hardware"],
-        edges: ["if-1-2", "audio-bypass", "if-2-3", "if-3-4", "if-4-5", "conn-guard", "conn-estop"]
-      },
-      verify: {
-        label: "③ 物理观测闭环 & 防盲重通路：SkillReceipt 与传感观测严格分离；动作后由 ObservationAdapter 独立采样更新 WorldState，PostConditionVerifier 判定空抓冲突(停后续且禁重试)或物体位移(触发 Planner 重规划)。",
-        safety: false,
-        nodes: ["planner", "executor", "skills", "world", "hardware"],
-        edges: ["if-4-5", "if-5-6"]
-      },
-      safety: {
-        label: "④ 独立安全旁路急停通路：60Hz 独立线程监测到障碍侵入/超矩/心跳超时/Layer-1 实体急停时，直接旁路 EventBus 与队列调用 RobotAdapter.emergency_stop() 并同步抢占中止 TaskExecutor。",
-        safety: true,
-        nodes: ["supervisor", "watchdog", "motion_guard", "layer1", "executor", "hardware"],
-        edges: ["conn-preempt", "conn-guard", "conn-estop"]
-      },
-      calib: {
-        label: "⑤ 相机标定与工作区热更新通路：Web 1:1 DeskMap 或双目标定页 → API → CalibrationService (经 MotionGuard 自动多角度采图) → 求解归档 data/ 并同步刷新 WorldStateStore。",
-        safety: false,
-        nodes: ["web", "api", "calibration", "world", "motion_guard", "hardware", "config", "data"],
-        edges: ["if-1-2", "if-2-3", "conn-guard", "conn-estop", "if-5-6"]
-      }
-    };
-
-    const sheet = document.getElementById("diagramSheet");
-    const pathBanner = document.getElementById("pathBanner");
-    const pathDesc = document.getElementById("pathDesc");
-    const pathButtons = document.querySelectorAll("[data-path]");
-
-    function selectPath(key) {
-      pathButtons.forEach(b => b.classList.toggle("active", b.dataset.path === key));
-      document.querySelectorAll(".is-lit").forEach(el => el.classList.remove("is-lit"));
-
-      const cfg = PATHS[key];
-      if (!cfg) {
-        sheet.classList.remove("path-active");
-        pathBanner.classList.remove("visible", "safety-mode");
-        return;
-      }
-
-      sheet.classList.add("path-active");
-      pathBanner.classList.add("visible");
-      pathBanner.classList.toggle("safety-mode", Boolean(cfg.safety));
-      pathDesc.textContent = cfg.label;
-
-      cfg.nodes.forEach(id => {
-        const el = document.querySelector(`[data-node="${id}"]`);
-        if (el) el.classList.add("is-lit");
-      });
-      cfg.edges.forEach(id => {
-        const el = document.querySelector(`[data-edge="${id}"]`);
-        if (el) el.classList.add("is-lit");
-      });
+    let currentLang = 'en';
+    function setLang(lang) {
+      currentLang = lang;
+      const isZh = lang === 'zh';
+      const src = isZh ? './assets/architecture_zh.svg' : './assets/architecture_en.svg';
+      document.getElementById('arch-img').src = src;
+      document.getElementById('open-raw').href = src;
+      document.getElementById('hdr-title').textContent = isZh
+        ? 'ReBot Agent — 整体软件架构模块框图'
+        : 'ReBot Agent — Software Architecture';
+      document.getElementById('btn-raw').textContent = isZh ? '打开原图 SVG' : 'Open Raw SVG';
+      document.getElementById('btn-en').classList.toggle('active', !isZh);
+      document.getElementById('btn-zh').classList.toggle('active', isZh);
+      document.getElementById('cards-en').style.display = isZh ? 'none' : 'grid';
+      document.getElementById('cards-zh').style.display = isZh ? 'grid' : 'none';
+      document.documentElement.lang = isZh ? 'zh-CN' : 'en';
     }
-
-    pathButtons.forEach(btn => {
-      btn.addEventListener("click", () => selectPath(btn.dataset.path));
-    });
-
-    // Module Inspector
-    const dTitle = document.getElementById("dTitle");
-    const dPath = document.getElementById("dPath");
-    const dDesc = document.getElementById("dDesc");
-    const dItems = document.getElementById("dItems");
-    const dInv = document.getElementById("dInv");
-
-    function showDetail(nodeKey, cardEl) {
-      const info = MODULE_DETAILS[nodeKey];
-      if (!info) return;
-      document.querySelectorAll(".selected").forEach(el => el.classList.remove("selected"));
-      cardEl.classList.add("selected");
-      dTitle.textContent = info.title;
-      dPath.textContent = info.path;
-      dDesc.textContent = info.desc;
-      dItems.innerHTML = info.items.map(item => `<li>${item}</li>`).join("");
-      dInv.textContent = info.inv;
-    }
-
-    document.querySelectorAll("[data-node]").forEach(card => {
-      card.addEventListener("click", () => showDetail(card.dataset.node, card));
-      card.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          showDetail(card.dataset.node, card);
-        }
+    function setZoom(mode) {
+      const img = document.getElementById('arch-img');
+      ['fit', '100', '125', '150'].forEach((k) => {
+        document.getElementById('z-' + k).classList.toggle('active', k === mode);
       });
-    });
-
-    // Theme Toggle
-    const themeBtn = document.getElementById("themeToggle");
-    themeBtn.addEventListener("click", () => {
-      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
-      if (isDark) {
-        document.documentElement.removeAttribute("data-theme");
-        themeBtn.textContent = "🌙 暗色模式";
+      if (mode === 'fit') {
+        img.style.width = '100%';
+        img.style.maxWidth = '1500px';
       } else {
-        document.documentElement.setAttribute("data-theme", "dark");
-        themeBtn.textContent = "☀️ 亮色模式";
+        const px = Math.round(1500 * (parseInt(mode, 10) / 100));
+        img.style.maxWidth = 'none';
+        img.style.width = px + 'px';
       }
-    });
+    }
   </script>
 </body>
 </html>

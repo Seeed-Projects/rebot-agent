@@ -8,7 +8,7 @@ import math
 import threading
 import time
 
-from rebot_agent.core.config import AppConfig
+from rebot_agent.core.config import AppConfig, PeripheralConfig
 from rebot_agent.hardware.base import MotionResult, RobotAdapter
 from rebot_agent.world.models import (
     ArmState,
@@ -104,10 +104,29 @@ class MockRobotAdapter(RobotAdapter):
         )
         self._offline_sensors: set[str] = set()
         self._injected_torque_nm: float | None = None
+        self._peripherals = [p.model_copy(deep=True) for p in config.hardware.peripherals]
 
         # Simulated tabletop objects (in base_link/camera frame)
         self._objects: dict[str, _SimObject] = {}
         self.reset_scene()
+
+    def sync_peripherals(self, peripherals: list[PeripheralConfig]) -> None:
+        """Hot-sync declared physical peripheral attachments with the simulated robot."""
+        with self._lock:
+            self._peripherals = [p.model_copy(deep=True) for p in peripherals]
+
+    def _peripheral_by_sensor_id_locked(self, sensor_id: str) -> PeripheralConfig | None:
+        for p in self._peripherals:
+            if getattr(p, "sensor_id", None) == sensor_id:
+                return p
+        return None
+
+    def is_peripheral_installed(self, peripheral_id_or_kind: str) -> bool:
+        with self._lock:
+            for p in self._peripherals:
+                if p.peripheral_id == peripheral_id_or_kind or p.kind == peripheral_id_or_kind:
+                    return bool(p.installed)
+            return True
 
     @property
     def adapter_name(self) -> str:
@@ -385,12 +404,25 @@ class MockRobotAdapter(RobotAdapter):
     def read_sensor_health(self) -> dict[str, SensorHealth]:
         with self._lock:
             now = time.monotonic()
-            sensors = {}
+            sensors: dict[str, SensorHealth] = {}
             for sid, fps in (("rgbd_camera", 30.0), ("obstacle_sensor", 60.0), ("arm_controller", 100.0)):
-                if sid in self._offline_sensors or not self._online:
+                periph = self._peripheral_by_sensor_id_locked(sid)
+                installed = True if periph is None else bool(periph.installed)
+                safety_critical = True if periph is None else bool(periph.safety_critical)
+                if not installed:
+                    sensors[sid] = SensorHealth(
+                        sensor_id=sid,
+                        status="not_installed",
+                        safety_critical=False,
+                        fps=0.0,
+                        last_heartbeat=now,
+                        error_message=f"Peripheral '{sid}' is not installed on this robot",
+                    )
+                elif sid in self._offline_sensors or not self._online:
                     sensors[sid] = SensorHealth(
                         sensor_id=sid,
                         status="offline",
+                        safety_critical=safety_critical,
                         fps=0.0,
                         last_heartbeat=0.0,
                         error_message="Sensor offline or disconnected",
@@ -399,6 +431,7 @@ class MockRobotAdapter(RobotAdapter):
                     sensors[sid] = SensorHealth(
                         sensor_id=sid,
                         status="online",
+                        safety_critical=safety_critical,
                         fps=fps,
                         last_heartbeat=now,
                     )
@@ -406,6 +439,9 @@ class MockRobotAdapter(RobotAdapter):
 
     def capture_camera_objects(self) -> list[PerceivedObject]:
         with self._lock:
+            cam_p = self._peripheral_by_sensor_id_locked("rgbd_camera")
+            if cam_p is not None and not cam_p.installed:
+                raise RuntimeError("Camera is not installed on this robot")
             if "rgbd_camera" in self._offline_sensors:
                 raise RuntimeError("RGB-D camera is offline")
             now = time.monotonic()
@@ -454,6 +490,8 @@ class MockRobotAdapter(RobotAdapter):
         with self._lock:
             if not self._online:
                 return MotionResult(ok=False, message="Robot adapter offline")
+            if not self.is_peripheral_installed("gripper"):
+                return MotionResult(ok=False, message="Gripper is not installed on this robot")
             if self._estop_latched or self._hw_estop_active:
                 return MotionResult(ok=False, message="E-Stop latched; motion rejected")
             self._motion_dispatch_count += 1
@@ -539,6 +577,8 @@ class MockRobotAdapter(RobotAdapter):
         with self._lock:
             if not self._online:
                 return MotionResult(ok=False, message="Robot adapter offline")
+            if not self.is_peripheral_installed("gripper"):
+                return MotionResult(ok=False, message="Gripper is not installed on this robot")
             if self._estop_latched or self._hw_estop_active:
                 return MotionResult(ok=False, message="E-Stop latched; motion rejected")
             self._motion_dispatch_count += 1
@@ -603,6 +643,8 @@ class MockRobotAdapter(RobotAdapter):
         with self._lock:
             if not self._online:
                 return MotionResult(ok=False, message="Robot adapter offline")
+            if not self.is_peripheral_installed("gripper"):
+                return MotionResult(ok=False, message="Gripper is not installed on this robot")
             if self._estop_latched or self._hw_estop_active:
                 return MotionResult(ok=False, message="E-Stop latched; gripper command rejected")
             self._motion_dispatch_count += 1

@@ -49,6 +49,7 @@ class TrackTargetSkill(BaseSkill[TrackTargetInput, TrackTargetOutput]):
             preconditions=["safety_ready", "rgbd_camera_online"],
             expected_postconditions=["tracking_completed_safely"],
             required_resources=[HardwareResource.ARM_MOTION, HardwareResource.RGBD_CAMERA],
+            required_hardware=["arm", "camera"],
             safety_level=SafetyLevel.LOW_RISK,
             side_effect_level=SideEffectLevel.REVERSIBLE,
             timeout_sec=20.0,

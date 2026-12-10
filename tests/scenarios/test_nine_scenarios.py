@@ -42,7 +42,8 @@ async def test_s1_simple_commands_fast_path_without_cloud_planner() -> None:
         for text in ("点个头", "回到初始位置", "帮我找到桌上的笔", "跟着我的手移动", "我今天心情不太好"):
             res = await rt.handle_user_input(text, auto_confirm=True, wait_for_completion=True)
             assert res["task"] is not None
-            assert res["task"]["source"] == "fast_path"
+            assert res["task"]["source"] in {"direct_tool", "fast_path"}
+            assert res["control_mode"] == "direct_tool"
             assert res["task"]["state"] == TaskState.SUCCEEDED.value
 
         # Cloud planner MUST NOT be called for fast-path commands

@@ -12,12 +12,14 @@ import asyncio
 import json
 import os
 import platform
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 import psutil
 
+from rebot_agent.core.config import load_config
 from rebot_agent.core.metrics import MetricsCollector
 from rebot_agent.core.runtime import AgentRuntime
 from rebot_agent.executor.engine import TaskState
@@ -31,12 +33,31 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 async def run_mock_benchmarks(samples: int = 10) -> dict[str, Any]:
-    rt = AgentRuntime(
-        config_path="configs/default.yaml",
+    with tempfile.TemporaryDirectory(prefix="rebot_bench_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+        cfg.system.data_dir = str(tmp_path / "data")
+        cfg.system.sqlite_path = str(tmp_path / "data" / "bench.db")
+        cfg.skills.installed_dir = str(tmp_path / "installed_skills")
+        rt = AgentRuntime(
+            config=cfg,
+            root_dir=REPO_ROOT,
+            motion_step_delay_sec=0.005,
+        )
+        return await _run_mock_benchmarks_with_runtime(rt, samples=samples, tmp_path=tmp_path)
+
+
+async def _run_mock_benchmarks_with_runtime(
+    rt: AgentRuntime, *, samples: int, tmp_path: Path
+) -> dict[str, Any]:
+    voice = VoicePipeline(
+        rt.config.voice,
+        rt.secrets,
+        rt.event_bus,
+        rt.metrics,
+        data_dir=tmp_path / "data",
         root_dir=REPO_ROOT,
-        motion_step_delay_sec=0.005,
     )
-    voice = VoicePipeline(rt.config.voice, rt.secrets, rt.event_bus, rt.metrics)
     validator = PlanValidator(rt.config)
     bench = MetricsCollector(max_samples=2000)
 

@@ -3,19 +3,19 @@ import {
   Activity,
   Bot,
   Camera,
-  Cpu,
   ListChecks,
   MessageSquareCode,
   Mic,
   OctagonAlert,
+  PlugZap,
   ShieldAlert,
   Wrench,
 } from "lucide-react";
 import { api, type SystemOverview, type VoiceHardwareStatus, type WorldPayload } from "./api/client";
 import { StatusBadge } from "./components/StatusBadge";
 import { VoiceStateIndicator, getVoiceStateMeta } from "./components/VoiceStateIndicator";
+import { AgentPage } from "./pages/AgentPage";
 import { CalibrationPage } from "./pages/CalibrationPage";
-import { ModelsPage } from "./pages/ModelsPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { PlaygroundPage } from "./pages/PlaygroundPage";
 import { SafetyLogsPage } from "./pages/SafetyLogsPage";
@@ -23,13 +23,13 @@ import { SkillsPage } from "./pages/SkillsPage";
 import { TasksPage } from "./pages/TasksPage";
 import { VoicePage } from "./pages/VoicePage";
 
-type TabId = "overview" | "models" | "voice" | "skills" | "calibration" | "tasks" | "playground" | "safety";
+type TabId = "overview" | "agent" | "voice" | "skills" | "calibration" | "tasks" | "playground" | "safety";
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: "overview", label: "系统概览", icon: Activity },
-  { id: "models", label: "模型管理", icon: Cpu },
-  { id: "voice", label: "语音服务", icon: Mic },
-  { id: "skills", label: "技能管理", icon: Wrench },
+  { id: "agent", label: "Agent 与 MCP", icon: PlugZap },
+  { id: "voice", label: "语音通道", icon: Mic },
+  { id: "skills", label: "工具与技能", icon: Wrench },
   { id: "calibration", label: "相机标定", icon: Camera },
   { id: "tasks", label: "任务管理", icon: ListChecks },
   { id: "playground", label: "交互调试", icon: MessageSquareCode },
@@ -91,6 +91,15 @@ export const App: React.FC = () => {
     await refresh();
   };
 
+  const handleQuickHarnessSwitch = async (harnessId: string) => {
+    try {
+      await api.switchAgentHarness(harnessId, "cancel_active");
+      await refresh();
+    } catch {
+      setTab("agent");
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
       {/* Top Global Bar with Persistent Safety Status & E-STOP */}
@@ -108,6 +117,23 @@ export const App: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {overview?.agent && (
+            <div className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-200">
+              <PlugZap className="h-3.5 w-3.5 text-sky-400" />
+              <select
+                value={overview.agent.active_harness}
+                onChange={(e) => void handleQuickHarnessSwitch(e.target.value)}
+                className="bg-transparent font-mono text-[11px] text-sky-200 focus:outline-none cursor-pointer"
+                title="快速切换外部 Agent Harness"
+              >
+                {overview.agent.available_harnesses.map((hid) => (
+                  <option key={hid} value={hid} className="bg-slate-900 text-slate-100">
+                    {hid}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <VoiceStateIndicator hw={voiceHw} variant="pill" onClick={() => setTab("voice")} />
           {overview && <StatusBadge value={overview.safety.state} />}
           <button
@@ -155,8 +181,10 @@ export const App: React.FC = () => {
 
         {/* Main Workspace */}
         <main className="flex-1 p-5 overflow-y-auto">
-          {tab === "overview" && <OverviewPage overview={overview} world={world} onRefresh={refresh} />}
-          {tab === "models" && <ModelsPage />}
+          {tab === "overview" && (
+            <OverviewPage overview={overview} world={world} onRefresh={refresh} onOpenAgent={() => setTab("agent")} />
+          )}
+          {tab === "agent" && <AgentPage onRefreshGlobal={refresh} />}
           {tab === "voice" && <VoicePage liveHwStatus={voiceHw} />}
           {tab === "skills" && <SkillsPage />}
           {tab === "calibration" && <CalibrationPage onRefreshGlobal={refresh} />}

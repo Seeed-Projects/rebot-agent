@@ -65,6 +65,86 @@ class SettlingConfig(BaseModel):
     confirm_timeout_sec: float = 1.5
 
 
+class PeripheralConfig(BaseModel):
+    """Declarative hardware attachment entry describing actual robot peripherals."""
+
+    peripheral_id: str
+    kind: str = "custom"  # arm | gripper | camera | mic_array | obstacle_sensor | force_sensor | end_effector | custom
+    label: str = ""
+    installed: bool = True
+    safety_critical: bool = False
+    capabilities: list[str] = Field(default_factory=list)
+    sensor_id: str | None = None
+    driver: str = ""
+    auto_probe: bool = False
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+def default_hardware_peripherals() -> list[PeripheralConfig]:
+    """Default desktop simulation peripheral inventory (backwards-compatible full kit)."""
+    return [
+        PeripheralConfig(
+            peripheral_id="arm",
+            kind="arm",
+            label="6-DOF 机械臂本体",
+            installed=True,
+            safety_critical=True,
+            capabilities=["arm", "arm_motion"],
+            sensor_id="arm_controller",
+            driver="b601_arm",
+        ),
+        PeripheralConfig(
+            peripheral_id="gripper",
+            kind="gripper",
+            label="并行夹爪",
+            installed=True,
+            safety_critical=False,
+            capabilities=["gripper"],
+            driver="b601_gripper",
+        ),
+        PeripheralConfig(
+            peripheral_id="camera",
+            kind="camera",
+            label="RGB / 深度摄像头",
+            installed=True,
+            safety_critical=True,
+            capabilities=["camera", "rgb_camera", "depth_camera"],
+            sensor_id="rgbd_camera",
+            driver="usb_camera",
+            auto_probe=True,
+        ),
+        PeripheralConfig(
+            peripheral_id="obstacle_sensor",
+            kind="obstacle_sensor",
+            label="近场避障传感器",
+            installed=True,
+            safety_critical=True,
+            capabilities=["obstacle_sensor"],
+            sensor_id="obstacle_sensor",
+            driver="tof_obstacle",
+        ),
+        PeripheralConfig(
+            peripheral_id="mic_array",
+            kind="mic_array",
+            label="ReSpeaker 麦阵 (DoA)",
+            installed=True,
+            safety_critical=False,
+            capabilities=["mic_array", "mic_array_doa"],
+            driver="respeaker_xvf3800",
+            auto_probe=True,
+        ),
+        PeripheralConfig(
+            peripheral_id="force_sensor",
+            kind="force_sensor",
+            label="末端六维力矩传感器",
+            installed=False,
+            safety_critical=False,
+            capabilities=["force_sensor"],
+            driver="optional_ft_sensor",
+        ),
+    ]
+
+
 class HardwareConfig(BaseModel):
     adapter: str = "mock"
     model_name: str = "Seeed-reBot-Arm-B601-DM"
@@ -74,6 +154,7 @@ class HardwareConfig(BaseModel):
     layer1_safety_record: Layer1SafetyRecord = Field(default_factory=Layer1SafetyRecord)
     arm_limits: ArmLimitsConfig = Field(default_factory=ArmLimitsConfig)
     settling: SettlingConfig = Field(default_factory=SettlingConfig)
+    peripherals: list[PeripheralConfig] = Field(default_factory=default_hardware_peripherals)
 
 
 class CalibrationConfig(BaseModel):
@@ -242,12 +323,65 @@ class WorkspaceConfig(BaseModel):
 
 class SkillsConfig(BaseModel):
     installed_dir: str = "data/installed_skills"
+    library_dirs: list[str] = Field(
+        default_factory=lambda: ["skills/builtin", "data/skills/custom", "data/skills/learned"]
+    )
     allow_upload_install: bool = True
     allow_remote_install: bool = True
     max_package_size_mb: float = 10.0
     registry_url: str = "examples/skill_hub/index.json"  # 可配置为 http(s)://skill-hub.example.com/index.json
     registry_publish_url: str = ""  # 预留远端上传地址，如 https://skill-hub.example.com/api/v1/skills/publish
     registry_api_key_ref: str = "SKILL_REGISTRY_TOKEN"
+
+
+class HarnessProfileConfig(BaseModel):
+    enabled: bool = True
+    model: str = ""  # Empty: PydanticAI uses ModelRouter primary; Claude/Codex use CLI default
+    cli_path: str = ""  # Optional override path for claude / codex binary
+    api_key_ref: str = ""  # Optional SecretStore key reference (never plaintext)
+    endpoint: str = ""  # Optional remote External Agent Bridge URL
+    timeout_sec: float = 60.0
+    extra_args: list[str] = Field(default_factory=list)
+
+
+class AgentConfig(BaseModel):
+    active_harness: str = "pydantic_ai"  # pydantic_ai | claude_code | codex | external_mcp
+    prefer_plan_for_multi_step: bool = True
+    local_fast_stop_enabled: bool = True
+    wakeup_on_replan: bool = True
+    wakeup_on_task_failure: bool = False
+    max_history_turns: int = 12
+    sandbox_dir: str = "data/agent_sandboxes"
+    gateway_host: str = "127.0.0.1"
+    gateway_port: int = 8002
+    harnesses: dict[str, HarnessProfileConfig] = Field(
+        default_factory=lambda: {
+            "pydantic_ai": HarnessProfileConfig(enabled=True),
+            "claude_code": HarnessProfileConfig(enabled=True, cli_path="claude"),
+            "codex": HarnessProfileConfig(enabled=True, cli_path="codex"),
+            "external_mcp": HarnessProfileConfig(enabled=True),
+        }
+    )
+
+
+class McpServerConfig(BaseModel):
+    enabled: bool = True
+    host: str = "127.0.0.1"
+    port: int = 8001
+    mount_path: str = "/mcp"
+    allow_external_clients: bool = True
+    default_external_scope: str = "standard"  # read_only | standard | full_motion
+    token_store_file: str = "data/mcp_tokens.yaml"
+    tool_visibility_policy: str = "hide_not_installed"  # hide_not_installed | show_all | hide_all_unavailable
+
+
+class ContextConfig(BaseModel):
+    max_history_turns: int = 10
+    include_disabled_tools: bool = False
+    include_safety_sim_tools: bool = False
+    max_recent_tasks: int = 5
+    max_recent_receipts: int = 8
+    system_prompt_override: str = ""
 
 
 class AppConfig(BaseModel):
@@ -261,6 +395,9 @@ class AppConfig(BaseModel):
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
+    agent: AgentConfig = Field(default_factory=AgentConfig)
+    mcp: McpServerConfig = Field(default_factory=McpServerConfig)
+    context: ContextConfig = Field(default_factory=ContextConfig)
 
 
 def _load_yaml_with_extends(path: Path, root_dir: Path) -> dict[str, Any]:

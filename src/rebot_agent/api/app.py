@@ -38,8 +38,8 @@ from rebot_agent.core.event_bus import Event
 from rebot_agent.core.runtime import AgentRuntime
 from rebot_agent.hardware.mock_robot import MockRobotAdapter
 from rebot_agent.models.presets import LLM_VENDOR_PRESETS, STT_VENDOR_PRESETS, TTS_VENDOR_PRESETS
-from rebot_agent.voice.audio_io import HardwareAudioController, list_audio_devices
-from rebot_agent.voice.pipeline import VoicePipeline
+from rebot_agent.robot_runtime.lease import CallerContext, LeaseScope
+from rebot_agent.voice.audio_io import list_audio_devices
 from rebot_agent.voice.providers import pcm16_rms
 from rebot_agent.voice.wakeword import (
     OpenWakeWordProvider,
@@ -251,23 +251,75 @@ class WorkspaceUpdateBody(BaseModel):
     desk_zones: dict[str, DeskZone] | None = None
 
 
+class HarnessSwitchBody(BaseModel):
+    harness_id: str
+    task_policy: str = "cancel_active"  # cancel_active | keep_running
+    reason: str = "web_console_switch"
+
+
+class AgentConfigUpdateBody(BaseModel):
+    prefer_plan_for_multi_step: bool | None = None
+    local_fast_stop_enabled: bool | None = None
+    wakeup_on_replan: bool | None = None
+    wakeup_on_task_failure: bool | None = None
+    max_history_turns: int | None = None
+    harnesses: dict[str, dict[str, Any]] | None = None
+    harness_api_keys: dict[str, str] | None = Field(
+        default=None, description="仅写入，后端加密存储，绝不明文回传"
+    )
+
+
+class McpTokenCreateBody(BaseModel):
+    label: str = "external-agent"
+    scope: str = "standard"  # read_only | standard | full_motion
+
+
+class ToolUpdateBody(BaseModel):
+    enabled: bool | None = None
+    mcp_exposed: bool | None = None
+
+
+class ToolTestBody(BaseModel):
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    wait: bool = True
+    auto_confirm: bool = False
+
+
+class SkillDocUpsertBody(BaseModel):
+    name: str
+    description: str
+    body: str
+    version: str = "0.1.0"
+    tags: list[str] = Field(default_factory=list)
+    required_tools: list[str] = Field(default_factory=list)
+    required_hardware: list[str] = Field(default_factory=list)
+    workflow: dict[str, Any] | None = None
+    origin: str = "custom"
+
+
+class HardwareProfileUpdateBody(BaseModel):
+    peripherals: list[dict[str, Any]] = Field(default_factory=list)
+    replace_all: bool = False
+
+
+class SkillWorkflowRunBody(BaseModel):
+    params: dict[str, Any] = Field(default_factory=dict)
+    wait: bool = False
+    auto_confirm: bool = False
+
+
 def create_app(
     runtime: AgentRuntime | None = None,
     *,
     config_path: str | Path | None = None,
     root_dir: str | Path | None = None,
+    start_mcp_http: bool = False,
 ) -> FastAPI:
     base_dir = Path(root_dir) if root_dir is not None else Path.cwd()
     rt = runtime or AgentRuntime(config_path=config_path, root_dir=base_dir)
-    voice = VoicePipeline(
-        rt.config.voice,
-        rt.secrets,
-        rt.event_bus,
-        rt.metrics,
-        data_dir=rt.data_dir,
-        root_dir=base_dir,
-    )
-    audio_hw = HardwareAudioController(rt.event_bus)
+    voice_channel = rt.voice_channel
+    voice = voice_channel.pipeline
+    audio_hw = voice_channel.audio_hw
 
     sqlite_path = Path(rt.config.system.sqlite_path)
     if not sqlite_path.is_absolute():
@@ -289,10 +341,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await repo.init()
-        await rt.start()
-        persisted_voice = rt.load_persisted_voice_config()
-        if persisted_voice is not None:
-            voice.update_config(persisted_voice.model_dump())
+        await rt.start(start_mcp_http=start_mcp_http)
         unsub = rt.event_bus.subscribe("*", _on_bus_event)
 
         async def _telemetry_pusher() -> None:
@@ -307,6 +356,10 @@ def create_app(
                             "resources": rt.metrics.system_resources(),
                             "locks": rt.executor.resource_locks_snapshot(),
                             "voice_hw": audio_hw.status_snapshot(),
+                            "agent": {
+                                "active_harness": rt.agent_gateway.active_harness_id,
+                                "lease_epoch": rt.leases.current_epoch,
+                            },
                         }
                     )
 
@@ -314,8 +367,6 @@ def create_app(
         try:
             yield
         finally:
-            await audio_hw.stop_listening()
-            audio_hw.close()
             pusher_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await pusher_task
@@ -325,10 +376,11 @@ def create_app(
 
     app = FastAPI(
         title="ReBot Agent — Seeed reBot Arm Embodied AI Framework",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.state.runtime = rt
+    app.state.voice_channel = voice_channel
     app.state.voice = voice
     app.state.audio_hw = audio_hw
     app.state.repo = repo
@@ -346,6 +398,7 @@ def create_app(
 
     @app.get("/api/v1/system/overview")
     async def get_overview() -> dict[str, Any]:
+        hw_snap = rt.hardware_profile.refresh_world_snapshot()
         world = rt.world.snapshot()
         safety = rt.safety.status_snapshot()
         providers = rt.models.list_providers()
@@ -362,6 +415,7 @@ def create_app(
                 "driver_version": rt.config.hardware.driver_version,
                 "network_online": rt.models.network_online,
             },
+            "hardware_profile": hw_snap.model_dump(),
             "safety": safety,
             "active_tasks": [t.model_dump() for t in active],
             "models_summary": {
@@ -384,6 +438,12 @@ def create_app(
             "counters": rt.metrics.counters(),
             "locks": rt.executor.resource_locks_snapshot(),
             "voice_hw": audio_hw.status_snapshot(),
+            "agent": {
+                "active_harness": rt.agent_gateway.active_harness_id,
+                "available_harnesses": rt.agent_gateway.registry.list_ids(),
+                "lease_epoch": rt.leases.current_epoch,
+                "mcp": rt.mcp_server.status_snapshot(),
+            },
             "calibration": (
                 lambda st: {
                     "is_calibrated": st["is_calibrated"],
@@ -764,14 +824,14 @@ def create_app(
     @app.post("/api/v1/voice/hardware/start")
     async def start_voice_hardware(body: HardwareVoiceStartBody) -> dict[str, Any]:
         try:
-            snap = await audio_hw.start_listening(rt, voice, session_id=body.session_id)
+            snap = await voice_channel.start_hardware_listening(session_id=body.session_id)
             return {"ok": True, "hardware": snap}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/voice/hardware/stop")
     async def stop_voice_hardware() -> dict[str, Any]:
-        snap = await audio_hw.stop_listening()
+        snap = await voice_channel.stop_hardware_listening()
         return {"ok": True, "hardware": snap}
 
     @app.post("/api/v1/voice/hardware/record-test")
@@ -858,7 +918,272 @@ def create_app(
         interrupted = voice.interrupt_tts() or audio_hw.stop_playback()
         return {"ok": True, "interrupted": interrupted}
 
-    # --- 4. Skills Registry, Dynamic Package Install/Uninstall & Remote Skill Hub ---
+    # --- 3.5 Pluggable Agent Harness, MCP Server, Context Builder & Atomic Tools ---
+
+    @app.get("/api/v1/agent/config")
+    async def get_agent_config() -> dict[str, Any]:
+        return await rt.agent_gateway.status_snapshot()
+
+    @app.put("/api/v1/agent/harness")
+    async def switch_agent_harness(body: HarnessSwitchBody) -> dict[str, Any]:
+        try:
+            res = await rt.agent_gateway.switch_harness(
+                body.harness_id,
+                task_policy=body.task_policy,
+                reason=body.reason,
+            )
+            rt.log_buffer.record(
+                level="INFO",
+                category="agent",
+                message=(
+                    f"Switched Agent Harness: {res['previous_harness']} -> {res['active_harness']} "
+                    f"(epoch={res['lease_epoch']}, policy={body.task_policy})"
+                ),
+            )
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/v1/agent/config")
+    async def update_agent_config(body: AgentConfigUpdateBody) -> dict[str, Any]:
+        rt.agent_gateway.update_config(
+            updates={
+                "prefer_plan_for_multi_step": body.prefer_plan_for_multi_step,
+                "local_fast_stop_enabled": body.local_fast_stop_enabled,
+                "wakeup_on_replan": body.wakeup_on_replan,
+                "wakeup_on_task_failure": body.wakeup_on_task_failure,
+                "max_history_turns": body.max_history_turns,
+            },
+            harness_updates=body.harnesses,
+            harness_api_keys=body.harness_api_keys,
+        )
+        return {"ok": True, **(await rt.agent_gateway.status_snapshot())}
+
+    @app.post("/api/v1/agent/harnesses/{harness_id}/test")
+    async def test_agent_harness(harness_id: str) -> dict[str, Any]:
+        adapter = rt.agent_gateway.registry.get(harness_id)
+        if adapter is None:
+            raise HTTPException(status_code=404, detail=f"Unknown harness '{harness_id}'")
+        prof = rt.agent_gateway.config.harnesses.get(harness_id)
+        from rebot_agent.core.config import HarnessProfileConfig
+
+        health = await adapter.health_check(prof or HarnessProfileConfig())
+        return {"ok": health.ready, "health": health.model_dump()}
+
+    @app.post("/api/v1/agent/sessions/{session_id}/interrupt")
+    async def interrupt_agent_session(session_id: str) -> dict[str, Any]:
+        await rt.agent_gateway.interrupt_session(session_id, reason="web_interrupt")
+        return {"ok": True, "session_id": session_id}
+
+    @app.get("/api/v1/context/preview")
+    async def preview_agent_context(
+        session_id: str = Query(default="web_debug"),
+        channel: str = Query(default="web"),
+        text: str = Query(default=""),
+    ) -> dict[str, Any]:
+        return await rt.agent_gateway.preview_context(
+            session_id=session_id,
+            channel=channel,
+            user_text=text,
+        )
+
+    @app.get("/api/v1/mcp/status")
+    async def get_mcp_status() -> dict[str, Any]:
+        return {
+            **rt.mcp_server.status_snapshot(),
+            "tokens": rt.mcp_server.tokens.list_external_tokens(),
+        }
+
+    @app.get("/api/v1/mcp/tokens")
+    async def list_mcp_tokens() -> dict[str, Any]:
+        return {"tokens": rt.mcp_server.tokens.list_external_tokens()}
+
+    @app.post("/api/v1/mcp/tokens")
+    async def create_mcp_token(body: McpTokenCreateBody) -> dict[str, Any]:
+        try:
+            scope = LeaseScope(body.scope)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail="scope must be read_only, standard, or full_motion"
+            ) from exc
+        raw_token, meta = rt.mcp_server.tokens.issue_external_token(label=body.label, scope=scope)
+        rt.log_buffer.record(
+            level="INFO",
+            category="mcp",
+            message=f"Issued external MCP token '{meta['token_id']}' (label={meta['label']}, scope={scope.value})",
+        )
+        return {
+            "ok": True,
+            "token": raw_token,  # Shown ONCE on creation; only SHA-256 hash stored on disk
+            "record": meta,
+            "mcp_url": rt.mcp_server.mcp_url,
+        }
+
+    @app.delete("/api/v1/mcp/tokens/{token_id}")
+    async def revoke_mcp_token(token_id: str) -> dict[str, Any]:
+        removed = rt.mcp_server.tokens.revoke_external_token(token_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Token '{token_id}' not found")
+        return {"ok": True, "revoked": token_id}
+
+    @app.get("/api/v1/hardware/profile")
+    async def get_hardware_profile() -> dict[str, Any]:
+        snap = rt.hardware_profile.refresh_world_snapshot()
+        return {
+            "hardware_profile": snap.model_dump(),
+            "unavailable_tools": rt.tool_registry.list_unavailable_for_hardware(),
+            "tool_visibility_policy": rt.config.mcp.tool_visibility_policy,
+        }
+
+    @app.put("/api/v1/hardware/profile")
+    async def update_hardware_profile(body: HardwareProfileUpdateBody) -> dict[str, Any]:
+        try:
+            snap = rt.hardware_profile.update_peripherals(
+                body.peripherals, replace_all=body.replace_all
+            )
+            rt.log_buffer.record(
+                level="INFO",
+                category="hardware",
+                message=f"Updated hardware profile: {snap.summary_text}",
+            )
+            return {
+                "ok": True,
+                "hardware_profile": snap.model_dump(),
+                "unavailable_tools": rt.tool_registry.list_unavailable_for_hardware(),
+            }
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/v1/hardware/profile/{peripheral_id}")
+    async def delete_hardware_peripheral(peripheral_id: str) -> dict[str, Any]:
+        try:
+            snap = rt.hardware_profile.remove_peripheral(peripheral_id)
+            return {
+                "ok": True,
+                "hardware_profile": snap.model_dump(),
+                "unavailable_tools": rt.tool_registry.list_unavailable_for_hardware(),
+            }
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/hardware/probe")
+    async def probe_hardware_peripherals() -> dict[str, Any]:
+        return rt.hardware_profile.probe_peripherals(
+            camera_manager=rt.calibration.camera,
+            voice_config=voice.config,
+        )
+
+    @app.post("/api/v1/hardware/profile/reset")
+    async def reset_hardware_profile() -> dict[str, Any]:
+        snap = rt.hardware_profile.reset_to_default()
+        return {
+            "ok": True,
+            "hardware_profile": snap.model_dump(),
+            "unavailable_tools": rt.tool_registry.list_unavailable_for_hardware(),
+        }
+
+    @app.get("/api/v1/tools")
+    async def list_tools() -> dict[str, Any]:
+        return {
+            "tools": rt.tool_registry.list_with_status(
+                visibility_policy=rt.config.mcp.tool_visibility_policy
+            ),
+            "mcp_url": rt.mcp_server.mcp_url,
+            "tool_visibility_policy": rt.config.mcp.tool_visibility_policy,
+            "hardware_profile": rt.hardware_profile.refresh_world_snapshot().model_dump(),
+        }
+
+    @app.patch("/api/v1/tools/{tool_name}")
+    async def update_tool(tool_name: str, body: ToolUpdateBody) -> dict[str, Any]:
+        try:
+            spec = None
+            if body.enabled is not None:
+                spec = rt.tool_registry.set_enabled(tool_name, body.enabled)
+            if body.mcp_exposed is not None:
+                spec = rt.tool_registry.set_mcp_exposed(tool_name, body.mcp_exposed)
+            if spec is None:
+                entry = rt.tool_registry.get(tool_name)
+                if entry is None:
+                    raise KeyError(f"Tool '{tool_name}' not found.")
+                spec = entry.spec
+            return {"ok": True, "tool": spec.model_dump()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/tools/{tool_name}/test")
+    async def test_tool(tool_name: str, body: ToolTestBody) -> dict[str, Any]:
+        res = await rt.robot_runtime.call_tool(
+            tool_name,
+            body.arguments,
+            caller=CallerContext(
+                caller_id="web_tool_tester",
+                caller_type="web",
+                scope=LeaseScope.FULL_MOTION,
+                trusted_internal=True,
+            ),
+            wait=body.wait,
+            auto_confirm=body.auto_confirm,
+        )
+        return res.model_dump()
+
+    # --- 4. Skills Registry, SKILL.md Knowledge Library, Dynamic Package Install & Remote Skill Hub ---
+
+    @app.get("/api/v1/skills/catalog")
+    async def list_skill_catalog(include_disabled: bool = Query(default=True)) -> dict[str, Any]:
+        items = rt.skill_manager.get_catalog(enabled_only=not include_disabled)
+        return {"skills": [c.model_dump() for c in items]}
+
+    @app.get("/api/v1/skills/docs/{skill_name}")
+    async def get_skill_doc(skill_name: str) -> dict[str, Any]:
+        entry = rt.skill_manager.load_skill(skill_name)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found.")
+        return {"skill": entry.model_dump()}
+
+    @app.post("/api/v1/skills/docs")
+    async def upsert_skill_doc(body: SkillDocUpsertBody) -> dict[str, Any]:
+        try:
+            entry = rt.skill_manager.save_doc_skill(
+                name=body.name,
+                description=body.description,
+                body=body.body,
+                version=body.version,
+                tags=body.tags,
+                required_tools=body.required_tools,
+                required_hardware=body.required_hardware,
+                workflow=body.workflow,
+                origin=body.origin,
+            )
+            return {"ok": True, "skill": entry.model_dump()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/v1/skills/docs/{skill_name}")
+    async def delete_skill_doc(skill_name: str) -> dict[str, Any]:
+        try:
+            rt.skill_manager.delete_doc_skill(skill_name)
+            return {"ok": True, "deleted": skill_name}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/skills/docs/{skill_name}/run")
+    async def run_skill_doc_workflow(skill_name: str, body: SkillWorkflowRunBody) -> dict[str, Any]:
+        res = await rt.robot_runtime.call_tool(
+            "run_skill_workflow",
+            {"skill_name": skill_name, "params": body.params, "wait": body.wait},
+            caller=CallerContext(
+                caller_id="web_skill_runner",
+                caller_type="web",
+                scope=LeaseScope.FULL_MOTION,
+                trusted_internal=True,
+            ),
+            auto_confirm=body.auto_confirm,
+        )
+        return res.model_dump()
 
     @app.get("/api/v1/skills")
     async def list_skills() -> dict[str, Any]:
@@ -884,6 +1209,7 @@ def create_app(
                 source_url=f"upload://{file.filename}",
                 allow_override=allow_override,
             )
+            rt.skill_manager.refresh(notify=True)
             rt.log_buffer.record(
                 level="INFO",
                 category="skill",
@@ -918,6 +1244,7 @@ def create_app(
             res = await rt.remote_skills.install_from_remote(
                 body.skill_id, allow_override=body.allow_override
             )
+            rt.skill_manager.refresh(notify=True)
             rt.log_buffer.record(
                 level="INFO",
                 category="skill",
@@ -980,6 +1307,7 @@ def create_app(
     async def uninstall_skill(skill_id: str) -> dict[str, Any]:
         try:
             res = rt.skill_packages.uninstall(skill_id)
+            rt.skill_manager.refresh(notify=True)
             rt.log_buffer.record(
                 level="INFO",
                 category="skill",
@@ -1052,11 +1380,23 @@ def create_app(
             wait_for_completion=body.wait_for_completion,
         )
 
+    @app.post("/api/v1/interact/stream")
+    async def interact_stream(body: InteractTextBody) -> StreamingResponse:
+        return StreamingResponse(
+            rt.web_channel.stream_sse(
+                body.text,
+                session_id=body.session_id,
+                auto_confirm=body.auto_confirm,
+                wait_for_completion=body.wait_for_completion,
+            ),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache"},
+        )
+
     @app.post("/api/v1/interact/voice")
     async def interact_voice(body: InteractVoiceBody) -> dict[str, Any]:
         audio = base64.b64decode(body.audio_b64) if body.audio_b64 else b""
-        return await voice.process_voice_turn(
-            rt,
+        return await voice_channel.process_voice_turn(
             audio_bytes=audio,
             transcript_hint=body.transcript_hint,
             session_id=body.session_id,
@@ -1356,8 +1696,7 @@ def create_app(
                     continue
                 audio_b64 = data.get("audio_b64", "")
                 audio = base64.b64decode(audio_b64) if audio_b64 else b""
-                turn_res = await voice.process_voice_turn(
-                    rt,
+                turn_res = await voice_channel.process_voice_turn(
                     audio_bytes=audio,
                     transcript_hint=data.get("transcript_hint"),
                     session_id=data.get("session_id", "web_voice"),
@@ -1365,6 +1704,37 @@ def create_app(
                     wait_for_completion=bool(data.get("wait_for_completion", False)),
                 )
                 await ws.send_json({"type": "voice_result", **turn_res})
+        except WebSocketDisconnect:
+            return
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                await ws.send_json({"type": "error", "message": str(exc)})
+
+    @app.websocket("/ws/agent")
+    async def ws_agent(ws: WebSocket) -> None:
+        await ws.accept()
+        try:
+            while True:
+                data = await ws.receive_json()
+                kind = str(data.get("type") or "turn")
+                session_id = str(data.get("session_id") or "web_debug")
+                if kind == "interrupt":
+                    await rt.agent_gateway.interrupt_session(session_id, reason="ws_interrupt")
+                    await ws.send_json({"type": "interrupt_ack", "session_id": session_id})
+                    continue
+
+                async def _send_ev(ev: Any) -> None:
+                    await ws.send_json({"type": "stream_event", "event": ev.model_dump()})
+
+                res = await rt.agent_gateway.handle_turn(
+                    str(data.get("text") or ""),
+                    session_id=session_id,
+                    channel="web",
+                    auto_confirm=bool(data.get("auto_confirm", False)),
+                    wait_for_completion=bool(data.get("wait_for_completion", False)),
+                    on_event=_send_ev,
+                )
+                await ws.send_json({"type": "turn_result", "result": res.model_dump()})
         except WebSocketDisconnect:
             return
         except Exception as exc:

@@ -8,8 +8,13 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/api/v1/system/overview` | 机械臂在线状态、安全态、活跃任务、模型健康、CPU/RAM 与单调时钟指标 |
-| `GET` | `/api/v1/world` | 完整 `WorldSnapshot`、物理桌面尺寸（`desk_surface`）、机械臂基座位置（`arm_base`）、活动半径（`arm_reach`）、工作空间边界、禁区列表与硬件资源锁状态 |
+| `GET` | `/api/v1/system/overview` | 机械臂在线状态、安全态、活跃任务、`hardware_profile` 实时硬件档案、模型健康、CPU/RAM 与单调时钟指标 |
+| `GET` | `/api/v1/hardware/profile` | 获取实际硬件装配与能力档案（各外设 `installed` / `status` / `capabilities`、可用/不可用能力、`unavailable_tools` 与 `tool_visibility_policy`） |
+| `PUT` | `/api/v1/hardware/profile` | 更新外设装配状态（启停摄像头/夹爪/避障/麦阵或新增自定义外设如 `suction_cup`），持久化至 `data/hardware_profile_custom.yaml` 并热刷新 MCP 工具列表与安全监控 |
+| `DELETE` | `/api/v1/hardware/profile/{peripheral_id}` | 删除自定义外设（内置 `arm` 不可删除） |
+| `POST` | `/api/v1/hardware/probe` | 主动探测本机 USB 摄像头与 ReSpeaker 麦阵实际连接状态 |
+| `POST` | `/api/v1/hardware/profile/reset` | 恢复 `configs/default.yaml` 默认硬件装配清单 |
+| `GET` | `/api/v1/world` | 完整 `WorldSnapshot`（含 `hardware_profile`）、物理桌面尺寸（`desk_surface`）、机械臂基座位置（`arm_base`）、活动半径（`arm_reach`）、工作空间边界、禁区列表与硬件资源锁状态 |
 | `PUT` | `/api/v1/workspace` | 更新物理桌面尺寸、机械臂基座位置以及各桌面功能区域（增/删/改/拖动/调整长宽，自动持久化至 `workspace_desk_custom.yaml` 并热同步至 `WorldStateStore`） |
 | `POST` | `/api/v1/workspace/reset` | 恢复默认桌面布局（清除自定义覆盖文件并重新加载 `configs/workspace_desk.yaml`） |
 
@@ -49,11 +54,19 @@
 | `POST` | `/api/v1/voice/test-tts` | 测试流式语音合成（支持 `edge_tts` / OpenAI 兼容 TTS / Mock，并可选 `play_on_hardware` 直出扬声器） |
 | `POST` | `/api/v1/voice/barge-in` | 主动打断正在播报的 TTS 流及本机扬声器输出 |
 
-## 4. 技能注册中心与动态包管理
+## 4. 工具管理、SKILL.md 知识技能与动态插件包
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/api/v1/skills` | 获取全部技能元数据（版本、实现形态 `mock/hardware/hybrid`、来源、Schema、安全等级、调用计数）及商店配置 |
+| `GET` | `/api/v1/tools` | 获取全部已注册原子工具（含 `required_hardware`、`hardware_available`、`missing_hardware`、`mcp_currently_exposed`、执行模式、安全等级与调用计数） |
+| `PATCH` | `/api/v1/tools/{tool_name}` | 启用/禁用工具或切换是否暴露至 Robot MCP Server（`{"enabled": true, "mcp_exposed": true}`） |
+| `POST` | `/api/v1/tools/{tool_name}/test` | 经统一 `ToolRuntime` 与安全门控独立测试单个原子工具 |
+| `GET` | `/api/v1/skills/catalog` | 获取渐进式技能目录（内置 `skills/builtin/` + 自定义 `data/skills/custom/` + 习得 `data/skills/learned/` + 已安装插件） |
+| `GET` | `/api/v1/skills/docs/{skill_name}` | 读取指定技能完整 `SKILL.md` 正文、附属资源列表与 `workflow.json` |
+| `POST` | `/api/v1/skills/docs` | 新建或更新自定义 `SKILL.md`（可选附带 `workflow.json` 声明式 DAG） |
+| `DELETE` | `/api/v1/skills/docs/{skill_name}` | 删除自定义/习得技能文档（内置技能禁止删除） |
+| `POST` | `/api/v1/skills/docs/{skill_name}/run` | 将指定技能的 `workflow.json` 提交至确定性 DAG 执行器运行 |
+| `GET` | `/api/v1/skills` | 获取全部底层 `BaseSkill` 元数据（版本、实现形态 `mock/hardware/hybrid`、来源、Schema、安全等级）及商店配置 |
 | `PATCH` | `/api/v1/skills/{skill_id}` | 启用或禁用指定技能（`{"enabled": true/false}`） |
 | `POST` | `/api/v1/skills/{skill_id}/test` | 在安全状态门控下独立测试单个技能（急停/故障态自动拒绝运动技能） |
 | `POST` | `/api/v1/skills/install/upload` | Web 上传 `.zip` 技能包（`multipart/form-data`），自动执行 Zip-Slip 检查、AST 安全审计并热加载 |
@@ -63,6 +76,25 @@
 | `GET` | `/api/v1/skills/remote/catalog` | 拉取远端/本地技能服务器目录（`index.json`）及安装/更新状态 |
 | `PUT` | `/api/v1/skills/remote/config` | 配置远端技能服务器地址（`registry_url`）、发布地址（`publish_url`）与脱敏 Token |
 | `POST` | `/api/v1/skills/install/remote` | 从远端技能服务器下载、校验 SHA-256、执行 AST 审计并热安装 |
+
+## 4.5 可插拔 Agent Harness、MCP Server 与 6 段式 Context Builder
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/v1/agent/config` | 获取当前活跃 Harness、所有可用 Harness 健康状态（`pydantic_ai` / `claude_code` / `codex` / `external_mcp`）、MCP 地址与当前 ControlLease |
+| `PUT` | `/api/v1/agent/harness` | 安全 5 步热切换活跃 Agent Harness（推进 ControlLease Epoch 围栏、中断旧会话并持久化至 `data/agent_custom.yaml`） |
+| `PUT` | `/api/v1/agent/config` | 更新 Agent 网关策略及各 Harness 专属配置（可选写入加密 `harness_api_keys`，绝不落盘明文） |
+| `POST` | `/api/v1/agent/harnesses/{harness_id}/test` | 检测指定 Harness 连通性、CLI 版本或外部 Bridge 健康状态 |
+| `POST` | `/api/v1/agent/sessions/{session_id}/interrupt` | 立即中断指定会话中正在生成的外部 Agent 轮次 |
+| `GET` | `/api/v1/context/preview` | 实时预览 6 段式 Context Builder 上下文（`1_system_prompt`..`6_user_instruction`、`skill_catalog` 与估算 Token 数） |
+| `GET` | `/api/v1/mcp/status` | 查询独立 Robot MCP Server 地址、暴露工具数、ControlLease 快照及接入片段 |
+| `GET` | `/api/v1/mcp/tokens` | 列出已签发的外部 BYOA MCP Token 元数据（绝不返回明文） |
+| `POST` | `/api/v1/mcp/tokens` | 签发外部 MCP Bearer Token（`read_only` / `standard` / `full_motion`；明文仅返回一次，落盘仅存 SHA-256 哈希） |
+| `DELETE` | `/api/v1/mcp/tokens/{token_id}` | 立即吊销外部 MCP Token |
+
+> **独立无前端服务端口**：
+> - `RobotMcpServer` 默认运行于 `:8001/mcp`（Streamable HTTP，支持 `robot://state`、`robot://world`、`robot://skills`、`robot://hardware` 资源，按 `tool_visibility_policy` 动态裁剪工具列表）或 `--transport stdio`，并暴露 `/runtime/{health,state,hardware-profile,hardware-probe,soft-stop,estop,doa,leases,leases/acquire,events}` 供跨进程网关调用。
+> - 独立 `AgentGateway` 可通过 `rebot-agent gateway --port 8002` 无前端运行，暴露 `/gateway/{health,turn,turn/stream,interrupt,harness,context/preview,soft-stop,estop}`。
 
 ## 5. 任务管理
 
@@ -79,7 +111,8 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/api/v1/interact/text` | 文本指令交互（支持 `session_id` 多轮对话、歧义追问与高风险确认） |
+| `POST` | `/api/v1/interact/text` | 文本指令交互（经 `AgentGateway` → 活跃 Harness → MCP 执行，支持 `session_id` 多轮对话、歧义追问与高风险确认） |
+| `POST` | `/api/v1/interact/stream` | 流式 SSE 文本交互（实时推送 `tool_call`、`tool_result`、`text_delta`、`turn_complete` 与最终 `result`） |
 | `POST` | `/api/v1/interact/voice` | 语音交互（返回 STT、Agent 执行结果、TTS 音频块与首帧响应耗时） |
 | `GET` | `/api/v1/interact/traces/{session_id}` | 获取会话历史与全链路推理/规划/延迟 Trace |
 
@@ -118,5 +151,6 @@
 
 ## 8. WebSocket 实时通道
 
-- **`WS /ws/events`**：连接后推送 `init` 初始快照；随后实时广播全部 `EventBus` 事件（`task.*`、`safety.*`、`model.*`、`voice.*`）及 2Hz 遥测快照（`type: "telemetry"`）。
-- **`WS /ws/audio`**：支持发送 `{"type": "voice_turn", "transcript_hint": "...", "audio_b64": "..."}` 或 `{"type": "barge_in"}`，实时返回 `voice_result`（含 TTS 分块音频）。
+- **`WS /ws/events`**：连接后推送 `init` 初始快照；随后实时广播全部 `EventBus` 事件（`task.*`、`safety.*`、`model.*`、`voice.*`、`agent.*`）及 2Hz 遥测快照（`type: "telemetry"`）。
+- **`WS /ws/audio`**：支持发送 `{"type": "voice_turn", "transcript_hint": "...", "audio_b64": "..."}` 或 `{"type": "barge_in"}`，经 `VoiceChannel` 实时返回 `voice_result`（含 TTS 分块音频）。
+- **`WS /ws/agent`**：交互式 Agent 流式通道，发送 `{"type": "turn", "text": "...", "session_id": "..."}` 或 `{"type": "interrupt", "session_id": "..."}`，实时推送 `stream_event`（`text_delta` / `tool_call` / `tool_result` / `turn_complete`）与最终 `turn_result`。

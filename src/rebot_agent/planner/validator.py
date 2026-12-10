@@ -5,12 +5,18 @@ calibration & safety prechecks, and high-risk confirmation tagging.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 
 from pydantic import BaseModel, Field
 
 from rebot_agent.core.config import AppConfig
 from rebot_agent.planner.condition_eval import validate_condition_expression
 from rebot_agent.planner.plan_schema import FailureAction, TaskPlan
+from rebot_agent.planner.reference_resolver import (
+    collect_references,
+    is_reference_value,
+    validate_reference_syntax,
+)
 from rebot_agent.safety.states import SafetyState
 from rebot_agent.safety.supervisor import SafetySupervisor
 from rebot_agent.skills.registry import SkillRegistry
@@ -28,10 +34,19 @@ class PlanValidationResult(BaseModel):
 
 
 class PlanValidator:
-    """Validates every TaskPlan (both complex LLM plans and Fast Path single-step plans)."""
+    """Validates every TaskPlan (both complex LLM plans and Fast Path / Direct Tool single-step plans)."""
 
-    def __init__(self, config: AppConfig) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        skill_alias_resolver: Callable[[str], str] | None = None,
+    ) -> None:
         self._config = config
+        self._skill_alias_resolver = skill_alias_resolver
+
+    def set_skill_alias_resolver(self, resolver: Callable[[str], str] | None) -> None:
+        self._skill_alias_resolver = resolver
 
     def validate(
         self,
@@ -40,6 +55,7 @@ class PlanValidator:
         registry: SkillRegistry,
         world: WorldSnapshot,
         safety: SafetySupervisor,
+        completed_step_ids: set[str] | None = None,
     ) -> PlanValidationResult:
         errors: list[str] = []
         warnings: list[str] = []
@@ -50,17 +66,25 @@ class PlanValidator:
             return PlanValidationResult(valid=False, errors=errors)
 
         sanitized = plan.model_copy(deep=True)
+        already_done = set(completed_step_ids or set())
         step_map = {}
+        alias_map: dict[str, str] = {}
         for step in sanitized.steps:
+            if not step.title:
+                step.title = step.step_id
             if step.step_id in step_map:
                 errors.append(f"Duplicate step_id '{step.step_id}'.")
             step_map[step.step_id] = step
+            if step.save_as:
+                alias_map[step.save_as] = step.step_id
 
         # 1. Dependency existence & DAG cycle detection (Kahn's algorithm)
         in_degree = {s.step_id: 0 for s in sanitized.steps}
         adj: dict[str, list[str]] = {s.step_id: [] for s in sanitized.steps}
         for step in sanitized.steps:
             for dep in step.depends_on:
+                if dep in already_done:
+                    continue
                 if dep not in step_map:
                     errors.append(f"Step '{step.step_id}' depends on unknown step '{dep}'.")
                 else:
@@ -82,8 +106,13 @@ class PlanValidator:
         has_motion = False
         needs_calibration = False
 
-        # 2. Per-step skill, schema, condition, side-effect, and safety validation
+        # 2. Per-step skill, schema, condition, reference, side-effect, and safety validation
         for step in sanitized.steps:
+            resolved_sid = step.skill_id
+            if registry.get(resolved_sid) is None and self._skill_alias_resolver is not None:
+                resolved_sid = self._skill_alias_resolver(resolved_sid)
+                step.skill_id = resolved_sid
+
             skill = registry.get(step.skill_id)
             if skill is None:
                 errors.append(f"Step '{step.step_id}' references unregistered skill '{step.skill_id}'.")
@@ -94,11 +123,26 @@ class PlanValidator:
 
             manifest = registry.get_manifest(step.skill_id)
 
-            # Validate parameter schema (skip only dynamic $steps.* placeholders if present)
-            concrete_params = {
-                k: v for k, v in step.params.items() if not (isinstance(v, str) and v.startswith("$"))
-            }
-            if len(concrete_params) == len(step.params):
+            # Validate any dynamic $steps.* or {"$ref": "..."} expressions safely (zero eval)
+            refs = collect_references(step.params)
+            for ref_expr in refs:
+                ok_ref, ref_msg = validate_reference_syntax(ref_expr)
+                if not ok_ref:
+                    errors.append(f"Step '{step.step_id}': {ref_msg}")
+                    continue
+                if ref_expr.startswith("$steps."):
+                    src_sid = ref_expr.split(".")[1]
+                else:
+                    head = ref_expr.split(".")[0]
+                    src_sid = alias_map.get(head, head)
+                if src_sid not in step_map and src_sid not in already_done:
+                    errors.append(
+                        f"Step '{step.step_id}' references unknown step/alias '{src_sid}' in '{ref_expr}'."
+                    )
+
+            # Validate parameter schema when no unresolved dynamic placeholders remain
+            has_dynamic_ref = is_reference_value(step.params)
+            if not has_dynamic_ref:
                 ok_params, err_or_val = registry.validate_params(step.skill_id, step.params)
                 if not ok_params:
                     errors.append(f"Step '{step.step_id}': {err_or_val}")
@@ -133,8 +177,42 @@ class PlanValidator:
             if manifest.safety_level != SafetyLevel.READ_ONLY:
                 has_motion = True
 
-            if step.skill_id in ("arm.pick_object", "perception.detect_objects", "perception.locate_object"):
-                needs_calibration = True
+            # Hardware peripheral / capability validation per step
+            req_hw = manifest.effective_required_hardware()
+            if "camera_calibrated" in req_hw or step.skill_id in (
+                "arm.pick_object",
+                "perception.detect_objects",
+                "perception.locate_object",
+            ):
+                if "camera_calibrated" in req_hw or (
+                    world.hardware_profile is None
+                    or "camera" in world.hardware_profile.installed_capabilities
+                ):
+                    if step.skill_id != "perception.detect_objects" or "camera_calibrated" in req_hw:
+                        needs_calibration = True
+                    elif world.hardware_profile is None:
+                        needs_calibration = True
+
+            if world.hardware_profile is not None and req_hw:
+                avail_caps = set(world.hardware_profile.available_capabilities)
+                unavail_map = world.hardware_profile.unavailable_capabilities
+                for cap in req_hw:
+                    if cap in avail_caps:
+                        continue
+                    if cap == "camera_calibrated":
+                        cam_info = unavail_map.get("camera") or {}
+                        if cam_info.get("status") == "not_installed":
+                            # Already reported by missing 'camera' check below; avoid duplicate noise
+                            continue
+                        needs_calibration = True
+                        continue
+                    info = unavail_map.get(cap) or {}
+                    st = str(info.get("status") or "not_installed")
+                    reason = str(info.get("reason") or f"硬件能力 '{cap}' 当前不可用")
+                    errors.append(
+                        f"Step '{step.step_id}' ({step.skill_id}) requires unavailable hardware "
+                        f"'{cap}' ({st}): {reason}"
+                    )
 
             # High-risk / fragile confirmation checks
             if manifest.requires_confirmation or manifest.safety_level == SafetyLevel.HIGH_RISK or step.requires_confirmation:

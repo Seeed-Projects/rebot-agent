@@ -59,6 +59,14 @@ class SkillErrorCode(StrEnum):
     INTERNAL_ERROR = "INTERNAL_ERROR"
 
 
+_RESOURCE_TO_CAPABILITY: dict[HardwareResource, str] = {
+    HardwareResource.ARM_MOTION: "arm",
+    HardwareResource.GRIPPER: "gripper",
+    HardwareResource.RGBD_CAMERA: "camera",
+    HardwareResource.AUDIO_OUT: "audio_out",
+}
+
+
 class SkillManifest(BaseModel):
     skill_id: str
     name: str
@@ -70,6 +78,8 @@ class SkillManifest(BaseModel):
     preconditions: list[str] = Field(default_factory=list)
     expected_postconditions: list[str] = Field(default_factory=list)
     required_resources: list[HardwareResource] = Field(default_factory=list)
+    required_hardware: list[str] = Field(default_factory=list)
+    optional_hardware: list[str] = Field(default_factory=list)
     safety_level: SafetyLevel = SafetyLevel.READ_ONLY
     side_effect_level: SideEffectLevel = SideEffectLevel.NONE
     timeout_sec: float = 15.0
@@ -85,6 +95,17 @@ class SkillManifest(BaseModel):
     trigger_keywords: list[str] = Field(default_factory=list)
     removable: bool = False
     overrides_builtin: bool = False
+
+    def effective_required_hardware(self) -> list[str]:
+        """Return explicit required_hardware, or derive canonical capabilities from required_resources."""
+        if self.required_hardware:
+            return list(dict.fromkeys(self.required_hardware))
+        caps: list[str] = []
+        for res in self.required_resources:
+            cap = _RESOURCE_TO_CAPABILITY.get(res)
+            if cap and cap not in caps:
+                caps.append(cap)
+        return caps
 
 
 InputT = TypeVar("InputT", bound=BaseModel)

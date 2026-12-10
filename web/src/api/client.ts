@@ -11,6 +11,7 @@ export interface SystemOverview {
     network_online: boolean;
   };
   safety: SafetyStatus;
+  hardware_profile?: HardwareProfileSnapshot;
   active_tasks: TaskRecord[];
   models_summary: {
     total: number;
@@ -39,6 +40,12 @@ export interface SystemOverview {
   counters: Record<string, number>;
   locks: Record<string, string | null>;
   voice_hw?: VoiceHardwareStatus;
+  agent?: {
+    active_harness: string;
+    available_harnesses: string[];
+    lease_epoch: number;
+    mcp?: McpStatusPayload;
+  };
   calibration?: {
     is_calibrated: boolean;
     camera_mode?: CameraMode;
@@ -1011,4 +1018,342 @@ export const api = {
       `/api/v1/calibration/history/${encodeURIComponent(version)}/activate`,
       { method: "POST" }
     ),
+
+  // --- Pluggable Agent Harness, MCP Server, Context Builder, Tools & SKILL.md ---
+  getAgentConfig: () => request<AgentConfigPayload>("/api/v1/agent/config"),
+  switchAgentHarness: (harness_id: string, task_policy: "cancel_active" | "keep_running" = "cancel_active") =>
+    request<{
+      ok: boolean;
+      previous_harness: string;
+      active_harness: string;
+      lease_epoch: number | null;
+      stopped_tasks: string[];
+      health: HarnessHealthItem;
+    }>("/api/v1/agent/harness", {
+      method: "PUT",
+      body: JSON.stringify({ harness_id, task_policy }),
+    }),
+  updateAgentConfig: (payload: {
+    prefer_plan_for_multi_step?: boolean;
+    local_fast_stop_enabled?: boolean;
+    wakeup_on_replan?: boolean;
+    wakeup_on_task_failure?: boolean;
+    harnesses?: Record<string, Record<string, unknown>>;
+    harness_api_keys?: Record<string, string>;
+  }) =>
+    request<{ ok: boolean } & AgentConfigPayload>("/api/v1/agent/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  testAgentHarness: (harness_id: string) =>
+    request<{ ok: boolean; health: HarnessHealthItem }>(
+      `/api/v1/agent/harnesses/${encodeURIComponent(harness_id)}/test`,
+      { method: "POST" }
+    ),
+  interruptAgentSession: (session_id: string) =>
+    request<{ ok: boolean; session_id: string }>(
+      `/api/v1/agent/sessions/${encodeURIComponent(session_id)}/interrupt`,
+      { method: "POST" }
+    ),
+  getContextPreview: (params?: { session_id?: string; channel?: string; text?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.session_id) qs.set("session_id", params.session_id);
+    if (params?.channel) qs.set("channel", params.channel);
+    if (params?.text) qs.set("text", params.text);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<ContextPreviewPayload>(`/api/v1/context/preview${suffix}`);
+  },
+  getMcpStatus: () => request<McpStatusPayload>("/api/v1/mcp/status"),
+  createMcpToken: (label: string, scope: "read_only" | "standard" | "full_motion" = "standard") =>
+    request<{ ok: boolean; token: string; record: McpTokenRecord; mcp_url: string }>("/api/v1/mcp/tokens", {
+      method: "POST",
+      body: JSON.stringify({ label, scope }),
+    }),
+  revokeMcpToken: (token_id: string) =>
+    request<{ ok: boolean; revoked: string }>(`/api/v1/mcp/tokens/${encodeURIComponent(token_id)}`, {
+      method: "DELETE",
+    }),
+  getTools: () =>
+    request<{
+      tools: ToolItem[];
+      mcp_url: string;
+      tool_visibility_policy?: string;
+      hardware_profile?: HardwareProfileSnapshot;
+    }>("/api/v1/tools"),
+  getHardwareProfile: () =>
+    request<{
+      hardware_profile: HardwareProfileSnapshot;
+      unavailable_tools: UnavailableToolItem[];
+      tool_visibility_policy?: string;
+    }>("/api/v1/hardware/profile"),
+  updateHardwareProfile: (peripherals: Array<Record<string, unknown>>, replace_all = false) =>
+    request<{
+      ok: boolean;
+      hardware_profile: HardwareProfileSnapshot;
+      unavailable_tools: UnavailableToolItem[];
+    }>("/api/v1/hardware/profile", {
+      method: "PUT",
+      body: JSON.stringify({ peripherals, replace_all }),
+    }),
+  deleteHardwarePeripheral: (peripheral_id: string) =>
+    request<{
+      ok: boolean;
+      hardware_profile: HardwareProfileSnapshot;
+      unavailable_tools: UnavailableToolItem[];
+    }>(`/api/v1/hardware/profile/${encodeURIComponent(peripheral_id)}`, {
+      method: "DELETE",
+    }),
+  probeHardware: () =>
+    request<{
+      ok: boolean;
+      probe_results: Record<string, unknown>;
+      hardware_profile: HardwareProfileSnapshot;
+    }>("/api/v1/hardware/probe", { method: "POST" }),
+  resetHardwareProfile: () =>
+    request<{
+      ok: boolean;
+      hardware_profile: HardwareProfileSnapshot;
+      unavailable_tools: UnavailableToolItem[];
+    }>("/api/v1/hardware/profile/reset", { method: "POST" }),
+  updateTool: (tool_name: string, payload: { enabled?: boolean; mcp_exposed?: boolean }) =>
+    request<{ ok: boolean; tool: ToolItem }>(`/api/v1/tools/${encodeURIComponent(tool_name)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  testTool: (tool_name: string, argumentsObj: Record<string, unknown>, wait = true, auto_confirm = false) =>
+    request<Record<string, unknown>>(`/api/v1/tools/${encodeURIComponent(tool_name)}/test`, {
+      method: "POST",
+      body: JSON.stringify({ arguments: argumentsObj, wait, auto_confirm }),
+    }),
+  getSkillCatalog: () => request<{ skills: SkillCatalogDocItem[] }>("/api/v1/skills/catalog"),
+  getSkillDoc: (skill_name: string) =>
+    request<{ skill: SkillDocDetail }>(`/api/v1/skills/docs/${encodeURIComponent(skill_name)}`),
+  upsertSkillDoc: (payload: {
+    name: string;
+    description: string;
+    body: string;
+    version?: string;
+    tags?: string[];
+    required_tools?: string[];
+    required_hardware?: string[];
+    workflow?: Record<string, unknown> | null;
+  }) =>
+    request<{ ok: boolean; skill: SkillDocDetail }>("/api/v1/skills/docs", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteSkillDoc: (skill_name: string) =>
+    request<{ ok: boolean; deleted: string }>(`/api/v1/skills/docs/${encodeURIComponent(skill_name)}`, {
+      method: "DELETE",
+    }),
+  runSkillDocWorkflow: (skill_name: string, params: Record<string, unknown> = {}, wait = false) =>
+    request<Record<string, unknown>>(`/api/v1/skills/docs/${encodeURIComponent(skill_name)}/run`, {
+      method: "POST",
+      body: JSON.stringify({ params, wait }),
+    }),
 };
+
+export interface HarnessHealthItem {
+  harness_id: string;
+  display_name: string;
+  available: boolean;
+  ready: boolean;
+  version: string;
+  model: string;
+  message: string;
+  details: Record<string, unknown>;
+}
+
+export interface HarnessEntryItem {
+  harness_id: string;
+  display_name: string;
+  description: string;
+  active: boolean;
+  profile: {
+    enabled: boolean;
+    model: string;
+    cli_path: string;
+    api_key_ref: string;
+    endpoint: string;
+    timeout_sec: number;
+    extra_args: string[];
+  };
+  has_api_key: boolean;
+  api_key_masked: string;
+  health: HarnessHealthItem;
+  capabilities: Record<string, unknown>;
+}
+
+export interface ControlLeaseSnapshot {
+  current_epoch: number;
+  active_lease: {
+    lease_id: string;
+    holder_id: string;
+    holder_type: string;
+    epoch: number;
+    scope: string;
+    issued_at: number;
+    reason: string;
+  } | null;
+}
+
+export interface AgentConfigPayload {
+  active_harness: string;
+  mcp_url: string;
+  lease: ControlLeaseSnapshot;
+  config: {
+    active_harness: string;
+    prefer_plan_for_multi_step: boolean;
+    local_fast_stop_enabled: boolean;
+    wakeup_on_replan: boolean;
+    wakeup_on_task_failure: boolean;
+    max_history_turns: number;
+  };
+  harnesses: HarnessEntryItem[];
+}
+
+export interface McpTokenRecord {
+  token_id: string;
+  label: string;
+  scope: string;
+  token_masked: string;
+  created_at: number;
+}
+
+export interface McpStatusPayload {
+  enabled: boolean;
+  running_http: boolean;
+  host: string;
+  port: number;
+  mount_path: string;
+  mcp_url: string;
+  tools_exposed_count: number;
+  allow_external_clients: boolean;
+  lease: ControlLeaseSnapshot;
+  external_tokens_count: number;
+  tokens?: McpTokenRecord[];
+  client_config_examples?: Record<string, unknown>;
+}
+
+export interface PeripheralStatusItem {
+  peripheral_id: string;
+  kind: string;
+  label: string;
+  installed: boolean;
+  status: "online" | "degraded" | "offline" | "not_installed" | "uncalibrated" | string;
+  safety_critical: boolean;
+  capabilities: string[];
+  sensor_id?: string | null;
+  driver: string;
+  reason: string;
+  details: Record<string, unknown>;
+  source: string;
+  sampled_at: number;
+}
+
+export interface HardwareProfileSnapshot {
+  hardware_model: string;
+  adapter: string;
+  is_simulation: boolean;
+  calibration_valid: boolean;
+  calibration_version?: string | null;
+  installed_capabilities: string[];
+  available_capabilities: string[];
+  unavailable_capabilities: Record<
+    string,
+    { status: string; reason: string; peripheral_id: string; label?: string }
+  >;
+  peripherals: Record<string, PeripheralStatusItem>;
+  summary_text: string;
+}
+
+export interface UnavailableToolItem {
+  name: string;
+  canonical_id: string;
+  title: string;
+  required_hardware: string[];
+  missing_hardware: string[];
+  hidden_from_mcp: boolean;
+  reason: string;
+}
+
+export interface ToolItem {
+  name: string;
+  canonical_id: string;
+  title: string;
+  description: string;
+  category: string;
+  input_schema: Record<string, unknown>;
+  output_schema: Record<string, unknown>;
+  execution_mode: "request_response" | "async_job" | "persistent_service";
+  safety_level: string;
+  side_effect_level: string;
+  required_resources: string[];
+  required_hardware?: string[];
+  optional_hardware?: string[];
+  hardware_available?: boolean;
+  missing_hardware?: string[];
+  hardware_status_reason?: string;
+  mcp_currently_exposed?: boolean;
+  can_use_in_plan: boolean;
+  mcp_exposed: boolean;
+  enabled: boolean;
+  origin: string;
+  runtime: {
+    dispatch_count: number;
+    last_status: string;
+    last_error: string;
+    last_latency_ms: number | null;
+  };
+}
+
+export interface SkillCatalogDocItem {
+  name: string;
+  description: string;
+  version: string;
+  origin: string;
+  execution_type: string;
+  status: string;
+  tags: string[];
+  required_tools: string[];
+  required_hardware?: string[];
+  available?: boolean;
+  missing_hardware?: string[];
+  unavailable_reason?: string;
+  has_workflow: boolean;
+  backed_tool_name?: string | null;
+  backed_skill_id?: string | null;
+  editable: boolean;
+}
+
+export interface SkillDocDetail extends SkillCatalogDocItem {
+  body: string;
+  path: string;
+  workflow: Record<string, unknown> | null;
+  resources: string[];
+}
+
+export interface ContextPreviewPayload {
+  snapshot_id: string;
+  built_at_wall: number;
+  channel: string;
+  session_id: string;
+  sections: {
+    "1_system_prompt": string;
+    "2_tool_definitions": {
+      count: number;
+      usage_guide: string;
+      tools: Array<Record<string, unknown>>;
+    };
+    "3_robot_state": Record<string, unknown>;
+    "4_world_state": Record<string, unknown>;
+    "5_task_context": Record<string, unknown>;
+    "6_user_instruction": Record<string, unknown>;
+  };
+  skill_catalog: Array<Record<string, unknown>>;
+  approx_tokens: {
+    system_instructions: number;
+    dynamic_turn_context: number;
+    tool_schemas_mcp: number;
+  };
+}

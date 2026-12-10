@@ -23,6 +23,7 @@ from rebot_agent.executor.verifier import PostConditionVerifier
 from rebot_agent.hardware.base import RobotAdapter
 from rebot_agent.planner.condition_eval import evaluate_condition
 from rebot_agent.planner.plan_schema import FailureAction, PlanStep, TaskPlan
+from rebot_agent.planner.reference_resolver import resolve_params
 from rebot_agent.planner.validator import PlanValidator
 from rebot_agent.safety.states import SafetyState
 from rebot_agent.safety.supervisor import SafetySupervisor
@@ -91,9 +92,12 @@ class TaskRecord(BaseModel):
     goal: str
     source: str = "llm_planner"
     priority: int = 50
+    revision: int = 1
+    lease_owner: str = ""
     state: TaskState = TaskState.PENDING
     plan: TaskPlan
     steps: dict[str, StepExecutionRecord] = Field(default_factory=dict)
+    blackboard: dict[str, Any] = Field(default_factory=dict)
     validation_errors: list[str] = Field(default_factory=list)
     validation_warnings: list[str] = Field(default_factory=list)
     confirmation_prompt: str = ""
@@ -155,6 +159,7 @@ class TaskExecutor:
         self._vision_inspector = vision_inspector
 
         self._validator = PlanValidator(config)
+        self._hardware_refresher: Callable[[], Any] | None = None
         self._locks = ResourceLockManager()
         self._verifier = PostConditionVerifier()
 
@@ -165,8 +170,14 @@ class TaskExecutor:
         # Subscribe directly to SafetySupervisor preemption callback (synchronous!)
         self._safety.register_preemption_callback(self._on_safety_preemption)
 
+    def set_hardware_profile_refresher(self, refresher: Callable[[], Any] | None) -> None:
+        self._hardware_refresher = refresher
+
     def set_replan_callback(self, cb: ReplanCallback | None) -> None:
         self._replan_callback = cb
+
+    def set_skill_alias_resolver(self, resolver: Callable[[str], str] | None) -> None:
+        self._validator.set_skill_alias_resolver(resolver)
 
     def resource_locks_snapshot(self) -> dict[str, str | None]:
         return self._locks.snapshot()
@@ -215,17 +226,20 @@ class TaskExecutor:
         *,
         auto_confirm: bool = False,
         submitted_at_monotonic: float | None = None,
+        lease_owner: str = "",
     ) -> TaskRecord:
         """Validate a structured TaskPlan and start asynchronous execution."""
         record = TaskRecord(
             goal=plan.goal,
             source=plan.source,
             priority=plan.priority,
+            revision=plan.revision,
+            lease_owner=lease_owner,
             state=TaskState.VALIDATING,
             plan=plan,
             steps={
                 s.step_id: StepExecutionRecord(
-                    step_id=s.step_id, title=s.title, skill_id=s.skill_id
+                    step_id=s.step_id, title=s.title or s.step_id, skill_id=s.skill_id
                 )
                 for s in plan.steps
             },
@@ -235,6 +249,8 @@ class TaskExecutor:
             },
         )
 
+        if self._hardware_refresher is not None:
+            self._hardware_refresher()
         validation = self._validator.validate(
             plan,
             registry=self._registry,
@@ -389,6 +405,92 @@ class TaskExecutor:
                 await asyncio.shield(ctrl.asyncio_task)
 
         return self.get_task(task_id) or rec.model_copy(deep=True)
+
+    async def replace_remaining_plan(
+        self,
+        task_id: str,
+        *,
+        expected_revision: int,
+        new_steps: list[PlanStep],
+    ) -> tuple[bool, str, TaskRecord]:
+        """Atomically replace uncompleted steps using optimistic revision locking.
+
+        Completed steps are preserved intact so physical actions are NEVER blindly replayed.
+        """
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            ctrl = self._controls.get(task_id)
+        if rec is None:
+            raise KeyError(f"Task '{task_id}' not found.")
+        if rec.revision != expected_revision:
+            return (
+                False,
+                f"Revision conflict: expected {expected_revision}, current is {rec.revision}.",
+                rec.model_copy(deep=True),
+            )
+        terminal = {
+            TaskState.SUCCEEDED,
+            TaskState.FAILED,
+            TaskState.CANCELLED,
+            TaskState.PREEMPTED_BY_SAFETY,
+        }
+        if rec.state in terminal or ctrl is None:
+            return (
+                False,
+                f"Task is in terminal state {rec.state.value}; cannot replace remaining plan.",
+                rec.model_copy(deep=True),
+            )
+
+        completed_steps = [
+            s
+            for s in rec.plan.steps
+            if rec.steps.get(s.step_id)
+            and rec.steps[s.step_id].state in (StepState.SUCCEEDED, StepState.SKIPPED)
+        ]
+        completed_ids = {s.step_id for s in completed_steps}
+        candidate_new = [s for s in new_steps if s.step_id not in completed_ids]
+        candidate_plan = rec.plan.model_copy(
+            update={
+                "steps": candidate_new,
+                "revision": rec.revision + 1,
+                "source": "replan",
+            }
+        )
+        if self._hardware_refresher is not None:
+            self._hardware_refresher()
+        val = self._validator.validate(
+            candidate_plan,
+            registry=self._registry,
+            world=self._world.snapshot(),
+            safety=self._safety,
+            completed_step_ids=completed_ids,
+        )
+        if not val.valid or val.sanitized_plan is None:
+            return False, "; ".join(val.errors), rec.model_copy(deep=True)
+
+        merged_steps = [*completed_steps, *val.sanitized_plan.steps]
+        with self._lock:
+            rec.revision += 1
+            rec.plan = rec.plan.model_copy(update={"steps": merged_steps, "revision": rec.revision})
+            new_step_records = {
+                s.step_id: rec.steps[s.step_id]
+                for s in completed_steps
+                if s.step_id in rec.steps
+            }
+            for s in val.sanitized_plan.steps:
+                new_step_records[s.step_id] = StepExecutionRecord(
+                    step_id=s.step_id, title=s.title or s.step_id, skill_id=s.skill_id
+                )
+            rec.steps = new_step_records
+            rec.updated_at = time.time()
+            ctrl.uses_motion = ctrl.uses_motion or any(
+                self._registry.get_manifest(s.skill_id).safety_level != SafetyLevel.READ_ONLY
+                for s in val.sanitized_plan.steps
+                if self._registry.get(s.skill_id) is not None
+            )
+
+        await self._publish_task_event("task.plan_replaced", rec)
+        return True, f"Plan updated to revision {rec.revision}.", rec.model_copy(deep=True)
 
     async def soft_stop_all(self, *, reason: str = "User requested stop") -> list[TaskRecord]:
         """Immediately preempt and cancel all running/pending tasks with settling confirmation."""
@@ -585,7 +687,7 @@ class TaskExecutor:
             return "failed", step_rec.message, None
 
         manifest = self._registry.get_manifest(step.skill_id)
-        resolved_params = self._resolve_params(step.params, step_outputs)
+        resolved_params = self._resolve_params(step.params, step_outputs, record.blackboard)
         valid_params, parsed_or_err = self._registry.validate_params(step.skill_id, resolved_params)
         if not valid_params:
             step_rec.state = StepState.FAILED
@@ -757,6 +859,14 @@ class TaskExecutor:
                     step_rec.message = result.message
                     step_rec.output = result.output
                     step_outputs[step.step_id] = result.output
+                    record.blackboard[step.step_id] = {
+                        "status": "success",
+                        "message": result.message,
+                        "data": result.output,
+                        **result.output,
+                    }
+                    if step.save_as:
+                        record.blackboard[step.save_as] = record.blackboard[step.step_id]
                     await self._publish_task_event("task.step_succeeded", record, step_id=step.step_id)
                     return "succeeded", "OK", result.first_motion_at
 
@@ -823,6 +933,25 @@ class TaskExecutor:
         record.replan_count += 1
         record.updated_at = time.time()
         await self._publish_task_event("task.replanning", record, step_id=failed_step.step_id)
+        await self._event_bus.publish(
+            "task.replan_required",
+            {
+                "task_id": record.task_id,
+                "plan_id": record.plan.plan_id,
+                "revision": record.revision,
+                "goal": record.goal,
+                "failed_step": failed_step.step_id,
+                "failed_skill_id": failed_step.skill_id,
+                "reason": reason,
+                "completed_steps": [
+                    sid for sid, sr in record.steps.items() if sr.state == StepState.SUCCEEDED
+                ],
+                "replan_count": record.replan_count,
+                "max_replan_attempts": record.plan.max_replan_attempts,
+            },
+            source="task_executor",
+            priority=82,
+        )
 
         try:
             new_plan = await self._replan_callback(record.model_copy(deep=True), failed_step, reason)
@@ -843,9 +972,12 @@ class TaskExecutor:
             record.validation_errors.extend(val.errors)
             return False
 
-        record.plan = val.sanitized_plan
+        record.revision += 1
+        record.plan = val.sanitized_plan.model_copy(update={"revision": record.revision})
         record.steps = {
-            s.step_id: StepExecutionRecord(step_id=s.step_id, title=s.title, skill_id=s.skill_id)
+            s.step_id: StepExecutionRecord(
+                step_id=s.step_id, title=s.title or s.step_id, skill_id=s.skill_id
+            )
             for s in val.sanitized_plan.steps
         }
         record.state = TaskState.RUNNING
@@ -889,21 +1021,12 @@ class TaskExecutor:
         return record
 
     def _resolve_params(
-        self, params: dict[str, Any], step_outputs: dict[str, dict[str, Any]]
+        self,
+        params: dict[str, Any],
+        step_outputs: dict[str, dict[str, Any]],
+        blackboard: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        resolved: dict[str, Any] = {}
-        for k, v in params.items():
-            if isinstance(v, str) and v.startswith("$steps."):
-                # Format: $steps.<step_id>.output.<key>
-                parts = v.split(".")
-                if len(parts) >= 4 and parts[2] == "output":
-                    cur: Any = step_outputs.get(parts[1], {})
-                    for sub in parts[3:]:
-                        cur = cur.get(sub) if isinstance(cur, dict) else None
-                    resolved[k] = cur
-                    continue
-            resolved[k] = v
-        return resolved
+        return resolve_params(params, step_outputs, blackboard)
 
     def _sync_active_task_world(self, record: TaskRecord, *, current_step: str | None = None) -> None:
         self._world.set_active_task(

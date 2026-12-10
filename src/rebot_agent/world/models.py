@@ -162,11 +162,47 @@ class HumanState(BaseModel):
 
 class SensorHealth(BaseModel):
     sensor_id: str
-    status: str = "online"  # online | degraded | offline
+    status: str = "online"  # online | degraded | offline | not_installed
+    safety_critical: bool = True
     fps: float = 30.0
     last_heartbeat: float = Field(default_factory=time.monotonic)
     wall_time: float = Field(default_factory=time.time)
     error_message: str = ""
+
+
+class PeripheralStatus(BaseModel):
+    """Runtime status of a single hardware peripheral (installed, online, or missing)."""
+
+    peripheral_id: str
+    kind: str = "custom"
+    label: str = ""
+    installed: bool = True
+    status: str = "online"  # online | degraded | offline | not_installed | uncalibrated
+    safety_critical: bool = False
+    capabilities: list[str] = Field(default_factory=list)
+    sensor_id: str | None = None
+    driver: str = ""
+    reason: str = ""
+    details: dict[str, Any] = Field(default_factory=dict)
+    source: str = "config"
+    sampled_at: float = Field(default_factory=time.monotonic)
+
+
+class HardwareStatusSnapshot(BaseModel):
+    """Authoritative snapshot of actual robot hardware attachments & live capabilities."""
+
+    hardware_model: str = ""
+    adapter: str = ""
+    is_simulation: bool = True
+    calibration_valid: bool = True
+    calibration_version: str | None = None
+    installed_capabilities: list[str] = Field(default_factory=list)
+    available_capabilities: list[str] = Field(default_factory=list)
+    unavailable_capabilities: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    peripherals: dict[str, PeripheralStatus] = Field(default_factory=dict)
+    summary_text: str = ""
+    captured_at: float = Field(default_factory=time.monotonic)
+    wall_time: float = Field(default_factory=time.time)
 
 
 class SkillReceipt(BaseModel):
@@ -191,6 +227,23 @@ class ActiveTaskSummary(BaseModel):
     progress: float = 0.0
 
 
+class UtteranceDoaRecord(BaseModel):
+    """Direction-of-arrival measurement bound to a spoken utterance_id."""
+
+    utterance_id: str
+    doa_deg: int | None = None
+    adjusted_doa_deg: int | None = None
+    speech_detected: bool = False
+    sampled_at: float = Field(default_factory=time.monotonic)
+    wall_time: float = Field(default_factory=time.time)
+    ttl_sec: float = 15.0
+    source: str = "respeaker_doa"
+
+    def is_fresh(self, now_monotonic: float | None = None) -> bool:
+        now = time.monotonic() if now_monotonic is None else now_monotonic
+        return (now - self.sampled_at) <= self.ttl_sec
+
+
 class WorldSnapshot(BaseModel):
     """Immutable read-only snapshot of physical observations and separate skill receipts."""
 
@@ -208,6 +261,8 @@ class WorldSnapshot(BaseModel):
     active_task: ActiveTaskSummary | None = None
     recent_receipts: list[SkillReceipt] = Field(default_factory=list)
     desk_zones: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    latest_doa: UtteranceDoaRecord | None = None
+    hardware_profile: HardwareStatusSnapshot | None = None
 
     def is_fresh(self, domain: str, max_age_sec: float, now_monotonic: float | None = None) -> bool:
         now = time.monotonic() if now_monotonic is None else now_monotonic

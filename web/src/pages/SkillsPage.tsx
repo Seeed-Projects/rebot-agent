@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  BookOpen,
   CloudDownload,
   CloudUpload,
   Download,
@@ -9,16 +10,20 @@ import {
   Server,
   Trash2,
   Upload,
+  Wrench,
 } from "lucide-react";
 import {
   api,
   type RemoteRegistryConfig,
   type RemoteSkillCatalogItem,
+  type SkillCatalogDocItem,
+  type SkillDocDetail,
   type SkillItem,
+  type ToolItem,
 } from "../api/client";
 import { StatusBadge } from "../components/StatusBadge";
 
-type SubTab = "installed" | "upload" | "hub";
+type SubTab = "tools" | "docs" | "installed" | "upload" | "hub";
 
 const MODE_LABELS: Record<string, { label: string; style: string }> = {
   mock: { label: "仿真 MOCK", style: "bg-amber-500/15 text-amber-300 border-amber-500/40" },
@@ -34,7 +39,16 @@ const ORIGIN_LABELS: Record<string, string> = {
 };
 
 export const SkillsPage: React.FC = () => {
-  const [subTab, setSubTab] = useState<SubTab>("installed");
+  const [subTab, setSubTab] = useState<SubTab>("tools");
+  const [tools, setTools] = useState<ToolItem[]>([]);
+  const [selectedTool, setSelectedTool] = useState<ToolItem | null>(null);
+  const [toolArgsText, setToolArgsText] = useState("{}");
+  const [toolTestOut, setToolTestOut] = useState<Record<string, unknown> | null>(null);
+  const [docCatalog, setDocCatalog] = useState<SkillCatalogDocItem[]>([]);
+  const [selectedDoc, setSelectedDoc] = useState<SkillDocDetail | null>(null);
+  const [newDocName, setNewDocName] = useState("");
+  const [newDocDesc, setNewDocDesc] = useState("");
+  const [newDocBody, setNewDocBody] = useState("# 新技能说明\n\n描述触发条件与步骤...");
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [selected, setSelected] = useState<SkillItem | null>(null);
   const [paramsText, setParamsText] = useState("{}");
@@ -91,9 +105,67 @@ export const SkillsPage: React.FC = () => {
     }
   };
 
+  const loadToolsAndDocs = async () => {
+    try {
+      const [tRes, dRes] = await Promise.all([api.getTools(), api.getSkillCatalog()]);
+      setTools(tRes.tools);
+      setDocCatalog(dRes.skills);
+      setSelectedTool((prev) => {
+        if (!prev && tRes.tools.length > 0) return tRes.tools[0];
+        if (prev) return tRes.tools.find((x) => x.name === prev.name) || tRes.tools[0] || null;
+        return null;
+      });
+    } catch {
+      // ignore
+    }
+  };
+
   useEffect(() => {
     void loadSkills();
+    void loadToolsAndDocs();
   }, []);
+
+  const handleOpenDoc = async (name: string) => {
+    try {
+      const res = await api.getSkillDoc(name);
+      setSelectedDoc(res.skill);
+    } catch (err) {
+      setBanner({ kind: "err", text: `加载 SKILL.md 失败：${String(err)}` });
+    }
+  };
+
+  const handleCreateDoc = async () => {
+    if (!newDocName.trim() || !newDocDesc.trim()) {
+      setBanner({ kind: "err", text: "请填写技能名称和描述。" });
+      return;
+    }
+    try {
+      const res = await api.upsertSkillDoc({
+        name: newDocName.trim(),
+        description: newDocDesc.trim(),
+        body: newDocBody,
+      });
+      setNewDocName("");
+      setNewDocDesc("");
+      setSelectedDoc(res.skill);
+      setBanner({ kind: "ok", text: `已保存知识技能「${res.skill.name}」并同步至 Context Builder。` });
+      await loadToolsAndDocs();
+    } catch (err) {
+      setBanner({ kind: "err", text: `保存 SKILL.md 失败：${String(err)}` });
+    }
+  };
+
+  const handleTestTool = async () => {
+    if (!selectedTool) return;
+    try {
+      const args = JSON.parse(toolArgsText || "{}") as Record<string, unknown>;
+      const out = await api.testTool(selectedTool.name, args, true, false);
+      setToolTestOut(out);
+      await loadToolsAndDocs();
+    } catch (err) {
+      setToolTestOut({ ok: false, message: String(err) });
+    }
+  };
 
   useEffect(() => {
     if (subTab === "hub") {
@@ -209,7 +281,27 @@ export const SkillsPage: React.FC = () => {
     <div className="space-y-4 text-xs">
       {/* Top Sub-Navigation */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/70 p-3">
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={() => setSubTab("tools")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+              subTab === "tools"
+                ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                : "text-slate-400 hover:bg-slate-800 hover:text-slate-200 border border-transparent"
+            }`}
+          >
+            <Wrench className="h-3.5 w-3.5" /> 原子工具 / MCP ({tools.length})
+          </button>
+          <button
+            onClick={() => setSubTab("docs")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+              subTab === "docs"
+                ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                : "text-slate-400 hover:bg-slate-800 hover:text-slate-200 border border-transparent"
+            }`}
+          >
+            <BookOpen className="h-3.5 w-3.5" /> 知识技能 SKILL.md ({docCatalog.length})
+          </button>
           <button
             onClick={() => setSubTab("installed")}
             className={`rounded-lg px-3 py-1.5 font-medium transition ${
@@ -218,7 +310,7 @@ export const SkillsPage: React.FC = () => {
                 : "text-slate-400 hover:bg-slate-800 hover:text-slate-200 border border-transparent"
             }`}
           >
-            已注册技能 ({skills.length})
+            可执行插件 ({skills.length})
           </button>
           <button
             onClick={() => setSubTab("upload")}
@@ -255,6 +347,300 @@ export const SkillsPage: React.FC = () => {
           }`}
         >
           {banner.text}
+        </div>
+      )}
+
+      {/* TAB 0: Atomic Tools & MCP */}
+      {subTab === "tools" && (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-5">
+          <div className="lg:col-span-3 rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
+            <table className="w-full text-left">
+              <thead className="border-b border-slate-800 text-slate-400">
+                <tr>
+                  <th className="p-3">MCP 工具名 / 内部 ID</th>
+                  <th className="p-3">执行模式</th>
+                  <th className="p-3">安全 / DAG</th>
+                  <th className="p-3 text-right">控制</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {tools.map((t) => (
+                  <tr
+                    key={t.name}
+                    onClick={() => {
+                      setSelectedTool(t);
+                      setToolTestOut(null);
+                      setToolArgsText("{}");
+                    }}
+                    className={`cursor-pointer hover:bg-slate-800/40 ${
+                      selectedTool?.name === t.name ? "bg-sky-500/10" : ""
+                    }`}
+                  >
+                    <td className="p-3">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono font-semibold text-sky-300">{t.name}</span>
+                        {t.hardware_available === false && (
+                          <span
+                            className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-medium text-amber-200"
+                            title={t.hardware_status_reason || "缺少硬件依赖"}
+                          >
+                            {t.mcp_currently_exposed === false ? "缺硬件 · MCP已隐藏" : "硬件不可用"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-300">{t.title}</div>
+                      <div className="font-mono text-[10px] text-slate-500">
+                        {t.canonical_id} · 调用 {t.runtime.dispatch_count} 次
+                      </div>
+                      {t.required_hardware && t.required_hardware.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {t.required_hardware.map((hw) => {
+                            const isMissing = (t.missing_hardware || []).includes(hw);
+                            return (
+                              <span
+                                key={hw}
+                                className={`rounded px-1.5 py-0.5 font-mono text-[9px] ${
+                                  isMissing
+                                    ? "bg-rose-500/20 text-rose-300 border border-rose-500/30"
+                                    : "bg-slate-800 text-slate-300"
+                                }`}
+                              >
+                                hw:{hw}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </td>
+                    <td className="p-3 font-mono text-[10px]">
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-200">
+                        {t.execution_mode}
+                      </span>
+                    </td>
+                    <td className="p-3 space-y-1">
+                      <StatusBadge value={t.safety_level} />
+                      <div className="text-[10px] text-slate-400">
+                        {t.can_use_in_plan ? "支持 DAG 步骤" : "仅直接调用"}
+                      </div>
+                    </td>
+                    <td className="p-3 text-right space-x-1.5" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        onClick={async () => {
+                          await api.updateTool(t.name, { enabled: !t.enabled });
+                          await loadToolsAndDocs();
+                        }}
+                        className={`rounded px-2 py-1 text-[10px] ${
+                          t.enabled
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "bg-slate-800 text-slate-400"
+                        }`}
+                      >
+                        {t.enabled ? "已启用" : "已禁用"}
+                      </button>
+                      <button
+                        onClick={async () => {
+                          await api.updateTool(t.name, { mcp_exposed: !t.mcp_exposed });
+                          await loadToolsAndDocs();
+                        }}
+                        className={`rounded px-2 py-1 text-[10px] ${
+                          t.mcp_exposed
+                            ? "bg-sky-500/20 text-sky-300"
+                            : "bg-slate-800 text-slate-500"
+                        }`}
+                      >
+                        {t.mcp_exposed ? "MCP 可见" : "MCP 隐藏"}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+            <h3 className="text-sm font-semibold text-slate-100">
+              {selectedTool ? `工具详情与受控测试：${selectedTool.name}` : "选择左侧工具"}
+            </h3>
+            {selectedTool && (
+              <>
+                <p className="text-slate-300">{selectedTool.description}</p>
+                {selectedTool.hardware_available === false && (
+                  <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                    当前硬件不满足运行条件：{selectedTool.hardware_status_reason || "缺少必需外设"}（可在「系统概览」调整硬件装配配置）。
+                  </div>
+                )}
+                <div className="space-y-1">
+                  <div className="text-[11px] text-slate-400">参数 JSON（经 ToolRuntime + MotionGuard + 后置核验执行）</div>
+                  <textarea
+                    rows={5}
+                    value={toolArgsText}
+                    onChange={(e) => setToolArgsText(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 p-2 font-mono text-[11px] text-slate-100"
+                  />
+                </div>
+                <button
+                  onClick={() => void handleTestTool()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 font-medium text-white hover:bg-sky-500"
+                >
+                  <Play className="h-3.5 w-3.5" /> 执行受控测试
+                </button>
+                {toolTestOut && (
+                  <pre className="max-h-56 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 font-mono text-[10px] text-slate-300">
+                    {JSON.stringify(toolTestOut, null, 2)}
+                  </pre>
+                )}
+                <details className="rounded-lg border border-slate-800 bg-slate-950/60 p-2">
+                  <summary className="cursor-pointer text-[11px] text-slate-400">查看 MCP Input JSON Schema</summary>
+                  <pre className="mt-2 max-h-48 overflow-auto font-mono text-[10px] text-slate-400">
+                    {JSON.stringify(selectedTool.input_schema, null, 2)}
+                  </pre>
+                </details>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 0.5: SKILL.md Knowledge & Workflow Library */}
+      {subTab === "docs" && (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-5">
+          <div className="lg:col-span-2 space-y-3">
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 space-y-2">
+              <div className="text-sm font-semibold text-slate-200">本地技能库 (builtin / custom / learned)</div>
+              {docCatalog.map((d) => (
+                <div
+                  key={d.name}
+                  onClick={() => void handleOpenDoc(d.name)}
+                  className={`cursor-pointer rounded-lg border p-2.5 transition ${
+                    selectedDoc?.name === d.name
+                      ? "border-sky-500/50 bg-sky-500/10"
+                      : "border-slate-800 bg-slate-950/60 hover:border-slate-700"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-slate-100">{d.name}</span>
+                    <div className="flex items-center gap-1">
+                      {d.available === false && (
+                        <span
+                          className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-200"
+                          title={d.unavailable_reason || "硬件不可用"}
+                        >
+                          硬件受限
+                        </span>
+                      )}
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                        {d.origin} · {d.execution_type}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-400">{d.description}</div>
+                  {d.required_hardware && d.required_hardware.length > 0 && (
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {d.required_hardware.map((hw) => {
+                        const isMissing = (d.missing_hardware || []).includes(hw);
+                        return (
+                          <span
+                            key={hw}
+                            className={`rounded px-1.5 py-0.5 font-mono text-[9px] ${
+                              isMissing
+                                ? "bg-rose-500/20 text-rose-300"
+                                : "bg-slate-800 text-slate-400"
+                            }`}
+                          >
+                            hw:{hw}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 space-y-2">
+              <div className="text-sm font-semibold text-slate-200">新建自定义 SKILL.md</div>
+              <input
+                value={newDocName}
+                onChange={(e) => setNewDocName(e.target.value)}
+                placeholder="技能名称，例如 desk-coffee-prep"
+                className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              />
+              <input
+                value={newDocDesc}
+                onChange={(e) => setNewDocDesc(e.target.value)}
+                placeholder="简要描述（注入 Context Builder Skill Catalog）"
+                className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              />
+              <textarea
+                rows={4}
+                value={newDocBody}
+                onChange={(e) => setNewDocBody(e.target.value)}
+                className="w-full rounded border border-slate-700 bg-slate-950 p-2 font-mono text-[11px] text-slate-100"
+              />
+              <button
+                onClick={() => void handleCreateDoc()}
+                className="rounded-lg bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-500"
+              >
+                保存自定义 SKILL.md
+              </button>
+            </div>
+          </div>
+
+          <div className="lg:col-span-3 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+            {!selectedDoc ? (
+              <div className="text-slate-400">点击左侧技能查看完整 SKILL.md 指导正文与可选 workflow.json。</div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold text-slate-100">{selectedDoc.name}</div>
+                    <div className="font-mono text-[10px] text-slate-400">
+                      v{selectedDoc.version} · {selectedDoc.origin} · {selectedDoc.execution_type}
+                    </div>
+                  </div>
+                  <div className="flex gap-2">
+                    {selectedDoc.has_workflow && (
+                      <button
+                        onClick={async () => {
+                          const r = await api.runSkillDocWorkflow(selectedDoc.name, {}, false);
+                          setBanner({
+                            kind: r.ok ? "ok" : "err",
+                            text: `工作流提交结果：${String(r.message || r.status)}`,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"
+                      >
+                        <Play className="h-3 w-3" /> 提交 workflow.json
+                      </button>
+                    )}
+                    {selectedDoc.editable && (
+                      <button
+                        onClick={async () => {
+                          await api.deleteSkillDoc(selectedDoc.name);
+                          setSelectedDoc(null);
+                          await loadToolsAndDocs();
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-rose-600/20 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-600/40"
+                      >
+                        <Trash2 className="h-3 w-3" /> 删除
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <pre className="max-h-72 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-slate-200 whitespace-pre-wrap">
+                  {selectedDoc.body}
+                </pre>
+                {selectedDoc.workflow && (
+                  <details className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+                    <summary className="cursor-pointer text-[11px] text-sky-300">查看 workflow.json</summary>
+                    <pre className="mt-2 max-h-56 overflow-auto font-mono text-[10px] text-slate-400">
+                      {JSON.stringify(selectedDoc.workflow, null, 2)}
+                    </pre>
+                  </details>
+                )}
+              </>
+            )}
+          </div>
         </div>
       )}
 

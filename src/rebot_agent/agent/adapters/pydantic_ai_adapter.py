@@ -1,0 +1,1036 @@
+"""Default Pluggable Agent Harness: Pydantic AI + Robot MCP Server.
+
+Features:
+- Connects strictly via MCP (`MCPToolset` over Streamable HTTP when standalone MCP HTTP is running,
+  or `InProcessMcpToolset` over real MCP JSON-RPC memory streams when running in-process without a port).
+- Reuses existing user-configured LLM providers from `ModelRouter` (OpenAI-compatible / DeepSeek /
+  Qwen / Gemini / SiliconFlow / Ollama / Anthropic) with encrypted `SecretStore` keys.
+- In zero-API-key simulation/test environments where only mock providers are configured, uses a
+  deterministic `FunctionModel` INSIDE the real `pydantic_ai.Agent` loop that issues genuine MCP
+  `ToolCallPart`s (both Direct Tool Calling and DAG `submit_plan`) against `RobotMcpServer`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import time
+from collections.abc import AsyncIterator
+from typing import Any
+
+import httpx2
+
+os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.mcp import MCPToolset, StreamableHttpTransport
+from pydantic_ai.messages import (
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models import Model
+from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.run import AgentRunResultEvent
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
+from pydantic_core import SchemaValidator
+
+from rebot_agent.agent.base_adapter import AgentAdapter
+from rebot_agent.agent.models import AgentStreamEvent, HarnessHealth
+from rebot_agent.context.models import AgentContextBundle
+from rebot_agent.core.config import HarnessProfileConfig
+from rebot_agent.core.secrets import SecretStore
+from rebot_agent.mcp_server.server import RobotMcpServer
+from rebot_agent.models.anthropic_provider import AnthropicProvider as RebotAnthropicProvider
+from rebot_agent.models.base import (
+    BaseModelProvider,
+    ChatMessage,
+    ModelCapability,
+)
+from rebot_agent.models.base import (
+    ModelRequest as RebotModelRequest,
+)
+from rebot_agent.models.mock_provider import MockModelProvider
+from rebot_agent.models.openai_compat import OpenAICompatibleProvider
+from rebot_agent.models.router import ModelRouter
+from rebot_agent.robot_runtime.lease import CallerContext, LeaseScope
+
+logger = logging.getLogger("rebot_agent.agent.pydantic_ai")
+
+_PASSTHROUGH_VALIDATOR = SchemaValidator({"type": "any"})
+
+
+class _InProcessMcpToolset(AbstractToolset[Any]):
+    """Pydantic AI Toolset speaking genuine MCP JSON-RPC over in-memory streams (zero ports)."""
+
+    def __init__(self, mcp_server: RobotMcpServer, caller: CallerContext) -> None:
+        self._mcp_server = mcp_server
+        self._caller = caller
+
+    @property
+    def id(self) -> str:
+        return "rebot-mcp-in-memory"
+
+    async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
+        async with self._mcp_server.open_in_memory_client(caller=self._caller) as session:
+            listed = await session.list_tools()
+        tools: dict[str, ToolsetTool[Any]] = {}
+        for t in listed.tools:
+            schema = getattr(t, "input_schema", None) or getattr(t, "inputSchema", None) or {
+                "type": "object",
+                "properties": {},
+            }
+            tool_def = ToolDefinition(
+                name=t.name,
+                description=t.description or "",
+                parameters_json_schema=dict(schema),
+            )
+            tools[t.name] = ToolsetTool(
+                toolset=self,
+                tool_def=tool_def,
+                max_retries=0,
+                args_validator=_PASSTHROUGH_VALIDATOR,
+            )
+        return tools
+
+    async def call_tool(
+        self,
+        name: str,
+        tool_args: dict[str, Any],
+        ctx: RunContext[Any],
+        tool: ToolsetTool[Any],
+    ) -> Any:
+        async with self._mcp_server.open_in_memory_client(caller=self._caller) as session:
+            res = await session.call_tool(name, tool_args or {})
+            structured = getattr(res, "structured_content", None)
+            if structured is not None:
+                return structured
+            texts = [getattr(c, "text", "") for c in res.content if getattr(c, "text", "")]
+            joined = "\n".join(texts)
+            try:
+                return json.loads(joined)
+            except json.JSONDecodeError:
+                return {"ok": not res.is_error, "message": joined}
+
+
+_OBJECT_ALIASES = {
+    "积木": "block_1",
+    "block": "block_1",
+    "水杯": "cup_1",
+    "杯子": "cup_1",
+    "cup": "cup_1",
+    "签字笔": "pen_1",
+    "笔": "pen_1",
+    "pen": "pen_1",
+    "笔记本": "notebook_1",
+    "本子": "notebook_1",
+    "notebook": "notebook_1",
+}
+
+_ZONE_ALIASES = {
+    "左侧收纳区": "left_storage",
+    "左边收纳区": "left_storage",
+    "收纳区": "left_storage",
+    "左侧": "left_storage",
+    "left_storage": "left_storage",
+    "文具区": "stationery_zone",
+    "右侧杯垫区": "drink_zone",
+    "杯垫区": "drink_zone",
+    "右边": "drink_zone",
+    "drink_zone": "drink_zone",
+    "递送区": "user_handover",
+    "拿过来": "user_handover",
+    "递给我": "user_handover",
+    "工作区": "work_center",
+}
+
+
+def _detect_alias(text: str, mapping: dict[str, str]) -> str | None:
+    low = text.lower()
+    for alias, val in mapping.items():
+        if alias in low:
+            return val
+    return None
+
+
+def _build_simulation_mcp_model(
+    context: AgentContextBundle,
+    *,
+    wait_for_completion: bool,
+) -> FunctionModel:
+    """Deterministic Pydantic AI FunctionModel used ONLY when no real LLM provider is configured.
+
+    Runs inside the genuine `pydantic_ai.Agent` loop and issues real MCP tool calls
+    (supporting both Direct Tool Calling and DAG Plan-and-Execute `submit_plan`).
+    """
+    user_text = str(context.user_instruction.get("text") or "").strip()
+    pending = context.user_instruction.get("pending_state") or {}
+    world_objects = context.world_state.get("objects") or {}
+    desk_zones = context.world_state.get("desk_zones") or {}
+    tool_defs = context.tool_definitions or []
+    hw_profile = (context.robot_state or {}).get("hardware_profile") or {}
+    installed_caps = set(hw_profile.get("installed_capabilities") or [])
+    unavail_caps = hw_profile.get("unavailable_capabilities") or {}
+
+    def _hw_missing_reply(required: list[str], action_label: str) -> str | None:
+        if not hw_profile:
+            return None
+        missing_reasons: list[str] = []
+        for cap in required:
+            info = unavail_caps.get(cap)
+            if info and info.get("status") in ("not_installed", "offline"):
+                missing_reasons.append(str(info.get("reason") or f"缺少 {cap}"))
+            elif installed_caps and cap not in installed_caps:
+                missing_reasons.append(f"未装配 {cap}")
+        if not missing_reasons:
+            return None
+        return (
+            f"当前机械臂无法执行「{action_label}」：{'；'.join(missing_reasons)}。"
+            "您仍可使用机械臂复位、互动动作或已知坐标移动等不依赖该外设的功能。"
+        )
+
+    def _zone_label(zid: str | None) -> str:
+        if not zid:
+            return "桌面"
+        z = desk_zones.get(zid)
+        if isinstance(z, dict) and z.get("label"):
+            return str(z["label"])
+        return zid
+
+    def _find_tool_return(messages: list[ModelMessage]) -> tuple[str, dict[str, Any]] | None:
+        for msg in reversed(messages):
+            if isinstance(msg, ModelRequest):
+                for part in reversed(msg.parts):
+                    if isinstance(part, ToolReturnPart):
+                        content = part.content
+                        if isinstance(content, str):
+                            try:
+                                content = json.loads(content)
+                            except json.JSONDecodeError:
+                                content = {"message": content}
+                        return part.tool_name, dict(content) if isinstance(content, dict) else {"data": content}
+        return None
+
+    def _decide(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # 1. If an MCP tool already returned in this Agent loop, summarize its real verified output!
+        returned = _find_tool_return(messages)
+        if returned is not None:
+            tname, payload = returned
+            status = str(payload.get("status") or "")
+            msg_text = str(payload.get("message") or "")
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+            if status == "awaiting_confirmation":
+                prompt = str(payload.get("confirmation_prompt") or msg_text)
+                return ModelResponse(parts=[TextPart(content=prompt)])
+
+            if not payload.get("ok", True):
+                return ModelResponse(
+                    parts=[TextPart(content=f"执行未能完成：{msg_text or payload.get('error_code', 'FAILED')}")]
+                )
+
+            if tname == "detect_objects":
+                if status == "accepted":
+                    return ModelResponse(parts=[TextPart(content="好的，正在扫描桌面物体，请稍候。")])
+                vlm_desc = str(data.get("vlm_description") or "").strip()
+                if vlm_desc:
+                    return ModelResponse(parts=[TextPart(content=vlm_desc)])
+                objs = data.get("objects") or []
+                if not objs:
+                    return ModelResponse(parts=[TextPart(content="扫描完成，当前桌面上没有检测到明显物体。")])
+                labels = [
+                    f"{o.get('label', o.get('object_id'))}（{_zone_label(o.get('zone'))}）"
+                    if len(objs) <= 3 and o.get("zone")
+                    else str(o.get("label") or o.get("object_id"))
+                    for o in objs
+                    if isinstance(o, dict)
+                ]
+                return ModelResponse(
+                    parts=[TextPart(content=f"扫描完成，当前桌面上共有 {len(labels)} 件物品：{'、'.join(labels)}。")]
+                )
+
+            if tname == "locate_object" and isinstance(data.get("pose"), dict):
+                p = data["pose"]
+                return ModelResponse(
+                    parts=[
+                        TextPart(
+                            content=(
+                                f"已找到 {data.get('label', data.get('object_id'))}，"
+                                f"位于 ({p['x']:.2f}m, {p['y']:.2f}m, {p['z']:.2f}m)，"
+                                f"区域：{_zone_label(data.get('zone'))}。"
+                            )
+                        )
+                    ]
+                )
+
+            if tname == "home_arm":
+                return ModelResponse(parts=[TextPart(content="机械臂已回到初始复位位置。")])
+
+            if tname == "get_robot_state":
+                safety_st = (data.get("safety") or {}).get("state", "UNKNOWN")
+                pose = (data.get("arm") or {}).get("ee_pose") or {}
+                return ModelResponse(
+                    parts=[
+                        TextPart(
+                            content=(
+                                f"机械臂当前安全状态为 {safety_st}，"
+                                f"末端位置 ({pose.get('x', 0):.2f}, {pose.get('y', 0):.2f}, {pose.get('z', 0):.2f})m。"
+                            )
+                        )
+                    ]
+                )
+
+            if tname == "submit_plan" or tname == "run_skill_workflow":
+                task_id = payload.get("task_id", "")
+                if status == "accepted":
+                    return ModelResponse(parts=[TextPart(content=f"已规划并启动任务（{task_id}）：{user_text}。")])
+                return ModelResponse(
+                    parts=[TextPart(content=f"任务“{user_text}”已执行完成并通过传感后置核验。")]
+                )
+
+            if tname == "express_emotion":
+                return ModelResponse(parts=[TextPart(content=msg_text or "好的，已执行互动表情动作。")])
+
+            if tname == "track_target":
+                return ModelResponse(
+                    parts=[TextPart(content="好的，已开始安全跟随您的手部移动，随时说“停止”可中止。")]
+                )
+
+            return ModelResponse(parts=[TextPart(content=msg_text or f"已完成工具调用 {tname}。")])
+
+        # 2. First model step: analyze user instruction and pick Direct Tool Call vs Plan-and-Execute DAG
+        available_names = {td.name for td in info.function_tools}
+        low = user_text.lower()
+
+        # Check system wakeup event (e.g., replan_required)
+        sys_evt = context.user_instruction.get("system_event")
+        if isinstance(sys_evt, dict) and sys_evt.get("topic") == "task.replan_required":
+            return ModelResponse(
+                parts=[TextPart(content=f"已收到重规划事件：{sys_evt.get('reason', '')}。")]
+            )
+
+        # Match dynamically installed custom skill plugin tools by trigger_keywords/title/name
+        for td in tool_defs:
+            if td.get("origin") == "skill_plugin" or str(td.get("canonical_id", "")).startswith("example."):
+                tname = str(td.get("name", ""))
+                if tname not in available_names:
+                    continue
+                title_l = str(td.get("title", "")).lower()
+                canon_l = str(td.get("canonical_id", "")).lower()
+                tags = [str(x).lower() for x in (td.get("tags") or [])]
+                kws = [str(x).lower() for x in (td.get("trigger_keywords") or [])]
+                if (
+                    any(kw and kw in low for kw in kws)
+                    or (title_l and title_l in low)
+                    or (canon_l and canon_l in low)
+                    or (tname.lower() in low)
+                    or any(tag and tag in low for tag in tags)
+                ):
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name=tname,
+                                args={"wait": wait_for_completion},
+                                tool_call_id="call_plugin_1",
+                            )
+                        ]
+                    )
+
+        # Robot status query -> Direct Tool Call
+        if any(k in low for k in ("机械臂状态", "当前状态", "设备状态", "安全状态", "robot state")):
+            if "get_robot_state" in available_names:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name="get_robot_state", args={}, tool_call_id="call_state_1")]
+                )
+
+        # Home arm -> Direct Tool Call
+        if any(k in low for k in ("复位", "回零", "归位", "回到初始", "home")):
+            if "home_arm" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="home_arm",
+                            args={"wait": wait_for_completion},
+                            tool_call_id="call_home_1",
+                        )
+                    ]
+                )
+
+        # Hand/target tracking -> Direct Tool Call (persistent service)
+        if any(k in low for k in ("跟着我的手", "跟着手", "追踪手", "手部追踪", "track hand")):
+            if "track_target" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="track_target",
+                            args={"target_type": "hand", "steps": 3, "wait": wait_for_completion},
+                            tool_call_id="call_track_1",
+                        )
+                    ]
+                )
+            miss_msg = _hw_missing_reply(["camera", "arm"], "目标追踪")
+            if miss_msg:
+                return ModelResponse(parts=[TextPart(content=miss_msg)])
+
+        # Emotions -> Direct Tool Call
+        for kws, emo in (
+            (("点个头", "点头", "nod"), "nod"),
+            (("摇个头", "摇头", "shake"), "shake"),
+            (("心情不太好", "不开心", "难过", "有点累", "安慰"), "comfort"),
+        ):
+            if any(k in low for k in kws) and "express_emotion" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="express_emotion",
+                            args={"emotion": emo, "wait": wait_for_completion},
+                            tool_call_id="call_emo_1",
+                        )
+                    ]
+                )
+
+        # Perception: locate specific object OR detect all desk objects -> Direct Tool Call
+        if any(
+            k in low
+            for k in (
+                "找到", "找一下", "在哪", "扫描桌面", "看看桌上", "看一下桌面",
+                "看下桌面", "看看桌面", "查看桌面", "桌面上有什么", "桌面有什么", "桌上有什么",
+            )
+        ):
+            target = _detect_alias(user_text, _OBJECT_ALIASES)
+            if target and "locate_object" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="locate_object",
+                            args={"target": target, "refresh_vision": True},
+                            tool_call_id="call_loc_1",
+                        )
+                    ]
+                )
+            if "detect_objects" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="detect_objects",
+                            args={"analyze_with_vlm": True, "query": user_text, "wait": wait_for_completion},
+                            tool_call_id="call_det_1",
+                        )
+                    ]
+                )
+            miss_msg = _hw_missing_reply(["camera"], "桌面视觉扫描/定位")
+            if miss_msg:
+                return ModelResponse(parts=[TextPart(content=miss_msg)])
+
+        # Multi-step tidy desk -> Plan-and-Execute DAG via submit_plan
+        if any(k in low for k in ("整理", "收拾", "tidy")) and "submit_plan" in available_names:
+            miss_msg = _hw_missing_reply(["camera", "gripper", "arm"], "整理桌面")
+            if miss_msg:
+                return ModelResponse(parts=[TextPart(content=miss_msg)])
+            steps: list[dict[str, Any]] = [
+                {
+                    "step_id": "s1_scan",
+                    "title": "扫描桌面物体",
+                    "skill_id": "perception.detect_objects",
+                    "params": {},
+                    "depends_on": [],
+                    "expected_postconditions": ["world.objects_fresh"],
+                }
+            ]
+            prev = "s1_scan"
+            for oid, zid, label in (
+                ("pen_1", "stationery_zone", "笔"),
+                ("block_1", "left_storage", "积木"),
+                ("cup_1", "drink_zone", "水杯"),
+            ):
+                existing = world_objects.get(oid)
+                if isinstance(existing, dict) and existing.get("zone") == zid:
+                    continue
+                if world_objects and oid not in world_objects:
+                    continue
+                pid, plid = f"pick_{oid}", f"place_{oid}"
+                steps.append(
+                    {
+                        "step_id": pid,
+                        "title": f"夹取{label}",
+                        "skill_id": "arm.pick_object",
+                        "params": {"object_id": oid, "speed_scale": 0.55},
+                        "depends_on": [prev],
+                        "expected_postconditions": ["holding_object"],
+                    }
+                )
+                steps.append(
+                    {
+                        "step_id": plid,
+                        "title": f"放置{label}",
+                        "skill_id": "arm.place_object",
+                        "params": {"object_id": oid, "target_zone": zid, "speed_scale": 0.55},
+                        "depends_on": [pid],
+                        "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
+                    }
+                )
+                prev = plid
+            steps.append(
+                {
+                    "step_id": "s_home",
+                    "title": "机械臂复位",
+                    "skill_id": "arm.home",
+                    "params": {},
+                    "depends_on": [prev],
+                    "expected_postconditions": ["arm_homed"],
+                }
+            )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="submit_plan",
+                        args={"goal": user_text, "steps": steps, "wait": wait_for_completion},
+                        tool_call_id="call_plan_tidy",
+                    )
+                ]
+            )
+
+        # Pick-and-place (including clarification follow-up!) -> Plan-and-Execute DAG via submit_plan
+        target_obj = _detect_alias(user_text, _OBJECT_ALIASES)
+        target_zone = _detect_alias(user_text, _ZONE_ALIASES)
+        if not target_zone and isinstance(pending, dict) and pending.get("missing_slot") == "target_object":
+            partial = pending.get("partial_intent") or {}
+            target_zone = partial.get("target_zone")
+
+        is_manip = any(k in low for k in ("拿", "递", "放", "抓", "夹", "移", "pick", "place", "bring"))
+        is_clarification_answer = (
+            isinstance(pending, dict)
+            and pending.get("missing_slot") == "target_object"
+            and target_obj is not None
+        )
+        if is_manip or is_clarification_answer:
+            miss_msg = _hw_missing_reply(["camera", "gripper", "arm"], "视觉抓取/搬运")
+            if miss_msg:
+                return ModelResponse(parts=[TextPart(content=miss_msg)])
+            if target_obj is None:
+                known = (
+                    "、".join(
+                        str(o.get("label") or oid)
+                        for oid, o in world_objects.items()
+                        if isinstance(o, dict)
+                    )
+                    or "蓝色积木、黑色签字笔、陶瓷水杯、笔记本"
+                )
+                return ModelResponse(
+                    parts=[
+                        TextPart(content=f"请问您具体想让我操作哪件物品？当前桌面可见：{known}。")
+                    ]
+                )
+
+            if target_obj == "cup_1":
+                zid = target_zone or "user_handover"
+                speed = 0.45
+                steps = [
+                    {
+                        "step_id": "s1_locate_cup",
+                        "title": "定位水杯",
+                        "skill_id": "perception.locate_object",
+                        "params": {"target": "cup_1", "refresh_vision": True},
+                        "depends_on": [],
+                    },
+                    {
+                        "step_id": "s2_pick_cup",
+                        "title": "平稳夹取水杯",
+                        "skill_id": "arm.pick_object",
+                        "params": {"object_id": "cup_1", "speed_scale": speed},
+                        "depends_on": ["s1_locate_cup"],
+                        "expected_postconditions": ["holding_object"],
+                    },
+                    {
+                        "step_id": "s3_place_cup",
+                        "title": "递送水杯",
+                        "skill_id": "arm.place_object",
+                        "params": {"object_id": "cup_1", "target_zone": zid, "speed_scale": speed},
+                        "depends_on": ["s2_pick_cup"],
+                        "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
+                    },
+                ]
+            else:
+                zid = target_zone or "left_storage"
+                steps = [
+                    {
+                        "step_id": "s1_locate_block",
+                        "title": f"定位 {target_obj}",
+                        "skill_id": "perception.locate_object",
+                        "params": {"target": target_obj, "refresh_vision": True},
+                        "depends_on": [],
+                    },
+                    {
+                        "step_id": "s2_pick_block",
+                        "title": f"夹取 {target_obj}",
+                        "skill_id": "arm.pick_object",
+                        "params": {"object_id": target_obj},
+                        "depends_on": ["s1_locate_block"],
+                        "expected_postconditions": ["holding_object"],
+                        "on_failure": "reperceive_and_replan",
+                    },
+                    {
+                        "step_id": "s3_place_block",
+                        "title": f"放到 {_zone_label(zid)}",
+                        "skill_id": "arm.place_object",
+                        "params": {"object_id": target_obj, "target_zone": zid},
+                        "depends_on": ["s2_pick_block"],
+                        "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
+                        "on_failure": "abort",
+                    },
+                ]
+            if "submit_plan" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="submit_plan",
+                            args={"goal": user_text, "steps": steps, "wait": wait_for_completion},
+                            tool_call_id="call_plan_pnp",
+                        )
+                    ]
+                )
+
+        # Default conversational response
+        return ModelResponse(
+            parts=[TextPart(content=f"收到：{user_text}。我已就绪，可以通过工具或任务计划协助您控制机械臂。")]
+        )
+
+    async def _stream_decide(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        resp = _decide(messages, info)
+        for idx, part in enumerate(resp.parts):
+            if isinstance(part, ToolCallPart):
+                args_json = (
+                    part.args if isinstance(part.args, str) else json.dumps(part.args or {}, ensure_ascii=False)
+                )
+                yield {
+                    idx: DeltaToolCall(
+                        name=part.tool_name,
+                        json_args=args_json,
+                        tool_call_id=part.tool_call_id,
+                    )
+                }
+            elif isinstance(part, TextPart) and part.content:
+                yield part.content
+
+    return FunctionModel(_decide, stream_function=_stream_decide, model_name="pydantic-ai-sim-mcp")
+
+
+def _build_custom_provider_streaming_model(
+    provider: BaseModelProvider,
+    context: AgentContextBundle,
+) -> FunctionModel:
+    """Wrap a custom Python BaseModelProvider subclass inside Pydantic AI FunctionModel."""
+    sys_prompt = context.render_system_instructions(include_full_tool_schemas=False)
+    user_text = str(context.user_instruction.get("text") or "").strip()
+
+    def _build_req() -> RebotModelRequest:
+        return RebotModelRequest(
+            capability=ModelCapability.CHAT,
+            messages=[
+                ChatMessage(role="system", content=sys_prompt),
+                ChatMessage(role="user", content=user_text),
+            ],
+            max_tokens=256,
+            temperature=0.3,
+        )
+
+    async def _call(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        resp = await provider.complete(_build_req())
+        return ModelResponse(parts=[TextPart(content=resp.content)])
+
+    async def _stream(
+        _messages: list[ModelMessage], _info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        async for chunk in provider.stream_complete(_build_req()):
+            if chunk:
+                yield chunk
+
+    return FunctionModel(_call, stream_function=_stream, model_name=provider.config.model_name)
+
+
+class PydanticAIAdapter(AgentAdapter):
+    """Default Pluggable Harness powered by Pydantic AI + Robot MCP Server."""
+
+    harness_id = "pydantic_ai"
+    display_name = "Pydantic AI"
+    description = "默认 Python 原生 Agent Harness，复用「模型管理」多厂商配置并经 MCP 驱动机械臂。"
+
+    def __init__(
+        self,
+        *,
+        model_router: ModelRouter | None = None,
+        secrets: SecretStore | None = None,
+        in_process_mcp_server: RobotMcpServer | None = None,
+    ) -> None:
+        self._model_router = model_router
+        self._secrets = secrets
+        self._in_process_mcp_server = in_process_mcp_server
+        self._active_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def _resolve_model_candidates(
+        self,
+        profile: HarnessProfileConfig,
+        context: AgentContextBundle,
+        *,
+        wait_for_completion: bool,
+        owned_clients: list[httpx2.AsyncClient],
+    ) -> list[tuple[Model, str, str, bool, bool]]:
+        """Resolve ordered candidate list: (pydantic_model, label, provider_id, is_real_llm, fallback_used)."""
+        candidates: list[tuple[Model, str, str, bool, bool]] = []
+
+        # 1. Explicit profile API key / model override
+        explicit_model = profile.model.strip()
+        if explicit_model and self._secrets is not None and profile.api_key_ref:
+            key = self._secrets.get_secret(profile.api_key_ref)
+            if key:
+                if "claude" in explicit_model.lower():
+                    candidates.append(
+                        (
+                            AnthropicModel(explicit_model, provider=AnthropicProvider(api_key=key)),
+                            explicit_model,
+                            "profile_override",
+                            True,
+                            False,
+                        )
+                    )
+                else:
+                    candidates.append(
+                        (
+                            OpenAIChatModel(explicit_model, provider=OpenAIProvider(api_key=key)),
+                            explicit_model,
+                            "profile_override",
+                            True,
+                            False,
+                        )
+                    )
+                return candidates
+
+        # 2. Reuse healthy active LLM providers from ModelRouter (BYOM, respecting network_online & circuit breaker)
+        if self._model_router is not None:
+            seen_pids: set[str] = set()
+            mock_candidates: list[MockModelProvider] = []
+            for cap in (ModelCapability.PLANNING, ModelCapability.CHAT):
+                chain = self._model_router._candidate_chain(cap, prefer_local=False)
+                # Respect routing priority: stop collecting real providers for this capability
+                # once a healthy mock provider has higher routing priority (avoids hijacking a VLM-only provider).
+                for prov in chain:
+                    health = self._model_router._health.get(prov.provider_id)
+                    if health is not None and not health.is_available():
+                        continue
+                    if isinstance(prov, MockModelProvider) or prov.config.kind == "mock":
+                        if isinstance(prov, MockModelProvider) and prov.provider_id not in seen_pids:
+                            seen_pids.add(prov.provider_id)
+                            mock_candidates.append(prov)
+                        if not isinstance(prov, MockModelProvider) or not prov.force_error:
+                            break
+                        continue
+                    if prov.provider_id in seen_pids:
+                        continue
+                    seen_pids.add(prov.provider_id)
+                    pcfg = prov.config
+                    model_name = explicit_model or pcfg.model_name
+                    api_key = (
+                        self._secrets.get_secret(pcfg.api_key_ref)
+                        if (self._secrets and pcfg.api_key_ref)
+                        else None
+                    )
+                    if isinstance(prov, RebotAnthropicProvider) and api_key:
+                        candidates.append(
+                            (
+                                AnthropicModel(
+                                    model_name,
+                                    provider=AnthropicProvider(
+                                        api_key=api_key,
+                                        base_url=pcfg.base_url or None,
+                                    ),
+                                ),
+                                f"{pcfg.provider_id}/{model_name}",
+                                pcfg.provider_id,
+                                True,
+                                len(candidates) > 0,
+                            )
+                        )
+                    elif isinstance(prov, OpenAICompatibleProvider):
+                        client = httpx2.AsyncClient(timeout=pcfg.timeout_sec)
+                        owned_clients.append(client)
+                        candidates.append(
+                            (
+                                OpenAIChatModel(
+                                    model_name,
+                                    provider=OpenAIProvider(
+                                        base_url=pcfg.base_url or None,
+                                        api_key=api_key or "not-needed",
+                                        http_client=client,
+                                    ),
+                                ),
+                                f"{pcfg.provider_id}/{model_name}",
+                                pcfg.provider_id,
+                                True,
+                                len(candidates) > 0,
+                            )
+                        )
+                    else:
+                        # Custom Python BaseModelProvider subclass (e.g., streaming test provider or plugin)
+                        candidates.append(
+                            (
+                                _build_custom_provider_streaming_model(prov, context),
+                                f"{pcfg.provider_id}/{model_name}",
+                                pcfg.provider_id,
+                                True,
+                                len(candidates) > 0,
+                            )
+                        )
+
+            if candidates:
+                return candidates
+
+            # 3. Zero-API-key simulation mode: respect mock provider failover & offline degradation
+            sim_pid = "offline_deterministic_fallback"
+            sim_fallback = False
+            for idx, mprov in enumerate(mock_candidates):
+                if mprov.force_error:
+                    health = self._model_router._health.get(mprov.provider_id)
+                    if health is not None:
+                        health.record_failure(mprov.force_error)
+                    sim_fallback = True
+                    continue
+                sim_pid = mprov.provider_id
+                sim_fallback = sim_fallback or idx > 0
+                break
+            return [
+                (
+                    _build_simulation_mcp_model(context, wait_for_completion=wait_for_completion),
+                    f"pydantic-ai-sim-mcp/{sim_pid}",
+                    sim_pid,
+                    False,
+                    sim_fallback,
+                )
+            ]
+
+        # 4. Headless / no ModelRouter simulation fallback running INSIDE real pydantic_ai.Agent + real MCP!
+        return [
+            (
+                _build_simulation_mcp_model(context, wait_for_completion=wait_for_completion),
+                "pydantic-ai-sim-mcp",
+                "simulation",
+                False,
+                False,
+            )
+        ]
+
+    async def health_check(self, profile: HarnessProfileConfig) -> HarnessHealth:
+        import pydantic_ai
+
+        real_model = ""
+        if self._model_router is not None:
+            for cap in (ModelCapability.PLANNING, ModelCapability.CHAT):
+                prov = self._model_router.primary_provider(cap, prefer_local=False)
+                if prov is not None and prov.config.kind != "mock":
+                    real_model = f"{prov.config.provider_id}/{profile.model or prov.config.model_name}"
+                    break
+        return HarnessHealth(
+            harness_id=self.harness_id,
+            display_name=self.display_name,
+            available=True,
+            ready=profile.enabled,
+            version=getattr(pydantic_ai, "__version__", "2.x"),
+            model=real_model or profile.model or "simulation-mcp-model",
+            message=(
+                f"就绪（使用已配置模型 {real_model}）"
+                if real_model
+                else "就绪（当前为仿真零 Key MCP 模式，在「模型管理」启用真实模型即可自动接入）"
+            ),
+            details={"using_real_llm": bool(real_model)},
+        )
+
+    async def stream_turn(
+        self,
+        *,
+        session_id: str,
+        context: AgentContextBundle,
+        profile: HarnessProfileConfig,
+        mcp_url: str,
+        mcp_token: str,
+        wait_for_completion: bool = False,
+        auto_confirm: bool = False,
+    ) -> AsyncIterator[AgentStreamEvent]:
+        t0 = time.monotonic()
+        owned_clients: list[httpx2.AsyncClient] = []
+        try:
+            candidates = self._resolve_model_candidates(
+                profile,
+                context,
+                wait_for_completion=wait_for_completion,
+                owned_clients=owned_clients,
+            )
+            # Prefer live HTTP MCP when server is bound; fall back to in-memory MCP streams in portless tests
+            use_http = bool(mcp_url) and (
+                self._in_process_mcp_server is None or self._in_process_mcp_server.running_http
+            )
+            toolset: AbstractToolset[Any]
+            if use_http:
+                transport = StreamableHttpTransport(
+                    url=mcp_url,
+                    headers={"Authorization": f"Bearer {mcp_token}"} if mcp_token else None,
+                )
+                toolset = MCPToolset(transport, cache_tools=False)
+            else:
+                assert self._in_process_mcp_server is not None
+                caller = self._in_process_mcp_server.tokens.authenticate_bearer(f"Bearer {mcp_token}")
+                if caller is None:
+                    caller = CallerContext(
+                        caller_id="pydantic_ai",
+                        caller_type="harness",
+                        scope=LeaseScope.FULL_MOTION,
+                        session_id=session_id,
+                        trusted_internal=True,
+                    )
+                toolset = _InProcessMcpToolset(self._in_process_mcp_server, caller)
+
+            instructions = context.render_system_instructions(include_full_tool_schemas=False)
+            user_prompt = context.render_dynamic_turn_context(include_history=True)
+
+            last_err = ""
+            last_model_label = candidates[0][1]
+            for idx, (model, model_label, provider_id, is_real_llm, initial_fallback) in enumerate(candidates):
+                last_model_label = model_label
+                agent = Agent(
+                    model=model,
+                    instructions=instructions,
+                    toolsets=[toolset],
+                    name="rebot-pydantic-ai",
+                )
+
+                emitted_text = ""
+                final_text = ""
+                emitted_any = False
+                try:
+                    async with agent.run_stream_events(user_prompt) as event_stream:
+                        async for ev in event_stream:
+                            if isinstance(ev, PartStartEvent) and isinstance(ev.part, TextPart):
+                                first_chunk = ev.part.content
+                                if first_chunk:
+                                    emitted_any = True
+                                    emitted_text += first_chunk
+                                    yield AgentStreamEvent(
+                                        event_type="text_delta",
+                                        harness_id=self.harness_id,
+                                        session_id=session_id,
+                                        text=first_chunk,
+                                    )
+                            elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, TextPartDelta):
+                                delta = ev.delta.content_delta
+                                if delta:
+                                    emitted_any = True
+                                    emitted_text += delta
+                                    yield AgentStreamEvent(
+                                        event_type="text_delta",
+                                        harness_id=self.harness_id,
+                                        session_id=session_id,
+                                        text=delta,
+                                    )
+                            elif isinstance(ev, FunctionToolCallEvent):
+                                emitted_any = True
+                                args_dict = ev.part.args_as_dict() if hasattr(ev.part, "args_as_dict") else {}
+                                yield AgentStreamEvent(
+                                    event_type="tool_call",
+                                    harness_id=self.harness_id,
+                                    session_id=session_id,
+                                    tool_name=ev.part.tool_name,
+                                    tool_call_id=ev.part.tool_call_id,
+                                    tool_args=args_dict if isinstance(args_dict, dict) else {},
+                                )
+                            elif isinstance(ev, FunctionToolResultEvent):
+                                emitted_any = True
+                                part = ev.part
+                                content = getattr(part, "content", ev.content)
+                                if isinstance(content, str):
+                                    try:
+                                        content = json.loads(content)
+                                    except json.JSONDecodeError:
+                                        content = {"message": content}
+                                yield AgentStreamEvent(
+                                    event_type="tool_result",
+                                    harness_id=self.harness_id,
+                                    session_id=session_id,
+                                    tool_name=getattr(part, "tool_name", None),
+                                    tool_call_id=getattr(part, "tool_call_id", None),
+                                    tool_result=content if isinstance(content, dict) else {"value": content},
+                                )
+                            elif isinstance(ev, AgentRunResultEvent):
+                                final_text = str(ev.result.output or "")
+                                if final_text and not emitted_text:
+                                    emitted_any = True
+                                    emitted_text = final_text
+                                    yield AgentStreamEvent(
+                                        event_type="text_delta",
+                                        harness_id=self.harness_id,
+                                        session_id=session_id,
+                                        text=final_text,
+                                    )
+
+                    latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    if self._model_router is not None and provider_id in self._model_router._health:
+                        self._model_router._health[provider_id].record_success(latency_ms)
+
+                    yield AgentStreamEvent(
+                        event_type="turn_complete",
+                        harness_id=self.harness_id,
+                        session_id=session_id,
+                        text=final_text or emitted_text,
+                        metadata={
+                            "model": model_label,
+                            "provider_id": provider_id,
+                            "fallback_used": initial_fallback or idx > 0,
+                            "is_real_llm": is_real_llm,
+                            "mcp_transport": "streamable_http" if use_http else "in_memory",
+                            "latency_ms": latency_ms,
+                        },
+                    )
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    safe_err = self._secrets.redact_text(str(exc)) if self._secrets else str(exc)
+                    last_err = safe_err
+                    if self._model_router is not None and provider_id in self._model_router._health:
+                        self._model_router._health[provider_id].record_failure(safe_err)
+                    logger.warning("PydanticAIAdapter candidate '%s' failed: %s", model_label, safe_err)
+                    # Never blindly fail over if physical tool calls or text already started streaming
+                    if emitted_any or idx + 1 >= len(candidates):
+                        break
+
+            yield AgentStreamEvent(
+                event_type="error",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                text=f"Pydantic AI 执行失败：{last_err}",
+                metadata={"model": last_model_label, "error": last_err},
+            )
+        finally:
+            for client in owned_clients:
+                with contextlib.suppress(Exception):
+                    await client.aclose()
+
+    async def interrupt(self, session_id: str) -> None:
+        task = self._active_tasks.pop(session_id, None)
+        if task is not None and not task.done():
+            task.cancel()

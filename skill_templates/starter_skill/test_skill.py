@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from rebot_agent.core.config import load_config
 from rebot_agent.core.runtime import AgentRuntime
 from rebot_agent.executor.engine import TaskState
 
@@ -15,10 +16,11 @@ REPO_ROOT = SKILL_DIR.parents[1]
 
 @pytest.mark.asyncio
 async def test_starter_skill_install_and_run(tmp_path: Path) -> None:
-    rt = AgentRuntime(config_path="configs/default.yaml", root_dir=REPO_ROOT, motion_step_delay_sec=0.004)
-    rt.config.skills.installed_dir = str(tmp_path / "installed")
-    rt.skill_packages._installed_dir = tmp_path / "installed"
-    rt.skill_packages._installed_dir.mkdir(parents=True, exist_ok=True)
+    cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "starter_test.db")
+    cfg.skills.installed_dir = str(tmp_path / "installed")
+    rt = AgentRuntime(config=cfg, root_dir=REPO_ROOT, motion_step_delay_sec=0.004)
     await rt.start()
     try:
         res = rt.skill_packages.install_from_directory(SKILL_DIR, origin="local_dir")

@@ -15,6 +15,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 _SECRET_PATTERNS = [
     re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b"),
+    re.compile(r"\brbt_(?:ses|ext)_[A-Za-z0-9_\-]{8,}\b"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9_\-\.]{10,}"),
     re.compile(r"(?i)(api[_-]?key\s*[:=]\s*['\"]?)[A-Za-z0-9_\-]{8,}(['\"]?)"),
 ]
@@ -41,6 +42,7 @@ class SecretStore:
         self._lock = threading.RLock()
         self._fernet = self._init_fernet()
         self._cache: dict[str, str] = {}
+        self._ephemeral_secrets: set[str] = set()
         self._load()
 
     def _init_fernet(self) -> Fernet:
@@ -119,13 +121,20 @@ class SecretStore:
         with self._lock:
             return {k: mask_secret(v) for k, v in self._cache.items()}
 
+    def register_ephemeral_secret(self, value: str) -> None:
+        """Register an in-memory secret (e.g., ephemeral MCP token) for log redaction without persisting."""
+        clean = value.strip()
+        if len(clean) >= 6:
+            with self._lock:
+                self._ephemeral_secrets.add(clean)
+
     def redact_text(self, text: str) -> str:
         """Mask any known secret values and common API key patterns in text."""
         if not text:
             return text
         result = text
         with self._lock:
-            secrets_snapshot = list(self._cache.values())
+            secrets_snapshot = [*self._cache.values(), *self._ephemeral_secrets]
         for secret in secrets_snapshot:
             if len(secret) >= 6 and secret in result:
                 result = result.replace(secret, mask_secret(secret))

@@ -40,6 +40,54 @@ hardware:
     velocity_threshold_rad_s: 0.02
     hold_duration_sec: 0.08
     confirm_timeout_sec: 1.5
+  peripherals:
+    - peripheral_id: "arm"
+      kind: "arm"
+      label: "6-DOF 机械臂本体"
+      installed: true
+      safety_critical: true
+      capabilities: ["arm", "arm_motion"]
+      sensor_id: "arm_controller"
+      driver: "b601_arm"
+    - peripheral_id: "gripper"
+      kind: "gripper"
+      label: "并行夹爪"
+      installed: true
+      safety_critical: false
+      capabilities: ["gripper"]
+      driver: "b601_gripper"
+    - peripheral_id: "camera"
+      kind: "camera"
+      label: "RGB / 深度摄像头"
+      installed: true
+      safety_critical: true
+      capabilities: ["camera", "rgb_camera", "depth_camera"]
+      sensor_id: "rgbd_camera"
+      driver: "usb_camera"
+      auto_probe: true
+    - peripheral_id: "obstacle_sensor"
+      kind: "obstacle_sensor"
+      label: "近场避障传感器"
+      installed: true
+      safety_critical: true
+      capabilities: ["obstacle_sensor"]
+      sensor_id: "obstacle_sensor"
+      driver: "tof_obstacle"
+    - peripheral_id: "mic_array"
+      kind: "mic_array"
+      label: "ReSpeaker 麦阵 (DoA)"
+      installed: true
+      safety_critical: false
+      capabilities: ["mic_array", "mic_array_doa"]
+      driver: "respeaker_xvf3800"
+      auto_probe: true
+    - peripheral_id: "force_sensor"
+      kind: "force_sensor"
+      label: "末端六维力矩传感器"
+      installed: false
+      safety_critical: false
+      capabilities: ["force_sensor"]
+      driver: "optional_ft_sensor"
 
 calibration:
   camera_to_base_version: "desk-cam-calib-v1.0"
@@ -142,6 +190,7 @@ voice:
 
 skills:
   installed_dir: "data/installed_skills"
+  library_dirs: ["skills/builtin", "data/skills/custom", "data/skills/learned"]
   allow_upload_install: true
   allow_remote_install: true
   max_package_size_mb: 10.0
@@ -149,3 +198,51 @@ skills:
   registry_url: "examples/skill_hub/index.json"
   registry_publish_url: ""
   registry_api_key_ref: "SKILL_REGISTRY_TOKEN"
+
+agent:
+  active_harness: "pydantic_ai" # pydantic_ai | claude_code | codex | external_mcp
+  prefer_plan_for_multi_step: true
+  local_fast_stop_enabled: true
+  wakeup_on_replan: true
+  wakeup_on_task_failure: false
+  max_history_turns: 12
+  sandbox_dir: "data/agent_sandboxes"
+  gateway_host: "127.0.0.1"
+  gateway_port: 8002
+  harnesses:
+    pydantic_ai:
+      enabled: true
+      model: ""
+      timeout_sec: 60.0
+    claude_code:
+      enabled: true
+      cli_path: "claude"
+      model: ""
+      timeout_sec: 90.0
+    codex:
+      enabled: true
+      cli_path: "codex"
+      model: ""
+      timeout_sec: 90.0
+    external_mcp:
+      enabled: true
+      endpoint: ""
+      timeout_sec: 60.0
+
+mcp:
+  enabled: true
+  host: "127.0.0.1"
+  port: 8001
+  mount_path: "/mcp"
+  allow_external_clients: true
+  default_external_scope: "standard"
+  token_store_file: "data/mcp_tokens.yaml"
+  tool_visibility_policy: "hide_not_installed" # hide_not_installed | show_all | hide_all_unavailable
+
+context:
+  max_history_turns: 10
+  include_disabled_tools: false
+  include_safety_sim_tools: false
+  max_recent_tasks: 5
+  max_recent_receipts: 8
+  system_prompt_override: ""

@@ -82,11 +82,33 @@ class ReBotB601Adapter(RobotAdapter):
 
     def read_sensor_health(self) -> dict[str, SensorHealth]:
         status = "online" if self._online else "offline"
-        return {
+        sensors: dict[str, SensorHealth] = {
             "arm_controller": SensorHealth(
-                sensor_id="arm_controller", status=status, fps=100.0 if self._online else 0.0
+                sensor_id="arm_controller",
+                status=status,
+                safety_critical=True,
+                fps=100.0 if self._online else 0.0,
             )
         }
+        for p in self._config.hardware.peripherals:
+            if not p.sensor_id or p.sensor_id == "arm_controller":
+                continue
+            if not p.installed:
+                sensors[p.sensor_id] = SensorHealth(
+                    sensor_id=p.sensor_id,
+                    status="not_installed",
+                    safety_critical=False,
+                    fps=0.0,
+                    error_message=f"{p.label or p.peripheral_id} is not installed",
+                )
+            else:
+                sensors[p.sensor_id] = SensorHealth(
+                    sensor_id=p.sensor_id,
+                    status=status,
+                    safety_critical=p.safety_critical,
+                    fps=30.0 if self._online else 0.0,
+                )
+        return sensors
 
     def capture_camera_objects(self) -> list[PerceivedObject]:
         raise NotImplementedError("Bind depth camera perception pipeline in real hardware deployment.")

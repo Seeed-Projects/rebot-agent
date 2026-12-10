@@ -12,14 +12,16 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rebot_agent.core.config import VoiceConfig
 from rebot_agent.core.event_bus import EventBus
 from rebot_agent.core.metrics import MetricsCollector
-from rebot_agent.core.runtime import AgentRuntime
 from rebot_agent.core.secrets import SecretStore
 from rebot_agent.models.presets import STT_VENDOR_PRESETS, TTS_VENDOR_PRESETS
+
+if TYPE_CHECKING:
+    from rebot_agent.core.runtime import AgentRuntime
 from rebot_agent.voice.base import (
     LiveSttSession,
     SttProvider,

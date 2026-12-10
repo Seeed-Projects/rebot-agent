@@ -92,11 +92,12 @@ async def test_scaffold_pack_hot_install_persist_override_and_uninstall(tmp_path
         assert inst["skill"]["origin"] == "uploaded"
         assert inst["skill"]["removable"] is True
 
-        # Invoke smoothly via natural language trigger keyword
+        # Invoke smoothly via natural language trigger keyword (hot-synced into ToolRegistry + MCP)
         res = await rt.handle_user_input("请向来宾行礼", wait_for_completion=True)
         assert res["task"] is not None
         assert res["task"]["state"] == TaskState.SUCCEEDED.value
-        assert res["intent"]["route_source"] == "dynamic_skill_registry"
+        assert res["task"]["plan"]["steps"][0]["skill_id"] == "community.custom_bow"
+        assert res["intent"]["route_source"] in {"pydantic_ai", "dynamic_skill_registry"}
 
         # Export installed zip works
         exported_bytes, fname = rt.skill_packages.export_installed_zip("community.custom_bow")

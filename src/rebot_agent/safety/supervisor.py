@@ -162,7 +162,11 @@ class SafetySupervisor:
 
         now = time.monotonic()
         self._watchdog.feed("arm_controller", arm.sampled_at)
-        self._watchdog.feed("obstacle_sensor", now)
+        obs_health = sensors.get("obstacle_sensor")
+        if obs_health is not None and obs_health.status != "not_installed" and obs_health.safety_critical:
+            self._watchdog.feed("obstacle_sensor", now)
+        else:
+            self._watchdog.unregister("obstacle_sensor")
 
         if not self._robot.is_online():
             self._enter_fault_locked(source, "Robot adapter offline during self-check", trigger_ts=now)
@@ -172,7 +176,7 @@ class SafetySupervisor:
             self._enter_estop_locked(source, "Hardware E-Stop active during self-check", trigger_ts=now)
             return False
 
-        offline = [sid for sid, h in sensors.items() if h.status == "offline"]
+        offline = [sid for sid, h in sensors.items() if h.status == "offline" and h.safety_critical]
         if offline:
             self._enter_fault_locked(
                 source, f"Critical sensor(s) offline during self-check: {offline}", trigger_ts=now
@@ -240,7 +244,10 @@ class SafetySupervisor:
 
         if self._robot.is_online() and sensors.get("arm_controller") and sensors["arm_controller"].status == "online":
             self._watchdog.feed("arm_controller", arm.sampled_at)
-        if sensors.get("obstacle_sensor") and sensors["obstacle_sensor"].status == "online":
+        obs_health = sensors.get("obstacle_sensor")
+        if obs_health is None or obs_health.status == "not_installed" or not obs_health.safety_critical:
+            self._watchdog.unregister("obstacle_sensor")
+        elif obs_health.status == "online":
             self._watchdog.feed("obstacle_sensor", now)
 
         # Already halted? Check if fault source cleared -> move to RECOVERY_REQUIRED
@@ -258,8 +265,8 @@ class SafetySupervisor:
                         )
             return
 
-        # 3. Sensor offline or watchdog expiry -> FAULT_STOP
-        offline = [sid for sid, h in sensors.items() if h.status == "offline"]
+        # 3. Critical installed sensor offline or watchdog expiry -> FAULT_STOP
+        offline = [sid for sid, h in sensors.items() if h.status == "offline" and h.safety_critical]
         if not self._robot.is_online() or offline:
             self.trigger_fault_stop(
                 "sensor_monitor",
@@ -327,7 +334,7 @@ class SafetySupervisor:
             return False
         if not self._robot.is_online():
             return False
-        if any(h.status == "offline" for h in sensors.values()):
+        if any(h.status == "offline" and h.safety_critical for h in sensors.values()):
             return False
         if any(o.distance_m <= self._config.safety.obstacle_stop_distance_m for o in obstacles):
             return False
@@ -488,8 +495,8 @@ class SafetySupervisor:
         arm = self._robot.read_arm_state()
         if not self._robot.is_online():
             return False, "Robot adapter is offline; reconnect before reset."
-        if any(h.status == "offline" for h in sensors.values()):
-            offline = [sid for sid, h in sensors.items() if h.status == "offline"]
+        if any(h.status == "offline" and h.safety_critical for h in sensors.values()):
+            offline = [sid for sid, h in sensors.items() if h.status == "offline" and h.safety_critical]
             return False, f"Cannot reset while sensor(s) offline: {offline}"
         if any(o.distance_m <= self._config.safety.obstacle_stop_distance_m for o in obstacles):
             return False, "Cannot reset while obstacle remains inside STOP zone."
