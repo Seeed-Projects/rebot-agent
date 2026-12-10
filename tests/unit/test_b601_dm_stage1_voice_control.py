@@ -1,0 +1,478 @@
+"""Stage 1 B601-DM real-adapter kinematics/safety tests & P0 voice-control skill tests.
+
+Uses a deterministic in-memory fake RebotArm SDK paired with the REAL Pinocchio DM URDF
+(`third_party/reBotArm_control_py/urdf/DM/urdf/ReBot_Arm_DM.urdf`) so every hardware safety
+invariant is verified automatically without energizing `/dev/ttyACM0`.
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from rebot_agent.core.config import load_config
+from rebot_agent.core.runtime import AgentRuntime
+from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
+from rebot_agent.world.models import Pose3D, UtteranceDoaRecord
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class _FakeJointGroup:
+    def __init__(self, name: str, num_joints: int, parent: _FakeRebotArmSDK) -> None:
+        self.name = name
+        self.num_joints = num_joints
+        self._parent = parent
+        self.enabled = False
+        self.mode = "mit"
+        self.last_vlim: np.ndarray | None = None
+
+    def mode_pos_vel(self, vlim: np.ndarray | None = None) -> bool:
+        self.mode = "pos_vel"
+        self.last_vlim = vlim.copy() if vlim is not None else None
+        return True
+
+    def mode_mit(self) -> bool:
+        self.mode = "mit"
+        return True
+
+    def enable(self) -> None:
+        self.enabled = True
+
+    def disable(self) -> None:
+        self.enabled = False
+
+    def send_pos_vel(self, pos: np.ndarray, vlim: np.ndarray | None = None) -> None:
+        self.last_vlim = vlim.copy() if vlim is not None else None
+        self._parent.apply_arm_cmd(pos, vlim)
+
+    def send_mit(self, pos: np.ndarray, **_kwargs: Any) -> None:
+        self._parent.apply_gripper_cmd(float(pos[0]))
+
+
+class _FakeRebotArmSDK:
+    """In-memory twin of `reBotArm_control_py.actuator.RebotArm` for deterministic testing."""
+
+    def __init__(self, initial_joints: list[float], initial_gripper: float = 0.8) -> None:
+        self._lock = threading.RLock()
+        self.q = np.array([*initial_joints, initial_gripper], dtype=np.float64)
+        self.qd = np.zeros(7, dtype=np.float64)
+        self.tau = np.zeros(7, dtype=np.float64)
+        self.has_gripper = True
+        self.arm = _FakeJointGroup("arm", 6, self)
+        self.gripper = _FakeJointGroup("gripper", 1, self)
+        self.connected = False
+        self.estopped = False
+        self.disconnected_at_q: list[float] | None = None
+        self.commanded_positions: list[list[float]] = []
+        self.max_observed_vlim: float = 0.0
+
+        self._running = False
+        self._thread: threading.Thread | None = None
+
+    def connect(self) -> None:
+        self.connected = True
+
+    def get_state(self, request_feedback: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        with self._lock:
+            return self.q.copy(), self.qd.copy(), self.tau.copy()
+
+    def apply_arm_cmd(self, pos: np.ndarray, vlim: np.ndarray | None) -> None:
+        with self._lock:
+            if not self.arm.enabled or self.estopped:
+                return
+            if vlim is not None:
+                self.max_observed_vlim = max(self.max_observed_vlim, float(np.max(vlim)))
+            # Track target smoothly
+            diff = pos[:6] - self.q[:6]
+            self.qd[:6] = np.clip(diff * 20.0, -0.5, 0.5)
+            self.q[:6] = pos[:6].copy()
+            self.qd[:6] = np.zeros(6)
+            self.commanded_positions.append([float(x) for x in pos[:6]])
+
+    def apply_gripper_cmd(self, target_rad: float) -> None:
+        with self._lock:
+            if not self.gripper.enabled or self.estopped:
+                return
+            self.q[6] = target_rad
+            self.qd[6] = 0.0
+
+    def start_control_loop(self, fn: Any, rate: float = 100.0) -> None:
+        self._running = True
+
+        def _worker() -> None:
+            dt = 1.0 / max(20.0, rate)
+            while self._running:
+                fn(self, dt)
+                time.sleep(dt)
+
+        self._thread = threading.Thread(target=_worker, daemon=True)
+        self._thread.start()
+
+    def stop_control_loop(self) -> None:
+        self._running = False
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def enable_all(self) -> None:
+        self.arm.enable()
+        self.gripper.enable()
+
+    def disable_all(self) -> None:
+        self.arm.disable()
+        self.gripper.disable()
+
+    def estop(self) -> None:
+        self.estopped = True
+        self.disable_all()
+
+    def disconnect(self) -> None:
+        self.stop_control_loop()
+        with self._lock:
+            self.disconnected_at_q = [float(x) for x in self.q[:6]]
+        self.disable_all()
+        self.connected = False
+
+
+def test_b601_dm_adapter_zero_jump_min_jerk_fk_ik_cancel_park_and_estop() -> None:
+    """Verify ReBotB601Adapter with real Pinocchio DM URDF + fake motor bus."""
+    cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+
+    # 1. Layer-1 unverified blocks physical connect!
+    cfg.hardware.layer1_safety_record.verified = False
+    blocked_adapter = ReBotB601Adapter(cfg, root_dir=REPO_ROOT)
+    with pytest.raises(RuntimeError, match="Layer-1"):
+        blocked_adapter.connect()
+
+    # 2. With Layer-1 verified, connect locks target to ACTUAL non-zero initial posture (zero jump!)
+    cfg.hardware.layer1_safety_record.verified = True
+    cfg.hardware.transport["control_rate_hz"] = 100.0
+    init_q = [0.25, -0.60, -0.80, 0.15, 0.10, 0.0]
+    fake_sdk = _FakeRebotArmSDK(initial_joints=init_q, initial_gripper=0.8)
+    adapter = ReBotB601Adapter(
+        cfg,
+        root_dir=REPO_ROOT,
+        sdk_arm_factory=lambda _hw: fake_sdk,
+        stream_hz=80.0,
+    )
+
+    adapter.connect()
+    try:
+        time.sleep(0.06)
+        assert adapter.is_online() is True
+        # First commanded positions MUST equal initial live posture (zero startup jump!)
+        assert fake_sdk.commanded_positions
+        assert np.allclose(fake_sdk.commanded_positions[0], init_q, atol=1e-4)
+
+        # Real Pinocchio DM URDF FK populates accurate base_link EE coordinates
+        st = adapter.read_arm_state()
+        assert st.mode == "hardware"
+        assert st.ee_pose.source == "b601_fk"
+        assert st.ee_pose.z > 0.15
+
+        # DM URDF joint limit guard rejects positive J3 (real DM J3 range is [-3.14, 0.0]!)
+        with pytest.raises(ValueError, match="outside B601 limits"):
+            adapter.move_joints([0.0, -0.45, +0.50, 0.0, 0.0, 0.0])
+
+        # Smooth minimum-jerk joint move respects conservative velocity ceiling <= 0.90 rad/s
+        res_j = adapter.move_joints([0.0, -0.45, -0.55, 0.20, 0.0, 0.0], speed_scale=1.0)
+        assert res_j.ok is True
+        assert fake_sdk.max_observed_vlim <= 0.50 + 1e-6
+
+        # Real Pinocchio DM IK move_pose reaches a valid Cartesian target
+        st_ready = adapter.read_arm_state()
+        target_pose = Pose3D(
+            x=round(st_ready.ee_pose.x + 0.03, 4),
+            y=round(st_ready.ee_pose.y + 0.02, 4),
+            z=round(st_ready.ee_pose.z + 0.02, 4),
+            frame_id="base_link",
+            unit="m",
+        )
+        res_p = adapter.move_pose(target_pose, speed_scale=0.8)
+        assert res_p.ok is True
+        time.sleep(0.05)
+        st_after = adapter.read_arm_state()
+        dist = math.sqrt(
+            (st_after.ee_pose.x - target_pose.x) ** 2
+            + (st_after.ee_pose.y - target_pose.y) ** 2
+            + (st_after.ee_pose.z - target_pose.z) ** 2
+        )
+        assert dist < 0.015
+
+        # Gripper open / close drives motor 0x07 cleanly
+        r_g0 = adapter.set_gripper(0.0)
+        assert r_g0.ok is True
+        time.sleep(0.05)
+        assert adapter.read_gripper_feedback().open_ratio <= 0.05
+
+        r_g1 = adapter.set_gripper(1.0)
+        assert r_g1.ok is True
+        time.sleep(0.05)
+        assert adapter.read_gripper_feedback().open_ratio >= 0.95
+
+        # Mid-motion cancellation holds current pose without dropping
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        res_cancel = adapter.move_joints([0.5, -0.8, -0.9, 0.0, 0.0, 0.0], cancel_event=cancel_ev)
+        assert res_cancel.ok is False
+        assert res_cancel.details.get("cancelled") is True
+
+        # Peripheral sensor health reflects B601-DM actual kit (obstacle_sensor = not_installed)
+        health = adapter.read_sensor_health()
+        assert health["arm_controller"].status == "online"
+        assert health["obstacle_sensor"].status == "not_installed"
+        assert health["obstacle_sensor"].safety_critical is False
+    finally:
+        # 3. Drop-proof disconnect MUST smoothly park to [0,0,0,0,0,0] BEFORE disabling torque!
+        adapter.disconnect(park_first=True)
+
+    assert fake_sdk.disconnected_at_q is not None
+    assert np.allclose(fake_sdk.disconnected_at_q, [0.0] * 6, atol=0.05)
+
+    # 4. E-Stop latches immediately and calls sdk.estop()
+    fake_sdk2 = _FakeRebotArmSDK(initial_joints=[0.0, -0.45, -0.55, 0.2, 0.0, 0.0])
+    adapter2 = ReBotB601Adapter(
+        cfg,
+        root_dir=REPO_ROOT,
+        sdk_arm_factory=lambda _hw: fake_sdk2,
+        stream_hz=80.0,
+    )
+    adapter2.connect()
+    try:
+        adapter2.emergency_stop("test_estop")
+        assert adapter2.is_hardware_estop_active() is True
+        assert fake_sdk2.estopped is True
+        r_blocked = adapter2.home()
+        assert r_blocked.ok is False
+    finally:
+        adapter2.disconnect(park_first=False)
+
+
+def test_b601_dm_fail_closed_on_missing_or_faulted_motor_feedback() -> None:
+    """Verify connect() refuses to enable motors if ANY motor has None feedback or fault status."""
+    from types import SimpleNamespace
+
+    cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg.hardware.layer1_safety_record.verified = True
+
+    class _FakeMotor:
+        def __init__(self, state: Any | None) -> None:
+            self._state = state
+
+        def request_feedback(self) -> None:
+            pass
+
+        def get_state(self) -> Any | None:
+            return self._state
+
+    class _FakeCtrl:
+        def poll_feedback_once(self) -> None:
+            pass
+
+    def _make_sdk_with_states(states: dict[str, Any | None]) -> _FakeRebotArmSDK:
+        sdk = _FakeRebotArmSDK(initial_joints=[0.0] * 6)
+        sdk._all_joints = [  # type: ignore[attr-defined]
+            SimpleNamespace(name=f"joint{i}", motor_id=i, feedback_id=0x10 + i, model="4340P")
+            for i in range(1, 7)
+        ] + [SimpleNamespace(name="gripper", motor_id=7, feedback_id=0x17, model="4310")]
+        sdk._motor_map = {name: _FakeMotor(states.get(name)) for name in [j.name for j in sdk._all_joints]}  # type: ignore[attr-defined]
+        sdk._ctrl_map = {"damiao": _FakeCtrl()}  # type: ignore[attr-defined]
+        return sdk
+
+    # Case 1: Wrong serial port (e.g. USB camera on /dev/ttyACM0) -> all motors return None!
+    silent_sdk = _make_sdk_with_states({})
+    adapter_silent = ReBotB601Adapter(cfg, root_dir=REPO_ROOT, sdk_arm_factory=lambda _hw: silent_sdk)
+    with pytest.raises(RuntimeError, match="no CAN response"):
+        adapter_silent.connect()
+    assert silent_sdk.arm.enabled is False
+    assert silent_sdk.gripper.enabled is False
+    assert silent_sdk.connected is False
+
+    # Case 2: Under-voltage fault (0x09) on joint2 -> MUST refuse to enable motors!
+    ok_state = SimpleNamespace(status_code=0, fault_code=0, pos=0.0, vel=0.0, torq=0.0, t_mos=25.0, t_rotor=24.0)
+    fault_state = SimpleNamespace(status_code=0x09, fault_code=0x09, pos=0.0, vel=0.0, torq=0.0, t_mos=25.0, t_rotor=24.0)
+    states_fault = {f"joint{i}": ok_state for i in range(1, 7)}
+    states_fault["joint2"] = fault_state
+    states_fault["gripper"] = ok_state
+    fault_sdk = _make_sdk_with_states(states_fault)
+    adapter_fault = ReBotB601Adapter(cfg, root_dir=REPO_ROOT, sdk_arm_factory=lambda _hw: fault_sdk)
+    with pytest.raises(RuntimeError, match="FAULT_UNDER_VOLTAGE"):
+        adapter_fault.connect()
+    assert fault_sdk.arm.enabled is False
+    assert fault_sdk.connected is False
+
+
+def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None:
+    """Regression test: AgentRuntime(configs/hardware_b601_dm.yaml) initializes HardwareProfileManager cleanly."""
+    cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "b601_init.db")
+    cfg.skills.installed_dir = str(tmp_path / "data" / "installed_skills")
+
+    rt = AgentRuntime(config=cfg, root_dir=REPO_ROOT)
+    assert isinstance(rt.robot, ReBotB601Adapter)
+    assert rt.robot.is_peripheral_installed("gripper") is True
+    assert rt.robot.is_peripheral_installed("obstacle_sensor") is False
+
+    # Hot-toggling a peripheral via HardwareProfileManager syncs cleanly to ReBotB601Adapter
+    rt.hardware_profile.set_peripheral_installed("gripper", False)
+    assert rt.robot.is_peripheral_installed("gripper") is False
+    rt.hardware_profile.set_peripheral_installed("gripper", True)
+    assert rt.robot.is_peripheral_installed("gripper") is True
+
+
+def test_b601_dm_gripper_stall_protection_and_negative_stroke() -> None:
+    """Verify hard-stop stall relaxes target thermally & supports inverted/negative open stroke."""
+    cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg.hardware.layer1_safety_record.verified = True
+    cfg.hardware.transport["control_rate_hz"] = 100.0
+    cfg.hardware.transport["gripper_closed_rad"] = 0.0
+    cfg.hardware.transport["gripper_open_rad"] = 1.0
+
+    class _StallingGripperSDK(_FakeRebotArmSDK):
+        def apply_gripper_cmd(self, target_rad: float) -> None:
+            with self._lock:
+                if not self.gripper.enabled or self.estopped:
+                    return
+                # Simulate hard mechanical stop at +0.184 rad
+                if target_rad > 0.184:
+                    self.q[6] = 0.184
+                    self.qd[6] = 0.0
+                    self.tau[6] = 1.65
+                else:
+                    self.q[6] = target_rad
+                    self.qd[6] = 0.0
+                    self.tau[6] = 0.05
+
+    sdk_stall = _StallingGripperSDK(initial_joints=[0.0] * 6, initial_gripper=0.184)
+    adapter = ReBotB601Adapter(cfg, root_dir=REPO_ROOT, sdk_arm_factory=lambda _hw: sdk_stall, stream_hz=80.0)
+    adapter.connect()
+    try:
+        res = adapter.set_gripper(1.0)
+        assert res.ok is False
+        assert "stalled" in res.message.lower()
+        assert "--monitor" in res.message
+        # Target MUST be relaxed back onto 0.184 rad to protect motor thermals!
+        assert adapter._gripper_target_rad == pytest.approx(0.184, abs=0.01)
+    finally:
+        adapter.disconnect(park_first=False)
+
+    # Inverted/negative open stroke (e.g. closed=0.0, open=-3.0 rad) works cleanly
+    cfg2 = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg2.hardware.layer1_safety_record.verified = True
+    cfg2.hardware.transport["control_rate_hz"] = 100.0
+    cfg2.hardware.transport["gripper_closed_rad"] = 0.0
+    cfg2.hardware.transport["gripper_open_rad"] = -3.0
+    sdk_neg = _FakeRebotArmSDK(initial_joints=[0.0] * 6, initial_gripper=0.0)
+    adapter2 = ReBotB601Adapter(cfg2, root_dir=REPO_ROOT, sdk_arm_factory=lambda _hw: sdk_neg, stream_hz=80.0)
+    adapter2.connect()
+    try:
+        r_open = adapter2.set_gripper(1.0)
+        assert r_open.ok is True
+        time.sleep(0.05)
+        assert adapter2.read_gripper_feedback().open_ratio >= 0.95
+        assert sdk_neg.q[6] == pytest.approx(-3.0, abs=0.05)
+    finally:
+        adapter2.disconnect(park_first=False)
+
+
+@pytest.mark.asyncio
+async def test_stage1_p0_voice_tools_and_skills_end_to_end(tmp_path: Path) -> None:
+    """Verify all 6 Stage-1 P0 voice tools & demo workflow end-to-end through AgentRuntime."""
+    cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "stage1_voice.db")
+    cfg.skills.installed_dir = str(tmp_path / "data" / "installed_skills")
+
+    rt = AgentRuntime(config=cfg, root_dir=REPO_ROOT, motion_step_delay_sec=0.003)
+    await rt.start()
+    try:
+        # Disable camera & calibration to prove Stage 1 voice control works completely camera-free!
+        rt.hardware_profile.set_peripheral_installed("camera", False)
+        rt.world.set_calibration(valid=False, version="uncalibrated_stage1")
+
+        # 1. Verify all P0 tools are exposed in MCP ToolRegistry
+        visible = {
+            s.name
+            for s in rt.tool_registry.list_specs(
+                enabled_only=True, mcp_only=True, visibility_policy="hide_not_installed"
+            )
+        }
+        assert {
+            "home_arm",
+            "park_arm",
+            "move_relative",
+            "move_joints",
+            "control_gripper",
+            "turn_to_speaker",
+            "express_emotion",
+        }.issubset(visible)
+
+        # 2. Voice command: relative jog ("往前移5厘米")
+        pose_before = rt.robot.read_arm_state().ee_pose
+        r_rel = await rt.handle_user_input("往前移5厘米", session_id="s1", wait_for_completion=True)
+        assert r_rel["task"]["state"] == "SUCCEEDED"
+        pose_after = rt.robot.read_arm_state().ee_pose
+        assert pose_after.x == pytest.approx(pose_before.x + 0.05, abs=0.015)
+
+        # 3. Voice command: standalone gripper ("合上夹爪" -> "张开夹爪")
+        r_close = await rt.handle_user_input("合上夹爪", session_id="s1", wait_for_completion=True)
+        assert r_close["task"]["state"] == "SUCCEEDED"
+        assert rt.robot.read_gripper_feedback().open_ratio <= 0.1
+
+        r_open = await rt.handle_user_input("张开夹爪", session_id="s1", wait_for_completion=True)
+        assert r_open["task"]["state"] == "SUCCEEDED"
+        assert rt.robot.read_gripper_feedback().open_ratio >= 0.9
+
+        # 4. Voice command: single-joint turn ("底座向左转20度")
+        j1_before = rt.robot.read_arm_state().joint_positions_rad[0]
+        r_j1 = await rt.handle_user_input("底座向左转20度", session_id="s1", wait_for_completion=True)
+        assert r_j1["task"]["state"] == "SUCCEEDED"
+        j1_after = rt.robot.read_arm_state().joint_positions_rad[0]
+        assert j1_after == pytest.approx(j1_before + math.radians(20.0), abs=0.05)
+
+        # 5. Voice command: ReSpeaker DoA turn_to_speaker ("面向我这边")
+        rt.world.record_utterance_doa(
+            UtteranceDoaRecord(
+                utterance_id="utt-doa-1",
+                raw_doa_deg=35,
+                adjusted_doa_deg=35,
+                vad_active=True,
+            )
+        )
+        r_doa = await rt.handle_user_input("面向我这边", session_id="s1", wait_for_completion=True)
+        assert r_doa["task"]["state"] == "SUCCEEDED"
+        assert rt.robot.read_arm_state().joint_positions_rad[0] == pytest.approx(
+            math.radians(35.0), abs=0.05
+        )
+
+        # 6. Voice command: wave hello ("挥挥手打个招呼")
+        r_wave = await rt.handle_user_input("挥挥手打个招呼", session_id="s1", wait_for_completion=True)
+        assert r_wave["task"]["state"] == "SUCCEEDED"
+
+        # 7. Voice command: safe fold / park ("收起来休息吧")
+        r_park = await rt.handle_user_input("收起来休息吧", session_id="s1", wait_for_completion=True)
+        assert r_park["task"]["state"] == "SUCCEEDED"
+        assert np.allclose(rt.robot.read_arm_state().joint_positions_rad, [0.0] * 6, atol=0.05)
+
+        # 8. Built-in Stage 1 DAG workflow `voice-control-demo` runs cleanly with NO camera!
+        wf_res = await rt.robot_runtime.call_tool(
+            "run_skill_workflow",
+            {"skill_name": "voice-control-demo", "wait": True},
+        )
+        assert wf_res.ok is True
+        assert wf_res.status == "success"
+
+        # 9. Disabling gripper dynamically hides & blocks `control_gripper` with HARDWARE_UNAVAILABLE
+        rt.hardware_profile.set_peripheral_installed("gripper", False)
+        blocked_g = await rt.robot_runtime.call_tool("control_gripper", {"action": "open"})
+        assert blocked_g.ok is False
+        assert blocked_g.error_code == "HARDWARE_UNAVAILABLE"
+    finally:
+        await rt.stop()

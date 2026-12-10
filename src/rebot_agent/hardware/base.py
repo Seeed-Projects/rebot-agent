@@ -26,6 +26,7 @@ class MotionCommandType(StrEnum):
     MOVE_JOINTS = "move_joints"
     SET_GRIPPER = "set_gripper"
     HOME = "home"
+    PARK = "park"
     EMOTION = "emotion"
     TRACK_STEP = "track_step"
 
@@ -141,6 +142,15 @@ class RobotAdapter(ABC):
         cancel_event: threading.Event | None = None,
     ) -> MotionResult:
         ...
+
+    def park(
+        self,
+        *,
+        speed_scale: float = 0.5,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        """Move smoothly to a safe folded/resting park pose prior to disabling torque."""
+        return self.home(speed_scale=speed_scale, cancel_event=cancel_event)
 
     @abstractmethod
     def soft_stop(self) -> float:

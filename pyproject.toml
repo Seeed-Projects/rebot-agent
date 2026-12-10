@@ -36,6 +36,10 @@ dev = [
     "pytest-cov>=5.0.0",
     "ruff>=0.7.0",
 ]
+hardware = [
+    "pin>=3.9.0",
+    "motorbridge>=0.4.9",
+]
 
 [project.scripts]
 rebot-agent = "rebot_agent.main:cli"

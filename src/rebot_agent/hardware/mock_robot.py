@@ -577,8 +577,6 @@ class MockRobotAdapter(RobotAdapter):
         with self._lock:
             if not self._online:
                 return MotionResult(ok=False, message="Robot adapter offline")
-            if not self.is_peripheral_installed("gripper"):
-                return MotionResult(ok=False, message="Gripper is not installed on this robot")
             if self._estop_latched or self._hw_estop_active:
                 return MotionResult(ok=False, message="E-Stop latched; motion rejected")
             self._motion_dispatch_count += 1
@@ -717,6 +715,18 @@ class MockRobotAdapter(RobotAdapter):
             source="home_config",
         )
         return self.move_pose(home_pose, speed_scale=speed_scale, cancel_event=cancel_event)
+
+    def park(
+        self,
+        *,
+        speed_scale: float = 0.5,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        return self.move_joints(
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            speed_scale=min(0.6, speed_scale),
+            cancel_event=cancel_event,
+        )
 
     def soft_stop(self) -> float:
         with self._lock:

@@ -164,6 +164,11 @@ class CalibrationService:
         return self._camera
 
     @property
+    def active_bundle(self) -> CalibrationBundle | None:
+        with self._lock:
+            return self._active_bundle.model_copy(deep=True) if self._active_bundle else None
+
+    @property
     def storage(self) -> CalibrationStorage:
         return self._storage
 

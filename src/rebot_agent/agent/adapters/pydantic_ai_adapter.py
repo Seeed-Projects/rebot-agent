@@ -17,6 +17,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -282,6 +283,12 @@ def _build_simulation_mcp_model(
             if tname == "home_arm":
                 return ModelResponse(parts=[TextPart(content="机械臂已回到初始复位位置。")])
 
+            if tname == "park_arm":
+                return ModelResponse(parts=[TextPart(content=msg_text or "机械臂已平滑收拢至安全停靠位。")])
+
+            if tname in ("control_gripper", "move_relative", "move_joints", "turn_to_speaker"):
+                return ModelResponse(parts=[TextPart(content=msg_text or f"动作 {tname} 已完成。")])
+
             if tname == "get_robot_state":
                 safety_st = (data.get("safety") or {}).get("state", "UNKNOWN")
                 pose = (data.get("arm") or {}).get("ee_pose") or {}
@@ -416,6 +423,127 @@ def _build_simulation_mcp_model(
                     parts=[ToolCallPart(tool_name="get_robot_state", args={}, tool_call_id="call_state_1")]
                 )
 
+        # Park / fold arm safely -> Direct Tool Call
+        if any(k in low for k in ("收起来", "收臂", "休息吧", "停靠", "准备关机", "park arm", "fold arm")):
+            if "park_arm" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="park_arm",
+                            args={"speed_scale": 0.5, "wait": wait_for_completion},
+                            tool_call_id="call_park_1",
+                        )
+                    ]
+                )
+
+        # Standalone Gripper Open / Close / Half -> Direct Tool Call
+        if any(k in low for k in ("夹爪", "爪子", "gripper")):
+            if "control_gripper" in available_names:
+                if any(k in low for k in ("半开", "一半", "half")):
+                    g_act = "half"
+                elif any(k in low for k in ("闭", "合", "夹紧", "关", "close")):
+                    g_act = "close"
+                else:
+                    g_act = "open"
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="control_gripper",
+                            args={"action": g_act, "wait": wait_for_completion},
+                            tool_call_id="call_grip_1",
+                        )
+                    ]
+                )
+            miss_msg = _hw_missing_reply(["gripper", "arm"], "夹爪控制")
+            if miss_msg:
+                return ModelResponse(parts=[TextPart(content=miss_msg)])
+
+        # Turn toward speaker using ReSpeaker DoA -> Direct Tool Call
+        if any(k in low for k in ("面向我", "看我这边", "转向我", "朝向我", "看着我", "turn to me", "face me")):
+            if "turn_to_speaker" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="turn_to_speaker",
+                            args={"speed_scale": 0.5, "wait": wait_for_completion},
+                            tool_call_id="call_doa_turn_1",
+                        )
+                    ]
+                )
+            miss_msg = _hw_missing_reply(["mic_array_doa", "arm"], "声源转向")
+            if miss_msg:
+                return ModelResponse(parts=[TextPart(content=miss_msg)])
+
+        # Incremental Cartesian relative jog ("往前移5厘米 / 抬高一点 / 往左移...") -> Direct Tool Call
+        if "move_relative" in available_names and any(
+            k in low
+            for k in (
+                "往前", "向前", "往后", "向后", "往左", "向左", "往右", "向右",
+                "抬高", "往上", "向上", "降低", "往下", "向下",
+                "move forward", "move back", "move left", "move right", "move up", "move down",
+            )
+        ) and not any(k in low for k in ("底座", "关节", "转")):
+            m_cm = re.search(r"(\d+(?:\.\d+)?)\s*(?:厘米|公分|cm)", low)
+            m_mm = re.search(r"(\d+(?:\.\d+)?)\s*(?:毫米|mm)", low)
+            step_m = 0.05
+            if m_cm:
+                step_m = min(0.20, max(0.01, float(m_cm.group(1)) / 100.0))
+            elif m_mm:
+                step_m = min(0.20, max(0.005, float(m_mm.group(1)) / 1000.0))
+            dx, dy, dz = 0.0, 0.0, 0.0
+            if any(k in low for k in ("往前", "向前", "forward")):
+                dx += step_m
+            if any(k in low for k in ("往后", "向后", "back")):
+                dx -= step_m
+            if any(k in low for k in ("往左", "向左", "left")):
+                dy += step_m
+            if any(k in low for k in ("往右", "向右", "right")):
+                dy -= step_m
+            if any(k in low for k in ("抬高", "往上", "向上", "up")):
+                dz += step_m
+            if any(k in low for k in ("降低", "往下", "向下", "down")):
+                dz -= step_m
+            if dx != 0.0 or dy != 0.0 or dz != 0.0:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="move_relative",
+                            args={
+                                "dx_m": round(dx, 4),
+                                "dy_m": round(dy, 4),
+                                "dz_m": round(dz, 4),
+                                "speed_scale": 0.5,
+                                "wait": wait_for_completion,
+                            },
+                            tool_call_id="call_rel_1",
+                        )
+                    ]
+                )
+
+        # Single-joint voice turn ("底座向左转20度") -> Direct Tool Call
+        if "move_joints" in available_names and any(k in low for k in ("底座", "一号关节", "j1", "关节")):
+            m_deg = re.search(r"(\d+(?:\.\d+)?)\s*(?:度|deg|°)", low)
+            deg = min(45.0, max(5.0, float(m_deg.group(1)))) if m_deg else 20.0
+            sign = -1.0 if any(k in low for k in ("右", "顺时针", "right")) else 1.0
+            j_idx = 1
+            m_j = re.search(r"(?:第|j)\s*([1-6])", low)
+            if m_j:
+                j_idx = int(m_j.group(1))
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="move_joints",
+                        args={
+                            "joint_index": j_idx,
+                            "delta_deg": round(sign * deg, 1),
+                            "speed_scale": 0.5,
+                            "wait": wait_for_completion,
+                        },
+                        tool_call_id="call_joint_1",
+                    )
+                ]
+            )
+
         # Home arm -> Direct Tool Call
         if any(k in low for k in ("复位", "回零", "归位", "回到初始", "home")):
             if "home_arm" in available_names:
@@ -428,6 +556,17 @@ def _build_simulation_mcp_model(
                         )
                     ]
                 )
+
+        if any(k in low for k in ("跟拍", "追踪手持物", "跟踪手持物", "track_visual_target")):
+            if "track_visual_target" in available_names:
+                if any(k in low for k in ("已居中", "已放在画面中央", "跟拍中央", "跟拍画面中央")):
+                    return ModelResponse(parts=[ToolCallPart(
+                        tool_name="track_visual_target", args={}, tool_call_id="call_visual_follow"
+                    )])
+                return ModelResponse(parts=[TextPart(content="请把目标放在画面中央，准备好后说「跟拍中央目标」。")])
+            miss_msg = _hw_missing_reply(["camera", "arm"], "视觉跟拍")
+            if miss_msg:
+                return ModelResponse(parts=[TextPart(content=miss_msg)])
 
         # Hand/target tracking -> Direct Tool Call (persistent service)
         if any(k in low for k in ("跟着我的手", "跟着手", "追踪手", "手部追踪", "track hand")):
@@ -447,6 +586,7 @@ def _build_simulation_mcp_model(
 
         # Emotions -> Direct Tool Call
         for kws, emo in (
+            (("挥挥手", "挥手", "打招呼", "打个招呼", "wave", "say hello"), "wave"),
             (("点个头", "点头", "nod"), "nod"),
             (("摇个头", "摇头", "shake"), "shake"),
             (("心情不太好", "不开心", "难过", "有点累", "安慰"), "comfort"),

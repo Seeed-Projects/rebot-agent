@@ -39,6 +39,7 @@ from rebot_agent.skills.mock.manipulation_skills import (
     PlaceObjectSkill,
 )
 from rebot_agent.skills.mock.perception_skills import DetectObjectsSkill, LocateObjectSkill
+from rebot_agent.skills.nanotrack.skill import NanoTrackSkill
 from rebot_agent.skills.observation import ObservationAdapter
 from rebot_agent.skills.package_manager import SkillPackageManager
 from rebot_agent.skills.registry import SkillRegistry
@@ -185,7 +186,7 @@ class RobotRuntime:
         if kind == "mock":
             return MockRobotAdapter(self.config, motion_step_delay_sec=motion_step_delay_sec)
         if kind in ("rebot_b601_dm", "rebot_b601_rs"):
-            return ReBotB601Adapter(self.config)
+            return ReBotB601Adapter(self.config, root_dir=self._root_dir)
         if kind == "ros2":
             return Ros2RobotAdapter(self.config)
         return MockRobotAdapter(self.config, motion_step_delay_sec=motion_step_delay_sec)
@@ -197,6 +198,7 @@ class RobotRuntime:
         self.skills.register(PickObjectSkill())
         self.skills.register(PlaceObjectSkill())
         self.skills.register(HomeArmSkill())
+        self.skills.register(NanoTrackSkill(self.calibration, self.config.hardware.model_name))
 
         try:
             from rebot_agent.skills.examples.desk_greeting_skill import DeskGreetingSkill
@@ -206,7 +208,19 @@ class RobotRuntime:
                 SimulateObstacleSkill,
             )
             from rebot_agent.skills.mock.tracking_skills import TrackTargetSkill
+            from rebot_agent.skills.mock.voice_control_skills import (
+                ControlGripperSkill,
+                MoveJointsSkill,
+                MoveRelativeSkill,
+                ParkArmSkill,
+                TurnToSpeakerSkill,
+            )
 
+            self.skills.register(MoveRelativeSkill())
+            self.skills.register(ControlGripperSkill())
+            self.skills.register(MoveJointsSkill())
+            self.skills.register(ParkArmSkill())
+            self.skills.register(TurnToSpeakerSkill())
             self.skills.register(TrackTargetSkill())
             self.skills.register(ExpressEmotionSkill())
             self.skills.register(SimulateObstacleSkill())

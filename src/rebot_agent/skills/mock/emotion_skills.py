@@ -20,37 +20,46 @@ from rebot_agent.skills.sdk import (
     SkillResult,
 )
 
+# Verified via Pinocchio FK on ReBot_Arm_DM.urdf:
+# joint2 ∈ [-3.14, 0.0], joint3 ∈ [-3.14, 0.0], joint4 ∈ [-1.87, 1.57], joint5 ∈ [-1.57, 1.57]
+# All keyframes stay safely above desktop (z >= 0.25m) and within both DM URDF & mock limits.
 _EMOTION_TRAJECTORIES: dict[str, list[list[float]]] = {
     "nod": [
-        [0.0, -0.35, 0.70, 0.0, 0.65, 0.0],
-        [0.0, -0.35, 0.70, 0.0, 0.30, 0.0],
-        [0.0, -0.35, 0.70, 0.0, 0.45, 0.0],
+        [0.0, -0.45, -0.55, 0.35, 0.0, 0.0],
+        [0.0, -0.45, -0.55, -0.10, 0.0, 0.0],
+        [0.0, -0.45, -0.55, 0.20, 0.0, 0.0],
     ],
     "shake": [
-        [0.22, -0.35, 0.70, 0.0, 0.45, 0.0],
-        [-0.22, -0.35, 0.70, 0.0, 0.45, 0.0],
-        [0.0, -0.35, 0.70, 0.0, 0.45, 0.0],
+        [0.20, -0.45, -0.55, 0.20, 0.20, 0.0],
+        [-0.20, -0.45, -0.55, 0.20, -0.20, 0.0],
+        [0.0, -0.45, -0.55, 0.20, 0.0, 0.0],
+    ],
+    "wave": [
+        [0.0, -0.75, -0.90, 0.15, 0.40, 0.25],
+        [0.0, -0.75, -0.90, 0.15, -0.40, -0.25],
+        [0.0, -0.75, -0.90, 0.15, 0.40, 0.25],
+        [0.0, -0.45, -0.55, 0.20, 0.0, 0.0],
     ],
     "happy": [
-        [0.15, -0.25, 0.55, 0.15, 0.35, 0.2],
-        [-0.15, -0.25, 0.55, -0.15, 0.35, -0.2],
-        [0.0, -0.35, 0.70, 0.0, 0.45, 0.0],
+        [0.14, -0.55, -0.70, 0.25, 0.20, 0.20],
+        [-0.14, -0.55, -0.70, 0.25, -0.20, -0.20],
+        [0.0, -0.45, -0.55, 0.20, 0.0, 0.0],
     ],
     "curious": [
-        [0.10, -0.30, 0.65, 0.35, 0.40, 0.30],
-        [0.0, -0.35, 0.70, 0.0, 0.45, 0.0],
+        [0.10, -0.50, -0.65, 0.30, 0.35, 0.30],
+        [0.0, -0.45, -0.55, 0.20, 0.0, 0.0],
     ],
     "comfort": [
-        [0.0, -0.40, 0.75, 0.0, 0.55, 0.0],
-        [0.08, -0.38, 0.72, 0.0, 0.50, 0.0],
-        [-0.08, -0.38, 0.72, 0.0, 0.50, 0.0],
-        [0.0, -0.35, 0.70, 0.0, 0.45, 0.0],
+        [0.0, -0.40, -0.50, 0.25, 0.0, 0.0],
+        [0.08, -0.42, -0.52, 0.22, 0.0, 0.0],
+        [-0.08, -0.42, -0.52, 0.22, 0.0, 0.0],
+        [0.0, -0.45, -0.55, 0.20, 0.0, 0.0],
     ],
 }
 
 
 class ExpressEmotionInput(BaseModel):
-    emotion: Literal["nod", "shake", "happy", "curious", "comfort"] = Field(default="nod")
+    emotion: Literal["nod", "shake", "wave", "happy", "curious", "comfort"] = Field(default="nod")
     speed_scale: float = Field(default=0.5, ge=0.1, le=0.8)
 
 
@@ -67,12 +76,13 @@ class ExpressEmotionSkill(BaseSkill[ExpressEmotionInput, ExpressEmotionOutput]):
         return SkillManifest(
             skill_id="emotion.express",
             name="情绪表达动作",
-            description="执行点头、摇头、开心、疑惑、安抚等轻幅拟人化机械臂交互动作。",
-            version="0.1.0",
+            description="执行点头、摇头、挥手打招呼、开心、疑惑、安抚等轻幅拟人化机械臂交互动作（适配 B601-DM 实机安全限位）。",
+            version="0.2.0",
             category="emotion",
             preconditions=["safety_ready"],
             expected_postconditions=["emotion_completed"],
             required_resources=[HardwareResource.ARM_MOTION],
+            required_hardware=["arm"],
             safety_level=SafetyLevel.LOW_RISK,
             side_effect_level=SideEffectLevel.REVERSIBLE,
             timeout_sec=12.0,

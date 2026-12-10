@@ -353,7 +353,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await repo.init()
-        await rt.start(start_mcp_http=start_mcp_http)
+        try:
+            await rt.start(start_mcp_http=start_mcp_http)
+        except Exception:
+            await repo.close()
+            raise
         unsub = rt.event_bus.subscribe("*", _on_bus_event)
 
         async def _telemetry_pusher() -> None:

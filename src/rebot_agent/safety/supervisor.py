@@ -292,8 +292,10 @@ class SafetySupervisor:
             return
 
         limits = self._config.hardware.arm_limits
+        # Allow a small live-encoder deadband (0.06 rad ≈ 3.4°) for resting zero sag (e.g. B601-DM J2/J3 at 0.0);
+        # MotionGuard still strictly enforces commanded targets within [joint_min_rad, joint_max_rad].
         for idx, pos in enumerate(arm.joint_positions_rad):
-            if pos < limits.joint_min_rad[idx] - 0.02 or pos > limits.joint_max_rad[idx] + 0.02:
+            if pos < limits.joint_min_rad[idx] - 0.06 or pos > limits.joint_max_rad[idx] + 0.06:
                 self.trigger_fault_stop(
                     "joint_limit_monitor",
                     f"Joint J{idx + 1} exceeded safe angle limit ({pos:.3f}rad)",
