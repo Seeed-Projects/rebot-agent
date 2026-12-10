@@ -84,8 +84,8 @@ async def test_2a_acceptance_2_empty_grasp_plugin_reports_success_halted_single_
     try:
         robot = rt.robot
         assert isinstance(robot, MockRobotAdapter)
-        pick_skill = rt.skills.get("arm.pick_object")
-        place_skill = rt.skills.get("arm.place_object")
+        pick_skill = rt.skills.get("sim.pick_object")
+        place_skill = rt.skills.get("sim.place_object")
         assert pick_skill is not None and place_skill is not None
         pick_skill.reset_dispatch_count()
         place_skill.reset_dispatch_count()
@@ -136,8 +136,8 @@ async def test_2a_acceptance_3a_cancel_during_motion_blocks_second_cmd_until_set
                 PlanStep(
                     step_id="m1",
                     title="移动到右侧",
-                    skill_id="arm.move_to_pose",
-                    params={"x": 0.45, "y": -0.25, "z": 0.20, "speed_scale": 0.5},
+                    skill_id="arm.control",
+                    params={"action": "move_to_pose", "x": 0.45, "y": -0.25, "z": 0.20, "speed_scale": 0.5},
                 )
             ],
         )
@@ -160,8 +160,8 @@ async def test_2a_acceptance_3a_cancel_during_motion_blocks_second_cmd_until_set
                 PlanStep(
                     step_id="m2",
                     title="抢占移动",
-                    skill_id="arm.move_to_pose",
-                    params={"x": 0.30, "y": 0.15, "z": 0.22},
+                    skill_id="arm.control",
+                    params={"action": "move_to_pose", "x": 0.30, "y": 0.15, "z": 0.22},
                 )
             ],
         )
@@ -202,8 +202,8 @@ async def test_2a_acceptance_3b_cancel_settling_timeout_enters_fault_and_keeps_m
                 PlanStep(
                     step_id="m1",
                     title="移动",
-                    skill_id="arm.move_to_pose",
-                    params={"x": 0.45, "y": 0.20, "z": 0.20, "speed_scale": 0.5},
+                    skill_id="arm.control",
+                    params={"action": "move_to_pose", "x": 0.45, "y": 0.20, "z": 0.20, "speed_scale": 0.5},
                 )
             ],
         )
@@ -227,8 +227,8 @@ async def test_2a_acceptance_3b_cancel_settling_timeout_enters_fault_and_keeps_m
                 PlanStep(
                     step_id="m_new",
                     title="复位",
-                    skill_id="arm.home",
-                    params={},
+                    skill_id="arm.control",
+                    params={"action": "home"},
                 )
             ],
         )

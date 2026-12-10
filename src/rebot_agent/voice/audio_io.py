@@ -1136,7 +1136,7 @@ class HardwareAudioController:
                         intent_dump = interaction.get("intent") or {}
                         # Suppress duplicate proactive task_result TTS for any task whose terminal
                         # result was ALREADY returned to the Agent in this turn's tool calls
-                        # (either inline wait=True or via get_task_status/get_plan_status).
+                        # (either inline wait=True or via task_control(action="status")).
                         for tc in interaction.get("tool_calls") or []:
                             if not isinstance(tc, dict):
                                 continue
@@ -1153,7 +1153,7 @@ class HardwareAudioController:
                                 "cancelled",
                             ):
                                 reported_in_turn_tasks.add(res_tid)
-                            if tc.get("tool_name") in ("get_task_status", "get_plan_status"):
+                            if tc.get("tool_name") == "task_control" and str(args_d.get("action") or "") == "status":
                                 data_d = res_d.get("data") if isinstance(res_d.get("data"), dict) else {}
                                 polled_state = str(data_d.get("state") or "").upper()
                                 polled_tid = str(data_d.get("task_id") or args_d.get("task_id") or "")

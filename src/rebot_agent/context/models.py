@@ -67,7 +67,7 @@ class AgentContextBundle(BaseModel):
             sections.extend(
                 [
                     "",
-                    "## Skill Catalog (按需调用 load_skill / run_skill_workflow)",
+                    "## Skill Catalog (按需调用 skill_manage(action='load'|'run_workflow'))",
                     "\n".join(skill_lines),
                 ]
             )

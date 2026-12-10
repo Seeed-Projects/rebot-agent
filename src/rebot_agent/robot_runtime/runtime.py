@@ -32,14 +32,13 @@ from rebot_agent.robot_runtime.tools.models import ToolCallResult
 from rebot_agent.robot_runtime.tools.registry import ToolRegistry
 from rebot_agent.robot_runtime.tools.runtime import ToolRuntime
 from rebot_agent.safety.supervisor import SafetySupervisor
-from rebot_agent.skills.mock.manipulation_skills import (
-    HomeArmSkill,
-    MoveToPoseSkill,
-    PickObjectSkill,
-    PlaceObjectSkill,
+from rebot_agent.skills.builtin import (
+    ArmControlSkill,
+    GripperControlSkill,
+    InteractionControlSkill,
+    NanoTrackSkill,
+    VisionInspectSkill,
 )
-from rebot_agent.skills.mock.perception_skills import DetectObjectsSkill, LocateObjectSkill
-from rebot_agent.skills.nanotrack.skill import NanoTrackSkill
 from rebot_agent.skills.observation import ObservationAdapter
 from rebot_agent.skills.package_manager import SkillPackageManager
 from rebot_agent.skills.registry import SkillRegistry
@@ -193,42 +192,24 @@ class RobotRuntime:
         return MockRobotAdapter(self.config, motion_step_delay_sec=motion_step_delay_sec)
 
     def _register_default_skills(self) -> None:
-        self.skills.register(DetectObjectsSkill())
-        self.skills.register(LocateObjectSkill())
-        self.skills.register(MoveToPoseSkill())
-        self.skills.register(PickObjectSkill())
-        self.skills.register(PlaceObjectSkill())
-        self.skills.register(HomeArmSkill())
+        # 1. Core built-in production/hybrid skills (real B601 hardware + desktop simulation)
+        self.skills.register(ArmControlSkill())
+        self.skills.register(GripperControlSkill())
+        self.skills.register(InteractionControlSkill())
+        self.skills.register(VisionInspectSkill())
         self.skills.register(NanoTrackSkill(self.calibration, self.config.hardware.model_name))
 
-        try:
-            from rebot_agent.skills.examples.desk_greeting_skill import DeskGreetingSkill
-            from rebot_agent.skills.mock.emotion_skills import ExpressEmotionSkill
-            from rebot_agent.skills.mock.safety_sim_skills import (
-                SimulateEstopSkill,
-                SimulateObstacleSkill,
-            )
-            from rebot_agent.skills.mock.tracking_skills import TrackTargetSkill
-            from rebot_agent.skills.mock.voice_control_skills import (
-                ControlGripperSkill,
-                MoveJointsSkill,
-                MoveRelativeSkill,
-                ParkArmSkill,
-                TurnToSpeakerSkill,
+        # 2. Simulation-only 3D pick-and-place skills (NEVER registered or exposed on real B601 hardware!)
+        if self.robot.is_simulation:
+            from rebot_agent.skills.simulation import (
+                LocateObjectSkill,
+                PickObjectSkill,
+                PlaceObjectSkill,
             )
 
-            self.skills.register(MoveRelativeSkill())
-            self.skills.register(ControlGripperSkill())
-            self.skills.register(MoveJointsSkill())
-            self.skills.register(ParkArmSkill())
-            self.skills.register(TurnToSpeakerSkill())
-            self.skills.register(TrackTargetSkill())
-            self.skills.register(ExpressEmotionSkill())
-            self.skills.register(SimulateObstacleSkill())
-            self.skills.register(SimulateEstopSkill())
-            self.skills.register(DeskGreetingSkill())
-        except ImportError:
-            pass
+            self.skills.register(LocateObjectSkill())
+            self.skills.register(PickObjectSkill())
+            self.skills.register(PlaceObjectSkill())
 
     async def start(self) -> None:
         if self._started:

@@ -618,17 +618,26 @@ class AgentGateway:
                             "result": None,
                         }
                     )
-                    if ev.tool_name in ("submit_plan", "run_skill_workflow"):
+                    if ev.tool_name == "plan_execute" or (
+                        ev.tool_name == "skill_manage"
+                        and str((ev.tool_args or {}).get("action") or "") == "run_workflow"
+                    ):
                         control_mode = "plan_and_execute"
                     elif control_mode == "chat":
                         control_mode = "direct_tool"
                 elif ev.event_type == "tool_result":
                     res_dict = ev.tool_result or {}
+                    matched_tc: dict[str, Any] | None = None
                     for tc in reversed(tool_calls):
                         if (ev.tool_call_id and tc["tool_call_id"] == ev.tool_call_id) or tc["result"] is None:
                             tc["result"] = res_dict
+                            matched_tc = tc
                             break
-                    if ev.tool_name == "load_skill" and res_dict.get("ok"):
+                    if (
+                        ev.tool_name == "skill_manage"
+                        and str(((matched_tc or {}).get("args") or {}).get("action") or "") == "load"
+                        and res_dict.get("ok")
+                    ):
                         sname = str((res_dict.get("data") or {}).get("name") or "")
                         if sname and sname not in self._loaded_skills_by_session[session_id]:
                             self._loaded_skills_by_session[session_id].append(sname)
@@ -727,7 +736,9 @@ class AgentGateway:
                 rec = await self._robot_runtime.executor.wait_for_task(task_id)
             return rec.model_dump()
         if self._mcp_client is not None:
-            await self._mcp_client.call_tool("confirm_task", {"task_id": task_id, "approved": approved})
+            await self._mcp_client.call_tool(
+                "task_control", {"action": "confirm", "task_id": task_id, "approved": approved}
+            )
             return await self._fetch_task_snapshot(task_id, wait_for_completion=approved and wait_for_completion)
         return None
 
@@ -750,7 +761,9 @@ class AgentGateway:
         if self._mcp_client is not None:
             deadline = time.monotonic() + 30.0
             while True:
-                res = await self._mcp_client.call_tool("get_task_status", {"task_id": task_id})
+                res = await self._mcp_client.call_tool(
+                    "task_control", {"action": "status", "task_id": task_id}
+                )
                 data = res.get("data") if isinstance(res.get("data"), dict) else None
                 if not data or not wait_for_completion:
                     return data

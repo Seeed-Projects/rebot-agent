@@ -6,8 +6,9 @@
     {
       "step_id": "s1_home",
       "title": "平滑移动到待机位",
-      "skill_id": "arm.home",
+      "skill_id": "arm.control",
       "params": {
+        "action": "home",
         "speed_scale": 0.5
       },
       "depends_on": []
@@ -15,8 +16,9 @@
     {
       "step_id": "s2_wave",
       "title": "挥手打招呼",
-      "skill_id": "emotion.express",
+      "skill_id": "interaction.control",
       "params": {
+        "action": "express_emotion",
         "emotion": "wave",
         "speed_scale": 0.5
       },
@@ -27,7 +29,7 @@
     {
       "step_id": "s3_gripper_close",
       "title": "闭合夹爪",
-      "skill_id": "arm.control_gripper",
+      "skill_id": "gripper.control",
       "params": {
         "action": "close"
       },
@@ -38,7 +40,7 @@
     {
       "step_id": "s4_gripper_open",
       "title": "张开夹爪",
-      "skill_id": "arm.control_gripper",
+      "skill_id": "gripper.control",
       "params": {
         "action": "open"
       },

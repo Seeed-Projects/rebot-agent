@@ -70,8 +70,12 @@ class RobotMcpClient:
                     await session.initialize()
                     res = await session.call_tool(name, arguments or {})
                     structured = getattr(res, "structured_content", None)
+                    image_count = sum(1 for b in res.content if getattr(b, "type", None) == "image")
                     if structured and isinstance(structured, dict):
-                        return dict(structured)
+                        out = dict(structured)
+                        if image_count > 0:
+                            out.setdefault("image_blocks", image_count)
+                        return out
                     is_err = bool(getattr(res, "is_error", False))
                     for block in res.content:
                         txt = getattr(block, "text", None)
@@ -79,6 +83,8 @@ class RobotMcpClient:
                             try:
                                 parsed = json.loads(txt)
                                 if isinstance(parsed, dict):
+                                    if image_count > 0:
+                                        parsed.setdefault("image_blocks", image_count)
                                     return parsed
                             except json.JSONDecodeError:
                                 return {"ok": not is_err, "message": txt, "data": {}}

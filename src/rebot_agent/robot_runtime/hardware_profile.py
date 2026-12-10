@@ -480,12 +480,23 @@ class HardwareProfileManager:
                         devices = list(camera_manager.discover_devices())
                     except Exception as exc:
                         logger.warning("Camera probe failed: %s", exc)
-                online = len(devices) > 0
+                else:
+                    try:
+                        from rebot_agent.calibration.camera import list_usb_video_devices
+
+                        devices = list_usb_video_devices()
+                    except Exception as exc:
+                        logger.warning("Fallback USB camera probe failed: %s", exc)
+                capture_devices = [d for d in devices if d.get("is_capture", True)]
+                online = len(capture_devices) > 0 or len(devices) > 0
                 probe_info = {
                     "online": online,
                     "source": "usb_camera_probe",
                     "reason": "" if online else "未在系统 /dev/video* 探测到可用 USB 摄像头",
-                    "details": {"detected_video_devices": len(devices)},
+                    "details": {
+                        "detected_video_devices": len(devices),
+                        "capture_video_devices": len(capture_devices),
+                    },
                     "probed_at": now_m,
                 }
                 with self._lock:

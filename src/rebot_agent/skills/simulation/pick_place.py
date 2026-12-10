@@ -1,9 +1,9 @@
-"""Manipulation skills: move_to_pose, pick_object, place_object, home_arm.
+"""Simulation-only 3D object locate, pick, and place skills.
 
-All motion primitives pass synchronously through SafetySupervisor.execute_guarded_motion().
-Physical state-changing skills (pick/place) are tagged SideEffectLevel.PHYSICAL_STATE_CHANGE
-and NEVER mutate WorldState to falsely claim grasp/placement success — TaskExecutor verifies
-outcomes via fresh post-action observations!
+Honest simulation-vs-hardware isolation (Hard Invariant #8):
+These skills rely on simulated/mock 3D object coordinates and are ONLY registered
+when `robot.is_simulation` is True. They are NOT exposed to LLMs on real B601 hardware
+until Stage-3 real 3D perception & grasp planning is implemented.
 """
 
 from __future__ import annotations
@@ -28,98 +28,100 @@ from rebot_agent.skills.sdk import (
 from rebot_agent.world.models import Pose3D
 
 
-class MoveToPoseInput(BaseModel):
-    x: float
-    y: float
-    z: float
-    speed_scale: float = Field(default=0.7, ge=0.05, le=1.0)
-    calibration_version: str | None = None
+class LocateObjectInput(BaseModel):
+    target: str = Field(..., description="物体 ID、名称或类别，如 block_1 / 积木 / 水杯 / 笔")
+    refresh_vision: bool = Field(default=True, description="是否触发一次实时视觉刷新")
 
 
-class MoveToPoseOutput(BaseModel):
-    reached_pose: dict[str, Any]
+class LocateObjectOutput(BaseModel):
+    object_id: str
+    label: str
+    category: str
+    pose: dict[str, Any]
+    zone: str | None
+    fragile: bool
+    mass_kg: float
 
 
-class MoveToPoseSkill(BaseSkill[MoveToPoseInput, MoveToPoseOutput]):
-    input_model = MoveToPoseInput
-    output_model = MoveToPoseOutput
+class LocateObjectSkill(BaseSkill[LocateObjectInput, LocateObjectOutput]):
+    input_model = LocateObjectInput
+    output_model = LocateObjectOutput
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
-            skill_id="arm.move_to_pose",
-            name="机械臂移动",
-            description="控制机械臂末端安全移动至 base_link 指定三维坐标。",
+            skill_id="sim.locate_object",
+            name="目标空间定位（仿真）",
+            description="[仅仿真模式] 获取指定桌面目标在 base_link 下的 3D 坐标与所在区域。",
             version="0.1.0",
-            category="manipulation",
-            preconditions=["safety_ready", "pose_in_workspace"],
-            expected_postconditions=["arm_at_target_pose"],
-            required_resources=[HardwareResource.ARM_MOTION],
-            required_hardware=["arm"],
-            safety_level=SafetyLevel.MEDIUM_RISK,
-            side_effect_level=SideEffectLevel.REVERSIBLE,
-            timeout_sec=15.0,
+            implementation_mode="mock",
+            category="simulation",
+            preconditions=["rgbd_camera_online", "calibration_valid"],
+            expected_postconditions=["target_located"],
+            required_resources=[HardwareResource.RGBD_CAMERA],
+            required_hardware=["camera", "camera_calibrated"],
+            safety_level=SafetyLevel.READ_ONLY,
+            side_effect_level=SideEffectLevel.NONE,
+            timeout_sec=8.0,
             cancellable=True,
-            concurrent_allowed=False,
+            concurrent_allowed=True,
         )
 
-    async def execute(self, ctx: SkillContext, params: MoveToPoseInput) -> SkillResult:
+    async def execute(self, ctx: SkillContext, params: LocateObjectInput) -> SkillResult:
         started = time.monotonic()
         self._dispatch_count += 1
         self._last_status = "running"
-
-        pose = Pose3D(
-            x=params.x,
-            y=params.y,
-            z=params.z,
-            frame_id="base_link",
-            unit="m",
-            source="skill_target",
-            calibration_version=params.calibration_version or ctx.world.calibration.version,
-        )
-        cmd = MotionCommand(
-            command_type=MotionCommandType.MOVE_POSE,
-            target_pose=pose,
-            speed_scale=params.speed_scale,
-            requires_calibration_check=params.calibration_version is not None,
-        )
-        verdict, motion_res = await asyncio.to_thread(
-            ctx.safety.execute_guarded_motion,
-            cmd,
-            lambda spd: ctx.robot.move_pose(pose, speed_scale=spd, cancel_event=ctx.cancel_event),
-        )
-        if not verdict.allowed:
-            self._last_status = "blocked"
-            self._last_error = verdict.reason
+        try:
+            if params.refresh_vision:
+                await asyncio.to_thread(ctx.observation.observe_objects, replace_all=True)
+            snap = ctx.world.snapshot()
+            obj = snap.find_object(params.target)
+            if obj is None:
+                self._last_status = "idle"
+                return SkillResult(
+                    ok=False,
+                    error_code=SkillErrorCode.OBJECT_NOT_FOUND,
+                    message=f"Object '{params.target}' not found on desk.",
+                    started_at=started,
+                    finished_at=time.monotonic(),
+                )
+            self._last_status = "idle"
+            self._last_error = ""
             return SkillResult(
-                ok=False,
-                error_code=SkillErrorCode.SAFETY_BLOCKED,
-                message=verdict.reason,
+                ok=True,
+                error_code=SkillErrorCode.OK,
+                message=f"Located {obj.label} ({obj.object_id}) at ({obj.pose.x:.3f}, {obj.pose.y:.3f}, {obj.pose.z:.3f}).",
+                output={
+                    "object_id": obj.object_id,
+                    "label": obj.label,
+                    "category": obj.category,
+                    "pose": obj.pose.model_dump(),
+                    "zone": obj.zone,
+                    "fragile": obj.fragile,
+                    "mass_kg": obj.mass_kg,
+                },
                 started_at=started,
                 finished_at=time.monotonic(),
             )
-        if motion_res is None or not motion_res.ok:
-            cancelled = bool(motion_res and motion_res.details.get("cancelled")) or ctx.cancel_event.is_set()
-            self._last_status = "cancelled" if cancelled else "error"
+        except ValueError as exc:
+            self._last_status = "error"
+            self._last_error = str(exc)
             return SkillResult(
                 ok=False,
-                error_code=SkillErrorCode.CANCELLED if cancelled else SkillErrorCode.HARDWARE_ERROR,
-                message=motion_res.message if motion_res else "Motion execution failed",
+                error_code=SkillErrorCode.CALIBRATION_INVALID,
+                message=str(exc),
                 started_at=started,
                 finished_at=time.monotonic(),
-                first_motion_at=motion_res.first_motion_at if motion_res else None,
             )
-
-        self._last_status = "idle"
-        self._last_error = ""
-        return SkillResult(
-            ok=True,
-            error_code=SkillErrorCode.OK,
-            message=f"Moved end-effector to ({pose.x:.3f}, {pose.y:.3f}, {pose.z:.3f}).",
-            output={"reached_pose": pose.model_dump()},
-            started_at=started,
-            finished_at=time.monotonic(),
-            first_motion_at=motion_res.first_motion_at,
-        )
+        except Exception as exc:
+            self._last_status = "error"
+            self._last_error = str(exc)
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.HARDWARE_ERROR,
+                message=f"Object localization failed: {exc}",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
 
 
 class PickObjectInput(BaseModel):
@@ -139,11 +141,12 @@ class PickObjectSkill(BaseSkill[PickObjectInput, PickObjectOutput]):
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
-            skill_id="arm.pick_object",
-            name="物体夹取",
-            description="基于最新深度标定坐标移动到目标上方并执行夹取（具物理副作用，禁止盲目重试）。",
+            skill_id="sim.pick_object",
+            name="物体夹取（仿真）",
+            description="[仅仿真模式] 基于深度标定坐标移动到目标上方并执行夹取（具物理副作用，禁止盲目重试）。",
             version="0.1.0",
-            category="manipulation",
+            implementation_mode="mock",
+            category="simulation",
             preconditions=["safety_ready", "object_fresh_in_world", "gripper_empty", "calibration_valid"],
             expected_postconditions=["holding_object"],
             required_resources=[HardwareResource.ARM_MOTION, HardwareResource.GRIPPER],
@@ -185,18 +188,12 @@ class PickObjectSkill(BaseSkill[PickObjectInput, PickObjectOutput]):
                 finished_at=time.monotonic(),
             )
 
-        # Open gripper, move above object, descend to grasp pose, close gripper, lift
         pre_grasp = obj.pose.model_copy(update={"z": min(0.45, obj.pose.z + 0.08)})
         grasp_pose = obj.pose.model_copy()
         lift_pose = obj.pose.model_copy(update={"z": min(0.45, obj.pose.z + 0.12)})
-
         first_motion_at: float | None = None
 
-        # Step 1: Open gripper
-        open_cmd = MotionCommand(
-            command_type=MotionCommandType.SET_GRIPPER,
-            gripper_open_ratio=1.0,
-        )
+        open_cmd = MotionCommand(command_type=MotionCommandType.SET_GRIPPER, gripper_open_ratio=1.0)
         verdict, res = await asyncio.to_thread(
             ctx.safety.execute_guarded_motion,
             open_cmd,
@@ -213,7 +210,6 @@ class PickObjectSkill(BaseSkill[PickObjectInput, PickObjectOutput]):
         if res and res.first_motion_at:
             first_motion_at = res.first_motion_at
 
-        # Step 2: Move to pre-grasp -> grasp pose
         for target in (pre_grasp, grasp_pose):
             if ctx.cancel_event.is_set():
                 return SkillResult(
@@ -258,7 +254,6 @@ class PickObjectSkill(BaseSkill[PickObjectInput, PickObjectOutput]):
             if first_motion_at is None:
                 first_motion_at = res.first_motion_at
 
-        # Step 3: Close gripper
         close_cmd = MotionCommand(
             command_type=MotionCommandType.SET_GRIPPER,
             gripper_open_ratio=0.15,
@@ -279,7 +274,6 @@ class PickObjectSkill(BaseSkill[PickObjectInput, PickObjectOutput]):
                 first_motion_at=first_motion_at,
             )
 
-        # Step 4: Lift vertically
         lift_cmd = MotionCommand(
             command_type=MotionCommandType.MOVE_POSE,
             target_pose=lift_pose,
@@ -309,7 +303,6 @@ class PickObjectSkill(BaseSkill[PickObjectInput, PickObjectOutput]):
 
         self._last_status = "idle"
         self._last_error = ""
-        # Return plugin receipt ONLY; Executor + PostConditionVerifier verifies physical truth via sensors!
         return SkillResult(
             ok=True,
             error_code=SkillErrorCode.OK,
@@ -347,11 +340,12 @@ class PlaceObjectSkill(BaseSkill[PlaceObjectInput, PlaceObjectOutput]):
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
-            skill_id="arm.place_object",
-            name="物体放置",
-            description="将夹爪中物体平稳搬运至目标桌面区域或坐标并释放（具物理副作用，禁止盲目重试）。",
+            skill_id="sim.place_object",
+            name="物体放置（仿真）",
+            description="[仅仿真模式] 将夹爪中物体平稳搬运至目标桌面区域或坐标并释放（具物理副作用，禁止盲目重试）。",
             version="0.1.0",
-            category="manipulation",
+            implementation_mode="mock",
+            category="simulation",
             preconditions=["safety_ready", "holding_object"],
             expected_postconditions=["object_in_target_zone", "gripper_empty"],
             required_resources=[HardwareResource.ARM_MOTION, HardwareResource.GRIPPER],
@@ -445,11 +439,7 @@ class PlaceObjectSkill(BaseSkill[PlaceObjectInput, PlaceObjectOutput]):
             if first_motion_at is None:
                 first_motion_at = res.first_motion_at
 
-        # Open gripper to release object
-        release_cmd = MotionCommand(
-            command_type=MotionCommandType.SET_GRIPPER,
-            gripper_open_ratio=1.0,
-        )
+        release_cmd = MotionCommand(command_type=MotionCommandType.SET_GRIPPER, gripper_open_ratio=1.0)
         verdict, res = await asyncio.to_thread(
             ctx.safety.execute_guarded_motion,
             release_cmd,
@@ -465,7 +455,6 @@ class PlaceObjectSkill(BaseSkill[PlaceObjectInput, PlaceObjectOutput]):
                 first_motion_at=first_motion_at,
             )
 
-        # Retreat safely upward
         retreat_cmd = MotionCommand(
             command_type=MotionCommandType.MOVE_POSE,
             target_pose=retreat,
@@ -491,81 +480,4 @@ class PlaceObjectSkill(BaseSkill[PlaceObjectInput, PlaceObjectOutput]):
             started_at=started,
             finished_at=time.monotonic(),
             first_motion_at=first_motion_at,
-        )
-
-
-class HomeArmInput(BaseModel):
-    speed_scale: float = Field(default=0.7, ge=0.05, le=1.0)
-
-
-class HomeArmOutput(BaseModel):
-    homed: bool
-
-
-class HomeArmSkill(BaseSkill[HomeArmInput, HomeArmOutput]):
-    input_model = HomeArmInput
-    output_model = HomeArmOutput
-
-    def build_manifest(self) -> SkillManifest:
-        return SkillManifest(
-            skill_id="arm.home",
-            name="机械臂复位",
-            description="将机械臂平滑移动回安全的桌面待机复位姿态。",
-            version="0.1.0",
-            category="manipulation",
-            preconditions=["safety_ready"],
-            expected_postconditions=["arm_homed"],
-            required_resources=[HardwareResource.ARM_MOTION],
-            required_hardware=["arm"],
-            safety_level=SafetyLevel.LOW_RISK,
-            side_effect_level=SideEffectLevel.REVERSIBLE,
-            timeout_sec=12.0,
-            cancellable=True,
-            concurrent_allowed=False,
-        )
-
-    async def execute(self, ctx: SkillContext, params: HomeArmInput) -> SkillResult:
-        started = time.monotonic()
-        self._dispatch_count += 1
-        self._last_status = "running"
-
-        cmd = MotionCommand(
-            command_type=MotionCommandType.HOME,
-            speed_scale=params.speed_scale,
-        )
-        verdict, res = await asyncio.to_thread(
-            ctx.safety.execute_guarded_motion,
-            cmd,
-            lambda spd: ctx.robot.home(speed_scale=spd, cancel_event=ctx.cancel_event),
-        )
-        if not verdict.allowed:
-            self._last_status = "blocked"
-            return SkillResult(
-                ok=False,
-                error_code=SkillErrorCode.SAFETY_BLOCKED,
-                message=verdict.reason,
-                started_at=started,
-                finished_at=time.monotonic(),
-            )
-        if res is None or not res.ok:
-            cancelled = bool(res and res.details.get("cancelled")) or ctx.cancel_event.is_set()
-            self._last_status = "cancelled" if cancelled else "error"
-            return SkillResult(
-                ok=False,
-                error_code=SkillErrorCode.CANCELLED if cancelled else SkillErrorCode.HARDWARE_ERROR,
-                message=res.message if res else "Home failed",
-                started_at=started,
-                finished_at=time.monotonic(),
-                first_motion_at=res.first_motion_at if res else None,
-            )
-
-        self._last_status = "idle"
-        return SkillResult(
-            ok=True,
-            error_code=SkillErrorCode.OK,
-            message="Arm returned to home pose.",
-            output={"homed": True},
-            started_at=started,
-            finished_at=time.monotonic(),
-            first_motion_at=res.first_motion_at,
         )

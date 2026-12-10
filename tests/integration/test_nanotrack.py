@@ -8,8 +8,8 @@ import pytest
 
 from rebot_agent.core.config import AppConfig
 from rebot_agent.robot_runtime.runtime import RobotRuntime
-from rebot_agent.skills.nanotrack.servo import joint_step
-from rebot_agent.skills.nanotrack.skill import TrackInput
+from rebot_agent.skills.builtin.tracking.servo import joint_step
+from rebot_agent.skills.builtin.tracking.skill import TrackInput
 
 
 class IndependentAxes:
@@ -53,7 +53,7 @@ async def test_headless_tool(tmp_path, monkeypatch):
         async with asyncio.timeout(3):
             while rt.robot.motion_dispatch_count == motions:
                 await asyncio.sleep(0.01)
-        cancelled = await rt.call_tool("cancel_task", {"task_id": running.task_id})
+        cancelled = await rt.call_tool("task_control", {"action": "cancel", "task_id": running.task_id})
         assert cancelled.data["state"] == "CANCELLED"
         assert rt.robot.read_arm_state().controller_stopped
         motions = rt.robot.motion_dispatch_count

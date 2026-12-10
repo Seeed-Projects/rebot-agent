@@ -112,7 +112,7 @@ class MockModelProvider(BaseModelProvider):
                     {
                         "step_id": "s1_locate_block",
                         "title": "定位蓝色积木",
-                        "skill_id": "perception.locate_object",
+                        "skill_id": "sim.locate_object",
                         "params": {"target": "block_1", "refresh_vision": True},
                         "depends_on": [],
                         "on_failure": "retry_safe_only",
@@ -121,7 +121,7 @@ class MockModelProvider(BaseModelProvider):
                     {
                         "step_id": "s2_pick_block",
                         "title": "夹取蓝色积木",
-                        "skill_id": "arm.pick_object",
+                        "skill_id": "sim.pick_object",
                         "params": {"object_id": "block_1"},
                         "depends_on": ["s1_locate_block"],
                         "expected_postconditions": ["holding_object"],
@@ -131,7 +131,7 @@ class MockModelProvider(BaseModelProvider):
                     {
                         "step_id": "s3_place_block",
                         "title": "将积木放入左侧收纳区",
-                        "skill_id": "arm.place_object",
+                        "skill_id": "sim.place_object",
                         "params": {"object_id": "block_1", "target_zone": target_zone},
                         "depends_on": ["s2_pick_block"],
                         "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
@@ -150,14 +150,14 @@ class MockModelProvider(BaseModelProvider):
                     {
                         "step_id": "s1_locate_cup",
                         "title": "定位桌面水杯",
-                        "skill_id": "perception.locate_object",
+                        "skill_id": "sim.locate_object",
                         "params": {"target": "cup_1", "refresh_vision": True},
                         "depends_on": [],
                     },
                     {
                         "step_id": "s2_pick_cup",
                         "title": "平稳夹取水杯",
-                        "skill_id": "arm.pick_object",
+                        "skill_id": "sim.pick_object",
                         "params": {"object_id": "cup_1", "speed_scale": 0.45},
                         "depends_on": ["s1_locate_cup"],
                         "expected_postconditions": ["holding_object"],
@@ -166,7 +166,7 @@ class MockModelProvider(BaseModelProvider):
                     {
                         "step_id": "s3_deliver_cup",
                         "title": "将水杯递送至用户递送区",
-                        "skill_id": "arm.place_object",
+                        "skill_id": "sim.place_object",
                         "params": {"object_id": "cup_1", "target_zone": "user_handover", "speed_scale": 0.45},
                         "depends_on": ["s2_pick_cup"],
                         "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
@@ -181,7 +181,7 @@ class MockModelProvider(BaseModelProvider):
                 {
                     "step_id": "s1_scan_desk",
                     "title": "全桌面物体检测与定位",
-                    "skill_id": "perception.detect_objects",
+                    "skill_id": "vision.inspect",
                     "params": {},
                     "depends_on": [],
                     "expected_postconditions": ["world.objects_fresh"],
@@ -207,7 +207,7 @@ class MockModelProvider(BaseModelProvider):
                     {
                         "step_id": pick_id,
                         "title": f"夹取{label}",
-                        "skill_id": "arm.pick_object",
+                        "skill_id": "sim.pick_object",
                         "params": {"object_id": obj_id, "speed_scale": 0.55},
                         "depends_on": [prev],
                         "expected_postconditions": ["holding_object"],
@@ -218,7 +218,7 @@ class MockModelProvider(BaseModelProvider):
                     {
                         "step_id": place_id,
                         "title": f"将{label}放到{zone_label}",
-                        "skill_id": "arm.place_object",
+                        "skill_id": "sim.place_object",
                         "params": {"object_id": obj_id, "target_zone": zone_id, "speed_scale": 0.55},
                         "depends_on": [pick_id],
                         "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
@@ -231,8 +231,8 @@ class MockModelProvider(BaseModelProvider):
                 {
                     "step_id": "s_final_home",
                     "title": "整理完成机械臂复位",
-                    "skill_id": "arm.home",
-                    "params": {},
+                    "skill_id": "arm.control",
+                    "params": {"action": "home"},
                     "depends_on": [prev],
                     "expected_postconditions": ["arm_homed"],
                 }
@@ -246,7 +246,7 @@ class MockModelProvider(BaseModelProvider):
                 {
                     "step_id": "s1_detect",
                     "title": "扫描桌面环境",
-                    "skill_id": "perception.detect_objects",
+                    "skill_id": "vision.inspect",
                     "params": {},
                     "depends_on": [],
                 }

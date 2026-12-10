@@ -180,15 +180,15 @@ class PlanValidator:
             # Hardware peripheral / capability validation per step
             req_hw = manifest.effective_required_hardware()
             if "camera_calibrated" in req_hw or step.skill_id in (
-                "arm.pick_object",
-                "perception.detect_objects",
-                "perception.locate_object",
+                "sim.pick_object",
+                "vision.inspect",
+                "sim.locate_object",
             ):
                 if "camera_calibrated" in req_hw or (
                     world.hardware_profile is None
                     or "camera" in world.hardware_profile.installed_capabilities
                 ):
-                    if step.skill_id != "perception.detect_objects" or "camera_calibrated" in req_hw:
+                    if step.skill_id != "vision.inspect" or "camera_calibrated" in req_hw:
                         needs_calibration = True
                     elif world.hardware_profile is None:
                         needs_calibration = True
@@ -217,7 +217,7 @@ class PlanValidator:
             # High-risk / fragile confirmation checks
             if manifest.requires_confirmation or manifest.safety_level == SafetyLevel.HIGH_RISK or step.requires_confirmation:
                 confirm_reasons.append(f"步骤 '{step.title}' 涉及高风险操作 ({step.skill_id})")
-            if step.skill_id == "arm.pick_object" and self._config.safety.require_confirmation_for_fragile:
+            if step.skill_id == "sim.pick_object" and self._config.safety.require_confirmation_for_fragile:
                 obj_q = str(step.params.get("object_id", ""))
                 obj = world.find_object(obj_q) if obj_q else None
                 if obj is not None and obj.fragile:
@@ -228,7 +228,11 @@ class PlanValidator:
                     )
 
             # Static workspace bounds precheck for explicit coordinate moves
-            if step.skill_id == "arm.move_to_pose" and all(k in step.params for k in ("x", "y", "z")):
+            if (
+                step.skill_id == "arm.control"
+                and step.params.get("action") == "move_to_pose"
+                and all(step.params.get(k) is not None for k in ("x", "y", "z"))
+            ):
                 try:
                     x, y, z = float(step.params["x"]), float(step.params["y"]), float(step.params["z"])
                     if not self._config.workspace.safe_workspace_bounds.contains(x, y, z):

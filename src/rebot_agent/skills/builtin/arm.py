@@ -1,0 +1,398 @@
+"""Unified 6-DOF arm motion control skill (`arm.control` -> MCP `arm_control`).
+
+Consolidates all core arm motion primitives into a single cohesive tool:
+- `home`: move smoothly to desktop ready pose
+- `park`: fold smoothly to drop-proof resting park pose (before power-off / idle)
+- `move_relative`: incremental Cartesian jog in base_link (dx_m, dy_m, dz_m)
+- `move_joints`: full 6-DOF joint target or single-joint turn (e.g. J1 base rotate)
+- `move_to_pose`: absolute Cartesian pose target (x, y, z in base_link, meters)
+
+Every motion primitive passes synchronously through `SafetySupervisor.execute_guarded_motion()`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import time
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from rebot_agent.hardware.base import MotionCommand, MotionCommandType
+from rebot_agent.skills.sdk import (
+    BaseSkill,
+    HardwareResource,
+    SafetyLevel,
+    SideEffectLevel,
+    SkillContext,
+    SkillErrorCode,
+    SkillManifest,
+    SkillResult,
+)
+from rebot_agent.world.models import Pose3D
+
+
+class ArmControlInput(BaseModel):
+    action: Literal["home", "park", "move_relative", "move_joints", "move_to_pose"] = Field(
+        default="home",
+        description=(
+            "机械臂动作类型："
+            "home（回待机位）| park（折叠停靠防坠落）| "
+            "move_relative（相对增量移动 dx_m/dy_m/dz_m）| "
+            "move_joints（全 6 轴或单关节转动）| "
+            "move_to_pose（移动到绝对坐标 x/y/z）。"
+        ),
+    )
+    # move_relative parameters
+    dx_m: float = Field(default=0.0, ge=-0.25, le=0.25, description="[move_relative] 前(+)/后(-) 增量（米，单步 ±0.25m）。")
+    dy_m: float = Field(default=0.0, ge=-0.25, le=0.25, description="[move_relative] 左(+)/右(-) 增量（米，单步 ±0.25m）。")
+    dz_m: float = Field(default=0.0, ge=-0.20, le=0.25, description="[move_relative] 上(+)/下(-) 增量（米，单步 -0.20~+0.25m）。")
+    # move_joints parameters
+    joints_rad: list[float] | None = Field(default=None, description="[move_joints] 6 个关节目标绝对弧度 [J1..J6]。")
+    joint_index: int | None = Field(
+        default=None,
+        ge=1,
+        le=6,
+        description="[move_joints] 单独微调第几个关节（1=底座, 2=肩, 3=肘, 4=腕俯仰, 5=腕偏航, 6=滚转）。",
+    )
+    delta_deg: float = Field(default=0.0, ge=-60.0, le=60.0, description="[move_joints] 相对转动角度（度，±60°）。")
+    target_deg: float | None = Field(default=None, description="[move_joints] 单关节目标绝对角度（度）。")
+    # move_to_pose parameters
+    x: float | None = Field(default=None, description="[move_to_pose] base_link 目标 X 坐标（米）。")
+    y: float | None = Field(default=None, description="[move_to_pose] base_link 目标 Y 坐标（米）。")
+    z: float | None = Field(default=None, description="[move_to_pose] base_link 目标 Z 坐标（米）。")
+    calibration_version: str | None = Field(default=None, description="[move_to_pose] 可选标定版本号校验。")
+    # Shared speed scaling
+    speed_scale: float = Field(default=0.5, ge=0.05, le=1.0, description="保守速度比例（0.05–1.0，默认 0.5）。")
+
+
+class ArmControlOutput(BaseModel):
+    action: str
+    reached_pose: dict[str, Any] | None = None
+    target_joints_rad: list[float] | None = None
+    measured_joints_rad: list[float] | None = None
+    homed: bool | None = None
+    parked: bool | None = None
+
+
+class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
+    input_model = ArmControlInput
+    output_model = ArmControlOutput
+
+    def build_manifest(self) -> SkillManifest:
+        return SkillManifest(
+            skill_id="arm.control",
+            name="机械臂运动控制",
+            description=(
+                "统一控制 6 轴机械臂运动：回待机位 (home)、折叠停靠 (park)、"
+                "前后左右上下微调 (move_relative)、关节角/底座旋转 (move_joints) 与绝对坐标移动 (move_to_pose)。"
+            ),
+            version="1.0.0",
+            implementation_mode="hybrid",
+            category="arm",
+            preconditions=["safety_ready"],
+            expected_postconditions=[],
+            required_resources=[HardwareResource.ARM_MOTION],
+            required_hardware=["arm"],
+            safety_level=SafetyLevel.MEDIUM_RISK,
+            side_effect_level=SideEffectLevel.REVERSIBLE,
+            timeout_sec=18.0,
+            cancellable=True,
+            concurrent_allowed=False,
+        )
+
+    async def execute(self, ctx: SkillContext, params: ArmControlInput) -> SkillResult:
+        started = time.monotonic()
+        self._dispatch_count += 1
+        self._last_status = "running"
+
+        if params.action == "home":
+            return await self._exec_home(ctx, params, started)
+        if params.action == "park":
+            return await self._exec_park(ctx, params, started)
+        if params.action == "move_relative":
+            return await self._exec_move_relative(ctx, params, started)
+        if params.action == "move_joints":
+            return await self._exec_move_joints(ctx, params, started)
+        if params.action == "move_to_pose":
+            return await self._exec_move_to_pose(ctx, params, started)
+
+        self._last_status = "error"
+        return SkillResult(
+            ok=False,
+            error_code=SkillErrorCode.INVALID_PARAMS,
+            message=f"Unsupported arm_control action: {params.action}",
+            started_at=started,
+            finished_at=time.monotonic(),
+        )
+
+    async def _exec_home(self, ctx: SkillContext, params: ArmControlInput, started: float) -> SkillResult:
+        cmd = MotionCommand(command_type=MotionCommandType.HOME, speed_scale=params.speed_scale)
+        verdict, res = await asyncio.to_thread(
+            ctx.safety.execute_guarded_motion,
+            cmd,
+            lambda spd: ctx.robot.home(speed_scale=spd, cancel_event=ctx.cancel_event),
+        )
+        if not verdict.allowed:
+            return self._fail_blocked(verdict.reason, started)
+        if res is None or not res.ok:
+            return self._fail_motion(ctx, res, "Home motion failed.", started)
+        after = await asyncio.to_thread(ctx.robot.read_arm_state)
+        self._last_status = "idle"
+        self._last_error = ""
+        return SkillResult(
+            ok=True,
+            error_code=SkillErrorCode.OK,
+            message="机械臂已平滑回到安全待机位。",
+            output={
+                "action": "home",
+                "homed": True,
+                "reached_pose": after.ee_pose.model_dump(),
+                "measured_joints_rad": [round(v, 4) for v in after.joint_positions_rad],
+            },
+            started_at=started,
+            finished_at=time.monotonic(),
+            first_motion_at=res.first_motion_at,
+        )
+
+    async def _exec_park(self, ctx: SkillContext, params: ArmControlInput, started: float) -> SkillResult:
+        spd_cap = min(0.8, params.speed_scale)
+        cmd = MotionCommand(command_type=MotionCommandType.PARK, speed_scale=spd_cap)
+        verdict, res = await asyncio.to_thread(
+            ctx.safety.execute_guarded_motion,
+            cmd,
+            lambda spd: ctx.robot.park(speed_scale=spd, cancel_event=ctx.cancel_event),
+        )
+        if not verdict.allowed:
+            return self._fail_blocked(verdict.reason, started)
+        if res is None or not res.ok:
+            return self._fail_motion(ctx, res, "Park motion failed.", started)
+        after = await asyncio.to_thread(ctx.robot.read_arm_state)
+        self._last_status = "idle"
+        self._last_error = ""
+        return SkillResult(
+            ok=True,
+            error_code=SkillErrorCode.OK,
+            message="机械臂已低速折叠回安全停靠位，可安全休眠或断电。",
+            output={
+                "action": "park",
+                "parked": True,
+                "reached_pose": after.ee_pose.model_dump(),
+                "measured_joints_rad": [round(v, 4) for v in after.joint_positions_rad],
+            },
+            started_at=started,
+            finished_at=time.monotonic(),
+            first_motion_at=res.first_motion_at,
+        )
+
+    async def _exec_move_relative(self, ctx: SkillContext, params: ArmControlInput, started: float) -> SkillResult:
+        if abs(params.dx_m) < 1e-4 and abs(params.dy_m) < 1e-4 and abs(params.dz_m) < 1e-4:
+            self._last_status = "idle"
+            cur = await asyncio.to_thread(ctx.robot.read_arm_state)
+            return SkillResult(
+                ok=True,
+                error_code=SkillErrorCode.OK,
+                message="相对偏移为 0，机械臂保持当前位置。",
+                output={"action": "move_relative", "reached_pose": cur.ee_pose.model_dump()},
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+
+        cur_state = await asyncio.to_thread(ctx.robot.read_arm_state)
+        cur = cur_state.ee_pose
+        target = Pose3D(
+            x=round(cur.x + params.dx_m, 4),
+            y=round(cur.y + params.dy_m, 4),
+            z=round(cur.z + params.dz_m, 4),
+            roll=cur.roll,
+            pitch=cur.pitch,
+            yaw=cur.yaw,
+            frame_id=cur.frame_id or "base_link",
+            unit="m",
+            source="relative_jog",
+            calibration_version=ctx.world.calibration.version,
+        )
+        cmd = MotionCommand(
+            command_type=MotionCommandType.MOVE_POSE,
+            target_pose=target,
+            speed_scale=params.speed_scale,
+            requires_calibration_check=False,
+        )
+        verdict, res = await asyncio.to_thread(
+            ctx.safety.execute_guarded_motion,
+            cmd,
+            lambda spd: ctx.robot.move_pose(target, speed_scale=spd, cancel_event=ctx.cancel_event),
+        )
+        if not verdict.allowed:
+            return self._fail_blocked(verdict.reason, started)
+        if res is None or not res.ok:
+            return self._fail_motion(ctx, res, "Relative move failed.", started)
+        after = await asyncio.to_thread(ctx.robot.read_arm_state)
+        self._last_status = "idle"
+        self._last_error = ""
+        return SkillResult(
+            ok=True,
+            error_code=SkillErrorCode.OK,
+            message=(
+                f"已完成相对微调 (Δx={params.dx_m:+.2f}m, Δy={params.dy_m:+.2f}m, Δz={params.dz_m:+.2f}m)，"
+                f"当前位置 ({after.ee_pose.x:.3f}, {after.ee_pose.y:.3f}, {after.ee_pose.z:.3f})m。"
+            ),
+            output={
+                "action": "move_relative",
+                "reached_pose": after.ee_pose.model_dump(),
+                "measured_joints_rad": [round(v, 4) for v in after.joint_positions_rad],
+            },
+            started_at=started,
+            finished_at=time.monotonic(),
+            first_motion_at=res.first_motion_at,
+        )
+
+    async def _exec_move_joints(self, ctx: SkillContext, params: ArmControlInput, started: float) -> SkillResult:
+        cur_state = await asyncio.to_thread(ctx.robot.read_arm_state)
+        q_cur = list(cur_state.joint_positions_rad)
+
+        if params.joints_rad is not None:
+            if len(params.joints_rad) != len(q_cur):
+                self._last_status = "error"
+                return SkillResult(
+                    ok=False,
+                    error_code=SkillErrorCode.INVALID_PARAMS,
+                    message=f"需要 {len(q_cur)} 个关节角，实际收到 {len(params.joints_rad)} 个。",
+                    started_at=started,
+                    finished_at=time.monotonic(),
+                )
+            q_target = [float(v) for v in params.joints_rad]
+        elif params.joint_index is not None:
+            q_target = list(q_cur)
+            idx = params.joint_index - 1
+            cfg_ref = getattr(ctx.world, "_config", None)
+            if cfg_ref is not None:
+                lim = cfg_ref.hardware.arm_limits
+                for j_i in range(min(len(q_target), lim.dof)):
+                    if j_i != idx:
+                        q_target[j_i] = max(lim.joint_min_rad[j_i], min(lim.joint_max_rad[j_i], q_target[j_i]))
+            if params.target_deg is not None:
+                q_target[idx] = math.radians(params.target_deg)
+            else:
+                q_target[idx] = q_cur[idx] + math.radians(params.delta_deg)
+        else:
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.INVALID_PARAMS,
+                message="move_joints 需要提供 joints_rad 或 joint_index（配合 delta_deg / target_deg）。",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+
+        cmd = MotionCommand(
+            command_type=MotionCommandType.MOVE_JOINTS,
+            target_joints_rad=q_target,
+            speed_scale=params.speed_scale,
+        )
+        verdict, res = await asyncio.to_thread(
+            ctx.safety.execute_guarded_motion,
+            cmd,
+            lambda spd: ctx.robot.move_joints(q_target, speed_scale=spd, cancel_event=ctx.cancel_event),
+        )
+        if not verdict.allowed:
+            return self._fail_blocked(verdict.reason, started)
+        if res is None or not res.ok:
+            return self._fail_motion(ctx, res, "Joint motion failed.", started)
+        after = await asyncio.to_thread(ctx.robot.read_arm_state)
+        self._last_status = "idle"
+        self._last_error = ""
+        if params.joint_index is not None:
+            msg = f"关节 J{params.joint_index} 已转动至 {math.degrees(after.joint_positions_rad[params.joint_index - 1]):+.1f}°。"
+        else:
+            msg = "全部关节已平稳移动至目标角度。"
+        return SkillResult(
+            ok=True,
+            error_code=SkillErrorCode.OK,
+            message=msg,
+            output={
+                "action": "move_joints",
+                "target_joints_rad": [round(v, 4) for v in q_target],
+                "measured_joints_rad": [round(v, 4) for v in after.joint_positions_rad],
+                "reached_pose": after.ee_pose.model_dump(),
+            },
+            started_at=started,
+            finished_at=time.monotonic(),
+            first_motion_at=res.first_motion_at,
+        )
+
+    async def _exec_move_to_pose(self, ctx: SkillContext, params: ArmControlInput, started: float) -> SkillResult:
+        if params.x is None or params.y is None or params.z is None:
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.INVALID_PARAMS,
+                message="move_to_pose 必须提供 x, y, z 目标坐标（单位：米）。",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+        pose = Pose3D(
+            x=float(params.x),
+            y=float(params.y),
+            z=float(params.z),
+            frame_id="base_link",
+            unit="m",
+            source="skill_target",
+            calibration_version=params.calibration_version or ctx.world.calibration.version,
+        )
+        cmd = MotionCommand(
+            command_type=MotionCommandType.MOVE_POSE,
+            target_pose=pose,
+            speed_scale=params.speed_scale,
+            requires_calibration_check=params.calibration_version is not None,
+        )
+        verdict, res = await asyncio.to_thread(
+            ctx.safety.execute_guarded_motion,
+            cmd,
+            lambda spd: ctx.robot.move_pose(pose, speed_scale=spd, cancel_event=ctx.cancel_event),
+        )
+        if not verdict.allowed:
+            return self._fail_blocked(verdict.reason, started)
+        if res is None or not res.ok:
+            return self._fail_motion(ctx, res, "Move to pose failed.", started)
+        after = await asyncio.to_thread(ctx.robot.read_arm_state)
+        self._last_status = "idle"
+        self._last_error = ""
+        return SkillResult(
+            ok=True,
+            error_code=SkillErrorCode.OK,
+            message=f"末端已移动至 ({pose.x:.3f}, {pose.y:.3f}, {pose.z:.3f})m。",
+            output={
+                "action": "move_to_pose",
+                "reached_pose": after.ee_pose.model_dump(),
+                "measured_joints_rad": [round(v, 4) for v in after.joint_positions_rad],
+            },
+            started_at=started,
+            finished_at=time.monotonic(),
+            first_motion_at=res.first_motion_at,
+        )
+
+    def _fail_blocked(self, reason: str, started: float) -> SkillResult:
+        self._last_status = "blocked"
+        self._last_error = reason
+        return SkillResult(
+            ok=False,
+            error_code=SkillErrorCode.SAFETY_BLOCKED,
+            message=reason,
+            started_at=started,
+            finished_at=time.monotonic(),
+        )
+
+    def _fail_motion(self, ctx: SkillContext, res: Any, default_msg: str, started: float) -> SkillResult:
+        cancelled = bool(res and res.details.get("cancelled")) or ctx.cancel_event.is_set()
+        self._last_status = "cancelled" if cancelled else "error"
+        self._last_error = res.message if res else default_msg
+        return SkillResult(
+            ok=False,
+            error_code=SkillErrorCode.CANCELLED if cancelled else SkillErrorCode.HARDWARE_ERROR,
+            message=res.message if res else default_msg,
+            started_at=started,
+            finished_at=time.monotonic(),
+            first_motion_at=res.first_motion_at if res else None,
+        )

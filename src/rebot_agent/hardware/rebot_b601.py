@@ -554,6 +554,8 @@ class ReBotB601Adapter(RobotAdapter):
         self._gripper_vel_rad_s: float = 0.0
         self._gripper_torq_nm: float = 0.0
         self._last_telemetry_at: float = time.monotonic()
+        self._usb_cam_cache_at: float = 0.0
+        self._usb_cam_present: bool = False
 
         # Thread-shared target command read by the dedicated control/heartbeat loop
         self._q_target = np.zeros(self._dof, dtype=np.float64)
@@ -1094,6 +1096,22 @@ class ReBotB601Adapter(RobotAdapter):
     def read_human_state(self) -> HumanState:
         return HumanState(sampled_at=time.monotonic(), source="rgbd_camera")
 
+    def _has_local_usb_video_device(self, *, force_refresh: bool = False) -> bool:
+        """Fast cached check for local `/dev/video*` nodes (independent of arm CAN bus)."""
+        now = time.monotonic()
+        if not force_refresh and (now - self._usb_cam_cache_at) < 2.0:
+            return self._usb_cam_present
+        dev_root = Path("/dev")
+        present = False
+        if dev_root.exists():
+            for p in dev_root.glob("video*"):
+                if p.name.removeprefix("video").isdigit():
+                    present = True
+                    break
+        self._usb_cam_present = present
+        self._usb_cam_cache_at = now
+        return present
+
     def read_sensor_health(self) -> dict[str, SensorHealth]:
         with self._lock:
             online = self._online
@@ -1118,6 +1136,16 @@ class ReBotB601Adapter(RobotAdapter):
                     safety_critical=False,
                     fps=0.0,
                     error_message=f"{p.label or p.peripheral_id} is not installed",
+                )
+            elif p.kind == "camera":
+                # USB camera plugs directly into host PC independently of the B601 CAN motor bus!
+                cam_online = self._has_local_usb_video_device()
+                sensors[p.sensor_id] = SensorHealth(
+                    sensor_id=p.sensor_id,
+                    status="online" if cam_online else "offline",
+                    safety_critical=p.safety_critical,
+                    fps=30.0 if cam_online else 0.0,
+                    error_message="" if cam_online else "未在系统 /dev/video* 检测到 USB 摄像头",
                 )
             else:
                 sensors[p.sensor_id] = SensorHealth(

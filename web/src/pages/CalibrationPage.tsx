@@ -19,8 +19,6 @@ import {
 import {
   api,
   type CalibrationStatusPayload,
-  type CameraMode,
-  type CameraSourceType,
   type CameraStreamConfig,
 } from "../api/client";
 
@@ -46,7 +44,10 @@ const DEFAULT_ARUCO_DICTS = [
   "DICT_ARUCO_ORIGINAL",
 ];
 
-export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onRefreshGlobal }) => {
+export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHardware?: () => void }> = ({
+  onRefreshGlobal,
+  onOpenHardware,
+}) => {
   const [step, setStep] = useState<CalibStep>("capture");
   const [status, setStatus] = useState<CalibrationStatusPayload | null>(null);
   const [streamEnabled, setStreamEnabled] = useState(true);
@@ -130,32 +131,26 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
     const next = { ...camCfg, ...(override || {}) };
     setCamCfg(next);
     try {
-      const res = await api.updateCalibrationCamera(next);
+      // Only update ChArUco board & overlay settings here; camera type/source/USB device are configured on HardwarePage
+      const res = await api.updateCalibrationCamera({
+        draw_corners_overlay: next.draw_corners_overlay,
+        squares_x: next.squares_x,
+        squares_y: next.squares_y,
+        square_size_m: next.square_size_m,
+        marker_size_m: next.marker_size_m,
+        aruco_dict: next.aruco_dict,
+        min_charuco_corners: next.min_charuco_corners,
+      });
       setCamCfg(res.camera_config);
       setStreamKey((k) => k + 1);
-      const modeLabel = res.camera_config.camera_mode === "monocular" ? "单目" : "双目";
       setBanner({
         kind: "ok",
-        text: `摄像头与 ChArUco 配置已应用（${modeLabel} · ${res.camera_config.source_type} · ${res.camera_config.squares_x}×${res.camera_config.squares_y} ${res.camera_config.aruco_dict}）。`,
+        text: `ChArUco 标定板参数已应用（${res.camera_config.squares_x}×${res.camera_config.squares_y} ${res.camera_config.aruco_dict}）。`,
       });
       await loadStatus();
     } catch (err) {
-      setBanner({ kind: "err", text: `更新摄像头/ChArUco 配置失败：${String(err)}` });
+      setBanner({ kind: "err", text: `更新 ChArUco 参数失败：${String(err)}` });
     }
-  };
-
-  const handleCameraModeSwitch = async (nextMode: CameraMode) => {
-    if (nextMode === camCfg.camera_mode) return;
-    const isSim = camCfg.source_type === "mock_stereo" || camCfg.source_type === "mock_mono";
-    const nextSource: CameraSourceType =
-      nextMode === "monocular"
-        ? isSim
-          ? "mock_mono"
-          : "usb_mono"
-        : isSim
-          ? "mock_stereo"
-          : "usb_sbs";
-    await applyCameraConfig({ camera_mode: nextMode, source_type: nextSource });
   };
 
   const handleStartAutoCapture = async () => {
@@ -382,122 +377,41 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
           </div>
         </div>
 
-        {/* Camera Mode & ChArUco Board Settings */}
+        {/* ChArUco Board Settings (Camera type/source/USB device configured in HardwarePage) */}
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
           <h3 className="flex items-center gap-1.5 text-sm font-semibold">
-            <SlidersHorizontal className="h-4 w-4 text-sky-400" /> 摄像头类型与 ChArUco 标定板设置
+            <SlidersHorizontal className="h-4 w-4 text-sky-400" /> ChArUco 标定板设置
           </h3>
 
-          {/* Camera Mode Selector (Monocular vs Stereo) */}
-          <div className="space-y-1">
-            <span className="text-slate-400">摄像头类型（可按实际硬件切换）</span>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                disabled={status?.capturing}
-                onClick={() => void handleCameraModeSwitch("monocular")}
-                className={`rounded-lg border px-2.5 py-1.5 font-medium transition disabled:opacity-50 ${
-                  isMono
-                    ? "border-sky-500 bg-sky-500/20 text-sky-200"
-                    : "border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600 hover:text-slate-200"
-                }`}
-              >
-                单目相机 (Monocular)
-              </button>
-              <button
-                type="button"
-                disabled={status?.capturing}
-                onClick={() => void handleCameraModeSwitch("stereo")}
-                className={`rounded-lg border px-2.5 py-1.5 font-medium transition disabled:opacity-50 ${
-                  !isMono
-                    ? "border-sky-500 bg-sky-500/20 text-sky-200"
-                    : "border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600 hover:text-slate-200"
-                }`}
-              >
-                双目相机 (Stereo)
-              </button>
+          {/* Read-only active camera summary with link to HardwarePage */}
+          <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 space-y-1.5 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">当前摄像头设备</span>
+              <span className="font-mono text-sky-300">
+                {isMono ? "单目" : "双目"} · {camCfg.source_type}
+              </span>
             </div>
+            <div className="flex items-center justify-between gap-2 text-slate-400">
+              <span>设备与分辨率</span>
+              <span className="font-mono text-slate-200">
+                {isUsbSource
+                  ? camCfg.source_type === "usb_dual"
+                    ? `/dev/video${camCfg.left_device} & /dev/video${camCfg.right_device}`
+                    : `/dev/video${camCfg.left_device}`
+                  : "仿真相机"}{" "}
+                · {camCfg.width}×{camCfg.height}
+              </span>
+            </div>
+            {onOpenHardware && (
+              <button
+                type="button"
+                onClick={onOpenHardware}
+                className="mt-1 w-full rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/20"
+              >
+                前往「设备硬件」修改摄像头类型与设备号 →
+              </button>
+            )}
           </div>
-
-          <label className="block space-y-1">
-            <span className="text-slate-400">摄像头数据源</span>
-            <select
-              value={camCfg.source_type}
-              onChange={(e) =>
-                setCamCfg({
-                  ...camCfg,
-                  source_type: e.target.value as CameraSourceType,
-                })
-              }
-              className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5"
-            >
-              {isMono ? (
-                <>
-                  <option value="usb_mono">USB 单目摄像头 (usb_mono · 单设备)</option>
-                  <option value="mock_mono">仿真单目 ChArUco 相机 (mock_mono · 离线测试)</option>
-                </>
-              ) : (
-                <>
-                  <option value="usb_sbs">USB 单口并排双目 (usb_sbs · 左右拼接画面)</option>
-                  <option value="usb_dual">USB 双设备双目 (usb_dual · 左右独立设备)</option>
-                  <option value="mock_stereo">仿真双目 ChArUco 相机 (mock_stereo · 离线测试)</option>
-                </>
-              )}
-            </select>
-          </label>
-
-          {isUsbSource && (
-            <div className={`grid gap-2 ${camCfg.source_type === "usb_dual" ? "grid-cols-2" : "grid-cols-1"}`}>
-              <label className="space-y-1">
-                <span className="text-slate-400">
-                  {camCfg.source_type === "usb_mono"
-                    ? "单目 USB 设备"
-                    : camCfg.source_type === "usb_sbs"
-                      ? "双目 USB 设备"
-                      : "左目设备"}
-                </span>
-                <select
-                  value={camCfg.left_device}
-                  onChange={(e) => setCamCfg({ ...camCfg, left_device: Number(e.target.value) })}
-                  className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
-                >
-                  {(status?.usb_devices.length
-                    ? status.usb_devices
-                    : [
-                        { index: 0, path: "/dev/video0", label: "/dev/video0" },
-                        { index: 1, path: "/dev/video1", label: "/dev/video1" },
-                      ]
-                  ).map((d) => (
-                    <option key={d.index} value={d.index}>
-                      {d.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {camCfg.source_type === "usb_dual" && (
-                <label className="space-y-1">
-                  <span className="text-slate-400">右目设备</span>
-                  <select
-                    value={camCfg.right_device}
-                    onChange={(e) => setCamCfg({ ...camCfg, right_device: Number(e.target.value) })}
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
-                  >
-                    {(status?.usb_devices.length
-                      ? status.usb_devices
-                      : [
-                          { index: 0, path: "/dev/video0", label: "/dev/video0" },
-                          { index: 1, path: "/dev/video1", label: "/dev/video1" },
-                        ]
-                    ).map((d) => (
-                      <option key={d.index} value={d.index}>
-                        {d.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-            </div>
-          )}
 
           {/* ChArUco Board Parameters */}
           <div className="space-y-2 border-t border-slate-800 pt-2.5">
@@ -596,7 +510,7 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
               onClick={() => void applyCameraConfig()}
               className="w-full rounded-lg bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
             >
-              应用摄像头与 ChArUco 参数
+              应用 ChArUco 标定板参数
             </button>
             <a
               href={`/api/v1/calibration/board/image?v=${streamKey}`}

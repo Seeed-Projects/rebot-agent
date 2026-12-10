@@ -67,9 +67,9 @@ async def test_standalone_mcp_server_dynamic_hardware_tool_hiding_resource_and_g
         rrt.leases.acquire("external_mcp", holder_type="external_mcp", scope=LeaseScope.FULL_MOTION)
         client = RobotMcpClient(mcp_srv.mcp_url, token=raw_tok)
 
-        # Before disabling camera: detect_objects & get_hardware_profile are exposed
+        # Before disabling camera: vision_inspect & robot_state are exposed
         tools_before = {t["name"] for t in await client.list_tools()}
-        assert {"detect_objects", "locate_object", "pick_object", "get_hardware_profile", "home_arm"}.issubset(
+        assert {"vision_inspect", "locate_object", "pick_object", "robot_state", "arm_control"}.issubset(
             tools_before
         )
 
@@ -79,8 +79,8 @@ async def test_standalone_mcp_server_dynamic_hardware_tool_hiding_resource_and_g
 
         # MCP list_tools() immediately hides camera-dependent tools
         tools_after = {t["name"] for t in await client.list_tools()}
-        assert {"detect_objects", "locate_object", "pick_object", "track_target"}.isdisjoint(tools_after)
-        assert {"home_arm", "move_to_pose", "get_hardware_profile", "submit_plan"}.issubset(tools_after)
+        assert {"vision_inspect", "locate_object", "pick_object", "track_visual_target"}.isdisjoint(tools_after)
+        assert {"arm_control", "gripper_control", "robot_state", "plan_execute"}.issubset(tools_after)
 
         # Read MCP resource robot://hardware directly over Streamable HTTP
         async with httpx2.AsyncClient(
@@ -100,12 +100,12 @@ async def test_standalone_mcp_server_dynamic_hardware_tool_hiding_resource_and_g
                     assert hw_payload["peripherals"]["camera"]["status"] == "not_installed"
 
         # Direct MCP call_tool on hidden camera tool is rejected cleanly with HARDWARE_UNAVAILABLE
-        bad_call = await client.call_tool("detect_objects", {})
+        bad_call = await client.call_tool("vision_inspect", {})
         assert bad_call["ok"] is False
         assert bad_call["error_code"] == "HARDWARE_UNAVAILABLE"
 
         # Non-camera tool still succeeds over MCP
-        ok_home = await client.call_tool("home_arm", {"wait": True})
+        ok_home = await client.call_tool("arm_control", {"action": "home", "wait": True})
         assert ok_home["ok"] is True
 
         # Remote ContextBuilder via McpRobotStateSource reflects the exact same hardware state
@@ -113,8 +113,8 @@ async def test_standalone_mcp_server_dynamic_hardware_tool_hiding_resource_and_g
             McpRobotStateSource(client), ConversationManager()
         ).build(session_id="remote-s1", user_text="测试上下文", channel="cli")
         assert remote_ctx.robot_state["hardware_profile"]["peripherals"]["camera"]["status"] == "not_installed"
-        assert "detect_objects" not in {t["name"] for t in remote_ctx.tool_definitions}
-        assert any(u["name"] == "detect_objects" for u in remote_ctx.unavailable_tools)
+        assert "vision_inspect" not in {t["name"] for t in remote_ctx.tool_definitions}
+        assert any(u["name"] == "vision_inspect" for u in remote_ctx.unavailable_tools)
     finally:
         await mcp_srv.stop_background_http()
         await rrt.stop()
@@ -164,7 +164,7 @@ def test_web_api_hardware_profile_crud_persistence_probe_and_cli_commands(tmp_pa
         assert put_data["hardware_profile"]["peripherals"]["camera"]["status"] == "not_installed"
         assert put_data["hardware_profile"]["peripherals"]["suction_cup"]["installed"] is True
         assert "suction" in put_data["hardware_profile"]["available_capabilities"]
-        assert any(u["name"] == "detect_objects" for u in put_data["unavailable_tools"])
+        assert any(u["name"] == "vision_inspect" for u in put_data["unavailable_tools"])
 
         # Persisted file exists inside tmp_path/data/
         persisted_file = tmp_path / "data" / "hardware_profile_custom.yaml"
@@ -175,11 +175,11 @@ def test_web_api_hardware_profile_crud_persistence_probe_and_cli_commands(tmp_pa
         r_tools = client.get("/api/v1/tools")
         assert r_tools.status_code == 200
         tools_map = {t["name"]: t for t in r_tools.json()["tools"]}
-        assert tools_map["detect_objects"]["hardware_available"] is False
-        assert tools_map["detect_objects"]["mcp_currently_exposed"] is False
-        assert "camera" in tools_map["detect_objects"]["missing_hardware"]
-        assert tools_map["home_arm"]["hardware_available"] is True
-        assert tools_map["home_arm"]["mcp_currently_exposed"] is True
+        assert tools_map["vision_inspect"]["hardware_available"] is False
+        assert tools_map["vision_inspect"]["mcp_currently_exposed"] is False
+        assert "camera" in tools_map["vision_inspect"]["missing_hardware"]
+        assert tools_map["arm_control"]["hardware_available"] is True
+        assert tools_map["arm_control"]["mcp_currently_exposed"] is True
 
         # 5. POST /api/v1/hardware/probe
         r_probe = client.post("/api/v1/hardware/probe")
@@ -226,7 +226,7 @@ async def test_headless_cli_hardware_slash_commands(tmp_path: Path) -> None:
 
         _, out_show2 = await cli.handle_slash_command("/hardware")
         assert "受限工具" in out_show2
-        assert "detect_objects" in out_show2
+        assert "vision_inspect" in out_show2
 
         _, out_probe = await cli.handle_slash_command("/hardware probe")
         assert "probed" in out_probe

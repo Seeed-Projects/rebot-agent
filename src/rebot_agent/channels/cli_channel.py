@@ -266,10 +266,10 @@ class CliChannel:
                 rt = getattr(self._target.gateway, "_robot_runtime", None)
                 if rt is not None:
                     tool_map = {
-                        "/state": ("get_robot_state", {}),
-                        "/tools": ("get_capabilities", {}),
-                        "/skills": ("list_skills", {}),
-                        "/tasks": ("list_tasks", {"limit": 10}),
+                        "/state": ("robot_state", {"scope": "robot"}),
+                        "/tools": ("robot_state", {"scope": "capabilities"}),
+                        "/skills": ("skill_manage", {"action": "list"}),
+                        "/tasks": ("task_control", {"action": "list", "limit": 10}),
                     }
                     tname, targs = tool_map[cmd]
                     res = await rt.call_tool(tname, targs)

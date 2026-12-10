@@ -275,14 +275,14 @@ async def test_multi_step_task_announces_steps_and_respects_toggle(
                 PlanStep(
                     step_id="s1",
                     title="移动到观察位",
-                    skill_id="arm.move_to_pose",
-                    params={"x": 0.35, "y": 0.05, "z": 0.25},
+                    skill_id="arm.control",
+                    params={"action": "move_to_pose", "x": 0.35, "y": 0.05, "z": 0.25},
                 ),
                 PlanStep(
                     step_id="s2",
                     title="机械臂复位",
-                    skill_id="arm.home",
-                    params={},
+                    skill_id="arm.control",
+                    params={"action": "home"},
                     depends_on=["s1"],
                 ),
             ],
@@ -306,14 +306,14 @@ async def test_multi_step_task_announces_steps_and_respects_toggle(
                 PlanStep(
                     step_id="s1",
                     title="移动到测试位",
-                    skill_id="arm.move_to_pose",
-                    params={"x": 0.32, "y": -0.05, "z": 0.24},
+                    skill_id="arm.control",
+                    params={"action": "move_to_pose", "x": 0.32, "y": -0.05, "z": 0.24},
                 ),
                 PlanStep(
                     step_id="s2",
                     title="机械臂复位",
-                    skill_id="arm.home",
-                    params={},
+                    skill_id="arm.control",
+                    params={"action": "home"},
                     depends_on=["s1"],
                 ),
             ],
@@ -369,7 +369,7 @@ async def test_no_duplicate_task_result_tts_when_tool_already_completed_inline(
     dialogue_done = asyncio.Event()
 
     async def fake_process_voice_turn(_runtime, **kwargs):
-        res = await rt.robot_runtime.call_tool("control_gripper", {"action": "close"}, wait=True)
+        res = await rt.robot_runtime.call_tool("gripper_control", {"action": "close"}, wait=True)
         reply = "夹爪已闭合，实测开合度百分之二，当前没有夹持物体。"
         on_reply = kwargs.get("on_reply")
         if callable(on_reply):
@@ -389,7 +389,7 @@ async def test_no_duplicate_task_result_tts_when_tool_already_completed_inline(
                 "task_id": res.task_id,
                 "tool_calls": [
                     {
-                        "tool_name": "control_gripper",
+                        "tool_name": "gripper_control",
                         "args": {"action": "close", "wait": True},
                         "result": res.model_dump(),
                     }

@@ -194,13 +194,23 @@ class RobotMcpServer:
                 caller=caller,
             )
             payload = result.model_dump()
-            return mcp_types.CallToolResult(
-                content=[
-                    mcp_types.TextContent(
-                        type="text",
-                        text=json.dumps(payload, ensure_ascii=False),
+            content_blocks: list[mcp_types.ContentBlock] = [
+                mcp_types.TextContent(
+                    type="text",
+                    text=json.dumps(payload, ensure_ascii=False),
+                )
+            ]
+            for attachment in result.media:
+                if attachment.data_base64 and attachment.mime_type.startswith("image/"):
+                    content_blocks.append(
+                        mcp_types.ImageContent(
+                            type="image",
+                            data=attachment.data_base64,
+                            mimeType=attachment.mime_type,
+                        )
                     )
-                ],
+            return mcp_types.CallToolResult(
+                content=content_blocks,
                 structuredContent=payload,
                 isError=not result.ok,
             )
@@ -249,16 +259,16 @@ class RobotMcpServer:
             uri = str(params.uri)
             caller = CURRENT_CALLER.get() or default_caller or CallerContext(trusted_internal=True)
             if uri == "robot://state":
-                res = await self._rt.call_tool("get_robot_state", {}, caller=caller)
+                res = await self._rt.call_tool("robot_state", {"scope": "robot"}, caller=caller)
                 data: Any = res.data
             elif uri == "robot://world":
-                res = await self._rt.call_tool("get_world_state", {}, caller=caller)
+                res = await self._rt.call_tool("robot_state", {"scope": "world"}, caller=caller)
                 data = res.data
             elif uri == "robot://skills":
-                res = await self._rt.call_tool("list_skills", {}, caller=caller)
+                res = await self._rt.call_tool("skill_manage", {"action": "list"}, caller=caller)
                 data = res.data
             elif uri == "robot://hardware":
-                res = await self._rt.call_tool("get_hardware_profile", {}, caller=caller)
+                res = await self._rt.call_tool("robot_state", {"scope": "hardware"}, caller=caller)
                 data = res.data
             elif uri == "robot://memory":
                 data = self._rt.memory.snapshot().model_dump()
@@ -279,7 +289,9 @@ class RobotMcpServer:
             version="0.2.0",
             instructions=(
                 "Seeed Studio reBot Arm B601 controlled Robot MCP Server. "
-                "Use Direct Tool Calling for simple queries/actions and submit_plan for multi-step DAGs."
+                "Use Direct Tool Calling (`arm_control`, `gripper_control`, `interaction_control`, `vision_inspect`, "
+                "`track_visual_target`, `robot_state`, `task_control`, `skill_manage`, `memory_manage`) "
+                "for single-step actions/queries and `plan_execute` for multi-step DAGs."
             ),
             on_list_tools=_on_list_tools,
             on_call_tool=_on_call_tool,
@@ -322,10 +334,10 @@ class RobotMcpServer:
             if caller is None:
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
             policy = self._rt.config.mcp.tool_visibility_policy
-            robot_res = await self._rt.call_tool("get_robot_state", {}, caller=caller)
-            world_res = await self._rt.call_tool("get_world_state", {}, caller=caller)
-            tasks_res = await self._rt.call_tool("list_tasks", {"limit": 10}, caller=caller)
-            skills_res = await self._rt.call_tool("list_skills", {}, caller=caller)
+            robot_res = await self._rt.call_tool("robot_state", {"scope": "robot"}, caller=caller)
+            world_res = await self._rt.call_tool("robot_state", {"scope": "world"}, caller=caller)
+            tasks_res = await self._rt.call_tool("task_control", {"action": "list", "limit": 10}, caller=caller)
+            skills_res = await self._rt.call_tool("skill_manage", {"action": "list"}, caller=caller)
             tools = [
                 s.model_dump()
                 for s in self._rt.tool_registry.list_specs(

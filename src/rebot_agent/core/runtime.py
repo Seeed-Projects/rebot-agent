@@ -367,7 +367,7 @@ class AgentRuntime:
 
             if len(ordered_steps) == 1:
                 sr = ordered_steps[0]
-                if sr.skill_id == "perception.detect_objects":
+                if sr.skill_id == "vision.inspect":
                     objs = sr.output.get("objects") or []
                     if not objs:
                         return "扫描完成，当前桌面上没有检测到明显物体。"
@@ -388,14 +388,14 @@ class AgentRuntime:
                         return f"扫描完成，当前桌面上有 1 件物品：{labels[0]}。"
                     joined = "、".join(labels[:-1]) + f"和{labels[-1]}"
                     return f"扫描完成，当前桌面上共有 {len(labels)} 件物品：{joined}。"
-                if sr.skill_id == "perception.locate_object" and sr.output.get("pose"):
+                if sr.skill_id == "sim.locate_object" and sr.output.get("pose"):
                     p = sr.output["pose"]
                     zone_name = self._zone_display_name(sr.output.get("zone"))
                     return (
                         f"已找到 {sr.output.get('label', sr.output.get('object_id'))}，"
                         f"位于 ({p['x']:.2f}m, {p['y']:.2f}m, {p['z']:.2f}m)，区域：{zone_name}。"
                     )
-                if sr.skill_id == "arm.home":
+                if sr.skill_id == "arm.control" and sr.output.get("action") == "home":
                     return "机械臂已回到初始复位位置。"
                 reminder = str(sr.output.get("reminder_text") or sr.output.get("summary") or "").strip()
                 msg = str(sr.message or "").strip()

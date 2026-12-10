@@ -27,23 +27,16 @@ logger = logging.getLogger("rebot_agent.robot_runtime.tools")
 
 # Well-known clean MCP short names for built-in robot skills (MCP-safe ^[a-zA-Z0-9_-]+$)
 BUILTIN_SKILL_MCP_NAMES: dict[str, str] = {
-    "perception.detect_objects": "detect_objects",
-    "perception.locate_object": "locate_object",
-    "arm.move_to_pose": "move_to_pose",
-    "arm.move_relative": "move_relative",
-    "arm.control_gripper": "control_gripper",
-    "arm.move_joints": "move_joints",
-    "arm.pick_object": "pick_object",
-    "arm.place_object": "place_object",
-    "arm.home": "home_arm",
-    "arm.park": "park_arm",
-    "interaction.turn_to_speaker": "turn_to_speaker",
-    "emotion.express": "express_emotion",
+    # Production / Hybrid built-in skills (`skills/builtin/`)
+    "arm.control": "arm_control",
+    "gripper.control": "gripper_control",
+    "interaction.control": "interaction_control",
+    "vision.inspect": "vision_inspect",
     "tracking.nanotrack": "track_visual_target",
-    "tracking.track_target": "track_target",
-    "example.desk_greeting": "desk_greeting",
-    "safety_sim.obstacle_event": "sim_obstacle_event",
-    "safety_sim.estop_event": "sim_estop_event",
+    # Simulation-only 3D pick-and-place skills (`skills/simulation/`, never registered on real hardware)
+    "sim.locate_object": "locate_object",
+    "sim.pick_object": "pick_object",
+    "sim.place_object": "place_object",
 }
 
 
@@ -100,7 +93,7 @@ class ToolRegistry:
         input_model: type[BaseModel] | None = None,
         overwrite: bool = True,
     ) -> ToolSpec:
-        """Register a native atomic runtime tool (e.g., get_robot_state, submit_plan, load_skill)."""
+        """Register a native atomic runtime tool (e.g., robot_state, plan_execute, skill_manage)."""
         with self._lock:
             if spec.name in self._native_tools and not overwrite:
                 raise ValueError(f"Tool '{spec.name}' is already registered.")
@@ -227,7 +220,7 @@ class ToolRegistry:
         with self._lock:
             if clean in self._name_to_canonical:
                 return self._name_to_canonical[clean]
-            # Try underscore -> dot fallback (e.g. 'arm_pick_object' -> 'arm.pick_object')
+            # Try underscore -> dot fallback (e.g. 'arm_control' -> 'arm.control')
             for canon in self._canonical_to_name:
                 if canon.replace(".", "_") == clean:
                     return canon

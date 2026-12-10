@@ -320,6 +320,31 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
     assert rt.robot.is_peripheral_installed("gripper") is True
     assert rt.robot.is_peripheral_installed("obstacle_sensor") is False
 
+    # Hardware mode MUST expose ONLY the 11 real consolidated tools and ZERO simulation/fake tools!
+    hw_tools = {s.name for s in rt.tool_registry.list_specs(enabled_only=True, mcp_only=True)}
+    assert hw_tools == {
+        "arm_control",
+        "gripper_control",
+        "interaction_control",
+        "vision_inspect",
+        "track_visual_target",
+        "robot_state",
+        "camera_capture",
+        "task_control",
+        "plan_execute",
+        "skill_manage",
+        "memory_manage",
+    }
+    assert {"locate_object", "pick_object", "place_object", "desk_greeting", "track_target"}.isdisjoint(hw_tools)
+    # Simulation-only workflows (pick-and-place, tidy-desk) are automatically flagged as missing sim tools on hardware!
+    hw_catalog = {s.name: s for s in rt.skill_manager.get_catalog()}
+    assert "未注册所需工具" not in hw_catalog["voice-control-demo"].unavailable_reason
+    assert "未注册所需工具" not in hw_catalog["desk-inspection"].unavailable_reason
+    assert hw_catalog["pick-and-place"].available is False
+    assert "pick_object" in hw_catalog["pick-and-place"].unavailable_reason
+    assert hw_catalog["tidy-desk"].available is False
+    assert "pick_object" in hw_catalog["tidy-desk"].unavailable_reason
+
     # Hot-toggling a peripheral via HardwareProfileManager syncs cleanly to ReBotB601Adapter
     rt.hardware_profile.set_peripheral_installed("gripper", False)
     assert rt.robot.is_peripheral_installed("gripper") is False
@@ -397,7 +422,7 @@ async def test_stage1_p0_voice_tools_and_skills_end_to_end(tmp_path: Path) -> No
         rt.hardware_profile.set_peripheral_installed("camera", False)
         rt.world.set_calibration(valid=False, version="uncalibrated_stage1")
 
-        # 1. Verify all P0 tools are exposed in MCP ToolRegistry
+        # 1. Verify all consolidated Stage-1 P0 tools are exposed in MCP ToolRegistry
         visible = {
             s.name
             for s in rt.tool_registry.list_specs(
@@ -405,13 +430,14 @@ async def test_stage1_p0_voice_tools_and_skills_end_to_end(tmp_path: Path) -> No
             )
         }
         assert {
-            "home_arm",
-            "park_arm",
-            "move_relative",
-            "move_joints",
-            "control_gripper",
-            "turn_to_speaker",
-            "express_emotion",
+            "arm_control",
+            "gripper_control",
+            "interaction_control",
+            "robot_state",
+            "task_control",
+            "plan_execute",
+            "skill_manage",
+            "memory_manage",
         }.issubset(visible)
 
         # 2. Voice command: relative jog ("往前移5厘米")
@@ -463,15 +489,15 @@ async def test_stage1_p0_voice_tools_and_skills_end_to_end(tmp_path: Path) -> No
 
         # 8. Built-in Stage 1 DAG workflow `voice-control-demo` runs cleanly with NO camera!
         wf_res = await rt.robot_runtime.call_tool(
-            "run_skill_workflow",
-            {"skill_name": "voice-control-demo", "wait": True},
+            "skill_manage",
+            {"action": "run_workflow", "skill_name": "voice-control-demo", "wait": True},
         )
         assert wf_res.ok is True
         assert wf_res.status == "success"
 
-        # 9. Disabling gripper dynamically hides & blocks `control_gripper` with HARDWARE_UNAVAILABLE
+        # 9. Disabling gripper dynamically hides & blocks `gripper_control` with HARDWARE_UNAVAILABLE
         rt.hardware_profile.set_peripheral_installed("gripper", False)
-        blocked_g = await rt.robot_runtime.call_tool("control_gripper", {"action": "open"})
+        blocked_g = await rt.robot_runtime.call_tool("gripper_control", {"action": "open"})
         assert blocked_g.ok is False
         assert blocked_g.error_code == "HARDWARE_UNAVAILABLE"
     finally:

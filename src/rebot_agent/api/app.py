@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from rebot_agent.api.storage import SqliteRepository
 from rebot_agent.api.ws_hub import WebSocketHub
+from rebot_agent.calibration.camera import list_usb_video_devices
 from rebot_agent.calibration.models import (
     ArucoDictionaryName,
     CalibrationCaptureRequest,
@@ -39,6 +40,7 @@ from rebot_agent.core.runtime import AgentRuntime
 from rebot_agent.hardware.mock_robot import MockRobotAdapter
 from rebot_agent.models.presets import LLM_VENDOR_PRESETS, STT_VENDOR_PRESETS, TTS_VENDOR_PRESETS
 from rebot_agent.robot_runtime.lease import CallerContext, LeaseScope
+from rebot_agent.robot_runtime.tools.camera_tools import resolve_captures_dir
 from rebot_agent.voice.audio_io import list_audio_devices
 from rebot_agent.voice.providers import pcm16_rms
 from rebot_agent.voice.wakeword import (
@@ -206,11 +208,11 @@ class SimObstacleBody(BaseModel):
 class CameraConfigUpdateBody(BaseModel):
     camera_mode: str | None = None
     source_type: str | None = None
-    left_device: int | None = None
-    right_device: int | None = None
-    width: int | None = None
-    height: int | None = None
-    fps: int | None = None
+    left_device: int | None = Field(default=None, ge=0, le=64)
+    right_device: int | None = Field(default=None, ge=0, le=64)
+    width: int | None = Field(default=None, ge=160, le=3840)
+    height: int | None = Field(default=None, ge=120, le=2160)
+    fps: int | None = Field(default=None, ge=1, le=60)
     draw_corners_overlay: bool | None = None
     squares_x: int | None = None
     squares_y: int | None = None
@@ -218,6 +220,16 @@ class CameraConfigUpdateBody(BaseModel):
     marker_size_m: float | None = None
     aruco_dict: str | None = None
     min_charuco_corners: int | None = None
+
+
+class CameraCaptureBody(BaseModel):
+    view: str = "primary"
+    device: int | None = Field(default=None, ge=0, le=64)
+    max_width: int = Field(default=640, ge=160, le=1920)
+    jpeg_quality: int = Field(default=80, ge=30, le=95)
+    save_snapshot: bool = True
+    include_base64: bool = False
+    draw_corners_overlay: bool = False
 
 
 class SingleCaptureBody(BaseModel):
@@ -1230,6 +1242,86 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # --- 3.66 USB Camera Device Configuration & Live Snapshot Capture ---
+
+    @app.get("/api/v1/hardware/camera")
+    async def get_hardware_camera() -> dict[str, Any]:
+        hw_snap = rt.hardware_profile.refresh_world_snapshot()
+        cam_p = hw_snap.peripherals.get("camera")
+        usb_devices = await asyncio.to_thread(list_usb_video_devices)
+        return {
+            "camera_config": rt.calibration.camera.config.model_dump(),
+            "usb_devices": usb_devices,
+            "camera_installed": bool(cam_p.installed) if cam_p else False,
+            "camera_status": cam_p.status if cam_p else "not_installed",
+            "is_simulation": bool(rt.robot.is_simulation),
+        }
+
+    @app.put("/api/v1/hardware/camera")
+    async def update_hardware_camera(body: CameraConfigUpdateBody) -> dict[str, Any]:
+        updates = body.model_dump(exclude_none=True)
+        try:
+            cfg = rt.calibration.update_camera_config(updates)
+            if hasattr(rt.robot, "_usb_cam_cache_at"):
+                rt.robot._usb_cam_cache_at = 0.0  # type: ignore[attr-defined]
+            rt.hardware_profile.probe_peripherals(camera_manager=rt.calibration.camera)
+            hw_snap = rt.hardware_profile.refresh_world_snapshot()
+            cam_p = hw_snap.peripherals.get("camera")
+            usb_devices = await asyncio.to_thread(list_usb_video_devices)
+            rt.log_buffer.record(
+                level="INFO",
+                category="hardware",
+                message=(
+                    f"Updated USB camera config: source={cfg.source_type.value}, "
+                    f"left_device={cfg.left_device}, right_device={cfg.right_device}, "
+                    f"{cfg.width}x{cfg.height}@{cfg.fps}fps"
+                ),
+            )
+            return {
+                "ok": True,
+                "camera_config": cfg.model_dump(),
+                "usb_devices": usb_devices,
+                "camera_installed": bool(cam_p.installed) if cam_p else False,
+                "camera_status": cam_p.status if cam_p else "not_installed",
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/hardware/camera/capture")
+    async def capture_hardware_camera(body: CameraCaptureBody | None = None) -> dict[str, Any]:
+        payload = (body or CameraCaptureBody()).model_dump(exclude_none=True)
+        res = await rt.robot_runtime.call_tool(
+            "camera_capture",
+            payload,
+            caller=CallerContext(
+                caller_id="web_camera_capture",
+                caller_type="web",
+                scope=LeaseScope.READ_ONLY,
+                trusted_internal=True,
+            ),
+        )
+        return res.model_dump()
+
+    @app.get("/api/v1/hardware/camera/captures/{filename}")
+    async def get_camera_capture_file(filename: str) -> Response:
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or not filename.endswith(".jpg")
+        ):
+            raise HTTPException(status_code=400, detail="Invalid capture filename.")
+        captures_dir = resolve_captures_dir(rt).resolve()
+        target = (captures_dir / filename).resolve()
+        if target.parent != captures_dir or not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail="Capture file not found.")
+        return Response(
+            content=target.read_bytes(),
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-cache"},
+        )
+
     # --- 3.7 Persistent Markdown Memory (MEMORY.md) ---
 
     @app.get("/api/v1/memory")
@@ -1376,8 +1468,8 @@ def create_app(
     @app.post("/api/v1/skills/docs/{skill_name}/run")
     async def run_skill_doc_workflow(skill_name: str, body: SkillWorkflowRunBody) -> dict[str, Any]:
         res = await rt.robot_runtime.call_tool(
-            "run_skill_workflow",
-            {"skill_name": skill_name, "params": body.params, "wait": body.wait},
+            "skill_manage",
+            {"action": "run_workflow", "skill_name": skill_name, "params": body.params, "wait": body.wait},
             caller=CallerContext(
                 caller_id="web_skill_runner",
                 caller_type="web",

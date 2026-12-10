@@ -764,7 +764,7 @@ class MemoryStore:
         if truncated:
             md_lines.append(
                 f"\n*(已按当前上下文预算加载 {len(selected)}/{len(entries)} 条高相关记忆；"
-                "如需更多请调用 `read_memory(query=...)`)*"
+                "如需更多请调用 `memory_manage(action='read', query=...)`)*"
             )
 
         return {

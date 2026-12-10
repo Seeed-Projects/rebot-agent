@@ -86,7 +86,7 @@ async def test_pydantic_ai_adapter_over_live_http_mcp(tmp_path: Path) -> None:
         assert "turn_complete" in types
         done = [e for e in events if e.event_type == "turn_complete"][-1]
         assert done.metadata["mcp_transport"] == "streamable_http"
-        assert "复位" in done.text
+        assert "待机" in done.text or "复位" in done.text
     finally:
         await mcp_srv.stop_background_http()
         await rrt.stop()

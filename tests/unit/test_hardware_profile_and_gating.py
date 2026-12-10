@@ -70,40 +70,41 @@ async def test_no_camera_arm_safety_tool_visibility_direct_call_and_dag_gating(
         # hide_not_installed dynamically removes camera-requiring tools
         visible = rrt.tool_registry.list_specs(visibility_policy="hide_not_installed")
         visible_names = {s.name for s in visible}
-        assert {"detect_objects", "locate_object", "pick_object", "track_target"}.isdisjoint(visible_names)
-        assert {"home_arm", "move_to_pose", "express_emotion", "get_robot_state", "get_hardware_profile", "submit_plan"}.issubset(
+        assert {"vision_inspect", "locate_object", "pick_object", "track_visual_target"}.isdisjoint(visible_names)
+        assert {"arm_control", "gripper_control", "interaction_control", "robot_state", "plan_execute"}.issubset(
             visible_names
         )
 
         # Unavailable list transparently reports why camera tools are unavailable
         unavail = rrt.tool_registry.list_unavailable_for_hardware()
         unavail_map = {u["name"]: u for u in unavail}
-        assert "detect_objects" in unavail_map
-        assert "camera" in unavail_map["detect_objects"]["missing_hardware"]
+        assert "vision_inspect" in unavail_map
+        assert "camera" in unavail_map["vision_inspect"]["missing_hardware"]
         assert "camera" in unavail_map["pick_object"]["missing_hardware"]
 
         # Direct Tool Call hard gate returns HARDWARE_UNAVAILABLE
-        res_detect = await rrt.call_tool("detect_objects", {})
+        res_detect = await rrt.call_tool("vision_inspect", {})
         assert res_detect.ok is False
         assert res_detect.error_code == "HARDWARE_UNAVAILABLE"
         assert "camera" in res_detect.data.get("missing_hardware", [])
 
-        # Hardware profile tool itself works
-        res_hw = await rrt.call_tool("get_hardware_profile", {})
+        # Hardware profile query works
+        res_hw = await rrt.call_tool("robot_state", {"scope": "hardware"})
         assert res_hw.ok is True
         assert res_hw.data["peripherals"]["camera"]["status"] == "not_installed"
 
         # Vision DAG is blocked by PlanValidator with missing-hardware error
         res_vision_dag = await rrt.call_tool(
-            "submit_plan",
+            "plan_execute",
             {
+                "action": "submit",
                 "goal": "扫描桌面",
                 "wait": True,
                 "steps": [
                     {
                         "step_id": "s1",
                         "title": "定位目标",
-                        "skill_id": "perception.locate_object",
+                        "skill_id": "sim.locate_object",
                         "params": {"target": "block_1"},
                     }
                 ],
@@ -114,29 +115,30 @@ async def test_no_camera_arm_safety_tool_visibility_direct_call_and_dag_gating(
 
         # Pure motion DAG SUCCEEDS cleanly even with camera=not_installed & calibration_valid=False!
         res_motion_dag = await rrt.call_tool(
-            "submit_plan",
+            "plan_execute",
             {
+                "action": "submit",
                 "goal": "纯运动测试：回位、移动到点位并点头",
                 "wait": True,
                 "steps": [
                     {
                         "step_id": "m1",
                         "title": "回初始位",
-                        "skill_id": "arm.home",
-                        "params": {},
+                        "skill_id": "arm.control",
+                        "params": {"action": "home"},
                     },
                     {
                         "step_id": "m2",
                         "title": "移动到工作空间点",
-                        "skill_id": "arm.move_to_pose",
-                        "params": {"x": 0.28, "y": 0.0, "z": 0.20},
+                        "skill_id": "arm.control",
+                        "params": {"action": "move_to_pose", "x": 0.28, "y": 0.0, "z": 0.20},
                         "depends_on": ["m1"],
                     },
                     {
                         "step_id": "m3",
                         "title": "点头示意",
-                        "skill_id": "emotion.express",
-                        "params": {"emotion": "nod"},
+                        "skill_id": "interaction.control",
+                        "params": {"action": "express_emotion", "emotion": "nod"},
                         "depends_on": ["m2"],
                     },
                 ],
@@ -154,12 +156,13 @@ async def test_no_gripper_and_installed_offline_camera_policies(tmp_path: Path) 
     rrt = _make_robot_runtime(tmp_path, camera_installed=True)
     await rrt.start()
     try:
-        # 1. Disable gripper -> pick_object & place_object hidden/blocked; detect_objects & move_to_pose remain
+        # 1. Disable gripper -> gripper_control, pick_object & place_object hidden/blocked; vision_inspect & arm_control remain
         rrt.hardware_profile.set_peripheral_installed("gripper", False)
         names_no_grip = {s.name for s in rrt.tool_registry.list_specs(visibility_policy="hide_not_installed")}
+        assert "gripper_control" not in names_no_grip
         assert "pick_object" not in names_no_grip
         assert "place_object" not in names_no_grip
-        assert {"detect_objects", "home_arm", "move_to_pose"}.issubset(names_no_grip)
+        assert {"vision_inspect", "arm_control"}.issubset(names_no_grip)
 
         res_place = await rrt.call_tool("place_object", {"object_id": "block_1", "target_zone": "left_storage"})
         assert res_place.ok is False
@@ -190,18 +193,18 @@ async def test_no_gripper_and_installed_offline_camera_policies(tmp_path: Path) 
         specs_hide_not_inst = {
             s.name: s for s in rrt.tool_registry.list_specs(visibility_policy="hide_not_installed")
         }
-        assert "detect_objects" in specs_hide_not_inst
-        assert "[当前不可用:" in specs_hide_not_inst["detect_objects"].description
+        assert "vision_inspect" in specs_hide_not_inst
+        assert "[当前不可用:" in specs_hide_not_inst["vision_inspect"].description
 
         specs_hide_unavail = {
             s.name for s in rrt.tool_registry.list_specs(visibility_policy="hide_all_unavailable")
         }
-        assert "detect_objects" not in specs_hide_unavail
+        assert "vision_inspect" not in specs_hide_unavail
 
         specs_show_all = {s.name for s in rrt.tool_registry.list_specs(visibility_policy="show_all")}
-        assert "detect_objects" in specs_show_all
+        assert "vision_inspect" in specs_show_all
 
-        res_off = await rrt.call_tool("detect_objects", {})
+        res_off = await rrt.call_tool("vision_inspect", {})
         assert res_off.ok is False
         assert res_off.error_code == "HARDWARE_UNAVAILABLE"
 
@@ -246,9 +249,9 @@ async def test_skill_manager_context_builder_and_pydantic_ai_no_camera_honesty(
         )
         assert "严守实际硬件能力边界" in bundle.system_prompt
         tool_names = {t["name"] for t in bundle.tool_definitions}
-        assert "detect_objects" not in tool_names
-        assert "home_arm" in tool_names
-        assert any(u["name"] == "detect_objects" for u in bundle.unavailable_tools)
+        assert "vision_inspect" not in tool_names
+        assert "arm_control" in tool_names
+        assert any(u["name"] == "vision_inspect" for u in bundle.unavailable_tools)
         assert bundle.robot_state["hardware_profile"]["peripherals"]["camera"]["status"] == "not_installed"
 
         preview = bundle.to_preview_dict()

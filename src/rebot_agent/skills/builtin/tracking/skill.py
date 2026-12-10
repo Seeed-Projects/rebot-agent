@@ -65,12 +65,13 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
         return SkillManifest(
             skill_id="tracking.nanotrack",
             name="通用目标视觉跟拍",
-            description="NanoTrack 持续跟踪首帧目标，可跟拍手持物或人脸。传 bbox 或请用户先将目标置于画面中央。支持 cancel_task。",
+            description="NanoTrack 持续跟踪首帧目标，可跟拍手持物或人脸。传 bbox 或请用户先将目标置于画面中央。支持通过 task_control(action='cancel') 随时取消。",
             category="tracking",
             implementation_mode="hybrid",
             safety_level=SafetyLevel.MEDIUM_RISK,
             side_effect_level=SideEffectLevel.REVERSIBLE,
             required_resources=[HardwareResource.ARM_MOTION, HardwareResource.RGBD_CAMERA],
+            required_hardware=["arm", "camera"],
             timeout_sec=315,
         )
 

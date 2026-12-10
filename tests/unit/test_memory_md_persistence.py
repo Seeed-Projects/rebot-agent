@@ -129,7 +129,7 @@ def test_memory_store_crud_dedup_human_edit_hot_reload_and_secret_redaction(
     assert slice_cup["included_entries"] < slice_cup["total_entries"]
     assert "陶瓷水杯" in slice_cup["markdown"]
     assert "咖啡壶" in slice_cup["markdown"]
-    assert "read_memory" in slice_cup["markdown"]
+    assert "memory_manage" in slice_cup["markdown"]
 
     # 6. Fresh MemoryStore reload reads exact persisted MEMORY.md
     store2 = MemoryStore(MemoryConfig(), data_dir=data_dir, secrets=secrets)
@@ -155,12 +155,17 @@ async def test_memory_mcp_tools_resource_context_builder_and_pydantic_ai_end_to_
 
         client = RobotMcpClient(mcp_srv.mcp_url, token=full_tok)
         tools = {t["name"] for t in await client.list_tools()}
-        assert {"read_memory", "save_memory", "delete_memory"}.issubset(tools)
+        assert "memory_manage" in tools
 
         # Save via real Streamable HTTP MCP tool
         sv = await client.call_tool(
-            "save_memory",
-            {"content": "机械臂递水杯时速度请保持温和", "category": "preferences", "pinned": True},
+            "memory_manage",
+            {
+                "action": "save",
+                "content": "机械臂递水杯时速度请保持温和",
+                "category": "preferences",
+                "pinned": True,
+            },
         )
         assert sv["ok"] is True
         mem_id = sv["data"]["entry"]["memory_id"]
@@ -179,12 +184,12 @@ async def test_memory_mcp_tools_resource_context_builder_and_pydantic_ai_end_to_
                     payload = json.loads(m_res.contents[0].text)  # type: ignore[union-attr]
                     assert any(e["memory_id"] == mem_id for e in payload["entries"])
 
-        # READ_ONLY token can read_memory, CANNOT mutate via save_memory
+        # READ_ONLY token can read memory, CANNOT mutate via save
         ro_client = RobotMcpClient(mcp_srv.mcp_url, token=ro_tok)
-        ro_read = await ro_client.call_tool("read_memory", {})
+        ro_read = await ro_client.call_tool("memory_manage", {"action": "read"})
         assert ro_read["ok"] is True
         assert ro_read["data"]["total_entries"] == 1
-        ro_write = await ro_client.call_tool("save_memory", {"content": "should fail"})
+        ro_write = await ro_client.call_tool("memory_manage", {"action": "save", "content": "should fail"})
         assert ro_write["ok"] is False
 
         # Local & MCP ContextBuilder both inject the exact same persistent_memory slice
@@ -202,7 +207,7 @@ async def test_memory_mcp_tools_resource_context_builder_and_pydantic_ai_end_to_
         assert "MEMORY.md" in local_ctx.system_prompt
 
         # Delete via MCP
-        dl = await client.call_tool("delete_memory", {"memory_id": mem_id})
+        dl = await client.call_tool("memory_manage", {"action": "delete", "memory_id": mem_id})
         assert dl["ok"] is True
         assert rrt.memory.snapshot().total_entries == 0
     finally:

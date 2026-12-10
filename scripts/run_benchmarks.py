@@ -124,7 +124,14 @@ async def _run_mock_benchmarks_with_runtime(
             plan = TaskPlan(
                 goal="bench_cancel",
                 source="fast_path",
-                steps=[PlanStep(step_id="m1", title="move", skill_id="arm.move_to_pose", params={"x": 0.45, "y": -0.20, "z": 0.22})],
+                steps=[
+                    PlanStep(
+                        step_id="m1",
+                        title="move",
+                        skill_id="arm.control",
+                        params={"action": "move_to_pose", "x": 0.45, "y": -0.20, "z": 0.22},
+                    )
+                ],
             )
             t = await rt.executor.submit_plan(plan, auto_confirm=True)
             await asyncio.sleep(0.015)

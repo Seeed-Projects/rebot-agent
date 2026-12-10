@@ -203,6 +203,47 @@ export interface CalibrationSession {
   bundle: CalibrationBundle | null;
 }
 
+export interface UsbVideoDevice {
+  index: number;
+  path: string;
+  name?: string;
+  is_capture?: boolean;
+  label: string;
+}
+
+export interface HardwareCameraStatus {
+  camera_config: CameraStreamConfig;
+  usb_devices: UsbVideoDevice[];
+  camera_installed: boolean;
+  camera_status: string;
+  is_simulation?: boolean;
+}
+
+export interface CameraCaptureToolResponse {
+  ok: boolean;
+  status: string;
+  error_code: string;
+  message: string;
+  latency_ms?: number;
+  data: {
+    source?: string;
+    camera_mode?: string;
+    view?: string;
+    device?: number | null;
+    width?: number;
+    height?: number;
+    mime_type?: string;
+    bytes_size?: number;
+    live?: boolean;
+    captured_at?: number;
+    saved_path?: string | null;
+    filename?: string | null;
+    preview_url?: string | null;
+    data_url?: string | null;
+    usb_devices?: UsbVideoDevice[];
+  };
+}
+
 export interface CalibrationStatusPayload {
   is_calibrated: boolean;
   camera_mode: CameraMode;
@@ -213,7 +254,7 @@ export interface CalibrationStatusPayload {
   current_session: CalibrationSession | null;
   camera_config: CameraStreamConfig;
   aruco_dicts: string[];
-  usb_devices: Array<{ index: number; path: string; label: string }>;
+  usb_devices: UsbVideoDevice[];
   history: Array<{
     calibration_version: string;
     updated_at: number;
@@ -1170,6 +1211,25 @@ export const api = {
     }>("/api/v1/hardware/arm/gripper-calibration", {
       method: "POST",
       body: JSON.stringify({ endpoint, rad: rad ?? null }),
+    }),
+  getHardwareCamera: () => request<HardwareCameraStatus>("/api/v1/hardware/camera"),
+  updateHardwareCamera: (payload: Partial<CameraStreamConfig>) =>
+    request<HardwareCameraStatus & { ok: boolean }>("/api/v1/hardware/camera", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  captureHardwareCamera: (payload?: {
+    view?: "primary" | "left" | "right" | "stereo";
+    device?: number | null;
+    max_width?: number;
+    jpeg_quality?: number;
+    save_snapshot?: boolean;
+    include_base64?: boolean;
+    draw_corners_overlay?: boolean;
+  }) =>
+    request<CameraCaptureToolResponse>("/api/v1/hardware/camera/capture", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
     }),
   getMemory: (params?: { query?: string; category?: string }) => {
     const qs = new URLSearchParams();

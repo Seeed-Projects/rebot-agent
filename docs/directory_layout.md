@@ -49,11 +49,17 @@ src/rebot_agent/
 │   ├── runtime.py             # 无前端 RobotRuntime（硬件/安全/世界/标定/HardwareProfile/Tool/Skill/DAG 执行器）
 │   ├── lease.py               # ControlLeaseManager（独占控制租约 + Epoch 围栏仲裁）
 │   ├── hardware_profile.py    # HardwareProfileManager（实际外设装配清单、USB探测、能力评估、动态门控与持久化）
-│   ├── tools/                 # 原子工具与能力管理
+│   ├── tools/                 # 原子工具与能力管理（按类别拆分为 5 大多动作原生工具，严禁暴露 reset_safety）
 │   │   ├── models.py          # ToolSpec（含 required_hardware / optional_hardware）、ToolExecutionMode、ToolCallResult
 │   │   ├── registry.py        # ToolRegistry（原生工具 + SkillRegistry 自动热同步 + 按硬件可见性策略裁剪）
 │   │   ├── runtime.py         # ToolRuntime（硬件硬门控 HARDWARE_UNAVAILABLE + Direct Tool Calling/DAG 共享安全流水线）
-│   │   └── builtin_tools.py   # 21+ 原生设备/硬件档案/技能/DAG/停止工具（严禁暴露 reset_safety）
+│   │   ├── state_tools.py     # robot_state（robot / world / safety / hardware / capabilities / all）
+│   │   ├── camera_tools.py    # camera_capture（实时抓拍 JPEG + MCP 原生 ImageContent + 本地快照保存）
+│   │   ├── task_tools.py      # task_control（status / list / pause / resume / cancel / confirm / soft_stop）
+│   │   ├── plan_tools.py      # plan_execute（submit / replace_remaining）
+│   │   ├── skill_tools.py     # skill_manage（list / load / read_resource / run_workflow）
+│   │   ├── memory_tools.py    # memory_manage（read / save / delete）
+│   │   └── builtin_tools.py   # 聚合注册入口
 │   └── skills/                # 渐进式 SKILL.md + workflow.json + 插件统一管理
 │       ├── models.py          # SkillCatalogItem（含 required_hardware / available / missing_hardware）、SkillDocEntry
 │       └── manager.py         # SkillManager（目录扫描、传递硬件依赖推导、渐进加载、防路径穿越、工作流转 DAG、CRUD）
@@ -94,6 +100,14 @@ src/rebot_agent/
 ├── safety/                    # [独立安全监督层] 60Hz 独立线程、MotionGuard、Watchdog（严禁导入上层）
 ├── calibration/               # [单目 / 双目与手眼标定层]
 ├── skills/                    # [底层 BaseSkill SDK、ObservationAdapter、.zip AST 审计包管理与 Remote Hub]
+│   ├── builtin/               # 5 大真实/混合内置技能（实机 & 仿真通用）
+│   │   ├── arm.py             # arm.control -> arm_control（home / park / move_relative / move_joints / move_to_pose）
+│   │   ├── gripper.py         # gripper.control -> gripper_control（open / close / half / set）
+│   │   ├── interaction.py     # interaction.control -> interaction_control（turn_to_speaker / express_emotion / get_sound_direction）
+│   │   ├── vision.py          # vision.inspect -> vision_inspect（USB 摄像头抓拍 + VLM 识图 / 桌面观测）
+│   │   └── tracking/          # tracking.nanotrack -> track_visual_target（真实 ONNX NanoTrack 眼在手上伺服）
+│   └── simulation/            # 仅在仿真模式 (is_simulation=True) 注册的 3D 取放模拟技能
+│       └── pick_place.py      # sim.locate_object / sim.pick_object / sim.place_object
 ├── models/                    # [多模型 BYOM 路由层] OpenAI 兼容 / Anthropic / 熔断降级（供 Pydantic AI 与 VLM 复用）
 ├── intent/                    # [多轮会话管理与兼容路由]
 ├── planner/                   # [DAG 规划与静态校验] TaskPlan、reference_resolver ($ref)、condition_eval、PlanValidator

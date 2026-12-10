@@ -97,35 +97,36 @@ async def test_standalone_mcp_server_direct_tool_and_dag_and_auth(tmp_path: Path
         client = RobotMcpClient(mcp_srv.mcp_url, token=raw_tok)
         tools = await client.list_tools()
         tool_names = {t["name"] for t in tools}
-        assert {"get_robot_state", "home_arm", "submit_plan", "load_skill"}.issubset(tool_names)
+        assert {"robot_state", "arm_control", "plan_execute", "skill_manage"}.issubset(tool_names)
         assert "reset_safety" not in tool_names
 
         # 3. Direct Tool Call over real MCP Streamable HTTP
-        st_res = await client.call_tool("get_robot_state", {})
+        st_res = await client.call_tool("robot_state", {"scope": "robot"})
         assert st_res["ok"] is True
         assert st_res["data"]["safety"]["state"] == "SAFE_IDLE"
 
-        home_res = await client.call_tool("home_arm", {"wait": True})
+        home_res = await client.call_tool("arm_control", {"action": "home", "wait": True})
         assert home_res["ok"] is True
         assert home_res["status"] == "success"
 
         # 4. Plan-and-Execute (DAG) over real MCP Streamable HTTP
         plan_res = await client.call_tool(
-            "submit_plan",
+            "plan_execute",
             {
+                "action": "submit",
                 "goal": "定位并移动积木到左侧收纳区",
                 "wait": True,
                 "steps": [
                     {
                         "step_id": "s1",
                         "title": "定位积木",
-                        "skill_id": "perception.locate_object",
+                        "skill_id": "sim.locate_object",
                         "params": {"target": "block_1", "refresh_vision": True},
                     },
                     {
                         "step_id": "s2",
                         "title": "夹取积木",
-                        "skill_id": "arm.pick_object",
+                        "skill_id": "sim.pick_object",
                         "params": {"object_id": "block_1"},
                         "depends_on": ["s1"],
                         "expected_postconditions": ["holding_object"],
@@ -133,7 +134,7 @@ async def test_standalone_mcp_server_direct_tool_and_dag_and_auth(tmp_path: Path
                     {
                         "step_id": "s3",
                         "title": "放置积木",
-                        "skill_id": "arm.place_object",
+                        "skill_id": "sim.place_object",
                         "params": {"object_id": "block_1", "target_zone": "left_storage"},
                         "depends_on": ["s2"],
                         "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
