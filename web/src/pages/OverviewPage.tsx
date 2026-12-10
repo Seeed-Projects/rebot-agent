@@ -143,7 +143,8 @@ export const OverviewPage: React.FC<Props> = ({ overview, world, onRefresh }) =>
               <span className="text-slate-400">相机内外参标定状态:</span>
               {overview.calibration?.is_calibrated ? (
                 <span className="rounded bg-emerald-500/20 px-2 py-0.5 font-medium text-emerald-300">
-                  已标定 · {overview.calibration.active_bundle?.calibration_version}
+                  已标定 ({overview.calibration.active_bundle?.camera_mode === "monocular" ? "单目" : "双目"}) ·{" "}
+                  {overview.calibration.active_bundle?.calibration_version}
                 </span>
               ) : (
                 <span className="rounded bg-amber-500/20 px-2 py-0.5 font-medium text-amber-200">

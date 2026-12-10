@@ -20,7 +20,12 @@ from pydantic import BaseModel, Field
 
 from rebot_agent.api.storage import SqliteRepository
 from rebot_agent.api.ws_hub import WebSocketHub
-from rebot_agent.calibration.models import CalibrationCaptureRequest, HandEyeMode
+from rebot_agent.calibration.models import (
+    ArucoDictionaryName,
+    CalibrationCaptureRequest,
+    CameraMode,
+    HandEyeMode,
+)
 from rebot_agent.core.config import (
     ArmBasePlacement,
     BoundingBox3D,
@@ -199,6 +204,7 @@ class SimObstacleBody(BaseModel):
 
 
 class CameraConfigUpdateBody(BaseModel):
+    camera_mode: str | None = None
     source_type: str | None = None
     left_device: int | None = None
     right_device: int | None = None
@@ -206,16 +212,23 @@ class CameraConfigUpdateBody(BaseModel):
     height: int | None = None
     fps: int | None = None
     draw_corners_overlay: bool | None = None
-    board_cols: int | None = None
-    board_rows: int | None = None
+    squares_x: int | None = None
+    squares_y: int | None = None
     square_size_m: float | None = None
+    marker_size_m: float | None = None
+    aruco_dict: str | None = None
+    min_charuco_corners: int | None = None
 
 
 class SingleCaptureBody(BaseModel):
     session_id: str | None = None
-    board_cols: int = 9
-    board_rows: int = 6
-    square_size_m: float = 0.025
+    squares_x: int = 7
+    squares_y: int = 5
+    square_size_m: float = 0.030
+    marker_size_m: float = 0.022
+    aruco_dict: ArucoDictionaryName = ArucoDictionaryName.DICT_5X5_100
+    min_charuco_corners: int = 6
+    camera_mode: CameraMode | None = None
     hand_eye_mode: HandEyeMode = HandEyeMode.EYE_IN_HAND
 
 
@@ -371,11 +384,15 @@ def create_app(
             "counters": rt.metrics.counters(),
             "locks": rt.executor.resource_locks_snapshot(),
             "voice_hw": audio_hw.status_snapshot(),
-            "calibration": {
-                "is_calibrated": rt.calibration.status_summary()["is_calibrated"],
-                "active_bundle": rt.calibration.status_summary()["active_bundle"],
-                "stages": rt.calibration.status_summary()["stages"],
-            },
+            "calibration": (
+                lambda st: {
+                    "is_calibrated": st["is_calibrated"],
+                    "camera_mode": st["camera_mode"],
+                    "board_type": st["board_type"],
+                    "active_bundle": st["active_bundle"],
+                    "stages": st["stages"],
+                }
+            )(rt.calibration.status_summary()),
         }
 
     @app.get("/api/v1/world")
@@ -1119,7 +1136,7 @@ def create_app(
         entries = rt.log_buffer.query(category=category, level=level, search=search, limit=limit)
         return {"logs": [e.model_dump() for e in entries]}
 
-    # --- 7.5 Stereo Camera Preview & Intrinsics / Stereo / Hand-Eye Calibration ---
+    # --- 7.5 Monocular/Stereo Camera Preview & ChArUco Intrinsics / Stereo / Hand-Eye Calibration ---
 
     @app.get("/api/v1/calibration/status")
     async def get_calibration_status() -> dict[str, Any]:
@@ -1129,10 +1146,22 @@ def create_app(
     async def update_calibration_camera_config(body: CameraConfigUpdateBody) -> dict[str, Any]:
         updates = body.model_dump(exclude_none=True)
         try:
-            cfg = rt.calibration.camera.update_config(updates)
+            cfg = rt.calibration.update_camera_config(updates)
             return {"ok": True, "camera_config": cfg.model_dump()}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/calibration/board/image")
+    async def get_charuco_board_image(download: bool = True) -> Response:
+        cfg = rt.calibration.camera.config
+        png_bytes = await asyncio.to_thread(rt.calibration.generate_board_png)
+        disposition = "attachment" if download else "inline"
+        filename = f"charuco_{cfg.squares_x}x{cfg.squares_y}_{cfg.aruco_dict.value}.png"
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+        )
 
     @app.get("/api/v1/calibration/camera/frame")
     async def get_calibration_camera_frame(overlay: bool | None = None) -> Response:
@@ -1170,7 +1199,10 @@ def create_app(
             rt.log_buffer.record(
                 level="INFO",
                 category="system",
-                message=f"Started automated calibration capture ({body.num_samples} samples, {body.hand_eye_mode.value})",
+                message=(
+                    f"Started automated ChArUco calibration capture "
+                    f"({sess.camera_mode.value}, {body.num_samples} samples, {body.hand_eye_mode.value})"
+                ),
             )
             return {"ok": True, "session": sess.model_dump()}
         except RuntimeError as exc:
@@ -1186,14 +1218,20 @@ def create_app(
         try:
             sess, sample = await rt.calibration.capture_single_sample(
                 session_id=body.session_id,
-                board_cols=body.board_cols,
-                board_rows=body.board_rows,
+                squares_x=body.squares_x,
+                squares_y=body.squares_y,
                 square_size_m=body.square_size_m,
+                marker_size_m=body.marker_size_m,
+                aruco_dict=body.aruco_dict,
+                min_charuco_corners=body.min_charuco_corners,
+                camera_mode=body.camera_mode,
                 hand_eye_mode=body.hand_eye_mode,
             )
             return {"ok": True, "session": sess.model_dump(), "sample": sample.model_dump()}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/calibration/sessions/{session_id}")
     async def get_calibration_session(session_id: str) -> dict[str, Any]:

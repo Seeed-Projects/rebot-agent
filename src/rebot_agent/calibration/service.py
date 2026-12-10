@@ -1,5 +1,5 @@
-"""CalibrationService: automated multi-angle stable arm data capture, mono/stereo/hand-eye
-calibration orchestration, verification, persistence, and WorldState synchronization.
+"""CalibrationService: automated multi-angle stable arm data capture, monocular/stereo
+ChArUco calibration orchestration, hand-eye solving, verification, persistence, and WorldState sync.
 """
 
 from __future__ import annotations
@@ -16,20 +16,30 @@ import cv2
 import numpy as np
 
 from rebot_agent.calibration.camera import StereoCameraManager, list_usb_video_devices
+from rebot_agent.calibration.charuco import (
+    create_charuco_board,
+    create_charuco_detector,
+    detect_charuco_board,
+    draw_charuco_overlay,
+    generate_printable_charuco_png,
+)
 from rebot_agent.calibration.models import (
+    SIMULATION_SOURCE_TYPES,
+    ArucoDictionaryName,
     CalibrationBundle,
     CalibrationCaptureRequest,
     CalibrationSession,
     CalibrationVerificationReport,
+    CameraMode,
     CameraStreamConfig,
     CapturedSampleRecord,
     HandEyeCalibrationResult,
     HandEyeMode,
     MonoIntrinsicsResult,
     StereoCalibrationResult,
+    validate_charuco_spec,
 )
 from rebot_agent.calibration.solvers import (
-    detect_chessboard_subpix,
     solve_hand_eye_calibration,
     solve_monocular_intrinsics,
     solve_stereo_calibration,
@@ -57,7 +67,7 @@ def generate_multi_angle_poses(
 
     Deliberately spans X/Y/Z translations and non-parallel Roll/Pitch/Yaw orientations so
     monocular focal length, stereo baseline, and AX=XB hand-eye calibration are well-conditioned
-    while keeping the chessboard visible in both stereo cameras.
+    while keeping the ChArUco board clearly visible in the camera(s).
     """
     bounds = config.workspace.safe_workspace_bounds
     keep_outs = config.workspace.keep_out_zones
@@ -85,7 +95,7 @@ def generate_multi_angle_poses(
             radius = 0.015 + 0.055 * math.sqrt(frac)
             x = 0.33 + radius * math.cos(angle)
             y = radius * math.sin(angle)
-            z = 0.10 + 0.11 * ((idx % 4) / 3.0)  # 0.10m ~ 0.21m
+            z = 0.14 + 0.10 * ((idx % 4) / 3.0)  # 0.14m ~ 0.24m (clear ArUco resolution under overhead cam)
             roll = 0.22 * math.sin(angle) + 0.06 * math.cos(idx * 1.3)
             pitch = 0.20 * math.cos(angle) - 0.05 * math.sin(idx * 0.8)
             yaw = 0.32 * math.cos(idx * 0.7)
@@ -117,7 +127,7 @@ def generate_multi_angle_poses(
 
 
 class CalibrationService:
-    """High-level coordinator for camera streaming, automated arm capture, solving, and activation."""
+    """High-level coordinator for camera streaming, automated arm capture, ChArUco solving, and activation."""
 
     def __init__(
         self,
@@ -140,7 +150,8 @@ class CalibrationService:
         if not data_dir.is_absolute():
             data_dir = self._root_dir / data_dir
         self._storage = CalibrationStorage(data_dir / "calibrations")
-        self._camera = StereoCameraManager(robot, CameraStreamConfig())
+        saved_cam_cfg = self._storage.load_camera_config()
+        self._camera = StereoCameraManager(robot, saved_cam_cfg or CameraStreamConfig())
 
         self._lock = threading.RLock()
         self._active_bundle: CalibrationBundle | None = None
@@ -156,6 +167,23 @@ class CalibrationService:
     def storage(self) -> CalibrationStorage:
         return self._storage
 
+    def update_camera_config(self, updates: dict[str, Any]) -> CameraStreamConfig:
+        """Update camera mode/source/ChArUco parameters and persist to disk."""
+        cfg = self._camera.update_config(updates)
+        self._storage.save_camera_config(cfg)
+        return cfg
+
+    def generate_board_png(self) -> bytes:
+        """Generate printable ChArUco PNG matching the active camera config."""
+        cfg = self._camera.config
+        return generate_printable_charuco_png(
+            cfg.squares_x,
+            cfg.squares_y,
+            cfg.square_size_m,
+            cfg.marker_size_m,
+            cfg.aruco_dict,
+        )
+
     # --- Lifecycle & Persistence Sync ---
 
     def load_persisted_calibration(self) -> CalibrationBundle | None:
@@ -166,8 +194,9 @@ class CalibrationService:
         if bundle is not None and bundle.is_calibrated:
             self._apply_bundle_to_world(bundle)
             logger.info(
-                "Loaded persisted active calibration '%s' (mode=%s, verified=%s)",
+                "Loaded persisted active calibration '%s' (camera_mode=%s, hand_eye=%s, verified=%s)",
                 bundle.calibration_version,
+                bundle.camera_mode.value,
                 bundle.hand_eye_mode.value,
                 bundle.verification.passed if bundle.verification else False,
             )
@@ -204,10 +233,16 @@ class CalibrationService:
             cur_sess = self._current_session
             capturing = self._capture_task is not None and not self._capture_task.done()
 
+        cam_cfg = self._camera.config
+        stage_mode = cur_sess.camera_mode if cur_sess else cam_cfg.camera_mode
+
         return {
             "is_calibrated": bool(active and active.is_calibrated),
+            "camera_mode": cam_cfg.camera_mode.value,
+            "board_type": "charuco",
             "active_bundle": active.model_dump() if active else None,
             "stages": {
+                "camera_mode": stage_mode.value,
                 "has_samples": bool(cur_sess and len(cur_sess.samples) >= 4),
                 "mono_left_done": bool(
                     (cur_sess and cur_sess.bundle and cur_sess.bundle.mono_left and cur_sess.bundle.mono_left.passed)
@@ -232,7 +267,8 @@ class CalibrationService:
             },
             "capturing": capturing,
             "current_session": cur_sess.model_dump() if cur_sess else None,
-            "camera_config": self._camera.config.model_dump(),
+            "camera_config": cam_cfg.model_dump(),
+            "aruco_dicts": [d.value for d in ArucoDictionaryName],
             "usb_devices": list_usb_video_devices(),
             "history": self._storage.list_history(limit=20),
             "sessions": [
@@ -241,6 +277,7 @@ class CalibrationService:
                     "name": s.name,
                     "created_at": s.created_at,
                     "samples_count": len(s.samples),
+                    "camera_mode": s.camera_mode.value,
                     "hand_eye_mode": s.hand_eye_mode.value,
                     "status": s.status,
                 }
@@ -268,11 +305,16 @@ class CalibrationService:
             session.bundle = CalibrationBundle(
                 calibration_version=ver,
                 session_id=session.session_id,
+                camera_mode=session.camera_mode,
                 source_type=session.source_type,
-                is_simulation=self._robot.is_simulation or session.source_type.value == "mock_stereo",
-                board_cols=session.board_cols,
-                board_rows=session.board_rows,
+                is_simulation=self._robot.is_simulation or session.source_type in SIMULATION_SOURCE_TYPES,
+                board_type="charuco",
+                squares_x=session.squares_x,
+                squares_y=session.squares_y,
                 square_size_m=session.square_size_m,
+                marker_size_m=session.marker_size_m,
+                aruco_dict=session.aruco_dict,
+                min_charuco_corners=session.min_charuco_corners,
                 hand_eye_mode=session.hand_eye_mode,
             )
         return session.bundle
@@ -290,27 +332,37 @@ class CalibrationService:
         if self._safety.is_motion_blocked:
             raise RuntimeError("当前运动资源被安全封锁，请先完成安全复位。")
 
-        # Sync board & mode settings onto camera manager
-        self._camera.update_config(
-            {
-                "board_cols": req.board_cols,
-                "board_rows": req.board_rows,
-                "square_size_m": req.square_size_m,
-            }
-        )
+        # Sync ChArUco board & optional camera_mode onto camera manager and persist
+        cam_updates: dict[str, Any] = {
+            "squares_x": req.squares_x,
+            "squares_y": req.squares_y,
+            "square_size_m": req.square_size_m,
+            "marker_size_m": req.marker_size_m,
+            "aruco_dict": req.aruco_dict,
+            "min_charuco_corners": req.min_charuco_corners,
+        }
+        if req.camera_mode is not None:
+            cam_updates["camera_mode"] = req.camera_mode
+        cam_cfg = self.update_camera_config(cam_updates)
         self._camera.set_hand_eye_mode(req.hand_eye_mode)
 
+        mode_cn = "单目" if cam_cfg.camera_mode == CameraMode.MONOCULAR else "双目"
         session = CalibrationSession(
-            name=req.session_name or f"自动采集 ({req.num_samples}张 · {req.hand_eye_mode.value})",
-            board_cols=req.board_cols,
-            board_rows=req.board_rows,
+            name=req.session_name or f"自动采集 ({mode_cn} · {req.num_samples}张 · {req.hand_eye_mode.value})",
+            camera_mode=cam_cfg.camera_mode,
+            board_type="charuco",
+            squares_x=req.squares_x,
+            squares_y=req.squares_y,
             square_size_m=req.square_size_m,
+            marker_size_m=req.marker_size_m,
+            aruco_dict=req.aruco_dict,
+            min_charuco_corners=req.min_charuco_corners,
             hand_eye_mode=req.hand_eye_mode,
-            source_type=self._camera.config.source_type,
+            source_type=cam_cfg.source_type,
             target_samples=req.num_samples,
             status="capturing",
             progress=0.0,
-            message=f"正在准备 {req.num_samples} 个多角度采样位姿...",
+            message=f"正在准备 {req.num_samples} 个{mode_cn} ChArUco 多角度采样位姿...",
         )
         self._storage.save_session(session)
 
@@ -321,7 +373,11 @@ class CalibrationService:
 
         await self._event_bus.publish(
             "calibration.capture_started",
-            {"session_id": session.session_id, "target_samples": req.num_samples},
+            {
+                "session_id": session.session_id,
+                "camera_mode": cam_cfg.camera_mode.value,
+                "target_samples": req.num_samples,
+            },
             source="calibration_service",
         )
         return session.model_copy(deep=True)
@@ -355,6 +411,7 @@ class CalibrationService:
             self._config, num_samples=req.num_samples, hand_eye_mode=req.hand_eye_mode
         )
         sdir = self._storage.session_dir(session.session_id)
+        is_mono = session.camera_mode == CameraMode.MONOCULAR
 
         try:
             for idx, pose in enumerate(poses):
@@ -424,25 +481,40 @@ class CalibrationService:
                     len(session.samples) + 1,
                     settling.elapsed_ms + req.settle_wait_sec * 1000.0,
                 )
-                if req.require_both_corners and not (sample.left_corners_found and sample.right_corners_found):
-                    sample.notes = "未同时检出左右棋盘格角点（已保留记录供检查）"
+                if is_mono:
+                    if not sample.left_corners_found:
+                        sample.notes = "未检出足够非共线 ChArUco 角点（已保留记录供检查）"
+                    session.message = (
+                        f"已稳定采集 {idx + 1}/{len(poses)} 张 "
+                        f"(单目 ChArUco: {sample.left_corners_count}角点 / "
+                        f"{'OK' if sample.left_corners_found else 'MISS'})"
+                    )
+                else:
+                    if req.require_both_corners and not (
+                        sample.left_corners_found and sample.right_corners_found
+                    ):
+                        sample.notes = "未同时检出左右 ChArUco 角点（已保留记录供检查）"
+                    session.message = (
+                        f"已稳定采集 {idx + 1}/{len(poses)} 张 "
+                        f"(左:{sample.left_corners_count}pts/{'OK' if sample.left_corners_found else 'MISS'} · "
+                        f"右:{sample.right_corners_count}pts/{'OK' if sample.right_corners_found else 'MISS'})"
+                    )
+
                 session.samples.append(sample)
                 session.progress = round((idx + 1) / len(poses), 3)
-                session.message = (
-                    f"已稳定采集 {idx + 1}/{len(poses)} 张 "
-                    f"(左:{'OK' if sample.left_corners_found else 'MISS'} / "
-                    f"右:{'OK' if sample.right_corners_found else 'MISS'})"
-                )
                 self._storage.save_session(session)
                 await self._event_bus.publish(
                     "calibration.capture_progress",
                     {
                         "session_id": session.session_id,
+                        "camera_mode": session.camera_mode.value,
                         "index": idx + 1,
                         "total": len(poses),
                         "progress": session.progress,
                         "left_ok": sample.left_corners_found,
                         "right_ok": sample.right_corners_found,
+                        "left_corners": sample.left_corners_count,
+                        "right_corners": sample.right_corners_count,
                     },
                     source="calibration_service",
                 )
@@ -455,14 +527,27 @@ class CalibrationService:
                 lambda spd: self._robot.home(speed_scale=spd, cancel_event=self._capture_cancel_event),
             )
 
-            valid_pairs = sum(1 for s in session.samples if s.left_corners_found and s.right_corners_found)
+            if is_mono:
+                valid_cnt = sum(1 for s in session.samples if s.left_corners_found)
+                session.message = (
+                    f"自动采集完成：共 {len(session.samples)} 帧，其中有效 ChArUco 帧 {valid_cnt} 帧。"
+                )
+            else:
+                valid_cnt = sum(1 for s in session.samples if s.left_corners_found and s.right_corners_found)
+                session.message = (
+                    f"自动采集完成：共 {len(session.samples)} 组，其中双目 ChArUco 有效 {valid_cnt} 组。"
+                )
             session.status = "ready"
             session.progress = 1.0
-            session.message = f"自动采集完成：共 {len(session.samples)} 组，其中双目角点有效 {valid_pairs} 组。"
             self._storage.save_session(session)
             await self._event_bus.publish(
                 "calibration.capture_completed",
-                {"session_id": session.session_id, "valid_pairs": valid_pairs, "total": len(session.samples)},
+                {
+                    "session_id": session.session_id,
+                    "camera_mode": session.camera_mode.value,
+                    "valid_pairs": valid_cnt,
+                    "total": len(session.samples),
+                },
                 source="calibration_service",
             )
             return session
@@ -477,31 +562,62 @@ class CalibrationService:
         self,
         *,
         session_id: str | None = None,
-        board_cols: int = 9,
-        board_rows: int = 6,
-        square_size_m: float = 0.025,
+        squares_x: int = 7,
+        squares_y: int = 5,
+        square_size_m: float = 0.030,
+        marker_size_m: float = 0.022,
+        aruco_dict: ArucoDictionaryName = ArucoDictionaryName.DICT_5X5_100,
+        min_charuco_corners: int = 6,
         hand_eye_mode: HandEyeMode = HandEyeMode.EYE_IN_HAND,
+        camera_mode: CameraMode | None = None,
     ) -> tuple[CalibrationSession, CapturedSampleRecord]:
-        """Capture one manual stereo sample + current stationary arm 6-DOF pose."""
+        """Capture one manual ChArUco sample (mono or stereo) + current stationary arm 6-DOF pose."""
+        validate_charuco_spec(squares_x, squares_y, square_size_m, marker_size_m, aruco_dict)
+
+        cam_updates: dict[str, Any] = {
+            "squares_x": squares_x,
+            "squares_y": squares_y,
+            "square_size_m": square_size_m,
+            "marker_size_m": marker_size_m,
+            "aruco_dict": aruco_dict,
+            "min_charuco_corners": min_charuco_corners,
+        }
+        if camera_mode is not None:
+            cam_updates["camera_mode"] = camera_mode
+        cam_cfg = self.update_camera_config(cam_updates)
+        self._camera.set_hand_eye_mode(hand_eye_mode)
+
         session: CalibrationSession | None = None
         if session_id:
             session = self.get_session(session_id)
         else:
             with self._lock:
-                session = self._current_session
+                existing = self._current_session
+            if (
+                existing is not None
+                and existing.camera_mode == cam_cfg.camera_mode
+                and existing.squares_x == squares_x
+                and existing.squares_y == squares_y
+                and math.isclose(existing.square_size_m, square_size_m, abs_tol=1e-6)
+                and math.isclose(existing.marker_size_m, marker_size_m, abs_tol=1e-6)
+                and existing.aruco_dict == aruco_dict
+            ):
+                session = existing
 
         if session is None:
-            self._camera.update_config(
-                {"board_cols": board_cols, "board_rows": board_rows, "square_size_m": square_size_m}
-            )
-            self._camera.set_hand_eye_mode(hand_eye_mode)
+            mode_cn = "单目" if cam_cfg.camera_mode == CameraMode.MONOCULAR else "双目"
             session = CalibrationSession(
-                name=f"手动采集 ({hand_eye_mode.value})",
-                board_cols=board_cols,
-                board_rows=board_rows,
+                name=f"手动采集 ({mode_cn} · {hand_eye_mode.value})",
+                camera_mode=cam_cfg.camera_mode,
+                board_type="charuco",
+                squares_x=squares_x,
+                squares_y=squares_y,
                 square_size_m=square_size_m,
+                marker_size_m=marker_size_m,
+                aruco_dict=aruco_dict,
+                min_charuco_corners=min_charuco_corners,
                 hand_eye_mode=hand_eye_mode,
-                source_type=self._camera.config.source_type,
+                source_type=cam_cfg.source_type,
                 target_samples=12,
                 status="ready",
             )
@@ -514,7 +630,7 @@ class CalibrationService:
         )
         session.samples.append(sample)
         session.status = "ready"
-        session.message = f"已手动采集第 {len(session.samples)} 组图像。"
+        session.message = f"已手动采集第 {len(session.samples)} 组 ChArUco 图像。"
         self._storage.save_session(session)
         return session.model_copy(deep=True), sample
 
@@ -525,6 +641,8 @@ class CalibrationService:
         for s in session.samples:
             if s.sample_id == sample_id:
                 for fname in (s.left_image_file, s.right_image_file, f"{s.sample_id}_preview.jpg"):
+                    if not fname:
+                        continue
                     p = sdir / fname
                     if p.exists():
                         p.unlink()
@@ -542,19 +660,66 @@ class CalibrationService:
         settled_ms: float,
     ) -> CapturedSampleRecord:
         arm = self._robot.read_arm_state()
-        left, right, _ = self._camera.capture_stereo_frames()
+        left, right, _ = self._camera.capture_frames()
+        is_mono = session.camera_mode == CameraMode.MONOCULAR or right is None
 
-        ok_l, c_l = detect_chessboard_subpix(left, session.board_cols, session.board_rows)
-        ok_r, c_r = detect_chessboard_subpix(right, session.board_cols, session.board_rows)
+        board = create_charuco_board(
+            session.squares_x,
+            session.squares_y,
+            session.square_size_m,
+            session.marker_size_m,
+            session.aruco_dict,
+        )
+        detector = create_charuco_detector(board)
+
+        det_l = detect_charuco_board(
+            left,
+            squares_x=session.squares_x,
+            squares_y=session.squares_y,
+            square_size_m=session.square_size_m,
+            marker_size_m=session.marker_size_m,
+            aruco_dict=session.aruco_dict,
+            min_corners=session.min_charuco_corners,
+            board=board,
+            detector=detector,
+        )
+
+        if is_mono:
+            left_fname = f"sample_{index:03d}_mono.jpg"
+            right_fname = ""
+            ok_r = False
+            r_corners_cnt = 0
+            r_markers_cnt = 0
+            det_r = None
+        else:
+            assert right is not None
+            left_fname = f"sample_{index:03d}_left.jpg"
+            right_fname = f"sample_{index:03d}_right.jpg"
+            det_r = detect_charuco_board(
+                right,
+                squares_x=session.squares_x,
+                squares_y=session.squares_y,
+                square_size_m=session.square_size_m,
+                marker_size_m=session.marker_size_m,
+                aruco_dict=session.aruco_dict,
+                min_corners=session.min_charuco_corners,
+                board=board,
+                detector=detector,
+            )
+            ok_r = det_r.valid
+            r_corners_cnt = det_r.corners_count
+            r_markers_cnt = det_r.markers_count
 
         sample = CapturedSampleRecord(
             index=index,
-            left_image_file=f"sample_{index:03d}_left.jpg",
-            right_image_file=f"sample_{index:03d}_right.jpg",
-            left_corners_found=ok_l,
+            left_image_file=left_fname,
+            right_image_file=right_fname,
+            left_corners_found=det_l.valid,
             right_corners_found=ok_r,
-            left_corners_count=len(c_l) if c_l is not None else 0,
-            right_corners_count=len(c_r) if c_r is not None else 0,
+            left_corners_count=det_l.corners_count,
+            right_corners_count=r_corners_cnt,
+            left_markers_count=det_l.markers_count,
+            right_markers_count=r_markers_cnt,
             arm_ee_pose={
                 "x": arm.ee_pose.x,
                 "y": arm.ee_pose.y,
@@ -568,18 +733,21 @@ class CalibrationService:
         )
 
         cv2.imwrite(str(sdir / sample.left_image_file), left)
-        cv2.imwrite(str(sdir / sample.right_image_file), right)
+        if not is_mono and right is not None and sample.right_image_file:
+            cv2.imwrite(str(sdir / sample.right_image_file), right)
 
-        # Render small side-by-side thumbnail with corners for Web UI sample gallery
+        # Render preview thumbnail with ChArUco overlay for Web UI sample gallery
         prev_l = left.copy()
-        prev_r = right.copy()
-        if ok_l and c_l is not None:
-            cv2.drawChessboardCorners(prev_l, (session.board_cols, session.board_rows), c_l, True)
-        if ok_r and c_r is not None:
-            cv2.drawChessboardCorners(prev_r, (session.board_cols, session.board_rows), c_r, True)
-        if prev_l.shape != prev_r.shape:
-            prev_r = cv2.resize(prev_r, (prev_l.shape[1], prev_l.shape[0]))
-        thumb = cv2.resize(np.hstack([prev_l, prev_r]), (360, 135))
+        draw_charuco_overlay(prev_l, det_l)
+        if is_mono:
+            thumb = cv2.resize(prev_l, (320, 240))
+        else:
+            assert right is not None and det_r is not None
+            prev_r = right.copy()
+            draw_charuco_overlay(prev_r, det_r)
+            if prev_l.shape != prev_r.shape:
+                prev_r = cv2.resize(prev_r, (prev_l.shape[1], prev_l.shape[0]))
+            thumb = cv2.resize(np.hstack([prev_l, prev_r]), (360, 135))
         cv2.imwrite(str(sdir / f"{sample.sample_id}_preview.jpg"), thumb)
         return sample
 
@@ -600,27 +768,45 @@ class CalibrationService:
         bundle = self._ensure_session_bundle(session)
 
         res: dict[str, Any] = {}
-        if eye in ("left", "both"):
+        if session.camera_mode == CameraMode.MONOCULAR:
+            if eye == "right":
+                raise ValueError("当前会话为单目相机模式，不存在右目相机。")
             ml: MonoIntrinsicsResult = await asyncio.to_thread(
-                solve_monocular_intrinsics, session, sdir, camera_role="left"
+                solve_monocular_intrinsics, session, sdir, camera_role="mono"
             )
             bundle.mono_left = ml
+            bundle.mono_right = None
             res["mono_left"] = ml.model_dump()
-        if eye in ("right", "both"):
-            mr: MonoIntrinsicsResult = await asyncio.to_thread(
-                solve_monocular_intrinsics, session, sdir, camera_role="right"
-            )
-            bundle.mono_right = mr
-            res["mono_right"] = mr.model_dump()
+        else:
+            if eye in ("left", "both"):
+                ml = await asyncio.to_thread(
+                    solve_monocular_intrinsics, session, sdir, camera_role="left"
+                )
+                bundle.mono_left = ml
+                res["mono_left"] = ml.model_dump()
+            if eye in ("right", "both"):
+                mr: MonoIntrinsicsResult = await asyncio.to_thread(
+                    solve_monocular_intrinsics, session, sdir, camera_role="right"
+                )
+                bundle.mono_right = mr
+                res["mono_right"] = mr.model_dump()
 
         bundle.updated_at = time.time()
         self._storage.save_session(session)
-        return {"ok": True, "session_id": session.session_id, **res}
+        return {
+            "ok": True,
+            "session_id": session.session_id,
+            "camera_mode": session.camera_mode.value,
+            **res,
+        }
 
-    # --- Stage 2b: Stereo Calibration ---
+    # --- Stage 2b: Stereo Calibration (Stereo Mode Only) ---
 
     async def run_stereo_calibration(self, session_id: str | None = None) -> dict[str, Any]:
         session = self.get_session(session_id)
+        if session.camera_mode == CameraMode.MONOCULAR:
+            raise ValueError("当前会话为单目相机模式，无需执行双目外参标定。")
+
         sdir = self._storage.session_dir(session.session_id)
         bundle = self._ensure_session_bundle(session)
 
@@ -664,8 +850,8 @@ class CalibrationService:
         sdir = self._storage.session_dir(session.session_id)
         bundle = self._ensure_session_bundle(session)
 
-        # Capture a fresh live frame for optional live 3D projection check
-        left_live, _, meta = await asyncio.to_thread(self._camera.capture_stereo_frames)
+        # Capture a fresh live frame for optional live 3D ChArUco projection check
+        left_live, _, meta = await asyncio.to_thread(self._camera.capture_frames)
         arm = self._robot.read_arm_state()
         live_ee = {
             "x": arm.ee_pose.x,
@@ -698,8 +884,18 @@ class CalibrationService:
         """Persist calibrated data to disk and activate it in WorldStateStore immediately."""
         session = self.get_session(session_id)
         bundle = self._ensure_session_bundle(session)
-        if bundle.mono_left is None or bundle.mono_right is None or bundle.stereo is None or bundle.hand_eye is None:
-            raise ValueError("请先完成单目内参、双目标定与手眼标定后再保存激活。")
+
+        if bundle.camera_mode == CameraMode.MONOCULAR:
+            if bundle.mono_left is None or bundle.hand_eye is None:
+                raise ValueError("单目模式请先完成单目内参标定与手眼标定后再保存激活。")
+        else:
+            if (
+                bundle.mono_left is None
+                or bundle.mono_right is None
+                or bundle.stereo is None
+                or bundle.hand_eye is None
+            ):
+                raise ValueError("双目模式请先完成左右单目内参、双目外参与手眼标定后再保存激活。")
 
         if bundle.verification is None:
             await self.run_verification(session.session_id)
@@ -721,6 +917,7 @@ class CalibrationService:
             "calibration.activated",
             {
                 "calibration_version": bundle.calibration_version,
+                "camera_mode": bundle.camera_mode.value,
                 "hand_eye_mode": bundle.hand_eye_mode.value,
                 "verified": bundle.verification.passed if bundle.verification else False,
             },
@@ -745,7 +942,11 @@ class CalibrationService:
         self._apply_bundle_to_world(bundle)
         await self._event_bus.publish(
             "calibration.activated",
-            {"calibration_version": bundle.calibration_version, "from_history": True},
+            {
+                "calibration_version": bundle.calibration_version,
+                "camera_mode": bundle.camera_mode.value,
+                "from_history": True,
+            },
             source="calibration_service",
             priority=80,
         )

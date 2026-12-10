@@ -7,6 +7,7 @@ import {
   EyeOff,
   History,
   Play,
+  QrCode,
   RefreshCw,
   Save,
   SlidersHorizontal,
@@ -15,16 +16,34 @@ import {
   Video,
   XCircle,
 } from "lucide-react";
-import { api, type CalibrationStatusPayload, type CameraStreamConfig } from "../api/client";
+import {
+  api,
+  type CalibrationStatusPayload,
+  type CameraMode,
+  type CameraSourceType,
+  type CameraStreamConfig,
+} from "../api/client";
 
 type CalibStep = "capture" | "mono" | "stereo" | "handeye" | "verify";
 
-const STEPS: Array<{ id: CalibStep; num: number; label: string }> = [
-  { id: "capture", num: 1, label: "采集数据" },
-  { id: "mono", num: 2, label: "单目内参标定" },
-  { id: "stereo", num: 3, label: "双目标定" },
-  { id: "handeye", num: 4, label: "手眼标定" },
-  { id: "verify", num: 5, label: "测试验证与保存" },
+const DEFAULT_ARUCO_DICTS = [
+  "DICT_4X4_50",
+  "DICT_4X4_100",
+  "DICT_4X4_250",
+  "DICT_4X4_1000",
+  "DICT_5X5_50",
+  "DICT_5X5_100",
+  "DICT_5X5_250",
+  "DICT_5X5_1000",
+  "DICT_6X6_50",
+  "DICT_6X6_100",
+  "DICT_6X6_250",
+  "DICT_6X6_1000",
+  "DICT_7X7_50",
+  "DICT_7X7_100",
+  "DICT_7X7_250",
+  "DICT_7X7_1000",
+  "DICT_ARUCO_ORIGINAL",
 ];
 
 export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onRefreshGlobal }) => {
@@ -35,8 +54,9 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
-  // Camera stream config form
+  // Camera stream & ChArUco board config form
   const [camCfg, setCamCfg] = useState<CameraStreamConfig>({
+    camera_mode: "stereo",
     source_type: "mock_stereo",
     left_device: 0,
     right_device: 1,
@@ -44,12 +64,15 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
     height: 480,
     fps: 12,
     draw_corners_overlay: true,
-    board_cols: 9,
-    board_rows: 6,
-    square_size_m: 0.025,
+    squares_x: 7,
+    squares_y: 5,
+    square_size_m: 0.03,
+    marker_size_m: 0.022,
+    aruco_dict: "DICT_5X5_100",
+    min_charuco_corners: 6,
   });
 
-  // Capture parameters (user configurable!)
+  // Capture parameters (user configurable)
   const [numSamples, setNumSamples] = useState(12);
   const [handEyeMode, setHandEyeMode] = useState<"eye_in_hand" | "eye_to_hand">("eye_in_hand");
   const [settleWaitSec, setSettleWaitSec] = useState(0.2);
@@ -79,17 +102,60 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
     return () => clearInterval(timer);
   }, [status?.capturing, loadStatus]);
 
+  const isMono = camCfg.camera_mode === "monocular";
+
+  // Automatically leave the stereo-only step when switching to monocular mode
+  useEffect(() => {
+    if (isMono && step === "stereo") {
+      setStep("handeye");
+    }
+  }, [isMono, step]);
+
+  const steps: Array<{ id: CalibStep; num: number; label: string }> = isMono
+    ? [
+        { id: "capture", num: 1, label: "采集数据" },
+        { id: "mono", num: 2, label: "单目内参标定" },
+        { id: "handeye", num: 3, label: "手眼标定" },
+        { id: "verify", num: 4, label: "测试验证与保存" },
+      ]
+    : [
+        { id: "capture", num: 1, label: "采集数据" },
+        { id: "mono", num: 2, label: "单目内参标定" },
+        { id: "stereo", num: 3, label: "双目标定" },
+        { id: "handeye", num: 4, label: "手眼标定" },
+        { id: "verify", num: 5, label: "测试验证与保存" },
+      ];
+
   const applyCameraConfig = async (override?: Partial<CameraStreamConfig>) => {
     const next = { ...camCfg, ...(override || {}) };
     setCamCfg(next);
     try {
-      await api.updateCalibrationCamera(next);
+      const res = await api.updateCalibrationCamera(next);
+      setCamCfg(res.camera_config);
       setStreamKey((k) => k + 1);
-      setBanner({ kind: "ok", text: `摄像头配置已应用（${next.source_type}）。` });
+      const modeLabel = res.camera_config.camera_mode === "monocular" ? "单目" : "双目";
+      setBanner({
+        kind: "ok",
+        text: `摄像头与 ChArUco 配置已应用（${modeLabel} · ${res.camera_config.source_type} · ${res.camera_config.squares_x}×${res.camera_config.squares_y} ${res.camera_config.aruco_dict}）。`,
+      });
       await loadStatus();
     } catch (err) {
-      setBanner({ kind: "err", text: `更新摄像头配置失败：${String(err)}` });
+      setBanner({ kind: "err", text: `更新摄像头/ChArUco 配置失败：${String(err)}` });
     }
+  };
+
+  const handleCameraModeSwitch = async (nextMode: CameraMode) => {
+    if (nextMode === camCfg.camera_mode) return;
+    const isSim = camCfg.source_type === "mock_stereo" || camCfg.source_type === "mock_mono";
+    const nextSource: CameraSourceType =
+      nextMode === "monocular"
+        ? isSim
+          ? "mock_mono"
+          : "usb_mono"
+        : isSim
+          ? "mock_stereo"
+          : "usb_sbs";
+    await applyCameraConfig({ camera_mode: nextMode, source_type: nextSource });
   };
 
   const handleStartAutoCapture = async () => {
@@ -97,16 +163,21 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
     try {
       await api.startAutoCapture({
         num_samples: numSamples,
-        board_cols: camCfg.board_cols,
-        board_rows: camCfg.board_rows,
+        camera_mode: camCfg.camera_mode,
+        squares_x: camCfg.squares_x,
+        squares_y: camCfg.squares_y,
         square_size_m: camCfg.square_size_m,
+        marker_size_m: camCfg.marker_size_m,
+        aruco_dict: camCfg.aruco_dict,
+        min_charuco_corners: camCfg.min_charuco_corners,
         hand_eye_mode: handEyeMode,
         settle_wait_sec: settleWaitSec,
         speed_scale: speedScale,
+        require_both_corners: !isMono,
       });
       setBanner({
         kind: "ok",
-        text: `已启动机械臂自动多角度采集（共 ${numSamples} 张，每姿态停稳并防抖 ${settleWaitSec}s 后拍照）。`,
+        text: `已启动机械臂自动多角度 ChArUco 采集（${isMono ? "单目" : "双目"} · 共 ${numSamples} 张，每姿态停稳并防抖 ${settleWaitSec}s 后拍照）。`,
       });
       await loadStatus();
     } catch (err) {
@@ -124,11 +195,19 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
     setBusy(true);
     setBanner(null);
     try {
+      const sameModeSession =
+        status?.current_session && status.current_session.camera_mode === camCfg.camera_mode
+          ? status.current_session.session_id
+          : undefined;
       await api.captureSingleSample({
-        session_id: status?.current_session?.session_id,
-        board_cols: camCfg.board_cols,
-        board_rows: camCfg.board_rows,
+        session_id: sameModeSession,
+        camera_mode: camCfg.camera_mode,
+        squares_x: camCfg.squares_x,
+        squares_y: camCfg.squares_y,
         square_size_m: camCfg.square_size_m,
+        marker_size_m: camCfg.marker_size_m,
+        aruco_dict: camCfg.aruco_dict,
+        min_charuco_corners: camCfg.min_charuco_corners,
         hand_eye_mode: handEyeMode,
       });
       await loadStatus();
@@ -155,8 +234,35 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
   };
 
   const curSession = status?.current_session || null;
-  const workingBundle = curSession?.bundle || status?.active_bundle || null;
   const activeBundle = status?.active_bundle || null;
+  const sessionModeMismatch = Boolean(curSession && curSession.camera_mode !== camCfg.camera_mode);
+  const matchedSession = sessionModeMismatch ? null : curSession;
+  const matchedActiveBundle =
+    activeBundle && activeBundle.camera_mode === camCfg.camera_mode ? activeBundle : null;
+  const workingBundle = matchedSession?.bundle || matchedActiveBundle || null;
+  const arucoDicts = status?.aruco_dicts?.length ? status.aruco_dicts : DEFAULT_ARUCO_DICTS;
+  const markerTooLarge = camCfg.marker_size_m >= camCfg.square_size_m * 0.96;
+
+  const stageBadges: Array<[string, boolean | undefined]> = isMono
+    ? [
+        ["采集数据", Boolean(matchedSession && matchedSession.samples.length >= 4)],
+        ["单目内参", Boolean(workingBundle?.mono_left?.passed)],
+        ["手眼标定", Boolean(workingBundle?.hand_eye?.passed)],
+        ["测试验证", Boolean(workingBundle?.verification?.passed)],
+      ]
+    : [
+        ["采集数据", Boolean(matchedSession && matchedSession.samples.length >= 4)],
+        ["左目内参", Boolean(workingBundle?.mono_left?.passed)],
+        ["右目内参", Boolean(workingBundle?.mono_right?.passed)],
+        ["双目外参", Boolean(workingBundle?.stereo?.passed)],
+        ["手眼标定", Boolean(workingBundle?.hand_eye?.passed)],
+        ["测试验证", Boolean(workingBundle?.verification?.passed)],
+      ];
+
+  const isUsbSource =
+    camCfg.source_type === "usb_mono" ||
+    camCfg.source_type === "usb_sbs" ||
+    camCfg.source_type === "usb_dual";
 
   return (
     <div className="space-y-5 text-xs">
@@ -164,35 +270,33 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="text-base font-semibold text-slate-100">双目相机内参、双目外参与手眼标定</h2>
+            <h2 className="text-base font-semibold text-slate-100">
+              {isMono ? "单目相机内参与手眼标定 (ChArUco)" : "双目相机内外参与手眼标定 (ChArUco)"}
+            </h2>
+            <span className="rounded-full border border-sky-500/40 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-medium text-sky-300">
+              {isMono ? "单目模式" : "双目模式"} · ChArUco {camCfg.squares_x}×{camCfg.squares_y}
+            </span>
             {status?.is_calibrated ? (
               <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/50 bg-emerald-500/15 px-3 py-0.5 text-xs font-semibold text-emerald-300">
                 <CheckCircle2 className="h-3.5 w-3.5" /> 已标定 · {activeBundle?.calibration_version}
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/50 bg-amber-500/15 px-3 py-0.5 text-xs font-semibold text-amber-200">
-                <XCircle className="h-3.5 w-3.5" /> 未标定（请完成下方五步标定流程）
+                <XCircle className="h-3.5 w-3.5" /> 未标定（请完成下方{isMono ? "四" : "五"}步 ChArUco 标定流程）
               </span>
             )}
           </div>
           <div className="flex flex-wrap gap-2 text-[11px]">
-            {[
-              ["采集数据", status?.stages.has_samples],
-              ["左目内参", status?.stages.mono_left_done],
-              ["右目内参", status?.stages.mono_right_done],
-              ["双目外参", status?.stages.stereo_done],
-              ["手眼标定", status?.stages.hand_eye_done],
-              ["测试验证", status?.stages.verified],
-            ].map(([label, ok]) => (
+            {stageBadges.map(([label, ok]) => (
               <span
-                key={String(label)}
+                key={label}
                 className={`rounded border px-2 py-0.5 ${
                   ok
                     ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
                     : "border-slate-700 bg-slate-800/70 text-slate-400"
                 }`}
               >
-                {ok ? "✓" : "○"} {String(label)}
+                {ok ? "✓" : "○"} {label}
               </span>
             ))}
           </div>
@@ -228,13 +332,22 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
         </div>
       )}
 
-      {/* 2. Live Stereo USB Camera Preview + Source Controls */}
+      {sessionModeMismatch && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-amber-200">
+          提示：当前已切换到「{isMono ? "单目" : "双目"}」模式，而下方缓存会话{" "}
+          <code className="font-mono">{curSession?.session_id}</code> 为「
+          {curSession?.camera_mode === "monocular" ? "单目" : "双目"}」采集数据；重新执行采集即可自动创建新的
+          {isMono ? "单目" : "双目"}标定会话。
+        </div>
+      )}
+
+      {/* 2. Live Camera Preview + Camera Mode & ChArUco Settings */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
         <div className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-semibold">
               <Video className="h-4 w-4 text-sky-400" />
-              USB 双目实时预览画面（左目 | 右目）
+              {isMono ? "单目摄像头实时预览画面" : "双目摄像头实时预览画面（左目 | 右目）"}
             </div>
             <div className="flex items-center gap-2">
               <label className="flex items-center gap-1.5 text-slate-300">
@@ -243,7 +356,7 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
                   checked={camCfg.draw_corners_overlay}
                   onChange={(e) => void applyCameraConfig({ draw_corners_overlay: e.target.checked })}
                 />
-                叠加棋盘格角点
+                叠加 ChArUco 角点与 ArUco 标记
               </label>
               <button
                 onClick={() => setStreamEnabled((v) => !v)}
@@ -260,7 +373,7 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
               <img
                 key={streamKey}
                 src={`/api/v1/calibration/camera/stream?overlay=${camCfg.draw_corners_overlay}&v=${streamKey}`}
-                alt="Stereo USB Camera Live Feed"
+                alt={isMono ? "Monocular Camera Live Feed" : "Stereo Camera Live Feed"}
                 className="w-full max-h-[340px] object-contain"
               />
             ) : (
@@ -269,11 +382,42 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
           </div>
         </div>
 
-        {/* Camera & Chessboard Settings */}
+        {/* Camera Mode & ChArUco Board Settings */}
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
           <h3 className="flex items-center gap-1.5 text-sm font-semibold">
-            <SlidersHorizontal className="h-4 w-4 text-sky-400" /> 双目 USB 摄像头与标定板设置
+            <SlidersHorizontal className="h-4 w-4 text-sky-400" /> 摄像头类型与 ChArUco 标定板设置
           </h3>
+
+          {/* Camera Mode Selector (Monocular vs Stereo) */}
+          <div className="space-y-1">
+            <span className="text-slate-400">摄像头类型（可按实际硬件切换）</span>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={status?.capturing}
+                onClick={() => void handleCameraModeSwitch("monocular")}
+                className={`rounded-lg border px-2.5 py-1.5 font-medium transition disabled:opacity-50 ${
+                  isMono
+                    ? "border-sky-500 bg-sky-500/20 text-sky-200"
+                    : "border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600 hover:text-slate-200"
+                }`}
+              >
+                单目相机 (Monocular)
+              </button>
+              <button
+                type="button"
+                disabled={status?.capturing}
+                onClick={() => void handleCameraModeSwitch("stereo")}
+                className={`rounded-lg border px-2.5 py-1.5 font-medium transition disabled:opacity-50 ${
+                  !isMono
+                    ? "border-sky-500 bg-sky-500/20 text-sky-200"
+                    : "border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600 hover:text-slate-200"
+                }`}
+              >
+                双目相机 (Stereo)
+              </button>
+            </div>
+          </div>
 
           <label className="block space-y-1">
             <span className="text-slate-400">摄像头数据源</span>
@@ -282,22 +426,35 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
               onChange={(e) =>
                 setCamCfg({
                   ...camCfg,
-                  source_type: e.target.value as CameraStreamConfig["source_type"],
+                  source_type: e.target.value as CameraSourceType,
                 })
               }
               className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5"
             >
-              <option value="usb_sbs">USB 单口并排双目 (usb_sbs · 左右拼接画面)</option>
-              <option value="usb_dual">USB 双设备双目 (usb_dual · 左右独立设备)</option>
-              <option value="mock_stereo">仿真双目棋盘格相机 (mock_stereo · 离线测试)</option>
+              {isMono ? (
+                <>
+                  <option value="usb_mono">USB 单目摄像头 (usb_mono · 单设备)</option>
+                  <option value="mock_mono">仿真单目 ChArUco 相机 (mock_mono · 离线测试)</option>
+                </>
+              ) : (
+                <>
+                  <option value="usb_sbs">USB 单口并排双目 (usb_sbs · 左右拼接画面)</option>
+                  <option value="usb_dual">USB 双设备双目 (usb_dual · 左右独立设备)</option>
+                  <option value="mock_stereo">仿真双目 ChArUco 相机 (mock_stereo · 离线测试)</option>
+                </>
+              )}
             </select>
           </label>
 
-          {camCfg.source_type !== "mock_stereo" && (
-            <div className="grid grid-cols-2 gap-2">
+          {isUsbSource && (
+            <div className={`grid gap-2 ${camCfg.source_type === "usb_dual" ? "grid-cols-2" : "grid-cols-1"}`}>
               <label className="space-y-1">
                 <span className="text-slate-400">
-                  {camCfg.source_type === "usb_sbs" ? "双目 USB 设备" : "左目设备"}
+                  {camCfg.source_type === "usb_mono"
+                    ? "单目 USB 设备"
+                    : camCfg.source_type === "usb_sbs"
+                      ? "双目 USB 设备"
+                      : "左目设备"}
                 </span>
                 <select
                   value={camCfg.left_device}
@@ -342,51 +499,112 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
             </div>
           )}
 
-          <div className="grid grid-cols-3 gap-2">
-            <label className="space-y-1">
-              <span className="text-slate-400">棋盘格列数</span>
-              <input
-                type="number"
-                min={3}
-                max={20}
-                value={camCfg.board_cols}
-                onChange={(e) => setCamCfg({ ...camCfg, board_cols: Number(e.target.value) })}
-                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-slate-400">棋盘格行数</span>
-              <input
-                type="number"
-                min={3}
-                max={20}
-                value={camCfg.board_rows}
-                onChange={(e) => setCamCfg({ ...camCfg, board_rows: Number(e.target.value) })}
-                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-slate-400">方格(mm)</span>
-              <input
-                type="number"
-                min={5}
-                max={100}
-                step={0.5}
-                value={Number((camCfg.square_size_m * 1000).toFixed(1))}
-                onChange={(e) =>
-                  setCamCfg({ ...camCfg, square_size_m: Number(e.target.value) / 1000 })
-                }
-                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
-              />
+          {/* ChArUco Board Parameters */}
+          <div className="space-y-2 border-t border-slate-800 pt-2.5">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-slate-300 flex items-center gap-1">
+                <QrCode className="h-3.5 w-3.5 text-sky-400" /> ChArUco 标定板参数
+              </span>
+              <span className="text-[11px] text-slate-500">
+                内角点 {(camCfg.squares_x - 1) * (camCfg.squares_y - 1)} 个
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="text-slate-400">X 方向方格数</span>
+                <input
+                  type="number"
+                  min={3}
+                  max={20}
+                  value={camCfg.squares_x}
+                  onChange={(e) => setCamCfg({ ...camCfg, squares_x: Number(e.target.value) })}
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">Y 方向方格数</span>
+                <input
+                  type="number"
+                  min={3}
+                  max={20}
+                  value={camCfg.squares_y}
+                  onChange={(e) => setCamCfg({ ...camCfg, squares_y: Number(e.target.value) })}
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+                />
+              </label>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="text-slate-400">方格边长 (mm)</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={200}
+                  step={0.5}
+                  value={Number((camCfg.square_size_m * 1000).toFixed(1))}
+                  onChange={(e) =>
+                    setCamCfg({ ...camCfg, square_size_m: Number(e.target.value) / 1000 })
+                  }
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">ArUco 标记边长 (mm)</span>
+                <input
+                  type="number"
+                  min={3}
+                  max={190}
+                  step={0.5}
+                  value={Number((camCfg.marker_size_m * 1000).toFixed(1))}
+                  onChange={(e) =>
+                    setCamCfg({ ...camCfg, marker_size_m: Number(e.target.value) / 1000 })
+                  }
+                  className={`w-full rounded border bg-slate-950 px-2 py-1.5 ${
+                    markerTooLarge ? "border-rose-500 text-rose-300" : "border-slate-700"
+                  }`}
+                />
+              </label>
+            </div>
+
+            {markerTooLarge && (
+              <div className="text-[11px] text-rose-400">
+                标记边长必须小于方格边长（推荐为方格边长的 70% ~ 80%）。
+              </div>
+            )}
+
+            <label className="block space-y-1">
+              <span className="text-slate-400">ArUco 字典</span>
+              <select
+                value={camCfg.aruco_dict}
+                onChange={(e) => setCamCfg({ ...camCfg, aruco_dict: e.target.value })}
+                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-[11px]"
+              >
+                {arucoDicts.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
             </label>
           </div>
 
-          <button
-            onClick={() => void applyCameraConfig()}
-            className="w-full rounded-lg bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-500"
-          >
-            应用摄像头与棋盘格参数
-          </button>
+          <div className="flex flex-col gap-2">
+            <button
+              disabled={markerTooLarge}
+              onClick={() => void applyCameraConfig()}
+              className="w-full rounded-lg bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+            >
+              应用摄像头与 ChArUco 参数
+            </button>
+            <a
+              href={`/api/v1/calibration/board/image?v=${streamKey}`}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-slate-200 hover:bg-slate-700"
+            >
+              <Download className="h-3.5 w-3.5" /> 下载当前 ChArUco 标定板 PNG
+            </a>
+          </div>
 
           <div className="text-[11px] text-slate-400">
             检测到本机视频设备：{status?.usb_devices.length || 0} 个
@@ -395,9 +613,9 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
         </div>
       </div>
 
-      {/* 3. Five-Step Calibration Stepper */}
+      {/* 3. Dynamic 4-Step (Mono) or 5-Step (Stereo) Calibration Stepper */}
       <div className="flex flex-wrap gap-2 rounded-xl border border-slate-800 bg-slate-900/70 p-2.5">
-        {STEPS.map((s) => (
+        {steps.map((s) => (
           <button
             key={s.id}
             onClick={() => setStep(s.id)}
@@ -470,10 +688,11 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
           <div className="flex flex-wrap items-center gap-2.5">
             {!status?.capturing ? (
               <button
+                disabled={markerTooLarge}
                 onClick={() => void handleStartAutoCapture()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-500"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
               >
-                <Play className="h-4 w-4" /> 启动机械臂自动多角度采集 ({numSamples} 张)
+                <Play className="h-4 w-4" /> 启动机械臂自动多角度 ChArUco 采集 ({numSamples} 张)
               </button>
             ) : (
               <button
@@ -484,13 +703,13 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
               </button>
             )}
             <button
-              disabled={busy || status?.capturing}
+              disabled={busy || status?.capturing || markerTooLarge}
               onClick={() => void handleManualSnap()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-3.5 py-2 text-slate-200 hover:bg-slate-700 disabled:opacity-50"
             >
               <Camera className="h-4 w-4" /> 手动单张拍照
             </button>
-            {curSession && curSession.samples.length >= 4 && !status?.capturing && (
+            {matchedSession && matchedSession.samples.length >= 4 && !status?.capturing && (
               <button
                 onClick={() => setStep("mono")}
                 className="rounded-lg bg-emerald-600/80 px-3.5 py-2 font-medium text-white hover:bg-emerald-500"
@@ -505,7 +724,9 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
             <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
               <div className="flex items-center justify-between text-slate-300">
                 <span>
-                  会话 <code className="text-sky-300">{curSession.session_id}</code> · {curSession.message}
+                  会话 <code className="text-sky-300">{curSession.session_id}</code> (
+                  {curSession.camera_mode === "monocular" ? "单目" : "双目"} · ChArUco{" "}
+                  {curSession.squares_x}×{curSession.squares_y}) · {curSession.message}
                 </span>
                 <span className="font-mono">{Math.round(curSession.progress * 100)}%</span>
               </div>
@@ -525,140 +746,158 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
                 已采集样本 ({curSession.samples.length} 组，可删除异常/模糊帧)：
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 max-h-[340px] overflow-y-auto pr-1">
-                {curSession.samples.map((smp) => (
-                  <div
-                    key={smp.sample_id}
-                    className="rounded-lg border border-slate-800 bg-slate-950 p-2 space-y-1.5"
-                  >
-                    <img
-                      src={`/api/v1/calibration/sessions/${curSession.session_id}/samples/${smp.sample_id}/preview`}
-                      alt={`Sample ${smp.index}`}
-                      className="w-full rounded object-cover"
-                    />
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-mono text-slate-200">#{smp.index}</span>
-                      <span
-                        className={
-                          smp.left_corners_found && smp.right_corners_found
-                            ? "text-emerald-400"
-                            : "text-amber-300"
-                        }
-                      >
-                        L:{smp.left_corners_found ? "OK" : "×"} / R:{smp.right_corners_found ? "OK" : "×"}
-                      </span>
-                      <button
-                        title="删除样本"
-                        onClick={() =>
-                          void runAction(
-                            () => api.deleteCalibrationSample(curSession.session_id, smp.sample_id),
-                            `已删除样本 #${smp.index}`
-                          )
-                        }
-                        className="text-rose-400 hover:text-rose-300"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                {curSession.samples.map((smp) => {
+                  const smpMono = curSession.camera_mode === "monocular";
+                  const sampleOk = smpMono
+                    ? smp.left_corners_found
+                    : smp.left_corners_found && smp.right_corners_found;
+                  return (
+                    <div
+                      key={smp.sample_id}
+                      className="rounded-lg border border-slate-800 bg-slate-950 p-2 space-y-1.5"
+                    >
+                      <img
+                        src={`/api/v1/calibration/sessions/${curSession.session_id}/samples/${smp.sample_id}/preview`}
+                        alt={`Sample ${smp.index}`}
+                        className="w-full rounded object-cover"
+                      />
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-mono text-slate-200">#{smp.index}</span>
+                        <span className={sampleOk ? "text-emerald-400" : "text-amber-300"}>
+                          {smpMono
+                            ? `ChArUco:${smp.left_corners_count}pts (${smp.left_corners_found ? "OK" : "×"})`
+                            : `L:${smp.left_corners_count}(${smp.left_corners_found ? "OK" : "×"}) / R:${smp.right_corners_count}(${smp.right_corners_found ? "OK" : "×"})`}
+                        </span>
+                        <button
+                          title="删除样本"
+                          onClick={() =>
+                            void runAction(
+                              () => api.deleteCalibrationSample(curSession.session_id, smp.sample_id),
+                              `已删除样本 #${smp.index}`
+                            )
+                          }
+                          className="text-rose-400 hover:text-rose-300"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <div className="font-mono text-[10px] text-slate-500 truncate">
+                        XYZ: ({smp.arm_ee_pose.x?.toFixed(2)}, {smp.arm_ee_pose.y?.toFixed(2)},{" "}
+                        {smp.arm_ee_pose.z?.toFixed(2)})
+                      </div>
                     </div>
-                    <div className="font-mono text-[10px] text-slate-500 truncate">
-                      XYZ: ({smp.arm_ee_pose.x?.toFixed(2)}, {smp.arm_ee_pose.y?.toFixed(2)},{" "}
-                      {smp.arm_ee_pose.z?.toFixed(2)})
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
         </div>
       )}
 
-      {/* STEP 2: Monocular Intrinsics Calibration */}
+      {/* STEP 2: Monocular Intrinsics Calibration (Single Camera or Left + Right) */}
       {step === "mono" && (
         <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="text-sm font-semibold">步骤 2 · 左右单目内参标定 (cv2.calibrateCamera)</h3>
-              <p className="text-slate-400">独立计算左目与右目焦距 (fx, fy)、主点 (cx, cy) 及镜头畸变系数。</p>
+              <h3 className="text-sm font-semibold">
+                {isMono
+                  ? "步骤 2 · 单目相机内参标定 (ChArUco · cv2.calibrateCamera)"
+                  : "步骤 2 · 左右单目内参标定 (ChArUco · cv2.calibrateCamera)"}
+              </h3>
+              <p className="text-slate-400">
+                {isMono
+                  ? "基于 ChArUco 亚像素角点计算单目相机焦距 (fx, fy)、主点 (cx, cy) 及镜头畸变系数（支持部分遮挡视角）。"
+                  : "基于 ChArUco 亚像素角点独立计算左目与右目焦距 (fx, fy)、主点 (cx, cy) 及镜头畸变系数。"}
+              </p>
             </div>
             <div className="flex gap-2">
               <button
-                disabled={busy}
+                disabled={busy || !matchedSession}
                 onClick={() =>
                   void runAction(
-                    () => api.solveMonocular(curSession?.session_id, "both"),
-                    "左右单目内参标定计算完成！"
+                    () => api.solveMonocular(matchedSession?.session_id, isMono ? "left" : "both"),
+                    isMono ? "单目内参标定计算完成！" : "左右单目内参标定计算完成！"
                   )
                 }
                 className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
               >
-                {busy ? "计算中..." : "运行左右单目内参标定"}
+                {busy ? "计算中..." : isMono ? "运行单目内参标定" : "运行左右单目内参标定"}
               </button>
-              {workingBundle?.mono_left && workingBundle?.mono_right && (
-                <button
-                  onClick={() => setStep("stereo")}
-                  className="rounded-lg bg-emerald-600/80 px-3.5 py-2 font-medium text-white hover:bg-emerald-500"
-                >
-                  下一步：双目标定 →
-                </button>
-              )}
+              {isMono
+                ? workingBundle?.mono_left && (
+                    <button
+                      onClick={() => setStep("handeye")}
+                      className="rounded-lg bg-emerald-600/80 px-3.5 py-2 font-medium text-white hover:bg-emerald-500"
+                    >
+                      下一步：手眼标定 →
+                    </button>
+                  )
+                : workingBundle?.mono_left &&
+                  workingBundle?.mono_right && (
+                    <button
+                      onClick={() => setStep("stereo")}
+                      className="rounded-lg bg-emerald-600/80 px-3.5 py-2 font-medium text-white hover:bg-emerald-500"
+                    >
+                      下一步：双目标定 →
+                    </button>
+                  )}
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            {[
-              ["左目相机内参 (Left)", workingBundle?.mono_left],
-              ["右目相机内参 (Right)", workingBundle?.mono_right],
-            ].map(([title, item]) => {
-              const m = item as CalibrationStatusPayload["active_bundle"] extends infer _
-                ? typeof workingBundle extends infer _2
-                  ? NonNullable<typeof workingBundle>["mono_left"]
-                  : never
-                : never;
-              return (
-                <div key={String(title)} className="rounded-lg border border-slate-800 bg-slate-950/80 p-3.5 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-200">{String(title)}</span>
-                    {m && (
-                      <span className={m.passed ? "text-emerald-400" : "text-rose-400"}>
-                        重投影误差: {m.reprojection_error_px} px ({m.passed ? "PASS" : "超阈值"})
-                      </span>
-                    )}
-                  </div>
-                  {m ? (
-                    <div className="space-y-1 font-mono text-[11px] text-slate-300">
-                      <div>
-                        分辨率: {m.image_width}×{m.image_height} · 有效样本: {m.used_samples} 张
-                      </div>
-                      <div>
-                        fx={m.fx} · fy={m.fy} · cx={m.cx} · cy={m.cy}
-                      </div>
-                      <div className="text-slate-400 break-all">
-                        畸变系数: [{m.dist_coeffs.map((v) => v.toFixed(5)).join(", ")}]
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="text-slate-500">尚未计算，请点击上方按钮运行单目内参标定。</div>
+          <div className={`grid grid-cols-1 gap-4 ${isMono ? "md:grid-cols-1" : "md:grid-cols-2"}`}>
+            {(isMono
+              ? ([["单目相机内参 (Monocular)", workingBundle?.mono_left]] as const)
+              : ([
+                  ["左目相机内参 (Left)", workingBundle?.mono_left],
+                  ["右目相机内参 (Right)", workingBundle?.mono_right],
+                ] as const)
+            ).map(([title, m]) => (
+              <div key={title} className="rounded-lg border border-slate-800 bg-slate-950/80 p-3.5 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-200">{title}</span>
+                  {m && (
+                    <span className={m.passed ? "text-emerald-400" : "text-rose-400"}>
+                      重投影误差: {m.reprojection_error_px} px ({m.passed ? "PASS" : "超阈值"})
+                    </span>
                   )}
                 </div>
-              );
-            })}
+                {m ? (
+                  <div className="space-y-1 font-mono text-[11px] text-slate-300">
+                    <div>
+                      分辨率: {m.image_width}×{m.image_height} · 有效样本: {m.used_samples} 张
+                    </div>
+                    <div>
+                      fx={m.fx} · fy={m.fy} · cx={m.cx} · cy={m.cy}
+                    </div>
+                    <div className="text-slate-400 break-all">
+                      畸变系数: [{m.dist_coeffs.map((v) => v.toFixed(5)).join(", ")}]
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-slate-500">尚未计算，请点击上方按钮运行单目内参标定。</div>
+                )}
+              </div>
+            ))}
           </div>
         </div>
       )}
 
-      {/* STEP 3: Stereo Extrinsics & Rectification */}
-      {step === "stereo" && (
+      {/* STEP 3 (Stereo Mode Only): Stereo Extrinsics & Rectification */}
+      {step === "stereo" && !isMono && (
         <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="text-sm font-semibold">步骤 3 · 双目外参与极线校正标定 (cv2.stereoCalibrate)</h3>
-              <p className="text-slate-400">基于同步左右图像对求解右目相对左目的旋转 R、平移 T、基线距离与极线校正矩阵。</p>
+              <h3 className="text-sm font-semibold">步骤 3 · 双目外参与极线校正标定 (ChArUco · cv2.stereoCalibrate)</h3>
+              <p className="text-slate-400">
+                自动按 ChArUco 角点 ID 匹配同步左右图像共同可见角点，求解右目相对左目的旋转 R、平移 T、基线距离与极线校正矩阵。
+              </p>
             </div>
             <div className="flex gap-2">
               <button
-                disabled={busy}
+                disabled={busy || !matchedSession}
                 onClick={() =>
                   void runAction(
-                    () => api.solveStereo(curSession?.session_id),
+                    () => api.solveStereo(matchedSession?.session_id),
                     "双目外参与极线校正标定完成！"
                   )
                 }
@@ -710,14 +949,16 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
         </div>
       )}
 
-      {/* STEP 4: Hand-Eye Calibration */}
+      {/* STEP 3 (Mono) / STEP 4 (Stereo): Hand-Eye Calibration */}
       {step === "handeye" && (
         <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="text-sm font-semibold">步骤 4 · 手眼外参标定 (cv2.calibrateHandEye · AX=XB)</h3>
+              <h3 className="text-sm font-semibold">
+                步骤 {isMono ? 3 : 4} · 手眼外参标定 (ChArUco PnP · cv2.calibrateHandEye · AX=XB)
+              </h3>
               <p className="text-slate-400">
-                融合机械臂 6-DOF 稳定位姿与棋盘格 PnP 位姿，求解相机到末端 / 基座的外参变换矩阵。
+                融合机械臂 6-DOF 稳定位姿与 ChArUco 标定板 PnP 位姿，求解相机到末端 / 基座的外参变换矩阵。
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -732,10 +973,10 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
                 <option value="DANIILIDIS">DANIILIDIS</option>
               </select>
               <button
-                disabled={busy}
+                disabled={busy || !matchedSession}
                 onClick={() =>
                   void runAction(
-                    () => api.solveHandEye(curSession?.session_id, handEyeMethod),
+                    () => api.solveHandEye(matchedSession?.session_id, handEyeMethod),
                     `手眼标定 (${handEyeMethod}) 计算完成！`
                   )
                 }
@@ -798,23 +1039,27 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
         </div>
       )}
 
-      {/* STEP 5: Verification, Persistence & History */}
+      {/* FINAL STEP: Verification, Persistence & History */}
       {step === "verify" && (
         <div className="space-y-5">
           <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-sm font-semibold">步骤 5 · 标定测试验证、持久化保存与生效</h3>
+                <h3 className="text-sm font-semibold">
+                  步骤 {isMono ? 4 : 5} · ChArUco 标定测试验证、持久化保存与生效
+                </h3>
                 <p className="text-slate-400">
-                  综合检验单目重投影、双目极线对齐、手眼多视角一致性与实时画面 3D 反投；通过后落盘并立即同步至 WorldStateStore。
+                  {isMono
+                    ? "综合检验单目内参重投影、手眼多视角一致性与实时画面 ChArUco 3D 反投；通过后落盘并立即同步至 WorldStateStore。"
+                    : "综合检验左右单目重投影、双目极线对齐、手眼多视角一致性与实时画面 ChArUco 3D 反投；通过后落盘并立即同步至 WorldStateStore。"}
                 </p>
               </div>
               <button
-                disabled={busy}
+                disabled={busy || !matchedSession}
                 onClick={() =>
                   void runAction(
-                    () => api.verifyCalibration(curSession?.session_id),
-                    "已完成全项标定测试验证。"
+                    () => api.verifyCalibration(matchedSession?.session_id),
+                    "已完成全项 ChArUco 标定测试验证。"
                   )
                 }
                 className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
@@ -869,18 +1114,18 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
                 className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono"
               />
               <input
-                placeholder="备注（如：桌面重新固定相机后标定）"
+                placeholder="备注（如：桌面重新固定相机后 ChArUco 标定）"
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5"
               />
               <button
-                disabled={busy}
+                disabled={busy || !matchedSession}
                 onClick={() =>
                   void runAction(
                     () =>
                       api.activateCalibration({
-                        session_id: curSession?.session_id,
+                        session_id: matchedSession?.session_id,
                         version_override: versionOverride || undefined,
                         notes,
                       }),
@@ -907,8 +1152,8 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
                   <thead className="border-b border-slate-800 text-slate-400">
                     <tr>
                       <th className="p-2">版本号</th>
-                      <th className="p-2">数据源 / 模式</th>
-                      <th className="p-2">左目误差</th>
+                      <th className="p-2">相机类型 / 数据源 / 模式</th>
+                      <th className="p-2">单目/左目误差</th>
                       <th className="p-2">基线</th>
                       <th className="p-2">手眼误差</th>
                       <th className="p-2 text-right">操作</th>
@@ -919,10 +1164,16 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void }> = ({ onR
                       <tr key={h.calibration_version}>
                         <td className="p-2 font-mono text-slate-200">{h.calibration_version}</td>
                         <td className="p-2 text-slate-400">
+                          <span className="mr-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300">
+                            {h.camera_mode === "monocular" ? "单目" : "双目"}
+                          </span>
                           {h.source_type} · {h.hand_eye_mode}
+                          {h.squares_x && h.squares_y ? ` · ChArUco ${h.squares_x}×${h.squares_y}` : ""}
                         </td>
                         <td className="p-2 font-mono">{h.mono_left_err_px ?? "-"} px</td>
-                        <td className="p-2 font-mono">{h.stereo_baseline_mm ?? "-"} mm</td>
+                        <td className="p-2 font-mono">
+                          {h.camera_mode === "monocular" ? "-" : `${h.stereo_baseline_mm ?? "-"} mm`}
+                        </td>
                         <td className="p-2 font-mono">{h.hand_eye_err_mm ?? "-"} mm</td>
                         <td className="p-2 text-right">
                           {activeBundle?.calibration_version === h.calibration_version ? (

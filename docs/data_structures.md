@@ -189,19 +189,21 @@ stateDiagram-v2
 
 ---
 
-## 8. 语音交互与双目标定模型
+## 8. 语音交互与单目/双目 ChArUco 标定模型
 
 ### 8.1 语音模型 (`src/rebot_agent/voice/base.py` & `audio_io.py`)
 - **`SttResult`**：`text`, `confidence`, `language`, `latency_ms`, `provider`
 - **`TtsChunk`**：`seq`, `audio_b64`, `mime_type` (`"audio/wav"` 或 `"audio/mpeg"`), `text_segment`, `is_final`, `first_chunk_latency_ms`
 - **`HardwareAudioStatus` (dict)**：`listening: bool`, `state: "idle"|"listening"|"speech_detected"|"processing"|"speaking"|"error"`, `session_id`, `input_device`, `output_device`, `current_rms`, `peak_rms`, `last_transcript`, `last_reply`, `last_error`, `turns_count`, `updated_at`
 
-### 8.2 双目与手眼标定模型 (`src/rebot_agent/calibration/models.py`)
-- **`StereoCameraSourceType`**：`mock_stereo` | `usb_sbs` | `usb_dual`
+### 8.2 单目/双目 ChArUco 与手眼标定模型 (`src/rebot_agent/calibration/models.py`)
+- **`CameraMode`**：`monocular` | `stereo`
+- **`StereoCameraSourceType`（别名 `CameraSourceType`）**：`mock_mono` | `usb_mono` | `mock_stereo` | `usb_sbs` | `usb_dual`
+- **`ArucoDictionaryName`**：`DICT_4X4_50..1000` | `DICT_5X5_50..1000`（默认 `DICT_5X5_100`） | `DICT_6X6_50..1000` | `DICT_7X7_50..1000` | `DICT_ARUCO_ORIGINAL`
 - **`HandEyeMode`**：`eye_in_hand` | `eye_to_hand`
-- **`CameraStreamConfig`**：`source_type`, `left_device`, `right_device`, `width=640`, `height=480`, `fps=15`, `draw_corners_overlay=True`, `board_cols=9`, `board_rows=6`, `square_size_m=0.025`
-- **`CalibrationCaptureRequest`**：`num_samples` (`4..50`), `board_cols`, `board_rows`, `square_size_m`, `hand_eye_mode`, `settle_wait_sec`, `speed_scale`, `require_both_corners`, `session_name`
-- **`CalibrationBundle`**（持久化至 `data/calibrations/active_calibration.json`）：聚合 `calibration_version`, `source_type`, `is_simulation`, `hand_eye_mode`, `mono_left: MonoIntrinsicsResult`, `mono_right: MonoIntrinsicsResult`, `stereo: StereoCalibrationResult`, `hand_eye: HandEyeCalibrationResult`, `verification: CalibrationVerificationReport`, `is_calibrated: bool`
+- **`CameraStreamConfig`**（持久化至 `data/calibrations/camera_config.json`）：`camera_mode`, `source_type`, `left_device`, `right_device`, `width=640`, `height=480`, `fps=15`, `draw_corners_overlay=True`, `squares_x=7`, `squares_y=5`, `square_size_m=0.030`, `marker_size_m=0.022`, `aruco_dict="DICT_5X5_100"`, `min_charuco_corners=6`
+- **`CalibrationCaptureRequest`**：`num_samples` (`4..50`), `camera_mode`, `squares_x`, `squares_y`, `square_size_m`, `marker_size_m`, `aruco_dict`, `min_charuco_corners`, `hand_eye_mode`, `settle_wait_sec`, `speed_scale`, `require_both_corners`, `session_name`
+- **`CalibrationBundle`**（持久化至 `data/calibrations/active_calibration.json`）：聚合 `calibration_version`, `camera_mode`, `source_type`, `is_simulation`, `board_type="charuco"`, `squares_x`, `squares_y`, `square_size_m`, `marker_size_m`, `aruco_dict`, `hand_eye_mode`, `mono_left: MonoIntrinsicsResult`, `mono_right: MonoIntrinsicsResult | None`, `stereo: StereoCalibrationResult | None`, `hand_eye: HandEyeCalibrationResult`, `verification: CalibrationVerificationReport`, `is_calibrated: bool`
 
 ---
 

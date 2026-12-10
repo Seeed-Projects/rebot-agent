@@ -41,12 +41,18 @@ export interface SystemOverview {
   voice_hw?: VoiceHardwareStatus;
   calibration?: {
     is_calibrated: boolean;
+    camera_mode?: CameraMode;
+    board_type?: string;
     active_bundle: CalibrationBundle | null;
     stages: CalibrationStages;
   };
 }
 
+export type CameraMode = "monocular" | "stereo";
+export type CameraSourceType = "mock_stereo" | "usb_sbs" | "usb_dual" | "mock_mono" | "usb_mono";
+
 export interface CalibrationStages {
+  camera_mode?: CameraMode;
   has_samples: boolean;
   mono_left_done: boolean;
   mono_right_done: boolean;
@@ -56,16 +62,20 @@ export interface CalibrationStages {
 }
 
 export interface CameraStreamConfig {
-  source_type: "mock_stereo" | "usb_sbs" | "usb_dual";
+  camera_mode: CameraMode;
+  source_type: CameraSourceType;
   left_device: number;
   right_device: number;
   width: number;
   height: number;
   fps: number;
   draw_corners_overlay: boolean;
-  board_cols: number;
-  board_rows: number;
+  squares_x: number;
+  squares_y: number;
   square_size_m: number;
+  marker_size_m: number;
+  aruco_dict: string;
+  min_charuco_corners: number;
 }
 
 export interface CapturedSample {
@@ -76,6 +86,8 @@ export interface CapturedSample {
   right_corners_found: boolean;
   left_corners_count: number;
   right_corners_count: number;
+  left_markers_count?: number;
+  right_markers_count?: number;
   arm_ee_pose: Record<string, number>;
   settled_elapsed_ms: number;
   notes: string;
@@ -139,11 +151,16 @@ export interface CalibrationBundle {
   created_at: number;
   updated_at: number;
   session_id: string;
+  camera_mode: CameraMode;
   source_type: string;
   is_simulation: boolean;
-  board_cols: number;
-  board_rows: number;
+  board_type: string;
+  squares_x: number;
+  squares_y: number;
   square_size_m: number;
+  marker_size_m: number;
+  aruco_dict: string;
+  min_charuco_corners: number;
   hand_eye_mode: "eye_in_hand" | "eye_to_hand";
   mono_left: MonoIntrinsics | null;
   mono_right: MonoIntrinsics | null;
@@ -158,9 +175,14 @@ export interface CalibrationSession {
   session_id: string;
   name: string;
   created_at: number;
-  board_cols: number;
-  board_rows: number;
+  camera_mode: CameraMode;
+  board_type: string;
+  squares_x: number;
+  squares_y: number;
   square_size_m: number;
+  marker_size_m: number;
+  aruco_dict: string;
+  min_charuco_corners: number;
   hand_eye_mode: "eye_in_hand" | "eye_to_hand";
   source_type: string;
   target_samples: number;
@@ -173,16 +195,24 @@ export interface CalibrationSession {
 
 export interface CalibrationStatusPayload {
   is_calibrated: boolean;
+  camera_mode: CameraMode;
+  board_type: string;
   active_bundle: CalibrationBundle | null;
   stages: CalibrationStages;
   capturing: boolean;
   current_session: CalibrationSession | null;
   camera_config: CameraStreamConfig;
+  aruco_dicts: string[];
   usb_devices: Array<{ index: number; path: string; label: string }>;
   history: Array<{
     calibration_version: string;
     updated_at: number;
+    camera_mode?: CameraMode;
     source_type: string;
+    board_type?: string;
+    squares_x?: number;
+    squares_y?: number;
+    aruco_dict?: string;
     hand_eye_mode: string;
     mono_left_err_px: number | null;
     stereo_baseline_mm: number | null;
@@ -194,6 +224,7 @@ export interface CalibrationStatusPayload {
     name: string;
     created_at: number;
     samples_count: number;
+    camera_mode?: CameraMode;
     hand_eye_mode: string;
     status: string;
   }>;
@@ -899,7 +930,7 @@ export const api = {
     return request<{ logs: LogEntry[] }>(`/api/v1/logs${suffix}`);
   },
 
-  // Stereo Camera & Hand-Eye Calibration
+  // Monocular / Stereo Camera & ChArUco Hand-Eye Calibration
   getCalibrationStatus: () => request<CalibrationStatusPayload>("/api/v1/calibration/status"),
   updateCalibrationCamera: (payload: Partial<CameraStreamConfig>) =>
     request<{ ok: boolean; camera_config: CameraStreamConfig }>("/api/v1/calibration/camera/config", {
@@ -908,9 +939,13 @@ export const api = {
     }),
   startAutoCapture: (payload: {
     num_samples: number;
-    board_cols: number;
-    board_rows: number;
+    camera_mode?: CameraMode;
+    squares_x: number;
+    squares_y: number;
     square_size_m: number;
+    marker_size_m: number;
+    aruco_dict: string;
+    min_charuco_corners?: number;
     hand_eye_mode: "eye_in_hand" | "eye_to_hand";
     settle_wait_sec: number;
     speed_scale: number;
@@ -926,9 +961,13 @@ export const api = {
     }),
   captureSingleSample: (payload: {
     session_id?: string;
-    board_cols: number;
-    board_rows: number;
+    camera_mode?: CameraMode;
+    squares_x: number;
+    squares_y: number;
     square_size_m: number;
+    marker_size_m: number;
+    aruco_dict: string;
+    min_charuco_corners?: number;
     hand_eye_mode: "eye_in_hand" | "eye_to_hand";
   }) =>
     request<{ ok: boolean; session: CalibrationSession; sample: CapturedSample }>(

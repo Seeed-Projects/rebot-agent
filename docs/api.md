@@ -95,22 +95,23 @@
 | `POST` | `/api/v1/safety/sim-reset-scene` | （仅模拟模式）重置模拟桌面物体与安全态 |
 | `GET` | `/api/v1/logs` | 按 `category` / `level` / `search` 查询已脱敏结构化日志 |
 
-## 7.5 双目相机预览与内外参 / 手眼标定
+## 7.5 单目 / 双目相机预览与 ChArUco 内外参 / 手眼标定
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/api/v1/calibration/status` | 获取是否已标定、当前生效标定参数、各阶段状态、本机 `/dev/video*` 设备及历史记录 |
-| `PUT` | `/api/v1/calibration/camera/config` | 切换 USB 单口双目 (`usb_sbs`) / 双设备双目 (`usb_dual`) / 仿真双目 (`mock_stereo`) 与棋盘格参数 |
-| `GET` | `/api/v1/calibration/camera/stream` | 实时双目 MJPEG 视频流（支持 `?overlay=true` 叠加棋盘格角点检测） |
-| `GET` | `/api/v1/calibration/camera/frame` | 单帧双目 JPEG 预览图 |
-| `POST` | `/api/v1/calibration/capture/auto` | 启动机械臂自动多角度稳定采集（可配置张数、手眼模式、到位稳定防抖延时、速度） |
+| `GET` | `/api/v1/calibration/status` | 获取是否已标定、当前单目/双目模式、ChArUco 参数、当前生效标定参数、各阶段状态、可选 ArUco 字典、本机 `/dev/video*` 设备及历史记录 |
+| `PUT` | `/api/v1/calibration/camera/config` | 切换相机类型（单目 `monocular` / 双目 `stereo`）、数据源（`usb_mono` / `mock_mono` / `usb_sbs` / `usb_dual` / `mock_stereo`）与 ChArUco 标定板参数（`squares_x` / `squares_y` / `square_size_m` / `marker_size_m` / `aruco_dict`），并持久化至 `data/calibrations/camera_config.json` |
+| `GET` | `/api/v1/calibration/board/image` | 生成并下载与当前 ChArUco 参数完全匹配的可打印 PNG 标定板 |
+| `GET` | `/api/v1/calibration/camera/stream` | 实时单目/双目 MJPEG 视频流（支持 `?overlay=true` 叠加 ChArUco 角点与 ArUco 标记检测） |
+| `GET` | `/api/v1/calibration/camera/frame` | 单帧单目/双目 JPEG 预览图 |
+| `POST` | `/api/v1/calibration/capture/auto` | 启动机械臂自动多角度 ChArUco 稳定采集（支持单目/双目、可配置张数、手眼模式、到位稳定防抖延时、速度） |
 | `POST` | `/api/v1/calibration/capture/cancel` | 中止当前自动采集 |
-| `POST` | `/api/v1/calibration/capture/single` | 手动单张拍照采集 |
+| `POST` | `/api/v1/calibration/capture/single` | 手动单张 ChArUco 拍照采集 |
 | `DELETE` | `/api/v1/calibration/sessions/{sid}/samples/{id}` | 删除异常/模糊采集样本 |
-| `POST` | `/api/v1/calibration/solve/monocular` | 执行左/右单目内参标定 (`cv2.calibrateCamera`) |
-| `POST` | `/api/v1/calibration/solve/stereo` | 执行双目外参与极线校正标定 (`cv2.stereoCalibrate` + `stereoRectify`) |
-| `POST` | `/api/v1/calibration/solve/hand-eye` | 执行手眼标定 (`cv2.calibrateHandEye`，支持 Eye-in-Hand / Eye-to-Hand 与 PARK/TSAI/HORAUD/DANIILIDIS) |
-| `POST` | `/api/v1/calibration/verify` | 执行全项标定测试验证（内参/双目极线/手眼一致性/实时 3D 反投） |
+| `POST` | `/api/v1/calibration/solve/monocular` | 基于 ChArUco 角点执行单目（或双目左右）内参标定 (`cv2.calibrateCamera`) |
+| `POST` | `/api/v1/calibration/solve/stereo` | （双目模式）按 ChArUco 角点 ID 匹配共同可见角点执行双目外参与极线校正标定 (`cv2.stereoCalibrate` + `stereoRectify`) |
+| `POST` | `/api/v1/calibration/solve/hand-eye` | 基于 ChArUco PnP 执行手眼标定 (`cv2.calibrateHandEye`，支持 Eye-in-Hand / Eye-to-Hand 与 PARK/TSAI/HORAUD/DANIILIDIS) |
+| `POST` | `/api/v1/calibration/verify` | 执行全项标定测试验证（单目模式验证内参+手眼+实时 ChArUco 3D 反投；双目模式额外验证右目内参与双目极线残差） |
 | `POST` | `/api/v1/calibration/activate` | 持久化保存标定结果并立即生效同步至 `WorldStateStore` |
 | `POST` | `/api/v1/calibration/history/{version}/activate` | 切换启用历史标定版本 |
 | `GET` | `/api/v1/calibration/export` | 导出当前生效标定参数 JSON 文件 |

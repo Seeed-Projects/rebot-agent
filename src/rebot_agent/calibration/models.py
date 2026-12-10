@@ -1,4 +1,6 @@
-"""Data models for stereo camera config, captured samples, calibration parameters, and verification."""
+"""Data models for monocular/stereo camera config, ChArUco targets, captured samples,
+calibration parameters, and quantitative verification.
+"""
 
 from __future__ import annotations
 
@@ -7,43 +9,187 @@ import uuid
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+
+class CameraMode(StrEnum):
+    MONOCULAR = "monocular"  # Single camera (intrinsics + hand-eye)
+    STEREO = "stereo"        # Binocular stereo camera (L/R intrinsics + stereo extrinsics + hand-eye)
 
 
 class StereoCameraSourceType(StrEnum):
-    MOCK_STEREO = "mock_stereo"  # 3D-projected synthetic stereo chessboard camera for simulation/testing
+    MOCK_STEREO = "mock_stereo"  # 3D-projected synthetic stereo ChArUco camera for simulation/testing
     USB_SBS = "usb_sbs"          # Single USB stereo camera outputting side-by-side (L|R) frames
     USB_DUAL = "usb_dual"        # Two separate USB camera indices (/dev/videoX + /dev/videoY)
+    MOCK_MONO = "mock_mono"      # 3D-projected synthetic monocular ChArUco camera for simulation/testing
+    USB_MONO = "usb_mono"        # Single USB monocular camera (/dev/videoX)
+
+
+# Alias for clearer cross-mode usage while keeping StereoCameraSourceType backward-compatible
+CameraSourceType = StereoCameraSourceType
+
+MONO_SOURCE_TYPES: frozenset[StereoCameraSourceType] = frozenset(
+    {StereoCameraSourceType.MOCK_MONO, StereoCameraSourceType.USB_MONO}
+)
+STEREO_SOURCE_TYPES: frozenset[StereoCameraSourceType] = frozenset(
+    {
+        StereoCameraSourceType.MOCK_STEREO,
+        StereoCameraSourceType.USB_SBS,
+        StereoCameraSourceType.USB_DUAL,
+    }
+)
+SIMULATION_SOURCE_TYPES: frozenset[StereoCameraSourceType] = frozenset(
+    {StereoCameraSourceType.MOCK_MONO, StereoCameraSourceType.MOCK_STEREO}
+)
+
+
+def source_type_to_camera_mode(source_type: StereoCameraSourceType) -> CameraMode:
+    if source_type in MONO_SOURCE_TYPES:
+        return CameraMode.MONOCULAR
+    return CameraMode.STEREO
+
+
+class ArucoDictionaryName(StrEnum):
+    DICT_4X4_50 = "DICT_4X4_50"
+    DICT_4X4_100 = "DICT_4X4_100"
+    DICT_4X4_250 = "DICT_4X4_250"
+    DICT_4X4_1000 = "DICT_4X4_1000"
+    DICT_5X5_50 = "DICT_5X5_50"
+    DICT_5X5_100 = "DICT_5X5_100"
+    DICT_5X5_250 = "DICT_5X5_250"
+    DICT_5X5_1000 = "DICT_5X5_1000"
+    DICT_6X6_50 = "DICT_6X6_50"
+    DICT_6X6_100 = "DICT_6X6_100"
+    DICT_6X6_250 = "DICT_6X6_250"
+    DICT_6X6_1000 = "DICT_6X6_1000"
+    DICT_7X7_50 = "DICT_7X7_50"
+    DICT_7X7_100 = "DICT_7X7_100"
+    DICT_7X7_250 = "DICT_7X7_250"
+    DICT_7X7_1000 = "DICT_7X7_1000"
+    DICT_ARUCO_ORIGINAL = "DICT_ARUCO_ORIGINAL"
+
+
+ARUCO_DICT_CAPACITY: dict[ArucoDictionaryName, int] = {
+    ArucoDictionaryName.DICT_4X4_50: 50,
+    ArucoDictionaryName.DICT_4X4_100: 100,
+    ArucoDictionaryName.DICT_4X4_250: 250,
+    ArucoDictionaryName.DICT_4X4_1000: 1000,
+    ArucoDictionaryName.DICT_5X5_50: 50,
+    ArucoDictionaryName.DICT_5X5_100: 100,
+    ArucoDictionaryName.DICT_5X5_250: 250,
+    ArucoDictionaryName.DICT_5X5_1000: 1000,
+    ArucoDictionaryName.DICT_6X6_50: 50,
+    ArucoDictionaryName.DICT_6X6_100: 100,
+    ArucoDictionaryName.DICT_6X6_250: 250,
+    ArucoDictionaryName.DICT_6X6_1000: 1000,
+    ArucoDictionaryName.DICT_7X7_50: 50,
+    ArucoDictionaryName.DICT_7X7_100: 100,
+    ArucoDictionaryName.DICT_7X7_250: 250,
+    ArucoDictionaryName.DICT_7X7_1000: 1000,
+    ArucoDictionaryName.DICT_ARUCO_ORIGINAL: 1024,
+}
+
+
+def validate_charuco_spec(
+    squares_x: int,
+    squares_y: int,
+    square_size_m: float,
+    marker_size_m: float,
+    aruco_dict: ArucoDictionaryName,
+) -> None:
+    """Validate physical and dictionary constraints for a ChArUco calibration board."""
+    if marker_size_m >= square_size_m * 0.96:
+        raise ValueError(
+            f"ChArUco 标记边长 marker_size_m ({marker_size_m * 1000:.1f}mm) 必须小于方格边长 "
+            f"square_size_m ({square_size_m * 1000:.1f}mm) 的 96%。"
+        )
+    if marker_size_m < square_size_m * 0.15:
+        raise ValueError(
+            f"ChArUco 标记边长 marker_size_m ({marker_size_m * 1000:.1f}mm) 过小，"
+            f"需至少为方格边长 ({square_size_m * 1000:.1f}mm) 的 15%。"
+        )
+    needed_markers = (squares_x * squares_y) // 2
+    capacity = ARUCO_DICT_CAPACITY[aruco_dict]
+    if needed_markers > capacity:
+        raise ValueError(
+            f"当前 {squares_x}×{squares_y} ChArUco 板需要 {needed_markers} 个 ArUco 标记，"
+            f"超出所选字典 {aruco_dict.value} 的最大容量 ({capacity})，请更换更大容量的字典。"
+        )
 
 
 class HandEyeMode(StrEnum):
-    EYE_IN_HAND = "eye_in_hand"  # Camera mounted on arm end-effector, chessboard fixed on desk
-    EYE_TO_HAND = "eye_to_hand"  # Camera fixed on stand/desk, chessboard held by arm end-effector
+    EYE_IN_HAND = "eye_in_hand"  # Camera mounted on arm end-effector, ChArUco board fixed on desk
+    EYE_TO_HAND = "eye_to_hand"  # Camera fixed on stand/desk, ChArUco board held by arm end-effector
 
 
 class CameraStreamConfig(BaseModel):
+    camera_mode: CameraMode = CameraMode.STEREO
     source_type: StereoCameraSourceType = StereoCameraSourceType.MOCK_STEREO
     left_device: int = 0
     right_device: int = 1
-    width: int = 640             # Per-eye width (USB_SBS captures 2*width or splits frame in half)
-    height: int = 480
-    fps: int = 15
+    width: int = Field(default=640, ge=160, le=3840)  # Per-eye width (USB_SBS captures 2*width or splits frame in half)
+    height: int = Field(default=480, ge=120, le=2160)
+    fps: int = Field(default=15, ge=1, le=60)
     draw_corners_overlay: bool = True
-    board_cols: int = 9          # Inner chessboard corners along width
-    board_rows: int = 6          # Inner chessboard corners along height
-    square_size_m: float = 0.025 # 25mm chessboard square
+    squares_x: int = Field(default=7, ge=3, le=20, description="ChArUco X方向方格数")
+    squares_y: int = Field(default=5, ge=3, le=20, description="ChArUco Y方向方格数")
+    square_size_m: float = Field(default=0.030, gt=0.004, le=0.25, description="ChArUco 方格边长 (m)")
+    marker_size_m: float = Field(default=0.022, gt=0.002, le=0.24, description="ChArUco ArUco 标记边长 (m)")
+    aruco_dict: ArucoDictionaryName = ArucoDictionaryName.DICT_5X5_100
+    min_charuco_corners: int = Field(default=6, ge=4, le=100, description="单帧最少有效 ChArUco 角点数")
+
+    @model_validator(mode="after")
+    def _validate_mode_and_board(self) -> CameraStreamConfig:
+        validate_charuco_spec(
+            self.squares_x,
+            self.squares_y,
+            self.square_size_m,
+            self.marker_size_m,
+            self.aruco_dict,
+        )
+        expected_mode = source_type_to_camera_mode(self.source_type)
+        fields_set = self.model_fields_set
+        if "camera_mode" in fields_set and "source_type" in fields_set:
+            if self.camera_mode != expected_mode:
+                raise ValueError(
+                    f"相机模式 '{self.camera_mode.value}' 与数据源 '{self.source_type.value}' 不匹配。"
+                )
+        elif "source_type" in fields_set:
+            self.camera_mode = expected_mode
+        elif "camera_mode" in fields_set and self.camera_mode != expected_mode:
+            self.source_type = (
+                StereoCameraSourceType.MOCK_MONO
+                if self.camera_mode == CameraMode.MONOCULAR
+                else StereoCameraSourceType.MOCK_STEREO
+            )
+        return self
 
 
 class CalibrationCaptureRequest(BaseModel):
     num_samples: int = Field(default=12, ge=4, le=50, description="自动采集拍摄张数")
-    board_cols: int = Field(default=9, ge=3, le=20)
-    board_rows: int = Field(default=6, ge=3, le=20)
-    square_size_m: float = Field(default=0.025, gt=0.002, le=0.2)
+    squares_x: int = Field(default=7, ge=3, le=20)
+    squares_y: int = Field(default=5, ge=3, le=20)
+    square_size_m: float = Field(default=0.030, gt=0.004, le=0.25)
+    marker_size_m: float = Field(default=0.022, gt=0.002, le=0.24)
+    aruco_dict: ArucoDictionaryName = ArucoDictionaryName.DICT_5X5_100
+    min_charuco_corners: int = Field(default=6, ge=4, le=100)
+    camera_mode: CameraMode | None = None
     hand_eye_mode: HandEyeMode = HandEyeMode.EYE_IN_HAND
     settle_wait_sec: float = Field(default=0.25, ge=0.0, le=5.0, description="机械臂到位停稳后的额外防抖等待秒数")
     speed_scale: float = Field(default=0.45, ge=0.1, le=0.8)
     require_both_corners: bool = True
     session_name: str = ""
+
+    @model_validator(mode="after")
+    def _validate_board(self) -> CalibrationCaptureRequest:
+        validate_charuco_spec(
+            self.squares_x,
+            self.squares_y,
+            self.square_size_m,
+            self.marker_size_m,
+            self.aruco_dict,
+        )
+        return self
 
 
 class CapturedSampleRecord(BaseModel):
@@ -51,11 +197,13 @@ class CapturedSampleRecord(BaseModel):
     index: int
     captured_at: float = Field(default_factory=time.time)
     left_image_file: str
-    right_image_file: str
+    right_image_file: str = ""
     left_corners_found: bool
-    right_corners_found: bool
+    right_corners_found: bool = False
     left_corners_count: int = 0
     right_corners_count: int = 0
+    left_markers_count: int = 0
+    right_markers_count: int = 0
     arm_ee_pose: dict[str, float] = Field(default_factory=dict)  # x, y, z, roll, pitch, yaw (base_link, m, rad)
     arm_joints_rad: list[float] = Field(default_factory=list)
     settled_elapsed_ms: float = 0.0
@@ -63,7 +211,7 @@ class CapturedSampleRecord(BaseModel):
 
 
 class MonoIntrinsicsResult(BaseModel):
-    camera_role: str  # left | right
+    camera_role: str  # mono | left | right
     image_width: int
     image_height: int
     camera_matrix: list[list[float]]  # 3x3
@@ -128,17 +276,22 @@ class CalibrationVerificationReport(BaseModel):
 
 
 class CalibrationBundle(BaseModel):
-    """Complete persisted calibration dataset for a stereo camera + robotic arm."""
+    """Complete persisted calibration dataset for a monocular or stereo camera + robotic arm."""
 
     calibration_version: str
     created_at: float = Field(default_factory=time.time)
     updated_at: float = Field(default_factory=time.time)
     session_id: str = ""
+    camera_mode: CameraMode = CameraMode.STEREO
     source_type: StereoCameraSourceType = StereoCameraSourceType.MOCK_STEREO
     is_simulation: bool = True
-    board_cols: int = 9
-    board_rows: int = 6
-    square_size_m: float = 0.025
+    board_type: str = "charuco"
+    squares_x: int = 7
+    squares_y: int = 5
+    square_size_m: float = 0.030
+    marker_size_m: float = 0.022
+    aruco_dict: ArucoDictionaryName = ArucoDictionaryName.DICT_5X5_100
+    min_charuco_corners: int = 6
     hand_eye_mode: HandEyeMode = HandEyeMode.EYE_IN_HAND
     mono_left: MonoIntrinsicsResult | None = None
     mono_right: MonoIntrinsicsResult | None = None
@@ -153,9 +306,14 @@ class CalibrationSession(BaseModel):
     session_id: str = Field(default_factory=lambda: f"cal_{uuid.uuid4().hex[:10]}")
     name: str = ""
     created_at: float = Field(default_factory=time.time)
-    board_cols: int = 9
-    board_rows: int = 6
-    square_size_m: float = 0.025
+    camera_mode: CameraMode = CameraMode.STEREO
+    board_type: str = "charuco"
+    squares_x: int = 7
+    squares_y: int = 5
+    square_size_m: float = 0.030
+    marker_size_m: float = 0.022
+    aruco_dict: ArucoDictionaryName = ArucoDictionaryName.DICT_5X5_100
+    min_charuco_corners: int = 6
     hand_eye_mode: HandEyeMode = HandEyeMode.EYE_IN_HAND
     source_type: StereoCameraSourceType = StereoCameraSourceType.MOCK_STEREO
     target_samples: int = 12

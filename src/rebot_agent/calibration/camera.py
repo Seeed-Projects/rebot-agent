@@ -1,9 +1,11 @@
-"""Stereo USB camera manager supporting:
-- Side-by-side binocular USB cameras (`usb_sbs`, e.g. single /dev/videoX frame split L|R)
+"""Monocular & Stereo USB camera manager supporting:
+- Monocular USB camera (`usb_mono`, single /dev/videoX)
+- Side-by-side binocular USB cameras (`usb_sbs`, single /dev/videoX frame split L|R)
 - Dual USB cameras (`usb_dual`, two separate /dev/videoX devices)
-- High-fidelity 3D-projected synthetic stereo chessboard camera (`mock_stereo`) whose
-  rendered stereo views accurately obey pinhole geometry, 60mm baseline, and the robot's
-  actual 6-DOF end-effector pose so real OpenCV mono/stereo/hand-eye solvers converge cleanly!
+- High-fidelity 3D-projected synthetic ChArUco cameras (`mock_mono` & `mock_stereo`) whose
+  rendered views obey exact pinhole geometry, radial/tangential lens distortion, 60mm baseline
+  (in stereo), and the robot's 6-DOF end-effector pose so real OpenCV ChArUco mono/stereo/hand-eye
+  solvers converge cleanly.
 """
 
 from __future__ import annotations
@@ -18,7 +20,21 @@ from typing import Any
 import cv2
 import numpy as np
 
-from rebot_agent.calibration.models import CameraStreamConfig, HandEyeMode, StereoCameraSourceType
+from rebot_agent.calibration.charuco import (
+    create_charuco_board,
+    create_charuco_detector,
+    detect_charuco_board,
+    draw_charuco_overlay,
+    generate_charuco_texture,
+)
+from rebot_agent.calibration.models import (
+    SIMULATION_SOURCE_TYPES,
+    CameraMode,
+    CameraStreamConfig,
+    HandEyeMode,
+    StereoCameraSourceType,
+    source_type_to_camera_mode,
+)
 from rebot_agent.hardware.base import RobotAdapter
 
 logger = logging.getLogger("rebot_agent.calibration.camera")
@@ -83,10 +99,10 @@ def list_usb_video_devices() -> list[dict[str, Any]]:
 
 
 class StereoCameraManager:
-    """Thread-safe stereo USB & synthetic chessboard camera provider."""
+    """Thread-safe monocular/stereo USB & synthetic ChArUco camera provider."""
 
-    # Ground-truth synthetic stereo camera rig parameters (used ONLY in mock_stereo mode)
-    # Realistic ~72 deg HFOV desktop USB binocular camera at 640x480
+    # Ground-truth synthetic camera rig parameters (used ONLY in mock_mono / mock_stereo modes)
+    # Realistic ~72 deg HFOV desktop USB camera at 640x480
     MOCK_K_LEFT = np.array(
         [[440.0, 0.0, 320.0], [0.0, 440.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64
     )
@@ -106,9 +122,9 @@ class StereoCameraManager:
         euler_rpy_to_matrix(math.pi, 0.0, 0.0),
         np.array([0.045, -0.015, 0.030], dtype=np.float64),
     )
-    # Fixed board on desk for eye-in-hand
+    # Fixed ChArUco board face-up on desk for eye-in-hand (+Z_board points into desk along +Z_cam)
     MOCK_T_BASE_BOARD = make_transform_4x4(
-        euler_rpy_to_matrix(0.0, 0.0, 0.0),
+        euler_rpy_to_matrix(math.pi, 0.0, 0.0),
         np.array([0.33, 0.0, 0.02], dtype=np.float64),
     )
     # Eye-to-hand: fixed overhead camera watching desk workspace
@@ -116,11 +132,15 @@ class StereoCameraManager:
         euler_rpy_to_matrix(math.pi, 0.08, 0.0),
         np.array([0.36, 0.0, 0.68], dtype=np.float64),
     )
-    # Board attached to end-effector for eye-to-hand
+    # ChArUco board attached face-up to end-effector for eye-to-hand (+Z_board along +Z_cam)
     MOCK_T_EE_BOARD = make_transform_4x4(
-        euler_rpy_to_matrix(0.0, 0.0, 0.0),
+        euler_rpy_to_matrix(math.pi, 0.0, 0.0),
         np.array([0.0, 0.0, 0.03], dtype=np.float64),
     )
+
+    _SYNTH_PX_PER_SQUARE = 120
+    _SYNTH_MARGIN_PX = 48
+    _SYNTH_SUPERSAMPLE = 2
 
     def __init__(self, robot: RobotAdapter, config: CameraStreamConfig | None = None) -> None:
         self._robot = robot
@@ -130,6 +150,10 @@ class StereoCameraManager:
         self._cap_left: cv2.VideoCapture | None = None
         self._cap_right: cv2.VideoCapture | None = None
         self._override_ee_pose: tuple[float, float, float, float, float, float] | None = None
+        # Cached synthetic ChArUco texture and supersampled undistorted camera rays
+        self._tex_cache_key: tuple[Any, ...] | None = None
+        self._tex_cache_bgr: np.ndarray | None = None
+        self._rays_cache: dict[tuple[str, int, int], np.ndarray] = {}
 
     @property
     def config(self) -> CameraStreamConfig:
@@ -150,6 +174,29 @@ class StereoCameraManager:
     def update_config(self, updates: dict[str, Any]) -> CameraStreamConfig:
         with self._lock:
             merged = {**self._config.model_dump(), **updates}
+            has_mode = "camera_mode" in updates and updates["camera_mode"] is not None
+            has_source = "source_type" in updates and updates["source_type"] is not None
+
+            if has_mode and not has_source:
+                target_mode = CameraMode(updates["camera_mode"])
+                cur_src = self._config.source_type
+                if target_mode == CameraMode.MONOCULAR and source_type_to_camera_mode(cur_src) != CameraMode.MONOCULAR:
+                    merged["source_type"] = (
+                        StereoCameraSourceType.MOCK_MONO
+                        if cur_src in SIMULATION_SOURCE_TYPES
+                        else StereoCameraSourceType.USB_MONO
+                    )
+                elif target_mode == CameraMode.STEREO and source_type_to_camera_mode(cur_src) != CameraMode.STEREO:
+                    merged["source_type"] = (
+                        StereoCameraSourceType.MOCK_STEREO
+                        if cur_src in SIMULATION_SOURCE_TYPES
+                        else StereoCameraSourceType.USB_SBS
+                    )
+            elif has_source and not has_mode:
+                merged["camera_mode"] = source_type_to_camera_mode(
+                    StereoCameraSourceType(updates["source_type"])
+                )
+
             new_cfg = CameraStreamConfig.model_validate(merged)
             need_reopen = (
                 new_cfg.source_type != self._config.source_type
@@ -157,6 +204,7 @@ class StereoCameraManager:
                 or new_cfg.right_device != self._config.right_device
                 or new_cfg.width != self._config.width
                 or new_cfg.height != self._config.height
+                or new_cfg.fps != self._config.fps
             )
             self._config = new_cfg
             if need_reopen:
@@ -177,6 +225,17 @@ class StereoCameraManager:
 
     def _ensure_usb_open_locked(self) -> bool:
         cfg = self._config
+        if cfg.source_type == StereoCameraSourceType.USB_MONO:
+            if self._cap_left is None or not self._cap_left.isOpened():
+                cap = cv2.VideoCapture(cfg.left_device)
+                if not cap.isOpened():
+                    return False
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, cfg.width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg.height)
+                cap.set(cv2.CAP_PROP_FPS, cfg.fps)
+                self._cap_left = cap
+            return True
+
         if cfg.source_type == StereoCameraSourceType.USB_SBS:
             if self._cap_left is None or not self._cap_left.isOpened():
                 cap = cv2.VideoCapture(cfg.left_device)
@@ -195,6 +254,7 @@ class StereoCameraManager:
                     return False
                 cap_l.set(cv2.CAP_PROP_FRAME_WIDTH, cfg.width)
                 cap_l.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg.height)
+                cap_l.set(cv2.CAP_PROP_FPS, cfg.fps)
                 self._cap_left = cap_l
             if self._cap_right is None or not self._cap_right.isOpened():
                 cap_r = cv2.VideoCapture(cfg.right_device)
@@ -202,15 +262,29 @@ class StereoCameraManager:
                     return False
                 cap_r.set(cv2.CAP_PROP_FRAME_WIDTH, cfg.width)
                 cap_r.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg.height)
+                cap_r.set(cv2.CAP_PROP_FPS, cfg.fps)
                 self._cap_right = cap_r
             return True
         return False
 
-    def capture_stereo_frames(self) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-        """Capture synchronized (left_bgr, right_bgr, metadata) stereo pair."""
+    def capture_frames(self) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
+        """Capture frame(s): `(primary_bgr, None, meta)` for monocular or `(left_bgr, right_bgr, meta)` for stereo."""
         with self._lock:
             cfg = self._config
             mode = self._hand_eye_mode
+
+            if cfg.source_type == StereoCameraSourceType.USB_MONO:
+                if self._ensure_usb_open_locked() and self._cap_left is not None:
+                    ok, frame = self._cap_left.read()
+                    if ok and frame is not None and frame.size > 0:
+                        return frame.copy(), None, {
+                            "source": "usb_mono",
+                            "camera_mode": CameraMode.MONOCULAR.value,
+                            "live": True,
+                            "device": cfg.left_device,
+                        }
+                return self._error_frame_single("USB 单目摄像头打开/读取失败", cfg)
+
             if cfg.source_type == StereoCameraSourceType.USB_SBS:
                 if self._ensure_usb_open_locked() and self._cap_left is not None:
                     ok, frame = self._cap_left.read()
@@ -218,7 +292,12 @@ class StereoCameraManager:
                         mid = frame.shape[1] // 2
                         left = frame[:, :mid].copy()
                         right = frame[:, mid : mid * 2].copy()
-                        return left, right, {"source": "usb_sbs", "live": True, "device": cfg.left_device}
+                        return left, right, {
+                            "source": "usb_sbs",
+                            "camera_mode": CameraMode.STEREO.value,
+                            "live": True,
+                            "device": cfg.left_device,
+                        }
                 return self._error_frame_pair("USB 双目设备打开/读取失败", cfg)
 
             if cfg.source_type == StereoCameraSourceType.USB_DUAL:
@@ -232,20 +311,37 @@ class StereoCameraManager:
                     if ok_l and ok_r and left is not None and right is not None:
                         return left, right, {
                             "source": "usb_dual",
+                            "camera_mode": CameraMode.STEREO.value,
                             "live": True,
                             "devices": [cfg.left_device, cfg.right_device],
                         }
                 return self._error_frame_pair("双 USB 摄像头读取失败", cfg)
 
-            # High-fidelity synthetic 3D-projected stereo chessboard camera
+            # High-fidelity synthetic 3D-projected ChArUco camera (monocular or stereo)
             ee_6d = self._current_ee_pose_6d_locked()
-            left, right = self._render_synthetic_stereo_chessboard(cfg, ee_6d, mode)
+            if cfg.source_type == StereoCameraSourceType.MOCK_MONO:
+                frame = self._render_synthetic_charuco_mono(cfg, ee_6d, mode)
+                return frame, None, {
+                    "source": "mock_mono",
+                    "camera_mode": CameraMode.MONOCULAR.value,
+                    "live": True,
+                    "hand_eye_mode": mode.value,
+                    "ee_pose": ee_6d,
+                }
+
+            left, right = self._render_synthetic_charuco_stereo(cfg, ee_6d, mode)
             return left, right, {
                 "source": "mock_stereo",
+                "camera_mode": CameraMode.STEREO.value,
                 "live": True,
                 "hand_eye_mode": mode.value,
                 "ee_pose": ee_6d,
             }
+
+    def capture_stereo_frames(self) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        """Compatibility helper returning a 2-image tuple (duplicates primary frame if in monocular mode)."""
+        left, right, meta = self.capture_frames()
+        return left, (right if right is not None else left.copy()), meta
 
     def _current_ee_pose_6d_locked(self) -> tuple[float, float, float, float, float, float]:
         if self._override_ee_pose is not None:
@@ -254,136 +350,196 @@ class StereoCameraManager:
         p = arm.ee_pose
         return (p.x, p.y, p.z, p.roll, p.pitch, p.yaw)
 
-    def _error_frame_pair(self, msg: str, cfg: CameraStreamConfig) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    def _error_frame_single(
+        self, msg: str, cfg: CameraStreamConfig
+    ) -> tuple[np.ndarray, None, dict[str, Any]]:
+        w, h = cfg.width, cfg.height
+        frame = np.full((h, w, 3), 24, dtype=np.uint8)
+        cv2.putText(frame, "USB MONO OFFLINE", (40, h // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (80, 90, 240), 2)
+        return frame, None, {
+            "source": cfg.source_type.value,
+            "camera_mode": CameraMode.MONOCULAR.value,
+            "live": False,
+            "error": msg,
+        }
+
+    def _error_frame_pair(
+        self, msg: str, cfg: CameraStreamConfig
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
         w, h = cfg.width, cfg.height
         left = np.full((h, w, 3), 24, dtype=np.uint8)
         right = np.full((h, w, 3), 24, dtype=np.uint8)
         cv2.putText(left, "USB LEFT OFFLINE", (40, h // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (80, 90, 240), 2)
         cv2.putText(right, "USB RIGHT OFFLINE", (40, h // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (80, 90, 240), 2)
-        return left, right, {"source": cfg.source_type.value, "live": False, "error": msg}
+        return left, right, {
+            "source": cfg.source_type.value,
+            "camera_mode": CameraMode.STEREO.value,
+            "live": False,
+            "error": msg,
+        }
 
-    def _render_synthetic_stereo_chessboard(
+    def _get_synthetic_texture_locked(self, cfg: CameraStreamConfig) -> np.ndarray:
+        key = (
+            cfg.squares_x,
+            cfg.squares_y,
+            round(cfg.square_size_m, 6),
+            round(cfg.marker_size_m, 6),
+            cfg.aruco_dict.value,
+        )
+        if self._tex_cache_key != key or self._tex_cache_bgr is None:
+            tex_gray = generate_charuco_texture(
+                cfg.squares_x,
+                cfg.squares_y,
+                cfg.square_size_m,
+                cfg.marker_size_m,
+                cfg.aruco_dict,
+                px_per_square=self._SYNTH_PX_PER_SQUARE,
+                margin_px=self._SYNTH_MARGIN_PX,
+            )
+            tex_bgr = cv2.cvtColor(tex_gray, cv2.COLOR_GRAY2BGR)
+            # Slightly off-white paper & dark charcoal ink for realistic camera contrast
+            tex_bgr = np.where(
+                tex_bgr > 127,
+                np.array([235, 238, 242], dtype=np.uint8),
+                np.array([18, 20, 24], dtype=np.uint8),
+            )
+            self._tex_cache_key = key
+            self._tex_cache_bgr = tex_bgr
+        return self._tex_cache_bgr
+
+    def _get_synthetic_rays_locked(self, eye: str, w: int, h: int) -> np.ndarray:
+        cache_key = (eye, w, h)
+        cached = self._rays_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        sx, sy = w / 640.0, h / 480.0
+        base_k = self.MOCK_K_LEFT if eye == "left" else self.MOCK_K_RIGHT
+        dist = self.MOCK_DIST_LEFT if eye == "left" else self.MOCK_DIST_RIGHT
+        k_mat = base_k.copy()
+        k_mat[0, :] *= sx
+        k_mat[1, :] *= sy
+
+        scale = self._SYNTH_SUPERSAMPLE
+        w_hi, h_hi = w * scale, h * scale
+        u, v = np.meshgrid(
+            (np.arange(w_hi, dtype=np.float64) - (scale - 1) / 2.0) / scale,
+            (np.arange(h_hi, dtype=np.float64) - (scale - 1) / 2.0) / scale,
+        )
+        pts = np.stack([u.ravel(), v.ravel()], axis=-1).reshape(-1, 1, 2)
+        rays_2d = cv2.undistortPoints(pts, k_mat, dist).reshape(h_hi, w_hi, 2)
+        rays = np.concatenate([rays_2d, np.ones((h_hi, w_hi, 1), dtype=np.float64)], axis=-1).astype(
+            np.float32
+        )
+        self._rays_cache[cache_key] = rays
+        return rays
+
+    def _compute_cam_board_origin_locked(
         self,
         cfg: CameraStreamConfig,
         ee_6d: tuple[float, float, float, float, float, float],
         mode: HandEyeMode,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Project a realistic 3D chessboard into Left & Right cameras using exact pinhole geometry."""
-        w, h = cfg.width, cfg.height
-        cols, rows, sq = cfg.board_cols, cfg.board_rows, cfg.square_size_m
-
+    ) -> np.ndarray:
+        """Compute T_cam_left_board_origin where board origin is the ChArUco top-left corner (0,0,0)."""
         x, y, z, roll, pitch, yaw = ee_6d
         t_base_ee = make_transform_4x4(
             euler_rpy_to_matrix(roll, pitch, yaw), np.array([x, y, z], dtype=np.float64)
         )
 
-        if mode == HandEyeMode.EYE_IN_HAND:
-            # T_cam_board = inv(T_base_ee @ T_ee_cam) @ T_base_board
-            t_base_cam_left = t_base_ee @ self.MOCK_T_EE_CAM
-            t_cam_left_board = invert_transform_4x4(t_base_cam_left) @ self.MOCK_T_BASE_BOARD
-        else:
-            # Eye-to-hand: T_cam_board = inv(T_base_cam) @ (T_base_ee @ T_ee_board)
-            t_base_board = t_base_ee @ self.MOCK_T_EE_BOARD
-            t_cam_left_board = invert_transform_4x4(self.MOCK_T_BASE_CAM) @ t_base_board
+        # Shift from physical board center to OpenCV ChArUco board top-left origin
+        t_center_to_origin = make_transform_4x4(
+            np.eye(3, dtype=np.float64),
+            np.array(
+                [-(cfg.squares_x * cfg.square_size_m) / 2.0, -(cfg.squares_y * cfg.square_size_m) / 2.0, 0.0],
+                dtype=np.float64,
+            ),
+        )
 
-        # Right camera pose of board: T_cam_right_board = T_right_left @ T_cam_left_board
+        if mode == HandEyeMode.EYE_IN_HAND:
+            t_base_cam = t_base_ee @ self.MOCK_T_EE_CAM
+            t_cam_board_center = invert_transform_4x4(t_base_cam) @ self.MOCK_T_BASE_BOARD
+        else:
+            t_base_board_center = t_base_ee @ self.MOCK_T_EE_BOARD
+            t_cam_board_center = invert_transform_4x4(self.MOCK_T_BASE_CAM) @ t_base_board_center
+
+        return t_cam_board_center @ t_center_to_origin
+
+    def _render_synthetic_charuco_mono(
+        self,
+        cfg: CameraStreamConfig,
+        ee_6d: tuple[float, float, float, float, float, float],
+        mode: HandEyeMode,
+    ) -> np.ndarray:
+        t_cam_board = self._compute_cam_board_origin_locked(cfg, ee_6d, mode)
+        return self._render_single_charuco_view_locked(cfg, t_cam_board, "left", "SIM MONO ChArUco")
+
+    def _render_synthetic_charuco_stereo(
+        self,
+        cfg: CameraStreamConfig,
+        ee_6d: tuple[float, float, float, float, float, float],
+        mode: HandEyeMode,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        t_cam_left_board = self._compute_cam_board_origin_locked(cfg, ee_6d, mode)
         t_right_left = make_transform_4x4(self.MOCK_R_LR, self.MOCK_T_LR)
         t_cam_right_board = t_right_left @ t_cam_left_board
 
-        # Scale intrinsics if resolution differs from 640x480
-        sx, sy = w / 640.0, h / 480.0
-        k_l = self.MOCK_K_LEFT.copy()
-        k_l[0, :] *= sx
-        k_l[1, :] *= sy
-        k_r = self.MOCK_K_RIGHT.copy()
-        k_r[0, :] *= sx
-        k_r[1, :] *= sy
-
-        left = self._render_single_chessboard_view(
-            w, h, cols, rows, sq, t_cam_left_board, k_l, self.MOCK_DIST_LEFT, "SIM LEFT (60mm)"
+        left = self._render_single_charuco_view_locked(
+            cfg, t_cam_left_board, "left", "SIM LEFT ChArUco (60mm)"
         )
-        right = self._render_single_chessboard_view(
-            w, h, cols, rows, sq, t_cam_right_board, k_r, self.MOCK_DIST_RIGHT, "SIM RIGHT (60mm)"
+        right = self._render_single_charuco_view_locked(
+            cfg, t_cam_right_board, "right", "SIM RIGHT ChArUco (60mm)"
         )
         return left, right
 
-    def _render_single_chessboard_view(
+    def _render_single_charuco_view_locked(
         self,
-        w: int,
-        h: int,
-        cols: int,
-        rows: int,
-        sq: float,
+        cfg: CameraStreamConfig,
         t_cam_board: np.ndarray,
-        k_mat: np.ndarray,
-        dist: np.ndarray,
+        eye: str,
         tag: str,
     ) -> np.ndarray:
-        # Render chessboard in board plane then warp via exact homography (distorted by cv2.projectPoints grid)
-        img = np.full((h, w, 3), (38, 44, 54), dtype=np.uint8)
-        rvec, _ = cv2.Rodrigues(t_cam_board[:3, :3])
-        tvec = t_cam_board[:3, 3].reshape(3, 1)
+        """Inverse ray-plane remap rendering of a 3D ChArUco board with exact pinhole & lens distortion."""
+        w, h = cfg.width, cfg.height
+        tex_bgr = self._get_synthetic_texture_locked(cfg)
+        rays = self._get_synthetic_rays_locked(eye, w, h)
 
-        # Board spans squares i in [-1 .. cols], j in [-1 .. rows] centered around inner corner grid
-        # Inner corners are at (c * sq, r * sq, 0) for c in [0..cols-1], r in [0..rows-1]
-        # Shift center so inner corners are centered around board origin (0, 0, 0)
-        cx_off = (cols - 1) * sq / 2.0
-        cy_off = (rows - 1) * sq / 2.0
+        t_board_cam = invert_transform_4x4(t_cam_board)
+        r_bc = t_board_cam[:3, :3].astype(np.float32)
+        t_bc = t_board_cam[:3, 3].astype(np.float32)
 
-        # White paper backing margin
-        margin = 1.6 * sq
-        paper_3d = np.array(
-            [
-                [-cx_off - margin, -cy_off - margin, 0.0],
-                [cx_off + margin, -cy_off - margin, 0.0],
-                [cx_off + margin, cy_off + margin, 0.0],
-                [-cx_off - margin, cy_off + margin, 0.0],
-            ],
-            dtype=np.float64,
+        # Intersect undistorted rays P_cam(t) = t * ray with board plane Z_board = 0
+        denom = rays @ r_bc[2]
+        valid = np.abs(denom) > 1e-6
+        safe_denom = np.where(valid, denom, 1.0)
+        t_hit = np.where(valid, -t_bc[2] / safe_denom, -1.0)
+
+        xb = t_hit * (rays @ r_bc[0]) + t_bc[0]
+        yb = t_hit * (rays @ r_bc[1]) + t_bc[1]
+
+        px_per_m = float(self._SYNTH_PX_PER_SQUARE) / float(cfg.square_size_m)
+        offset = float(self._SYNTH_MARGIN_PX) - 0.5
+        map_x = np.where(t_hit > 0.0, xb * px_per_m + offset, -10.0).astype(np.float32)
+        map_y = np.where(t_hit > 0.0, yb * px_per_m + offset, -10.0).astype(np.float32)
+
+        hi_res = cv2.remap(
+            tex_bgr,
+            map_x,
+            map_y,
+            cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(38, 44, 54),
         )
-        paper_2d, _ = cv2.projectPoints(paper_3d, rvec, tvec, k_mat, dist)
-        cv2.fillConvexPoly(
-            img,
-            np.int32(np.round(paper_2d.reshape(-1, 2) * 16)),
-            (235, 238, 242),
-            lineType=cv2.LINE_AA,
-            shift=4,
-        )
-
-        # Draw each square using sub-pixel (1/16 px, shift=4) exact projected vertices (includes lens distortion!)
-        # Squares span c_sq in [-1 .. cols-1], r_sq in [-1 .. rows-1] -> (cols+1) x (rows+1) squares
-        for r_sq in range(-1, rows):
-            for c_sq in range(-1, cols):
-                if (r_sq + c_sq) % 2 != 0:
-                    continue
-                x0 = c_sq * sq - cx_off
-                y0 = r_sq * sq - cy_off
-                quad_3d = np.array(
-                    [
-                        [x0, y0, 0.0],
-                        [x0 + sq, y0, 0.0],
-                        [x0 + sq, y0 + sq, 0.0],
-                        [x0, y0 + sq, 0.0],
-                    ],
-                    dtype=np.float64,
-                )
-                quad_2d, _ = cv2.projectPoints(quad_3d, rvec, tvec, k_mat, dist)
-                pts = np.int32(np.round(quad_2d.reshape(-1, 2) * 16))
-                cv2.fillConvexPoly(img, pts, (18, 20, 24), lineType=cv2.LINE_AA, shift=4)
-
-        # Slight optical blur to mimic real sensor anti-aliasing for subpixel corner accuracy
-        img = cv2.GaussianBlur(img, (3, 3), 0.5)
-        cv2.putText(img, tag, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (56, 189, 248), 1, cv2.LINE_AA)
+        img = cv2.resize(hi_res, (w, h), interpolation=cv2.INTER_AREA)
+        cv2.putText(img, tag, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (56, 189, 248), 1, cv2.LINE_AA)
         return img
 
     def capture_single_frame_jpeg(
         self, *, max_width: int = 640, jpeg_quality: int = 80
     ) -> tuple[bytes, dict[str, Any]]:
-        """Capture a single live RGB JPEG frame from the active USB camera (empty in mock_stereo)."""
-        left, _, meta = self.capture_stereo_frames()
-        if not meta.get("live") or meta.get("source") == "mock_stereo":
+        """Capture a single live RGB JPEG frame from the active USB camera (empty in mock modes)."""
+        frame, _, meta = self.capture_frames()
+        if not meta.get("live") or meta.get("source") in ("mock_stereo", "mock_mono"):
             return b"", meta
-        frame = left
         if max_width > 0 and frame.shape[1] > max_width:
             scale = max_width / float(frame.shape[1])
             frame = cv2.resize(
@@ -395,59 +551,111 @@ class StereoCameraManager:
         return (encoded.tobytes() if ok else b""), meta
 
     def render_preview_jpeg(self, *, draw_corners: bool | None = None) -> tuple[bytes, dict[str, Any]]:
-        """Capture side-by-side stereo preview frame with optional chessboard corner overlay."""
+        """Capture monocular or side-by-side stereo preview frame with optional ChArUco overlay."""
         cfg = self.config
-        left, right, meta = self.capture_stereo_frames()
+        left, right, meta = self.capture_frames()
         use_overlay = cfg.draw_corners_overlay if draw_corners is None else draw_corners
-        board_size = (cfg.board_cols, cfg.board_rows)
+        is_mono = cfg.camera_mode == CameraMode.MONOCULAR or right is None
+
         l_found = False
         r_found = False
+        l_corners_cnt = 0
+        r_corners_cnt = 0
+        l_markers_cnt = 0
+        r_markers_cnt = 0
 
         if use_overlay and meta.get("live", False):
-            gray_l = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
-            gray_r = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
-            flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_FAST_CHECK
-            l_found, corners_l = cv2.findChessboardCorners(gray_l, board_size, flags)
-            r_found, corners_r = cv2.findChessboardCorners(gray_r, board_size, flags)
-            if l_found and corners_l is not None:
-                cv2.drawChessboardCorners(left, board_size, corners_l, l_found)
-            if r_found and corners_r is not None:
-                cv2.drawChessboardCorners(right, board_size, corners_r, r_found)
+            board = create_charuco_board(
+                cfg.squares_x, cfg.squares_y, cfg.square_size_m, cfg.marker_size_m, cfg.aruco_dict
+            )
+            detector = create_charuco_detector(board)
+            det_l = detect_charuco_board(
+                left,
+                squares_x=cfg.squares_x,
+                squares_y=cfg.squares_y,
+                square_size_m=cfg.square_size_m,
+                marker_size_m=cfg.marker_size_m,
+                aruco_dict=cfg.aruco_dict,
+                min_corners=cfg.min_charuco_corners,
+                board=board,
+                detector=detector,
+            )
+            l_found = det_l.valid
+            l_corners_cnt = det_l.corners_count
+            l_markers_cnt = det_l.markers_count
+            draw_charuco_overlay(left, det_l)
 
-        # Resize to uniform preview height and stack side-by-side
-        if left.shape != right.shape:
-            right = cv2.resize(right, (left.shape[1], left.shape[0]))
+            if not is_mono and right is not None:
+                det_r = detect_charuco_board(
+                    right,
+                    squares_x=cfg.squares_x,
+                    squares_y=cfg.squares_y,
+                    square_size_m=cfg.square_size_m,
+                    marker_size_m=cfg.marker_size_m,
+                    aruco_dict=cfg.aruco_dict,
+                    min_corners=cfg.min_charuco_corners,
+                    board=board,
+                    detector=detector,
+                )
+                r_found = det_r.valid
+                r_corners_cnt = det_r.corners_count
+                r_markers_cnt = det_r.markers_count
+                draw_charuco_overlay(right, det_r)
 
-        # Status badge on preview
         l_color = (80, 220, 120) if l_found else (160, 170, 190)
-        r_color = (80, 220, 120) if r_found else (160, 170, 190)
-        cv2.putText(
-            left,
-            f"L Corners: {'OK' if l_found else '--'}",
-            (12, left.shape[0] - 14),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            l_color,
-            2,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            right,
-            f"R Corners: {'OK' if r_found else '--'}",
-            (12, right.shape[0] - 14),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            r_color,
-            2,
-            cv2.LINE_AA,
-        )
+        if is_mono:
+            badge = f"ChArUco: {l_corners_cnt} pts / {l_markers_cnt} mk ({'OK' if l_found else '--'})"
+            cv2.putText(
+                left,
+                badge,
+                (12, left.shape[0] - 14),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                l_color,
+                2,
+                cv2.LINE_AA,
+            )
+            combined = left
+        else:
+            assert right is not None
+            if left.shape != right.shape:
+                right = cv2.resize(right, (left.shape[1], left.shape[0]))
+            r_color = (80, 220, 120) if r_found else (160, 170, 190)
+            cv2.putText(
+                left,
+                f"L ChArUco: {l_corners_cnt} pts ({'OK' if l_found else '--'})",
+                (12, left.shape[0] - 14),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                l_color,
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                right,
+                f"R ChArUco: {r_corners_cnt} pts ({'OK' if r_found else '--'})",
+                (12, right.shape[0] - 14),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                r_color,
+                2,
+                cv2.LINE_AA,
+            )
+            combined = np.hstack([left, right])
 
-        combined = np.hstack([left, right])
         ok, encoded = cv2.imencode(".jpg", combined, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         jpeg_bytes = encoded.tobytes() if ok else b""
         return jpeg_bytes, {
             **meta,
             "left_corners_found": l_found,
             "right_corners_found": r_found,
+            "left_corners_count": l_corners_cnt,
+            "right_corners_count": r_corners_cnt,
+            "left_markers_count": l_markers_cnt,
+            "right_markers_count": r_markers_cnt,
             "timestamp": time.time(),
         }
+
+
+# Alias for monocular + stereo clarity
+CameraManager = StereoCameraManager

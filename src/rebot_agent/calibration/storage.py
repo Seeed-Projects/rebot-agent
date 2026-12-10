@@ -1,4 +1,6 @@
-"""Persistent storage for calibration datasets, active calibration bundle, and capture sessions."""
+"""Persistent storage for calibration datasets, active calibration bundle, camera config,
+and capture sessions.
+"""
 
 from __future__ import annotations
 
@@ -7,23 +9,39 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from rebot_agent.calibration.models import CalibrationBundle, CalibrationSession
+from rebot_agent.calibration.models import CalibrationBundle, CalibrationSession, CameraStreamConfig
 
 
 class CalibrationStorage:
-    """Stores active calibration, versioned history, and raw stereo capture sessions on disk."""
+    """Stores active calibration, camera config, versioned history, and raw capture sessions on disk."""
 
     def __init__(self, base_dir: str | Path) -> None:
         self._root = Path(base_dir)
         self._sessions_dir = self._root / "sessions"
         self._history_dir = self._root / "history"
         self._active_file = self._root / "active_calibration.json"
+        self._camera_config_file = self._root / "camera_config.json"
         self._sessions_dir.mkdir(parents=True, exist_ok=True)
         self._history_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def root_dir(self) -> Path:
         return self._root
+
+    def save_camera_config(self, config: CameraStreamConfig) -> Path:
+        self._root.mkdir(parents=True, exist_ok=True)
+        self._camera_config_file.write_text(config.model_dump_json(indent=2), encoding="utf-8")
+        return self._camera_config_file
+
+    def load_camera_config(self) -> CameraStreamConfig | None:
+        if not self._camera_config_file.exists():
+            return None
+        try:
+            return CameraStreamConfig.model_validate_json(
+                self._camera_config_file.read_text(encoding="utf-8")
+            )
+        except Exception:
+            return None
 
     def session_dir(self, session_id: str) -> Path:
         d = self._sessions_dir / session_id
@@ -98,7 +116,12 @@ class CalibrationStorage:
                 "calibration_version": b.calibration_version,
                 "created_at": b.created_at,
                 "updated_at": b.updated_at,
+                "camera_mode": b.camera_mode.value,
                 "source_type": b.source_type.value,
+                "board_type": b.board_type,
+                "squares_x": b.squares_x,
+                "squares_y": b.squares_y,
+                "aruco_dict": b.aruco_dict.value,
                 "is_simulation": b.is_simulation,
                 "hand_eye_mode": b.hand_eye_mode.value,
                 "is_calibrated": b.is_calibrated,
