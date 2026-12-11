@@ -139,25 +139,52 @@ def main(argv: list[str] | None = None) -> int:
         help="Download OpenCV Zoo face_detection_yunet_2023mar.onnx (~230KB)",
     )
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing model files")
-    parser.add_argument("--check", action="store_true", help="Check and print model readiness summary")
+    parser.add_argument("--check", action="store_true", help="Read-only check and print model readiness summary")
     args = parser.parse_args(argv)
 
+    repo_root = Path(__file__).resolve().parents[1]
     dst = args.dest.resolve()
     dst.mkdir(parents=True, exist_ok=True)
 
-    if args.from_camera_holder is not None:
-        copied = copy_from_camera_holder(args.from_camera_holder.resolve(), dst, overwrite=args.overwrite)
-        print(f"Copied {len(copied)} model file(s) from {args.from_camera_holder}: {copied}")
+    # Zero-arg default: auto-sync from sibling ../camera_holder/models (if present) + bundled NanoTrack + download YuNet.
+    auto_default = (args.from_camera_holder is None) and (not args.download_yunet) and (not args.check)
+    src_camera_holder = args.from_camera_holder
+    if auto_default and src_camera_holder is None:
+        sibling = (repo_root.parent / "camera_holder" / "models").resolve()
+        if sibling.is_dir():
+            src_camera_holder = sibling
 
-    if args.download_yunet:
+    if src_camera_holder is not None:
+        copied = copy_from_camera_holder(src_camera_holder.resolve(), dst, overwrite=args.overwrite)
+        if copied:
+            print(f"Copied {len(copied)} model file(s) from {src_camera_holder}: {copied}")
+        else:
+            print(f"All models from {src_camera_holder} are already up to date in {dst}.")
+
+    if auto_default:
+        bundled = repo_root / "src" / "rebot_agent" / "skills" / "builtin" / "tracking" / "assets"
+        if bundled.is_dir():
+            nt_dir = dst / "nanotrack"
+            nt_dir.mkdir(parents=True, exist_ok=True)
+            for fn in ("nanotrack_backbone_sim.onnx", "nanotrack_head_sim.onnx"):
+                src_f = bundled / fn
+                dst_f = nt_dir / fn
+                if src_f.is_file() and (args.overwrite or not dst_f.exists()):
+                    shutil.copy2(src_f, dst_f)
+
+    if args.download_yunet or auto_default:
         try:
             ypath = download_yunet(dst, overwrite=args.overwrite)
             print(f"YuNet ready: {ypath} ({ypath.stat().st_size / 1024.0:.1f} KB)")
         except Exception as exc:
             print(f"WARNING: {exc}", file=sys.stderr)
 
-    if args.check or (args.from_camera_holder is None and not args.download_yunet):
-        print_status(dst)
+    missing_groups = print_status(dst)
+    if missing_groups > 0 and args.check and not (args.from_camera_holder or args.download_yunet):
+        print(
+            "Hint: run `uv run python scripts/sync_vision_models.py` (or pass "
+            "`--from-camera-holder /path/to/camera_holder/models --download-yunet`) to sync weights."
+        )
     return 0
 
 
