@@ -437,7 +437,7 @@ def _build_simulation_mcp_model(
                     ]
                 )
 
-            if tname in ("arm_control", "gripper_control", "interaction_control"):
+            if tname in ("arm_control", "gripper_control", "play_emotion", "interaction_control"):
                 return ModelResponse(parts=[TextPart(content=msg_text or f"动作 {tname} 已完成。")])
 
             if tname == "robot_state":
@@ -985,19 +985,26 @@ def _build_simulation_mcp_model(
             if miss_msg:
                 return ModelResponse(parts=[TextPart(content=miss_msg)])
 
-        # Emotions -> interaction_control(action='express_emotion')
+        # B601 Baked Emotions -> play_emotion(emotion=...)
         for kws, emo in (
-            (("挥挥手", "挥手", "打招呼", "打个招呼", "wave", "say hello"), "wave"),
-            (("点个头", "点头", "nod"), "nod"),
-            (("摇个头", "摇头", "shake"), "shake"),
-            (("心情不太好", "不开心", "难过", "有点累", "安慰"), "comfort"),
+            (("心情不太好", "不开心", "有点累", "安慰", "安抚", "平静", "冷静", "放松", "calm", "comfort"), "calm"),
+            (("难过", "伤心", "委屈", "沮丧", "sad"), "sad"),
+            (("害怕", "紧张", "退缩", "胆小", "吓坏", "afraid", "scared", "fear"), "afraid"),
+            (("生气", "愤怒", "不满", "气愤", "摇个头", "摇头", "angry", "shake"), "angry"),
+            (("惊讶", "吃惊", "吓一跳", "惊喜", "surprised", "surprise"), "surprised"),
+            (("好奇", "张望", "curious"), "curious"),
+            (
+                ("开心", "高兴", "快乐", "愉悦", "挥挥手", "挥手", "打招呼", "打个招呼", "点个头", "点头", "happy", "wave", "nod", "say hello"),
+                "happy",
+            ),
+            (("中性情绪", "中性姿态", "情绪待机", "neutral"), "neutral"),
         ):
-            if any(k in low for k in kws) and "interaction_control" in available_names:
+            if any(k in low for k in kws) and "play_emotion" in available_names:
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name="interaction_control",
-                            args={"action": "express_emotion", "emotion": emo, "wait": wait_for_completion},
+                            tool_name="play_emotion",
+                            args={"emotion": emo, "wait": wait_for_completion},
                             tool_call_id="call_emo_1",
                         )
                     ]

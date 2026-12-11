@@ -76,6 +76,7 @@ async def test_context_builder_all_six_sections_and_channel_style(tmp_path: Path
             "plan_execute",
             "arm_control",
             "gripper_control",
+            "play_emotion",
             "interaction_control",
             "vision_inspect",
             "task_control",
@@ -97,6 +98,7 @@ async def test_context_builder_all_six_sections_and_channel_style(tmp_path: Path
         assert isinstance(voice_ctx.task_context["recent_tasks"], list)
         assert isinstance(voice_ctx.skill_catalog, list)
         assert any(s["name"] == "pick-and-place" for s in voice_ctx.skill_catalog)
+        assert any(s["name"] == "b601-emotion" for s in voice_ctx.skill_catalog)
 
         assert voice_ctx.user_instruction["text"] == "帮我把桌上的积木放到左侧收纳区"
         assert voice_ctx.user_instruction["channel"] == "voice"

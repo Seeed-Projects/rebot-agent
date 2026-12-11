@@ -1585,6 +1585,7 @@ class ReBotB601Adapter(RobotAdapter):
         joints_rad: list[float],
         *,
         speed_scale: float = 1.0,
+        gripper_open_ratio: float | None = None,
         cancel_event: threading.Event | None = None,
     ) -> MotionResult:
         """Atomically update 200Hz motor heartbeat target without blocking/settling per servo frame."""
@@ -1603,6 +1604,13 @@ class ReBotB601Adapter(RobotAdapter):
         vlim_arr = np.full(self._dof, eff_vel, dtype=np.float64)
         first_motion_at = time.monotonic()
 
+        gripper_target_rad: float | None = None
+        if gripper_open_ratio is not None and self.is_peripheral_installed("gripper"):
+            clamped_g = max(0.0, min(1.0, float(gripper_open_ratio)))
+            closed = self._gripper_closed_rad()
+            opened = self._gripper_open_rad()
+            gripper_target_rad = closed + clamped_g * (opened - closed)
+
         with self._lock:
             if not self._online or self._arm_sdk is None:
                 return MotionResult(ok=False, message="B601 hardware adapter is not connected.")
@@ -1617,18 +1625,24 @@ class ReBotB601Adapter(RobotAdapter):
             self._dispatch_count += 1
             self._q_target = q_end.copy()
             self._vlim_target = vlim_arr
+            if gripper_target_rad is not None and getattr(self._arm_sdk, "has_gripper", False):
+                self._gripper_target_rad = gripper_target_rad
+                self._gripper_last_cmd_at = first_motion_at
             self._is_moving = True
             self._controller_stopped = False
 
+        details: dict[str, Any] = {
+            "action": "stream_joint_target",
+            "target_joints_rad": [round(float(x), 4) for x in q_end],
+            "effective_vel_rad_s": round(eff_vel, 3),
+        }
+        if gripper_target_rad is not None:
+            details["gripper_target_rad"] = round(gripper_target_rad, 4)
         return MotionResult(
             ok=True,
             message="B601 streaming joint target updated.",
             first_motion_at=first_motion_at,
-            details={
-                "action": "stream_joint_target",
-                "target_joints_rad": [round(float(x), 4) for x in q_end],
-                "effective_vel_rad_s": round(eff_vel, 3),
-            },
+            details=details,
         )
 
     def move_pose(

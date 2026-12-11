@@ -30,6 +30,7 @@ BUILTIN_SKILL_MCP_NAMES: dict[str, str] = {
     # Production / Hybrid built-in skills (`skills/builtin/`)
     "arm.control": "arm_control",
     "gripper.control": "gripper_control",
+    "emotion.play": "play_emotion",
     "interaction.control": "interaction_control",
     "vision.inspect": "vision_inspect",
     "tracking.nanotrack": "track_visual_target",

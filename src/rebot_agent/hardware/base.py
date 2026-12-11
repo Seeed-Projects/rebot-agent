@@ -135,13 +135,15 @@ class RobotAdapter(ABC):
         joints_rad: list[float],
         *,
         speed_scale: float = 1.0,
+        gripper_open_ratio: float | None = None,
         cancel_event: threading.Event | None = None,
     ) -> MotionResult:
-        """Non-blocking continuous joint-target update for high-rate visual servoing.
+        """Non-blocking continuous joint-target update for high-rate servoing & baked emotion playback.
 
         Must ALWAYS be invoked through `SafetySupervisor.execute_guarded_motion()`.
         Adapters without a dedicated streaming control loop fall back safely to `move_joints()`.
         """
+        _ = gripper_open_ratio
         return self.move_joints(joints_rad, speed_scale=speed_scale, cancel_event=cancel_event)
 
     @abstractmethod

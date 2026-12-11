@@ -123,6 +123,7 @@ async def test_all_skills_registered_and_mcp_readonly_boundary(rt: AgentRuntime)
         expected = {
             "arm.control",
             "gripper.control",
+            "emotion.play",
             "interaction.control",
             "vision.inspect",
             "tracking.nanotrack",
@@ -145,8 +146,8 @@ async def test_all_skills_registered_and_mcp_readonly_boundary(rt: AgentRuntime)
 
         # Independent skill test works in SAFE_IDLE and is blocked in ESTOP
         res = await rt.skills.test_skill(
-            "interaction.control",
-            {"action": "express_emotion", "emotion": "wave", "intensity": 0.5},
+            "emotion.play",
+            {"emotion": "happy", "speed_scale": 0.6},
             world=rt.world,
             robot=rt.robot,
             safety=rt.safety,
@@ -154,6 +155,7 @@ async def test_all_skills_registered_and_mcp_readonly_boundary(rt: AgentRuntime)
             event_bus=rt.event_bus,
         )
         assert res.ok is True
-        assert res.output["emotion"] == "wave"
+        assert res.output["emotion"] == "happy"
+        assert res.output["frames_executed"] > 100
     finally:
         await rt.stop()

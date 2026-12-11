@@ -14,13 +14,13 @@
       "depends_on": []
     },
     {
-      "step_id": "s2_wave",
-      "title": "挥手打招呼",
-      "skill_id": "interaction.control",
+      "step_id": "s2_happy",
+      "title": "播放开心欢迎情绪",
+      "skill_id": "emotion.play",
       "params": {
-        "action": "express_emotion",
-        "emotion": "wave",
-        "speed_scale": 0.5
+        "emotion": "happy",
+        "speed_scale": 0.6,
+        "return_posture": "neutral"
       },
       "depends_on": [
         "s1_home"
@@ -34,7 +34,7 @@
         "action": "close"
       },
       "depends_on": [
-        "s2_wave"
+        "s2_happy"
       ]
     },
     {

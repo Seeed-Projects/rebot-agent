@@ -1,9 +1,9 @@
 ---
 name: voice-control-demo
-version: 0.1.0
-description: B601-DM 阶段 1 纯语音控制自我介绍演示（无需摄像头：回待机位 -> 挥手打招呼 -> 夹爪开合自检 -> 回待机位）。
+version: 0.2.0
+description: B601-DM 阶段 1 纯语音控制自我介绍演示（无需摄像头：回待机位 -> 播放开心情绪动作 -> 夹爪开合自检）。
 tags: [voice, demo, b601-dm, stage1]
-required_tools: [arm_control, interaction_control, gripper_control]
+required_tools: [arm_control, play_emotion, gripper_control]
 required_hardware: [arm, gripper]
 ---
 

@@ -22,7 +22,7 @@ class PlanStepInput(BaseModel):
     step_id: str = Field(description="步骤唯一 ID，如 s1_home。")
     title: str = Field(default="", description="步骤简短中文标题。")
     skill_id: str = Field(
-        description="可执行工具名或 canonical skill_id（如 arm_control / gripper_control / interaction_control / vision_inspect）。"
+        description="可执行工具名或 canonical skill_id（如 arm_control / gripper_control / play_emotion / interaction_control / vision_inspect）。",
     )
     params: dict[str, Any] = Field(default_factory=dict, description="工具参数，支持 $ref 与 $steps.<id>.output.<k>。")
     depends_on: list[str] = Field(default_factory=list, description="前置依赖 step_id 列表。")

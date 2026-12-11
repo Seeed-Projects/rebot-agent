@@ -322,11 +322,12 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
     assert rt.robot.is_peripheral_installed("gripper") is True
     assert rt.robot.is_peripheral_installed("obstacle_sensor") is False
 
-    # Hardware mode MUST expose ONLY the 13 real consolidated tools and ZERO simulation/fake tools!
+    # Hardware mode MUST expose ONLY the 14 real consolidated tools and ZERO simulation/fake tools!
     hw_tools = {s.name for s in rt.tool_registry.list_specs(enabled_only=True, mcp_only=True)}
     assert hw_tools == {
         "arm_control",
         "gripper_control",
+        "play_emotion",
         "interaction_control",
         "vision_inspect",
         "vision_detect",
@@ -342,6 +343,7 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
     assert {"locate_object", "pick_object", "place_object", "desk_greeting", "track_target"}.isdisjoint(hw_tools)
     # Simulation-only workflows (pick-and-place, tidy-desk) are automatically flagged as missing sim tools on hardware!
     hw_catalog = {s.name: s for s in rt.skill_manager.get_catalog()}
+    assert "未注册所需工具" not in hw_catalog["b601-emotion"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["voice-control-demo"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["desk-inspection"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["visual-tracking"].unavailable_reason
@@ -439,6 +441,7 @@ async def test_stage1_p0_voice_tools_and_skills_end_to_end(tmp_path: Path) -> No
         assert {
             "arm_control",
             "gripper_control",
+            "play_emotion",
             "interaction_control",
             "robot_state",
             "task_control",

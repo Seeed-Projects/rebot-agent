@@ -71,7 +71,7 @@ async def test_no_camera_arm_safety_tool_visibility_direct_call_and_dag_gating(
         visible = rrt.tool_registry.list_specs(visibility_policy="hide_not_installed")
         visible_names = {s.name for s in visible}
         assert {"vision_inspect", "locate_object", "pick_object", "track_visual_target"}.isdisjoint(visible_names)
-        assert {"arm_control", "gripper_control", "interaction_control", "robot_state", "plan_execute"}.issubset(
+        assert {"arm_control", "gripper_control", "play_emotion", "interaction_control", "robot_state", "plan_execute"}.issubset(
             visible_names
         )
 
@@ -136,9 +136,9 @@ async def test_no_camera_arm_safety_tool_visibility_direct_call_and_dag_gating(
                     },
                     {
                         "step_id": "m3",
-                        "title": "点头示意",
-                        "skill_id": "interaction.control",
-                        "params": {"action": "express_emotion", "emotion": "nod"},
+                        "title": "表达好奇情绪",
+                        "skill_id": "emotion.play",
+                        "params": {"emotion": "curious"},
                         "depends_on": ["m2"],
                     },
                 ],

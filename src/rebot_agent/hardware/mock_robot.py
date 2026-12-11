@@ -642,9 +642,10 @@ class MockRobotAdapter(RobotAdapter):
         joints_rad: list[float],
         *,
         speed_scale: float = 1.0,
+        gripper_open_ratio: float | None = None,
         cancel_event: threading.Event | None = None,
     ) -> MotionResult:
-        """Non-blocking single-step joint target update for simulated visual servoing."""
+        """Non-blocking single-step joint target update for simulated servoing & emotion playback."""
         first_motion_at = time.monotonic()
         with self._lock:
             if not self._online:
@@ -662,6 +663,8 @@ class MockRobotAdapter(RobotAdapter):
             self._soft_stop_requested = False
             prev = list(self._joints)
             self._joints = [float(v) for v in joints_rad[:6]]
+            if gripper_open_ratio is not None and self.is_peripheral_installed("gripper"):
+                self._gripper_open_ratio = max(0.0, min(1.0, float(gripper_open_ratio)))
             diffs = [abs(self._joints[i] - prev[i]) for i in range(6)]
             moving = max(diffs, default=0.0) > 1e-5
             self._is_moving = moving
@@ -674,7 +677,7 @@ class MockRobotAdapter(RobotAdapter):
             ok=True,
             message="Streaming joint target applied",
             first_motion_at=first_motion_at,
-            details={"joints": list(self._joints)},
+            details={"joints": list(self._joints), "gripper_open_ratio": self._gripper_open_ratio},
         )
 
     def set_gripper(

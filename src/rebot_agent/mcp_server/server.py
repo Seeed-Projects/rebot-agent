@@ -311,8 +311,8 @@ class RobotMcpServer:
             version="0.2.0",
             instructions=(
                 "Seeed Studio reBot Arm B601 controlled Robot MCP Server. "
-                "Use Direct Tool Calling (`arm_control`, `gripper_control`, `interaction_control`, `vision_inspect`, "
-                "`track_visual_target`, `robot_state`, `task_control`, `skill_manage`, `memory_manage`) "
+                "Use Direct Tool Calling (`arm_control`, `gripper_control`, `play_emotion`, `interaction_control`, "
+                "`vision_inspect`, `track_visual_target`, `robot_state`, `task_control`, `skill_manage`, `memory_manage`) "
                 "for single-step actions/queries and `plan_execute` for multi-step DAGs."
             ),
             on_list_tools=_on_list_tools,
