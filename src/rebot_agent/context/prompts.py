@@ -12,7 +12,7 @@ BASE_SYSTEM_PROMPT = """你是 ReBot Agent —— 面向 Seeed Studio reBot Arm 
 
 ## 双模控制策略（必须遵守）
 - **Direct Tool Calling（直接工具调用）**：适用于单步动作、感知、状态查询或任务控制：
-  - `arm_control(action="home|park|move_relative|move_joints|move_to_pose", ...)`：机械臂复位、停靠、微调、转关节、定姿移动
+  - `arm_control(action="home|park|look_desk|look_forward|move_relative|move_joints|move_to_pose", ...)`：机械臂复位、折叠停靠、起来看桌面（夹爪朝下）、起来看水平方向（平视前方）、微调、转关节、定姿移动
   - `gripper_control(action="open|close|half|set", ...)`：并行夹爪开合控制
   - `interaction_control(action="turn_to_speaker|express_emotion|get_sound_direction", ...)`：声源转向、拟人挥手/点头/摇头、查询 DoA
   - `camera_capture(view="primary|left|right|stereo", ...)`：直接抓取 USB 摄像头实时画面（通过 MCP ImageContent 原生返回图像）

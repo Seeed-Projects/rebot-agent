@@ -20,6 +20,11 @@ from rebot_agent.world.models import (
     SensorHealth,
 )
 
+DEFAULT_HOME_JOINTS_RAD: list[float] = [0.0, -0.45, -0.55, 0.20, 0.0, 0.0]
+DEFAULT_PARK_JOINTS_RAD: list[float] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+DEFAULT_LOOK_DESK_JOINTS_RAD: list[float] = [0.0, -1.55, -1.45, 1.47, 0.0, 0.0]
+DEFAULT_LOOK_FORWARD_JOINTS_RAD: list[float] = [0.0, -0.70, -1.00, 0.30, 0.0, 0.0]
+
 
 class MotionCommandType(StrEnum):
     MOVE_POSE = "move_pose"
@@ -151,6 +156,44 @@ class RobotAdapter(ABC):
     ) -> MotionResult:
         """Move smoothly to a safe folded/resting park pose prior to disabling torque."""
         return self.home(speed_scale=speed_scale, cancel_event=cancel_event)
+
+    def get_preset_joints(self, preset: str) -> list[float] | None:
+        """Return configured (or default B601-DM) 6-DOF joint angles in radians for a named preset."""
+        defaults: dict[str, list[float]] = {
+            "home": list(DEFAULT_HOME_JOINTS_RAD),
+            "park": list(DEFAULT_PARK_JOINTS_RAD),
+            "look_desk": list(DEFAULT_LOOK_DESK_JOINTS_RAD),
+            "look_forward": list(DEFAULT_LOOK_FORWARD_JOINTS_RAD),
+        }
+        if preset not in defaults:
+            return None
+        cfg = getattr(self, "_config", None)
+        dof = int(getattr(getattr(getattr(cfg, "hardware", None), "arm_limits", None), "dof", 6))
+        transport = dict(getattr(getattr(cfg, "hardware", None), "transport", None) or {})
+        raw = transport.get(f"{preset}_joints_rad")
+        if isinstance(raw, list) and len(raw) == dof:
+            return [float(v) for v in raw]
+        return defaults[preset][:dof]
+
+    def look_desk(
+        self,
+        *,
+        speed_scale: float = 0.5,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        """Move smoothly to elevated desk-inspection posture (gripper pointing straight down)."""
+        q = self.get_preset_joints("look_desk") or list(DEFAULT_LOOK_DESK_JOINTS_RAD)
+        return self.move_joints(q, speed_scale=speed_scale, cancel_event=cancel_event)
+
+    def look_forward(
+        self,
+        *,
+        speed_scale: float = 0.5,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        """Move smoothly to elevated horizontal forward-looking posture."""
+        q = self.get_preset_joints("look_forward") or list(DEFAULT_LOOK_FORWARD_JOINTS_RAD)
+        return self.move_joints(q, speed_scale=speed_scale, cancel_event=cancel_event)
 
     @abstractmethod
     def soft_stop(self) -> float:

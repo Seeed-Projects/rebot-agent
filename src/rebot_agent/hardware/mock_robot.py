@@ -727,11 +727,53 @@ class MockRobotAdapter(RobotAdapter):
         speed_scale: float = 0.5,
         cancel_event: threading.Event | None = None,
     ) -> MotionResult:
-        return self.move_joints(
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        q_park = self.get_preset_joints("park") or [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        res = self.move_joints(
+            q_park,
             speed_scale=min(0.6, speed_scale),
             cancel_event=cancel_event,
         )
+        if res.ok:
+            with self._lock:
+                self._ee_pos = [0.2603, 0.0, 0.1917]
+                self._ee_rpy = [0.0, 0.0, 0.0]
+        return res
+
+    def look_desk(
+        self,
+        *,
+        speed_scale: float = 0.5,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        q_desk = self.get_preset_joints("look_desk") or [0.0, -1.55, -1.45, 1.47, 0.0, 0.0]
+        res = self.move_joints(
+            q_desk,
+            speed_scale=min(1.0, speed_scale),
+            cancel_event=cancel_event,
+        )
+        if res.ok:
+            with self._lock:
+                self._ee_pos = [0.2590, 0.0, 0.1719]
+                self._ee_rpy = [0.0, round(math.pi / 2.0, 4), 0.0]
+        return res
+
+    def look_forward(
+        self,
+        *,
+        speed_scale: float = 0.5,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        q_fwd = self.get_preset_joints("look_forward") or [0.0, -0.70, -1.00, 0.30, 0.0, 0.0]
+        res = self.move_joints(
+            q_fwd,
+            speed_scale=min(1.0, speed_scale),
+            cancel_event=cancel_event,
+        )
+        if res.ok:
+            with self._lock:
+                self._ee_pos = [0.2956, 0.0, 0.4311]
+                self._ee_rpy = [0.0, 0.0, 0.0]
+        return res
 
     def soft_stop(self) -> float:
         with self._lock:

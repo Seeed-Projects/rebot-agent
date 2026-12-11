@@ -529,6 +529,65 @@ def _build_simulation_mcp_model(
                     ]
                 )
 
+        # Look down at desk (gripper facing straight down) -> arm_control(action='look_desk')
+        if any(
+            k in low
+            for k in (
+                "起来看桌面",
+                "起身看桌面",
+                "抬起来看桌面",
+                "俯视桌面",
+                "低头看桌面",
+                "夹爪朝下",
+                "朝下看桌面",
+                "看桌面姿态",
+                "看桌面位置",
+                "look_desk",
+                "look down at desk",
+                "look at desk",
+            )
+        ):
+            if "arm_control" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="arm_control",
+                            args={"action": "look_desk", "speed_scale": 0.5, "wait": wait_for_completion},
+                            tool_call_id="call_look_desk_1",
+                        )
+                    ]
+                )
+
+        # Look forward horizontally (elevated level posture) -> arm_control(action='look_forward')
+        if any(
+            k in low
+            for k in (
+                "起来看水平",
+                "看水平方向",
+                "起来平视",
+                "平视前方",
+                "平视水平",
+                "水平看前面",
+                "水平看前方",
+                "抬头平视",
+                "平视姿态",
+                "看水平姿态",
+                "look_forward",
+                "look forward",
+                "look horizontally",
+            )
+        ):
+            if "arm_control" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="arm_control",
+                            args={"action": "look_forward", "speed_scale": 0.5, "wait": wait_for_completion},
+                            tool_call_id="call_look_forward_1",
+                        )
+                    ]
+                )
+
         # Standalone Gripper Open / Close / Half -> gripper_control
         if any(k in low for k in ("夹爪", "爪子", "gripper")):
             if "gripper_control" in available_names:

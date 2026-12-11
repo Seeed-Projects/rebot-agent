@@ -101,6 +101,7 @@ def _run_read_only(config_path: str, port_override: str | None = None) -> int:
     from rebot_agent.hardware.rebot_b601 import (
         _ensure_sdk_on_path,
         _PinocchioKinematics,
+        disconnect_sdk_cleanly,
         poll_verified_motor_states,
         resolve_dm_serial_port,
     )
@@ -183,13 +184,14 @@ def _run_read_only(config_path: str, port_override: str | None = None) -> int:
         print("\nRead-only telemetry check PASSED (all motors responded with real CAN frames; motors stayed DISABLED).")
         return 0
     finally:
-        arm.disconnect()
+        disconnect_sdk_cleanly(arm, disable_motors=False)
 
 
 def _run_monitor(config_path: str, port_override: str | None = None) -> int:
     from rebot_agent.core.config import load_config
     from rebot_agent.hardware.rebot_b601 import (
         _ensure_sdk_on_path,
+        disconnect_sdk_cleanly,
         poll_verified_motor_states,
         resolve_dm_serial_port,
     )
@@ -250,7 +252,7 @@ def _run_monitor(config_path: str, port_override: str | None = None) -> int:
                 f"closed/open ≈ [{mins['gripper']:+.3f}, {maxs['gripper']:+.3f}] rad."
             )
     finally:
-        arm.disconnect()
+        disconnect_sdk_cleanly(arm, disable_motors=False)
     return 0
 
 

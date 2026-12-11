@@ -3,6 +3,8 @@
 Consolidates all core arm motion primitives into a single cohesive tool:
 - `home`: move smoothly to desktop ready pose
 - `park`: fold smoothly to drop-proof resting park pose (before power-off / idle)
+- `look_desk`: raise arm to elevated desk-inspection pose (gripper pointing straight down)
+- `look_forward`: raise arm to elevated horizontal forward-looking pose
 - `move_relative`: incremental Cartesian jog in base_link (dx_m, dy_m, dz_m)
 - `move_joints`: full 6-DOF joint target or single-joint turn (e.g. J1 base rotate)
 - `move_to_pose`: absolute Cartesian pose target (x, y, z in base_link, meters)
@@ -34,11 +36,21 @@ from rebot_agent.world.models import Pose3D
 
 
 class ArmControlInput(BaseModel):
-    action: Literal["home", "park", "move_relative", "move_joints", "move_to_pose"] = Field(
+    action: Literal[
+        "home",
+        "park",
+        "look_desk",
+        "look_forward",
+        "move_relative",
+        "move_joints",
+        "move_to_pose",
+    ] = Field(
         default="home",
         description=(
             "机械臂动作类型："
-            "home（回待机位）| park（折叠停靠防坠落）| "
+            "home（回温和待机位）| park（折叠停靠防坠落）| "
+            "look_desk（起来看桌面，夹爪垂直朝下俯视桌面）| "
+            "look_forward（起来看水平方向，夹爪水平向前平视）| "
             "move_relative（相对增量移动 dx_m/dy_m/dz_m）| "
             "move_joints（全 6 轴或单关节转动）| "
             "move_to_pose（移动到绝对坐标 x/y/z）。"
@@ -69,6 +81,7 @@ class ArmControlInput(BaseModel):
 
 class ArmControlOutput(BaseModel):
     action: str
+    preset: str | None = None
     reached_pose: dict[str, Any] | None = None
     target_joints_rad: list[float] | None = None
     measured_joints_rad: list[float] | None = None
@@ -86,6 +99,7 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
             name="机械臂运动控制",
             description=(
                 "统一控制 6 轴机械臂运动：回待机位 (home)、折叠停靠 (park)、"
+                "起来看桌面/夹爪朝下 (look_desk)、起来看水平方向/平视 (look_forward)、"
                 "前后左右上下微调 (move_relative)、关节角/底座旋转 (move_joints) 与绝对坐标移动 (move_to_pose)。"
             ),
             version="1.0.0",
@@ -111,6 +125,8 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
             return await self._exec_home(ctx, params, started)
         if params.action == "park":
             return await self._exec_park(ctx, params, started)
+        if params.action in ("look_desk", "look_forward"):
+            return await self._exec_preset_pose(ctx, params, started, preset=params.action)
         if params.action == "move_relative":
             return await self._exec_move_relative(ctx, params, started)
         if params.action == "move_joints":
@@ -180,6 +196,64 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
                 "parked": True,
                 "reached_pose": after.ee_pose.model_dump(),
                 "measured_joints_rad": [round(v, 4) for v in after.joint_positions_rad],
+            },
+            started_at=started,
+            finished_at=time.monotonic(),
+            first_motion_at=res.first_motion_at,
+        )
+
+    async def _exec_preset_pose(
+        self,
+        ctx: SkillContext,
+        params: ArmControlInput,
+        started: float,
+        *,
+        preset: Literal["look_desk", "look_forward"],
+    ) -> SkillResult:
+        q_target = ctx.robot.get_preset_joints(preset)
+        if not q_target:
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.INVALID_PARAMS,
+                message=f"机械臂未配置预设姿态：{preset}。",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+        cmd = MotionCommand(
+            command_type=MotionCommandType.MOVE_JOINTS,
+            target_joints_rad=q_target,
+            speed_scale=params.speed_scale,
+            metadata={"preset": preset},
+        )
+        dispatch_fn = ctx.robot.look_desk if preset == "look_desk" else ctx.robot.look_forward
+        verdict, res = await asyncio.to_thread(
+            ctx.safety.execute_guarded_motion,
+            cmd,
+            lambda spd: dispatch_fn(speed_scale=spd, cancel_event=ctx.cancel_event),
+        )
+        if not verdict.allowed:
+            return self._fail_blocked(verdict.reason, started)
+        if res is None or not res.ok:
+            return self._fail_motion(ctx, res, f"Preset posture '{preset}' motion failed.", started)
+        after = await asyncio.to_thread(ctx.robot.read_arm_state)
+        self._last_status = "idle"
+        self._last_error = ""
+        msg = (
+            "机械臂已抬起至俯视桌面位（夹爪垂直朝下）。"
+            if preset == "look_desk"
+            else "机械臂已抬起至水平平视位（夹爪水平向前）。"
+        )
+        return SkillResult(
+            ok=True,
+            error_code=SkillErrorCode.OK,
+            message=msg,
+            output={
+                "action": preset,
+                "preset": preset,
+                "target_joints_rad": [round(v, 4) for v in q_target],
+                "measured_joints_rad": [round(v, 4) for v in after.joint_positions_rad],
+                "reached_pose": after.ee_pose.model_dump(),
             },
             started_at=started,
             finished_at=time.monotonic(),

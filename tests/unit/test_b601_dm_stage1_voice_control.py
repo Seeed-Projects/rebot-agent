@@ -140,9 +140,10 @@ class _FakeRebotArmSDK:
         self.connected = False
 
 
-def test_b601_dm_adapter_zero_jump_min_jerk_fk_ik_cancel_park_and_estop() -> None:
+def test_b601_dm_adapter_zero_jump_min_jerk_fk_ik_cancel_park_and_estop(tmp_path: Path) -> None:
     """Verify ReBotB601Adapter with real Pinocchio DM URDF + fake motor bus."""
     cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "b601_adapter")
 
     # 1. Layer-1 unverified blocks physical connect!
     cfg.hardware.layer1_safety_record.verified = False
@@ -254,11 +255,12 @@ def test_b601_dm_adapter_zero_jump_min_jerk_fk_ik_cancel_park_and_estop() -> Non
         adapter2.disconnect(park_first=False)
 
 
-def test_b601_dm_fail_closed_on_missing_or_faulted_motor_feedback() -> None:
+def test_b601_dm_fail_closed_on_missing_or_faulted_motor_feedback(tmp_path: Path) -> None:
     """Verify connect() refuses to enable motors if ANY motor has None feedback or fault status."""
     from types import SimpleNamespace
 
     cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "b601_fail_closed")
     cfg.hardware.layer1_safety_record.verified = True
 
     class _FakeMotor:
@@ -352,9 +354,10 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
     assert rt.robot.is_peripheral_installed("gripper") is True
 
 
-def test_b601_dm_gripper_stall_protection_and_negative_stroke() -> None:
+def test_b601_dm_gripper_stall_protection_and_negative_stroke(tmp_path: Path) -> None:
     """Verify hard-stop stall relaxes target thermally & supports inverted/negative open stroke."""
     cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "stall_data")
     cfg.hardware.layer1_safety_record.verified = True
     cfg.hardware.transport["control_rate_hz"] = 100.0
     cfg.hardware.transport["gripper_closed_rad"] = 0.0
@@ -390,6 +393,7 @@ def test_b601_dm_gripper_stall_protection_and_negative_stroke() -> None:
 
     # Inverted/negative open stroke (e.g. closed=0.0, open=-3.0 rad) works cleanly
     cfg2 = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg2.system.data_dir = str(tmp_path / "neg_stroke_data")
     cfg2.hardware.layer1_safety_record.verified = True
     cfg2.hardware.transport["control_rate_hz"] = 100.0
     cfg2.hardware.transport["gripper_closed_rad"] = 0.0
@@ -482,7 +486,21 @@ async def test_stage1_p0_voice_tools_and_skills_end_to_end(tmp_path: Path) -> No
         r_wave = await rt.handle_user_input("挥挥手打个招呼", session_id="s1", wait_for_completion=True)
         assert r_wave["task"]["state"] == "SUCCEEDED"
 
-        # 7. Voice command: safe fold / park ("收起来休息吧")
+        # 7. Voice command: look down at desk ("起来看桌面，夹爪朝下") & look forward ("起来看水平方向")
+        r_desk = await rt.handle_user_input("起来看桌面，夹爪朝下", session_id="s1", wait_for_completion=True)
+        assert r_desk["task"]["state"] == "SUCCEEDED"
+        st_desk = rt.robot.read_arm_state()
+        assert np.allclose(st_desk.joint_positions_rad, [0.0, -1.55, -1.45, 1.47, 0.0, 0.0], atol=0.05)
+        assert st_desk.ee_pose.pitch == pytest.approx(math.pi / 2.0, abs=0.05)
+
+        r_fwd = await rt.handle_user_input("起来看水平方向", session_id="s1", wait_for_completion=True)
+        assert r_fwd["task"]["state"] == "SUCCEEDED"
+        st_fwd = rt.robot.read_arm_state()
+        assert np.allclose(st_fwd.joint_positions_rad, [0.0, -0.70, -1.00, 0.30, 0.0, 0.0], atol=0.05)
+        assert st_fwd.ee_pose.pitch == pytest.approx(0.0, abs=0.05)
+        assert st_fwd.ee_pose.z > 0.40
+
+        # 8. Voice command: safe fold / park ("收起来休息吧")
         r_park = await rt.handle_user_input("收起来休息吧", session_id="s1", wait_for_completion=True)
         assert r_park["task"]["state"] == "SUCCEEDED"
         assert np.allclose(rt.robot.read_arm_state().joint_positions_rad, [0.0] * 6, atol=0.05)
@@ -654,3 +672,245 @@ def test_b601_dm_degraded_startup_and_web_api_motor_zeroing(tmp_path: Path) -> N
         rec = client_sim.post("/api/v1/hardware/arm/reconnect", json={})
         assert rec.status_code == 200
         assert rec.json()["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_b601_dm_look_desk_and_look_forward_presets_fk_override_and_safety_guard(
+    tmp_path: Path,
+) -> None:
+    """Verify B601-DM look_desk & look_forward presets on real Pinocchio DM URDF, config override & MotionGuard."""
+    cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "b601_presets")
+    cfg.hardware.layer1_safety_record.verified = True
+    cfg.hardware.transport["control_rate_hz"] = 100.0
+
+    # 1. Verify configured defaults in hardware_b601_dm.yaml match Pinocchio-verified angles
+    assert cfg.hardware.transport["look_desk_joints_rad"] == [0.0, -1.55, -1.45, 1.47, 0.0, 0.0]
+    assert cfg.hardware.transport["look_forward_joints_rad"] == [0.0, -0.70, -1.00, 0.30, 0.0, 0.0]
+
+    fake_sdk = _FakeRebotArmSDK(initial_joints=[0.0] * 6, initial_gripper=0.0)
+    adapter = ReBotB601Adapter(
+        cfg,
+        root_dir=REPO_ROOT,
+        sdk_arm_factory=lambda _hw: fake_sdk,
+        stream_hz=80.0,
+    )
+    adapter.connect()
+    try:
+        assert adapter.get_preset_joints("look_desk") == [0.0, -1.55, -1.45, 1.47, 0.0, 0.0]
+        assert adapter.get_preset_joints("look_forward") == [0.0, -0.70, -1.00, 0.30, 0.0, 0.0]
+
+        # look_desk -> gripper pointing straight down (pitch ≈ +90 deg) safely above desk
+        res_desk = adapter.look_desk(speed_scale=0.8)
+        assert res_desk.ok is True
+        time.sleep(0.05)
+        st_desk = adapter.read_arm_state()
+        assert np.allclose(st_desk.joint_positions_rad, [0.0, -1.55, -1.45, 1.47, 0.0, 0.0], atol=0.02)
+        assert st_desk.ee_pose.pitch == pytest.approx(math.pi / 2.0, abs=0.03)
+        assert st_desk.ee_pose.z > 0.15
+        assert 0.20 <= st_desk.ee_pose.x <= 0.35
+
+        # look_forward -> elevated level posture (pitch ≈ 0 deg), within recommended 70% reach
+        res_fwd = adapter.look_forward(speed_scale=0.8)
+        assert res_fwd.ok is True
+        time.sleep(0.05)
+        st_fwd = adapter.read_arm_state()
+        assert np.allclose(st_fwd.joint_positions_rad, [0.0, -0.70, -1.00, 0.30, 0.0, 0.0], atol=0.02)
+        assert st_fwd.ee_pose.pitch == pytest.approx(0.0, abs=0.03)
+        assert st_fwd.ee_pose.z > 0.40
+        reach = math.sqrt(st_fwd.ee_pose.x**2 + st_fwd.ee_pose.y**2 + st_fwd.ee_pose.z**2)
+        assert reach <= cfg.hardware.arm_limits.recommended_reach_m + 1e-3
+
+        # Custom config override in hardware.transport is respected dynamically
+        cfg.hardware.transport["look_forward_joints_rad"] = [0.0, -0.65, -0.95, 0.30, 0.0, 0.0]
+        assert adapter.get_preset_joints("look_forward") == [0.0, -0.65, -0.95, 0.30, 0.0, 0.0]
+        res_custom = adapter.look_forward(speed_scale=0.8)
+        assert res_custom.ok is True
+        time.sleep(0.05)
+        assert np.allclose(
+            adapter.read_arm_state().joint_positions_rad,
+            [0.0, -0.65, -0.95, 0.30, 0.0, 0.0],
+            atol=0.02,
+        )
+    finally:
+        adapter.disconnect(park_first=True)
+
+    # 2. End-to-end MCP tool + MotionGuard safety limit enforcement on bad preset override
+    cfg_sim = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    cfg_sim.system.data_dir = str(tmp_path / "sim_presets")
+    cfg_sim.system.sqlite_path = str(tmp_path / "sim_presets" / "presets.db")
+    cfg_sim.skills.installed_dir = str(tmp_path / "sim_presets" / "installed")
+    rt = AgentRuntime(config=cfg_sim, root_dir=REPO_ROOT, motion_step_delay_sec=0.002)
+    await rt.start()
+    try:
+        ok_desk = await rt.robot_runtime.call_tool(
+            "arm_control", {"action": "look_desk", "speed_scale": 0.5, "wait": True}
+        )
+        assert ok_desk.ok is True
+        assert ok_desk.data["preset"] == "look_desk"
+        assert ok_desk.data["target_joints_rad"] == [0.0, -1.55, -1.45, 1.47, 0.0, 0.0]
+
+        ok_fwd = await rt.robot_runtime.call_tool(
+            "arm_control", {"action": "look_forward", "speed_scale": 0.5, "wait": True}
+        )
+        assert ok_fwd.ok is True
+        assert ok_fwd.data["preset"] == "look_forward"
+        assert ok_fwd.data["target_joints_rad"] == [0.0, -0.7, -1.0, 0.3, 0.0, 0.0]
+
+        # Out-of-limits preset override MUST be synchronously rejected by MotionGuard before dispatch!
+        dispatches_before = rt.robot.motion_dispatch_count
+        cfg_sim.hardware.transport["look_desk_joints_rad"] = [0.0, -2.50, -1.45, 1.47, 0.0, 0.0]
+        blocked = await rt.robot_runtime.call_tool(
+            "arm_control", {"action": "look_desk", "speed_scale": 0.5, "wait": True}
+        )
+        assert blocked.ok is False
+        assert blocked.error_code == "SAFETY_BLOCKED"
+        assert rt.robot.motion_dispatch_count == dispatches_before
+    finally:
+        await rt.stop()
+
+
+def test_b601_dm_probe_and_reconnect_release_motorbridge_handles_without_busy_leak(
+    tmp_path: Path,
+) -> None:
+    """Regression test: probe_read_only() / disconnect() / partial connect MUST close ALL Motor &
+    Controller handles (`motor.close()` + `ctrl.close_bus()` + `ctrl.close()`) so `/dev/ttyACM*`
+    never leaks an exclusive flock (`Device or resource busy`) on subsequent reconnects.
+    """
+    from types import SimpleNamespace
+
+    from rebot_agent.hardware.rebot_b601 import disconnect_sdk_cleanly
+
+    cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "b601_fd_leak")
+    cfg.hardware.layer1_safety_record.verified = True
+    cfg.hardware.transport["control_rate_hz"] = 100.0
+
+    # Simulate Linux exclusive flock + Rust Arc<DmSerialBus> reference count on /dev/ttyACM0
+    bus_state: dict[str, Any] = {
+        "open_motor_handles": 0,
+        "bus_open": False,
+        "open_ctrl_handles": 0,
+        "events": [],
+        "transient_busy_remaining": 0,
+    }
+
+    class _NativeMotorHandle:
+        def __init__(self, name: str) -> None:
+            self._name = name
+            self._closed = False
+            bus_state["open_motor_handles"] += 1
+
+        def request_feedback(self) -> None:
+            pass
+
+        def get_state(self) -> Any:
+            return SimpleNamespace(status_code=0, fault_code=0, pos=0.0, vel=0.0, torq=0.0, t_mos=26.0, t_rotor=24.0)
+
+        def close(self) -> None:
+            if not self._closed:
+                self._closed = True
+                bus_state["open_motor_handles"] -= 1
+                bus_state["events"].append(f"motor.close:{self._name}")
+
+    class _NativeControllerHandle:
+        def __init__(self) -> None:
+            self._closed = False
+            bus_state["bus_open"] = True
+            bus_state["open_ctrl_handles"] += 1
+
+        def poll_feedback_once(self) -> None:
+            pass
+
+        def shutdown(self) -> None:
+            bus_state["events"].append("ctrl.shutdown")
+
+        def close_bus(self) -> None:
+            assert not self._closed, "close_bus() MUST be called before ctrl.close()!"
+            bus_state["bus_open"] = False
+            bus_state["events"].append("ctrl.close_bus")
+
+        def close(self) -> None:
+            if not self._closed:
+                self._closed = True
+                bus_state["open_ctrl_handles"] -= 1
+                bus_state["events"].append("ctrl.close")
+
+    class _ExclusiveBusSDK(_FakeRebotArmSDK):
+        def __init__(self) -> None:
+            super().__init__(initial_joints=[0.0] * 6, initial_gripper=0.0)
+            self._connected = False
+            self._all_joints = [
+                SimpleNamespace(name=f"joint{i}", motor_id=i, feedback_id=0x10 + i, model="4340P")
+                for i in range(1, 7)
+            ] + [SimpleNamespace(name="gripper", motor_id=7, feedback_id=0x17, model="4310")]
+            self._motor_map: dict[str, _NativeMotorHandle] = {}
+            self._ctrl_map: dict[str, _NativeControllerHandle] = {}
+
+        def connect(self) -> None:
+            if bus_state["transient_busy_remaining"] > 0:
+                bus_state["transient_busy_remaining"] -= 1
+                raise RuntimeError("new_dm_serial failed: open serial port /dev/ttyACM0 failed: Device or resource busy")
+            if bus_state["bus_open"] or bus_state["open_motor_handles"] > 0 or bus_state["open_ctrl_handles"] > 0:
+                raise RuntimeError(
+                    "new_dm_serial failed: open serial port /dev/ttyACM0 failed: Device or resource busy"
+                )
+            self._ctrl_map["damiao"] = _NativeControllerHandle()
+            self._motor_map = {j.name: _NativeMotorHandle(j.name) for j in self._all_joints}
+            self._connected = True
+            self.connected = True
+
+        def disconnect(self) -> None:
+            # Intentionally mimic buggy upstream RebotArm.disconnect() (leaks motors & close_bus)
+            # to prove ReBotB601Adapter NEVER relies on it when native handles exist!
+            raise AssertionError("Buggy upstream RebotArm.disconnect() should be bypassed by disconnect_sdk_cleanly()")
+
+    adapter = ReBotB601Adapter(
+        cfg,
+        root_dir=REPO_ROOT,
+        sdk_arm_factory=lambda _hw: _ExclusiveBusSDK(),
+        stream_hz=80.0,
+    )
+
+    # 1. Read-only probe while offline opens /dev/ttyACM0, reads 7 motors, and MUST release ALL handles
+    diag = adapter.probe_read_only()
+    assert len(diag["motors"]) == 7
+    assert bus_state["bus_open"] is False
+    assert bus_state["open_motor_handles"] == 0
+    assert bus_state["open_ctrl_handles"] == 0
+    # Verify motor.close() ran BEFORE ctrl.close_bus() BEFORE ctrl.close()
+    close_bus_idx = bus_state["events"].index("ctrl.close_bus")
+    ctrl_close_idx = bus_state["events"].index("ctrl.close")
+    motor_close_indices = [i for i, e in enumerate(bus_state["events"]) if e.startswith("motor.close:")]
+    assert len(motor_close_indices) == 7
+    assert max(motor_close_indices) < close_bus_idx < ctrl_close_idx
+
+    # 2. Immediate full connect() (even with 1 transient ModemManager EBUSY) MUST succeed!
+    bus_state["transient_busy_remaining"] = 1
+    adapter.connect()
+    assert adapter.is_online() is True
+    assert bus_state["bus_open"] is True
+    assert bus_state["open_motor_handles"] == 7
+
+    # 3. Disconnect MUST release ALL handles cleanly so a second reconnect() also succeeds!
+    adapter.disconnect(park_first=False)
+    assert adapter.is_online() is False
+    assert bus_state["bus_open"] is False
+    assert bus_state["open_motor_handles"] == 0
+    assert bus_state["open_ctrl_handles"] == 0
+
+    adapter.connect()
+    assert adapter.is_online() is True
+    adapter.disconnect(park_first=False)
+    assert bus_state["bus_open"] is False
+    assert bus_state["open_motor_handles"] == 0
+
+    # 4. Partial connect failure (_connected=False while handles already open) MUST still clean up!
+    partial_sdk = _ExclusiveBusSDK()
+    partial_sdk._ctrl_map["damiao"] = _NativeControllerHandle()
+    partial_sdk._motor_map["joint1"] = _NativeMotorHandle("joint1")
+    partial_sdk._connected = False
+    disconnect_sdk_cleanly(partial_sdk, disable_motors=False)
+    assert bus_state["bus_open"] is False
+    assert bus_state["open_motor_handles"] == 0
+    assert bus_state["open_ctrl_handles"] == 0

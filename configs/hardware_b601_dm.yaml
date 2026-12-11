@@ -28,11 +28,15 @@ hardware:
     # 实机安全限速：默认 <= 0.45 rad/s，安全硬上限 <= 0.90 rad/s
     default_joint_velocity_rad_s: 0.45
     max_safe_joint_velocity_rad_s: 0.90
-    # Pinocchio FK 已核验（ReBot_Arm_DM.urdf）：
-    # - home_joints_rad -> (+0.278, 0.000, +0.304) m 温和待机位
-    # - park_joints_rad -> (+0.260, 0.000, +0.192) m 折叠停靠位（断电防坠落）
+    # Pinocchio FK 已核验（ReBot_Arm_DM.urdf，end_link）：
+    # - home_joints_rad         -> (+0.278, 0.000, +0.304) m, pitch=+5.7°   温和待机位
+    # - park_joints_rad         -> (+0.260, 0.000, +0.192) m, pitch=+0.0°   折叠停靠位（断电防坠落）
+    # - look_desk_joints_rad    -> (+0.259, 0.000, +0.172) m, pitch=+90.0°  起来俯视桌面（夹爪垂直朝下，link6 高度 0.327m）
+    # - look_forward_joints_rad -> (+0.296, 0.000, +0.431) m, pitch=+0.0°   起来平视前方（夹爪水平向前，离桌面 0.431m）
     home_joints_rad: [0.0, -0.45, -0.55, 0.20, 0.0, 0.0]
     park_joints_rad: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    look_desk_joints_rad: [0.0, -1.55, -1.45, 1.47, 0.0, 0.0]
+    look_forward_joints_rad: [0.0, -0.70, -1.00, 0.30, 0.0, 0.0]
     # 夹爪电机（0x07）标定行程（弧度）：请按实际夹爪实测微调
     gripper_closed_rad: 0.0
     gripper_open_rad: -2.0

@@ -101,7 +101,7 @@ src/rebot_agent/
 ├── calibration/               # [单目 / 双目与手眼标定层]
 ├── skills/                    # [底层 BaseSkill SDK、ObservationAdapter、.zip AST 审计包管理与 Remote Hub]
 │   ├── builtin/               # 5 大真实/混合内置技能（实机 & 仿真通用）
-│   │   ├── arm.py             # arm.control -> arm_control（home / park / move_relative / move_joints / move_to_pose）
+│   │   ├── arm.py             # arm.control -> arm_control（home / park / look_desk / look_forward / move_relative / move_joints / move_to_pose）
 │   │   ├── gripper.py         # gripper.control -> gripper_control（open / close / half / set）
 │   │   ├── interaction.py     # interaction.control -> interaction_control（turn_to_speaker / express_emotion / get_sound_direction）
 │   │   ├── vision.py          # vision.inspect -> vision_inspect（USB 摄像头抓拍 + VLM 识图 / 桌面观测）
