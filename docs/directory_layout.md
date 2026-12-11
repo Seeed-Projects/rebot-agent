@@ -49,11 +49,17 @@ src/rebot_agent/
 │   ├── runtime.py             # 无前端 RobotRuntime（硬件/安全/世界/标定/HardwareProfile/Tool/Skill/DAG 执行器）
 │   ├── lease.py               # ControlLeaseManager（独占控制租约 + Epoch 围栏仲裁）
 │   ├── hardware_profile.py    # HardwareProfileManager（实际外设装配清单、USB探测、能力评估、动态门控与持久化）
-│   ├── tools/                 # 原子工具与能力管理
+│   ├── tools/                 # 原子工具与能力管理（按类别拆分为 5 大多动作原生工具，严禁暴露 reset_safety）
 │   │   ├── models.py          # ToolSpec（含 required_hardware / optional_hardware）、ToolExecutionMode、ToolCallResult
 │   │   ├── registry.py        # ToolRegistry（原生工具 + SkillRegistry 自动热同步 + 按硬件可见性策略裁剪）
 │   │   ├── runtime.py         # ToolRuntime（硬件硬门控 HARDWARE_UNAVAILABLE + Direct Tool Calling/DAG 共享安全流水线）
-│   │   └── builtin_tools.py   # 21+ 原生设备/硬件档案/技能/DAG/停止工具（严禁暴露 reset_safety）
+│   │   ├── state_tools.py     # robot_state（robot / world / safety / hardware / capabilities / all）
+│   │   ├── camera_tools.py    # camera_capture（实时抓拍 JPEG + MCP 原生 ImageContent + 本地快照保存）
+│   │   ├── task_tools.py      # task_control（status / list / pause / resume / cancel / confirm / soft_stop）
+│   │   ├── plan_tools.py      # plan_execute（submit / replace_remaining）
+│   │   ├── skill_tools.py     # skill_manage（list / load / read_resource / run_workflow）
+│   │   ├── memory_tools.py    # memory_manage（read / save / delete）
+│   │   └── builtin_tools.py   # 聚合注册入口
 │   └── skills/                # 渐进式 SKILL.md + workflow.json + 插件统一管理
 │       ├── models.py          # SkillCatalogItem（含 required_hardware / available / missing_hardware）、SkillDocEntry
 │       └── manager.py         # SkillManager（目录扫描、传递硬件依赖推导、渐进加载、防路径穿越、工作流转 DAG、CRUD）
@@ -64,10 +70,13 @@ src/rebot_agent/
 │   └── client.py              # RobotMcpClient（跨进程 MCP + /runtime/* 异步客户端）
 │
 ├── context/                   # [显式 6 段式 Context Builder]
-│   ├── models.py              # AgentContextBundle（6 段结构、动态快照渲染、Token 估算预览）
-│   ├── prompts.py             # System Prompt 模板（双模控制 + 安全红线 + 语音/文本通道风格）
+│   ├── models.py              # AgentContextBundle（6 段结构、MEMORY.md 召回块、动态快照渲染、Token 估算预览）
+│   ├── prompts.py             # System Prompt 模板（双模控制 + 安全/硬件/记忆物理边界 + 语音/文本通道风格）
 │   ├── state_source.py        # LocalRobotStateSource 与 McpRobotStateSource 抽象状态源
-│   └── builder.py             # ContextBuilder（无状态按轮组装 6 段上下文 + Skill Catalog）
+│   └── builder.py             # ContextBuilder（无状态按轮组装 6 段上下文 + Skill Catalog + MEMORY.md 召回）
+│
+├── memory/                    # [纯 Markdown 持久化记忆层 (MEMORY.md)]
+│   └── store.py               # MemoryStore（人类可直接编辑热重载、CJK+英文混合召回、Token 预算裁剪、去重与密钥脱敏）
 │
 ├── agent/                     # [可插拔 Agent Harness 与编排网关]
 │   ├── models.py              # AgentStreamEvent、AgentTurnResult、HarnessHealth
@@ -83,7 +92,7 @@ src/rebot_agent/
 ├── channels/                  # [多通道统一适配层 · 无前端即可独立运行]
 │   ├── base.py                # ChannelMessage、AgentChannelTarget（本地直连 / 远程 HTTP+SSE）
 │   ├── voice_channel.py       # 独立 VoiceChannel（对接任意本地/外部 Agent、本地急停直达、DoA 绑定）
-│   ├── cli_channel.py         # 无前端 CliChannel（单次 cmd 与交互 REPL + /harness /hardware /context /stop 等斜杠命令）
+│   ├── cli_channel.py         # 无前端 CliChannel（单次 cmd 与交互 REPL + /harness /hardware /memory /context /stop 等命令）
 │   └── web_channel.py         # Web SSE 流式通道适配器
 │
 ├── world/                     # [真相源层] 世界状态、坐标变换与 UtteranceDoaRecord
@@ -91,6 +100,15 @@ src/rebot_agent/
 ├── safety/                    # [独立安全监督层] 60Hz 独立线程、MotionGuard、Watchdog（严禁导入上层）
 ├── calibration/               # [单目 / 双目与手眼标定层]
 ├── skills/                    # [底层 BaseSkill SDK、ObservationAdapter、.zip AST 审计包管理与 Remote Hub]
+│   ├── builtin/               # 6 大真实/混合内置技能（实机 & 仿真通用）
+│   │   ├── arm.py             # arm.control -> arm_control（home / park / look_desk / look_forward / move_relative / move_joints / move_to_pose）
+│   │   ├── gripper.py         # gripper.control -> gripper_control（open / close / half / set）
+│   │   ├── emotion/           # emotion.play -> play_emotion（B601-DM/RS 30Hz 烘焙 8 情绪肢体表达，含 assets/b601*.json）
+│   │   ├── interaction.py     # interaction.control -> interaction_control（turn_to_speaker / get_sound_direction）
+│   │   ├── vision.py          # vision.inspect -> vision_inspect（USB 摄像头抓拍 + VLM 识图 / 桌面观测）
+│   │   └── tracking/          # tracking.nanotrack -> track_visual_target（真实 ONNX NanoTrack 眼在手上伺服）
+│   └── simulation/            # 仅在仿真模式 (is_simulation=True) 注册的 3D 取放模拟技能
+│       └── pick_place.py      # sim.locate_object / sim.pick_object / sim.place_object
 ├── models/                    # [多模型 BYOM 路由层] OpenAI 兼容 / Anthropic / 熔断降级（供 Pydantic AI 与 VLM 复用）
 ├── intent/                    # [多轮会话管理与兼容路由]
 ├── planner/                   # [DAG 规划与静态校验] TaskPlan、reference_resolver ($ref)、condition_eval、PlanValidator
@@ -113,7 +131,7 @@ web/src/
 │   └── StatusBadge.tsx        # 统一状态徽章组件
 └── pages/
     ├── OverviewPage.tsx       # 1. 系统概览（含实际硬件装配与能力档案 Hardware Profile 面板）
-    ├── AgentPage.tsx          # 2. Agent 与 MCP（Harness 切换 | 模型池 [Pydantic AI / 视觉 VLM] | MCP Token 与 6 段 Context 3 子页）
+    ├── AgentPage.tsx          # 2. Agent 与 MCP（Harness 切换 | 模型池 | MCP 与 6 段 Context | 持久化记忆 MEMORY.md 4 子页）
     ├── ModelsPage.tsx         #    └ 嵌入 AgentPage 子页的模型池组件（按当前 Harness 动态标注作用范围）
     ├── VoicePage.tsx          # 3. 语音服务（VoiceChannel / ReSpeaker / STT / TTS / 唤醒词）
     ├── SkillsPage.tsx         # 4. 工具与技能（原子工具含硬件依赖/MCP隐藏态 / 知识技能 SKILL.md / .zip 插件 3 标签页）
@@ -133,6 +151,7 @@ web/src/
 | `skills/builtin/*/SKILL.md` | 出厂默认 | 是 | 内置渐进式技能文档与 `workflow.json`（如 `pick-and-place`、`tidy-desk`、`desk-inspection`） |
 | `data/agent_custom.yaml` | 运行时热持久化 | **否** | 活跃 Agent Harness 与各 Harness 非敏感配置（API Key 仅存 `api_key_ref`） |
 | `data/hardware_profile_custom.yaml` | 运行时热持久化 | **否** | 实际硬件外设装配清单与自定义外设覆盖（含安装状态、安全关键标识与提供能力） |
+| `data/memory/MEMORY.md` | 运行时热持久化 | **否** | 人类可读/可直接编辑的跨 Harness 持久化记忆（用户偏好、桌面物品习惯、操作教训；自动脱敏零密钥） |
 | `data/mcp_tokens.yaml` | 运行时热持久化 | **否** | 外部 MCP Token 的 SHA-256 哈希元数据（**严禁落盘明文 Token**） |
 | `data/skills/{custom,learned}/` | 运行时热持久化 | **否** | 用户新建及未来示教生成的自定义 `SKILL.md` 与 `workflow.json` |
 | `data/secrets.enc` & `.master_key` | 运行时生成 | **否** | Fernet 加密密钥库（严禁提交或泄露） |

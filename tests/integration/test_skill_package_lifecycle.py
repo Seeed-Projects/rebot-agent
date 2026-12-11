@@ -119,26 +119,26 @@ async def test_scaffold_pack_hot_install_persist_override_and_uninstall(tmp_path
 
         # Built-in core skill cannot be uninstalled
         with pytest.raises(ValueError, match="built-in"):
-            rt2.skill_packages.uninstall("arm.home")
+            rt2.skill_packages.uninstall("arm.control")
 
         # 4. Overriding a built-in skill & auto-restoring built-in on uninstall
-        override_dir = tmp_path / "override_home"
+        override_dir = tmp_path / "override_arm"
         SkillPackageManager.scaffold_skill(
             override_dir,
-            skill_id="arm.home",
-            name="实机定制复位插件",
-            description="覆盖内置复位技能",
+            skill_id="arm.control",
+            name="实机定制机械臂控制插件",
+            description="覆盖内置机械臂控制技能",
             implementation_mode="hardware",
         )
         ov_zip, _, _ = SkillPackageManager.pack_directory(override_dir)
         ov_res = rt2.skill_packages.install_from_zip_bytes(ov_zip.read_bytes(), origin="uploaded")
         assert ov_res["skill"]["overrides_builtin"] is True
-        assert rt2.skills.get_manifest("arm.home").implementation_mode == "hardware"
+        assert rt2.skills.get_manifest("arm.control").implementation_mode == "hardware"
 
-        un_ov = rt2.skill_packages.uninstall("arm.home")
+        un_ov = rt2.skill_packages.uninstall("arm.control")
         assert un_ov["restored_builtin"] is True
-        assert rt2.skills.get_manifest("arm.home").origin == "builtin"
-        assert rt2.skills.get_manifest("arm.home").implementation_mode == "mock"
+        assert rt2.skills.get_manifest("arm.control").origin == "builtin"
+        assert rt2.skills.get_manifest("arm.control").implementation_mode == "hybrid"
     finally:
         await rt2.stop()
 

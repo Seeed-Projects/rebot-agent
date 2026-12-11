@@ -724,6 +724,7 @@ class HardwareAudioController:
         latest_step_by_task: dict[str, str] = {}
         finished_tasks: set[str] = set()
         suppressed_cancel_tasks: set[str] = set()
+        reported_in_turn_tasks: set[str] = set()
         voice_initiated_tasks: set[str] = set()
         worker: asyncio.Task[None] | None = None
         announce_worker: asyncio.Task[None] | None = None
@@ -949,12 +950,20 @@ class HardwareAudioController:
                 summary = ""
                 executor = getattr(runtime, "executor", None)
                 summarizer = getattr(runtime, "summarize_task_result", None)
-                if executor is not None and callable(summarizer):
-                    task_rec = executor.get_task(task_id)
-                    if task_rec is not None:
-                        cand = summarizer(task_rec)
-                        if isinstance(cand, str):
-                            summary = cand.strip()
+                task_rec = executor.get_task(task_id) if executor is not None else None
+                # If the caller awaited this task inline (e.g. MCP direct_tool with wait=True),
+                # the Agent already received the final result and speaks it in its turn reply —
+                # skip duplicate proactive task_result TTS (never suppress safety preemption!).
+                if (
+                    topic != "task.preempted_by_safety"
+                    and task_rec is not None
+                    and bool((getattr(task_rec.plan, "metadata", None) or {}).get("waited_inline"))
+                ):
+                    return
+                if task_rec is not None and callable(summarizer):
+                    cand = summarizer(task_rec)
+                    if isinstance(cand, str):
+                        summary = cand.strip()
                 if not summary:
                     goal = str(payload.get("goal") or "当前任务")
                     if topic == "task.succeeded":
@@ -992,6 +1001,9 @@ class HardwareAudioController:
 
                     async with playback_lock:
                         if not self._listening:
+                            continue
+                        if kind == "task_result" and task_id in reported_in_turn_tasks:
+                            reported_in_turn_tasks.discard(task_id)
                             continue
                         if kind == "task_step":
                             if task_id in finished_tasks or (
@@ -1122,6 +1134,32 @@ class HardwareAudioController:
 
                         interaction = turn.get("interaction") or {}
                         intent_dump = interaction.get("intent") or {}
+                        # Suppress duplicate proactive task_result TTS for any task whose terminal
+                        # result was ALREADY returned to the Agent in this turn's tool calls
+                        # (either inline wait=True or via task_control(action="status")).
+                        for tc in interaction.get("tool_calls") or []:
+                            if not isinstance(tc, dict):
+                                continue
+                            res_d = tc.get("result") if isinstance(tc.get("result"), dict) else {}
+                            args_d = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                            res_tid = str(res_d.get("task_id") or "")
+                            res_status = str(res_d.get("status") or "").lower()
+                            if res_tid and res_status in (
+                                "success",
+                                "succeeded",
+                                "failed",
+                                "error",
+                                "blocked",
+                                "cancelled",
+                            ):
+                                reported_in_turn_tasks.add(res_tid)
+                            if tc.get("tool_name") == "task_control" and str(args_d.get("action") or "") == "status":
+                                data_d = res_d.get("data") if isinstance(res_d.get("data"), dict) else {}
+                                polled_state = str(data_d.get("state") or "").upper()
+                                polled_tid = str(data_d.get("task_id") or args_d.get("task_id") or "")
+                                if polled_tid and polled_state in ("SUCCEEDED", "FAILED", "CANCELLED"):
+                                    reported_in_turn_tasks.add(polled_tid)
+
                         if intent_dump.get("intent_type") == "STOP_CANCEL" and interaction.get("task_id"):
                             suppressed_cancel_tasks.add(str(interaction["task_id"]))
                         elif wake_verified and interaction.get("task_id"):

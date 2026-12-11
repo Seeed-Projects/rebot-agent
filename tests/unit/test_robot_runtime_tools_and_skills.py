@@ -45,13 +45,13 @@ async def test_direct_tool_calling_enforces_safety_postcondition_and_no_blind_re
         assert res_fragile.task_id is not None
 
         # Cancel pending confirmation cleanly
-        res_cancel = await rrt.call_tool("cancel_task", {"task_id": res_fragile.task_id})
+        res_cancel = await rrt.call_tool("task_control", {"action": "cancel", "task_id": res_fragile.task_id})
         assert res_cancel.ok is True
 
         # 3. Direct pick_object on empty grasp -> PostConditionVerifier fails it AND dispatch_count == 1!
         robot = rrt.robot
         assert isinstance(robot, MockRobotAdapter)
-        pick_skill = rrt.skills.get("arm.pick_object")
+        pick_skill = rrt.skills.get("sim.pick_object")
         assert pick_skill is not None
         pick_skill.reset_dispatch_count()
 
@@ -81,7 +81,7 @@ async def test_control_lease_epoch_fencing_blocks_stale_harness(tmp_path: Path) 
         )
 
         # Active lease holder succeeds on mutating tool
-        ok_res = await rrt.call_tool("home_arm", {"wait": True}, caller=stale_caller)
+        ok_res = await rrt.call_tool("arm_control", {"action": "home", "wait": True}, caller=stale_caller)
         assert ok_res.ok is True
 
         # Switch lease to claude_code -> epoch advances
@@ -89,12 +89,12 @@ async def test_control_lease_epoch_fencing_blocks_stale_harness(tmp_path: Path) 
         assert lease2.epoch > lease1.epoch
 
         # Old caller is blocked on mutating tool with LEASE_REVOKED
-        blocked = await rrt.call_tool("home_arm", {"wait": True}, caller=stale_caller)
+        blocked = await rrt.call_tool("arm_control", {"action": "home", "wait": True}, caller=stale_caller)
         assert blocked.ok is False
         assert blocked.error_code == "LEASE_REVOKED"
 
         # Read-only state queries remain allowed for observability
-        ro = await rrt.call_tool("get_robot_state", {}, caller=stale_caller)
+        ro = await rrt.call_tool("robot_state", {"scope": "robot"}, caller=stale_caller)
         assert ro.ok is True
 
         # New lease holder succeeds
@@ -105,7 +105,7 @@ async def test_control_lease_epoch_fencing_blocks_stale_harness(tmp_path: Path) 
             lease_epoch=lease2.epoch,
             trusted_internal=False,
         )
-        ok_new = await rrt.call_tool("home_arm", {"wait": True}, caller=new_caller)
+        ok_new = await rrt.call_tool("arm_control", {"action": "home", "wait": True}, caller=new_caller)
         assert ok_new.ok is True
     finally:
         await rrt.stop()
@@ -135,16 +135,16 @@ async def test_skill_manager_progressive_disclosure_path_safety_and_workflow(tmp
         saved = rrt.skill_manager.save_doc_skill(
             name="custom-desk-check",
             description="自定义桌面巡检指导技能",
-            body="## 执行步骤\n1. 先调用 `detect_objects`。\n2. 播报结果。",
+            body="## 执行步骤\n1. 先调用 `vision_inspect`。\n2. 播报结果。",
             tags=["custom", "inspection"],
-            required_tools=["detect_objects"],
+            required_tools=["vision_inspect"],
             workflow={
                 "goal": "自定义巡检",
                 "steps": [
                     {
                         "step_id": "s_scan",
                         "title": "扫描桌面",
-                        "tool": "detect_objects",
+                        "tool": "vision_inspect",
                         "args": {},
                     }
                 ],
@@ -153,10 +153,10 @@ async def test_skill_manager_progressive_disclosure_path_safety_and_workflow(tmp
         assert saved.name == "custom-desk-check"
         assert saved.origin == "custom"
 
-        # Run workflow.json via run_skill_workflow MCP tool
+        # Run workflow.json via skill_manage(action='run_workflow') MCP tool
         wf_res = await rrt.call_tool(
-            "run_skill_workflow",
-            {"skill_name": "custom-desk-check", "wait": True},
+            "skill_manage",
+            {"action": "run_workflow", "skill_name": "custom-desk-check", "wait": True},
         )
         assert wf_res.ok is True
         assert wf_res.status == "success"
@@ -200,15 +200,16 @@ async def test_reference_resolver_and_replace_remaining_plan_optimistic_lock(tmp
                 PlanStep(
                     step_id="s1",
                     title="定位积木",
-                    skill_id="perception.locate_object",
+                    skill_id="sim.locate_object",
                     params={"target": "block_1", "refresh_vision": True},
                     save_as="blk",
                 ),
                 PlanStep(
                     step_id="s2",
                     title="移动到积木上方",
-                    skill_id="arm.move_to_pose",
+                    skill_id="arm.control",
                     params={
+                        "action": "move_to_pose",
                         "x": {"$ref": "blk.pose.x"},
                         "y": {"$ref": "blk.pose.y"},
                         "z": 0.20,
@@ -229,7 +230,7 @@ async def test_reference_resolver_and_replace_remaining_plan_optimistic_lock(tmp
                 PlanStep(
                     step_id="p1",
                     title="夹水杯",
-                    skill_id="arm.pick_object",
+                    skill_id="sim.pick_object",
                     params={"object_id": "cup_1"},
                 )
             ],
@@ -240,13 +241,14 @@ async def test_reference_resolver_and_replace_remaining_plan_optimistic_lock(tmp
 
         # Wrong revision -> rejected via tool
         bad_rep = await rrt.call_tool(
-            "replace_remaining_plan",
+            "plan_execute",
             {
+                "action": "replace_remaining",
                 "task_id": rec2.task_id,
                 "expected_revision": 999,
                 "reason": "stale revision test",
                 "steps": [
-                    {"step_id": "h1", "title": "复位", "skill_id": "arm.home", "params": {}}
+                    {"step_id": "h1", "title": "复位", "skill_id": "arm.control", "params": {"action": "home"}}
                 ],
             },
         )
@@ -255,18 +257,19 @@ async def test_reference_resolver_and_replace_remaining_plan_optimistic_lock(tmp
 
         # Correct revision -> succeeds and bumps revision to 2
         good_rep = await rrt.call_tool(
-            "replace_remaining_plan",
+            "plan_execute",
             {
+                "action": "replace_remaining",
                 "task_id": rec2.task_id,
                 "expected_revision": 1,
                 "reason": "replace fragile with home",
                 "steps": [
-                    {"step_id": "h1", "title": "复位", "skill_id": "arm.home", "params": {}}
+                    {"step_id": "h1", "title": "复位", "skill_id": "arm.control", "params": {"action": "home"}}
                 ],
             },
         )
         assert good_rep.ok is True
         assert good_rep.revision == 2
-        await rrt.call_tool("cancel_task", {"task_id": rec2.task_id})
+        await rrt.call_tool("task_control", {"action": "cancel", "task_id": rec2.task_id})
     finally:
         await rrt.stop()

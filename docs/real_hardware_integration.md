@@ -14,11 +14,27 @@
 
 ## 2. 两种真机接入路径
 
-### 路径 A：直接对接官方 Python SDK（推荐，PC 与 RK3588 均适用）
-1. 按 Seeed 官方仓库安装 `reBotArm_control_py`（Pinocchio + MotorBridge）：
-   - `Seeed-Projects/reBotArm_control_py`
-2. 补全 `src/rebot_agent/hardware/rebot_b601.py` 中的 `connect`、`read_arm_state`、`move_pose`、`move_joints`、`set_gripper`、`soft_stop`、`emergency_stop` 对接调用。
-3. 使用 `configs/hardware_b601_dm.yaml` 或 `configs/hardware_b601_rs.yaml` 启动。
+### 路径 A：直接对接官方 Python SDK 子仓库（推荐，PC 与 RK3588 均适用，已完成阶段 1 集成）
+1. 初始化子仓库并安装硬件依赖（Pinocchio 运动学 + MotorBridge 达妙电机桥）：
+   ```bash
+   git submodule update --init --recursive
+   uv sync --extra dev --extra hardware
+   ```
+   子仓库位于 `third_party/reBotArm_control_py`，`ReBotB601Adapter` 会自动加载 `rebotarm_dm.yaml` 与真实 DM URDF（`ReBot_Arm_DM.urdf`，含 `joint2/joint3 ∈ [-3.14, 0.0]` 限位）。
+2. 先执行 **纯只读遥测检查**（**不使能电机、零力矩**，验证 `/dev/ttyACM0` 串口权限、6 轴+夹爪反馈、Pinocchio FK、USB 摄像头与 ReSpeaker 麦阵 DoA）：
+   ```bash
+   uv run python scripts/b601_dm_bringup_check.py --read-only
+   ```
+3. 在空旷桌面、物理 24V 急停触手可及的前提下，运行 **低速安全冒烟测试**（默认 `<= 0.35 rad/s`，退出或 Ctrl+C 自动平滑折叠回停靠位后才下电）：
+   ```bash
+   uv run python scripts/b601_dm_bringup_check.py --motion-smoke
+   ```
+4. 完成下方第 4 节 Layer-1 安全核验清单后，将 `configs/hardware_b601_dm.yaml` 中 `layer1_safety_record.verified` 改为 `true`，即可启动阶段 1 语音控制：
+   ```bash
+   uv run rebot-agent serve --config configs/hardware_b601_dm.yaml
+   # 或纯命令行 + 语音通道
+   uv run rebot-agent run --config configs/hardware_b601_dm.yaml --with-voice
+   ```
 
 ### 路径 B：可选 ROS 2 桥接（需要 MoveIt 2 / RViz 时）
 1. 部署官方 `Seeed-Projects/reBotArmController_ROS2`（Ubuntu 22.04 Humble 或 Ubuntu 24.04 Jazzy）。

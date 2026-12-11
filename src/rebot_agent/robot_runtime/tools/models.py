@@ -22,10 +22,10 @@ class ToolSpec(BaseModel):
     """Canonical specification for an atomic Robot Tool exposed to MCP & Context Builder."""
 
     name: str  # MCP-safe identifier matching ^[a-zA-Z0-9_-]{1,64}$
-    canonical_id: str  # Internal ID (e.g. 'arm.pick_object' or 'runtime.get_robot_state')
+    canonical_id: str  # Internal ID (e.g. 'arm.control' or 'runtime.robot_state')
     title: str
     description: str
-    category: str = "general"  # state | perception | manipulation | tracking | emotion | planning | skill | safety_sim | custom
+    category: str = "general"  # state | perception | manipulation | tracking | interaction | planning | skill | memory | custom
     input_schema: dict[str, Any] = Field(default_factory=dict)
     output_schema: dict[str, Any] = Field(default_factory=dict)
     execution_mode: ToolExecutionMode = ToolExecutionMode.REQUEST_RESPONSE
@@ -47,6 +47,14 @@ class ToolSpec(BaseModel):
     trigger_keywords: list[str] = Field(default_factory=list)
 
 
+class ToolMediaAttachment(BaseModel):
+    """Binary media payload (e.g. JPEG camera frame) emitted as MCP ImageContent."""
+
+    mime_type: str = "image/jpeg"
+    data_base64: str
+    label: str = ""
+
+
 class ToolCallResult(BaseModel):
     """Unified structured result returned by ToolRuntime & Robot MCP Server."""
 
@@ -62,6 +70,7 @@ class ToolCallResult(BaseModel):
     verification_outcome: str | None = None
     confirmation_prompt: str = ""
     data: dict[str, Any] = Field(default_factory=dict)
+    media: list[ToolMediaAttachment] = Field(default_factory=list, exclude=True)
     latency_ms: float = 0.0
     timestamp: float = Field(default_factory=time.time)
 

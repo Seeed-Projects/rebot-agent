@@ -106,6 +106,8 @@ safety:
   human_min_distance_m: 0.22
   warning_speed_scale: 0.30
   collision_torque_threshold_nm: 10.5
+  collision_torque_thresholds_nm: null
+  collision_torque_debounce_ticks: 1
   high_risk_payload_kg: 0.8
   require_confirmation_for_fragile: true
 
@@ -246,3 +248,25 @@ context:
   max_recent_tasks: 5
   max_recent_receipts: 8
   system_prompt_override: ""
+
+memory:
+  enabled: true
+  file_path: "memory/MEMORY.md" # Relative to system.data_dir
+  max_prompt_lines: 120
+  max_prompt_chars: 3600
+  max_entries: 200
+  auto_inject_into_context: true
+
+vision:
+  # 模型权重目录（默认放 gitignore 的 data/models 下，可由 scripts/sync_vision_models.py 导入）
+  models_dir: "data/models"
+  default_hfov_deg: 78.0
+  yolo_conf_thresh: 0.30
+  yolo_iou_thresh: 0.45
+  face_conf_thresh: 0.65
+  nanotrack_score_thresh: 0.60
+  nanotrack_appearance_thresh: 0.55
+  default_tracking_speed_scale: 0.30
+  lost_timeout_sec: 8.0
+  # 优先使用已核验手眼标定；未标定时自动回退 B601-DM/RS 标称腕部外参并诚实标注 nominal_urdf
+  allow_nominal_urdf_fallback: true

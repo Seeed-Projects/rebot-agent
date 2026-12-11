@@ -101,7 +101,7 @@ async def test_s4_skill_failure_and_no_blind_retry_on_physical_side_effect() -> 
     try:
         robot = rt.robot
         assert isinstance(robot, MockRobotAdapter)
-        pick_skill = rt.skills.get("arm.pick_object")
+        pick_skill = rt.skills.get("sim.pick_object")
         assert pick_skill is not None
         pick_skill.reset_dispatch_count()
 
@@ -112,7 +112,7 @@ async def test_s4_skill_failure_and_no_blind_retry_on_physical_side_effect() -> 
                 PlanStep(
                     step_id="p1",
                     title="夹取笔",
-                    skill_id="arm.pick_object",
+                    skill_id="sim.pick_object",
                     params={"object_id": "pen_1"},
                     max_retries=5,  # PlanValidator must strip this to 0!
                 )
@@ -274,17 +274,31 @@ async def test_s9_resource_conflict_and_concurrency_control() -> None:
         p1 = TaskPlan(
             goal="运动任务A",
             source="fast_path",
-            steps=[PlanStep(step_id="a1", title="移动到A", skill_id="arm.move_to_pose", params={"x": 0.35, "y": 0.15, "z": 0.22})],
+            steps=[
+                PlanStep(
+                    step_id="a1",
+                    title="移动到A",
+                    skill_id="arm.control",
+                    params={"action": "move_to_pose", "x": 0.35, "y": 0.15, "z": 0.22},
+                )
+            ],
         )
         p2 = TaskPlan(
             goal="运动任务B",
             source="fast_path",
-            steps=[PlanStep(step_id="b1", title="移动到B", skill_id="arm.move_to_pose", params={"x": 0.35, "y": -0.15, "z": 0.22})],
+            steps=[
+                PlanStep(
+                    step_id="b1",
+                    title="移动到B",
+                    skill_id="arm.control",
+                    params={"action": "move_to_pose", "x": 0.35, "y": -0.15, "z": 0.22},
+                )
+            ],
         )
         p_read = TaskPlan(
             goal="并发感知",
             source="fast_path",
-            steps=[PlanStep(step_id="c1", title="检测物体", skill_id="perception.detect_objects", params={})],
+            steps=[PlanStep(step_id="c1", title="检测物体", skill_id="vision.inspect", params={})],
         )
 
         t1 = await rt.executor.submit_plan(p1, auto_confirm=True)

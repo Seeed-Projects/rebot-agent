@@ -219,6 +219,12 @@ class SkillManager:
     def _annotate_hardware_status(self, entry: SkillEntry, hw_snap: Any | None = None) -> SkillEntry:
         eff_hw = self._effective_skill_hardware(entry)
         updates: dict[str, Any] = {"required_hardware": eff_hw}
+        missing_tools = [t for t in entry.required_tools if self._tool_registry.get(t) is None]
+        if missing_tools:
+            updates["available"] = False
+            updates["missing_hardware"] = []
+            updates["unavailable_reason"] = f"依赖未注册工具 {missing_tools}（当前模式不可用）"
+            return entry.model_copy(update=updates)
         if self._hardware_profile is not None and eff_hw:
             chk = self._hardware_profile.evaluate_requirements(eff_hw, snap=hw_snap)
             updates["available"] = chk.satisfied
@@ -248,7 +254,7 @@ class SkillManager:
                 f"{kw_line}"
                 f"## 调用方式\n"
                 f"直接调用 MCP 工具 `{tool_name}`（内部 skill_id: `{m.skill_id}`），"
-                f"或在 `submit_plan` 步骤中使用 `skill_id: \"{m.skill_id}\"`。\n"
+                f"或在 `plan_execute(action=\"submit\")` 步骤中使用 `skill_id: \"{m.skill_id}\"`。\n"
             )
             items.append(
                 SkillEntry(

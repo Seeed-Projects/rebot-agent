@@ -1,5 +1,7 @@
-# Seeed Studio reBot Arm B601-DM (达妙电机 24V USB-to-CAN) 硬件配置模板
-# 警告：启用真实运动前必须完成 Layer-1 硬件安全核验并将 verified 置为 true，否则框架拒绝下发真机运动指令。
+# Seeed Studio reBot Arm B601-DM (达妙电机 24V USB-to-CAN) 实机配置模板
+# 底层驱动子仓库：third_party/reBotArm_control_py（rebotarm_dm.yaml + ReBot_Arm_DM.urdf）
+# 警告：启用真实运动前必须先运行 scripts/b601_dm_bringup_check.py 完成只读检查与 Layer-1 安全核验，
+# 确认无误后再将 layer1_safety_record.verified 置为 true，否则框架强制拒绝下发真机运动指令。
 extends: "configs/default.yaml"
 
 system:
@@ -12,11 +14,36 @@ hardware:
   model_name: "Seeed-reBot-Arm-B601-DM"
   driver_version: "reBotArm_control_py-dm"
   transport:
-    serial_port: "/dev/ttyACM0"
+    # "auto" 自动识别达妙 HDSC USB-to-CAN (VID=2e88:PID=4603)，避免被 USB 摄像头占用 /dev/ttyACM0 误连；
+    # 也可固定填写 /dev/serial/by-id/usb-HDSC_CDC_Device_... 或 /dev/ttyACM1
+    serial_port: "auto"
     can_bitrate: 1000000
+    sdk_hardware_yaml: "rebotarm_dm.yaml"
+    urdf_path: "third_party/reBotArm_control_py/urdf/DM/urdf/ReBot_Arm_DM.urdf"
+    end_effector_frame: "end_link"
     motor_ids: [1, 2, 3, 4, 5, 6]
     gripper_motor_id: 7
     voltage_v: 24.0
+    control_rate_hz: 200.0
+    # 实机安全限速：默认 <= 0.45 rad/s，安全硬上限 <= 0.90 rad/s
+    default_joint_velocity_rad_s: 0.45
+    max_safe_joint_velocity_rad_s: 0.90
+    # Pinocchio FK 已核验（ReBot_Arm_DM.urdf，end_link）：
+    # - home_joints_rad         -> (+0.278, 0.000, +0.304) m, pitch=+5.7°   温和待机位
+    # - park_joints_rad         -> (+0.260, 0.000, +0.192) m, pitch=+0.0°   折叠停靠位（断电防坠落）
+    # - look_desk_joints_rad    -> (+0.259, 0.000, +0.172) m, pitch=+90.0°  起来俯视桌面（夹爪垂直朝下，link6 高度 0.327m）
+    # - look_forward_joints_rad -> (+0.296, 0.000, +0.431) m, pitch=+0.0°   起来平视前方（夹爪水平向前，离桌面 0.431m）
+    home_joints_rad: [0.0, -0.45, -0.55, 0.20, 0.0, 0.0]
+    park_joints_rad: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    look_desk_joints_rad: [0.0, -1.55, -1.45, 1.47, 0.0, 0.0]
+    look_forward_joints_rad: [0.0, -0.70, -1.00, 0.30, 0.0, 0.0]
+    # 折叠停靠位 [0,0,0,0,0,0] 下 J5/J6 底部与 J2 电机壳间距仅 ~3.6 mm（URDF 实测）：
+    # - 从折叠态起身时，先单独抬起 J3 至此角度（-0.35 rad ≈ -20°，留出 ~90 mm 净空），再联动其他关节；
+    # - 回到折叠态时反向操作：先保持 J3 抬起将 J2/J4 归零，最后单独轻放 J3。设为 null 可关闭。
+    unfold_j3_clearance_rad: -0.35
+    # 夹爪电机（0x07）标定行程（弧度）：请按实际夹爪实测微调
+    gripper_closed_rad: 0.0
+    gripper_open_rad: -2.0
   simulation_only_unless_layer1_verified: true
   layer1_safety_record:
     verified: false
@@ -26,18 +53,79 @@ hardware:
     mechanical_limits_verified: false
     tested_stop_time_ms: null
     tested_stop_distance_mm: null
+  # 严格匹配 ReBot_Arm_DM.urdf 机械关节限位（注意 J2/J3 为 [-3.14, 0.0]！）
   arm_limits:
     dof: 6
     max_reach_m: 0.767
     recommended_reach_m: 0.537  # 70% 臂展建议值
     rated_payload_kg: 1.5       # B601-DM 不含夹爪标称负载
     repeatability_mm: 0.2
-    joint_min_rad: [-2.96, -1.75, -2.62, -2.96, -2.09, -3.14]
-    joint_max_rad: [2.96, 1.75, 2.62, 2.96, 2.09, 3.14]
-    max_joint_velocity_rad_s: 1.2
-    max_ee_speed_m_s: 0.30
-    max_joint_torque_nm: 10.0
+    joint_min_rad: [-2.80, -3.14, -3.14, -1.87, -1.57, -3.14]
+    joint_max_rad: [2.80, 0.0, 0.0, 1.57, 1.57, 3.14]
+    max_joint_velocity_rad_s: 1.0
+    max_ee_speed_m_s: 0.25
+    max_joint_torque_nm: 18.0
   settling:
-    velocity_threshold_rad_s: 0.015
+    # DM4310 12-bit CAN velocity feedback has ±0.0220 rad/s (1-LSB) quantization noise at rest;
+    # keep settling threshold at 0.035 rad/s (~2.0°/s) to avoid false is_moving jitter & settling timeouts.
+    velocity_threshold_rad_s: 0.035
     hold_duration_sec: 0.15
-    confirm_timeout_sec: 2.0
+    confirm_timeout_sec: 2.5
+  # 适配实际 PC + B601-DM 外设组合：机械臂 + 夹爪 + USB 摄像头 + ReSpeaker 麦阵（无独立避障雷达）
+  peripherals:
+    - peripheral_id: "arm"
+      kind: "arm"
+      label: "6-DOF 机械臂本体 (B601-DM)"
+      installed: true
+      safety_critical: true
+      capabilities: ["arm", "arm_motion"]
+      sensor_id: "arm_controller"
+      driver: "rebot_b601_dm"
+    - peripheral_id: "gripper"
+      kind: "gripper"
+      label: "并行夹爪 (DM 0x07)"
+      installed: true
+      safety_critical: false
+      capabilities: ["gripper"]
+      driver: "b601_gripper"
+    - peripheral_id: "camera"
+      kind: "camera"
+      label: "USB 摄像头"
+      installed: true
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera"]
+      sensor_id: "rgbd_camera"
+      driver: "usb_camera"
+      auto_probe: true
+    - peripheral_id: "mic_array"
+      kind: "mic_array"
+      label: "ReSpeaker 麦阵 (DoA)"
+      installed: true
+      safety_critical: false
+      capabilities: ["mic_array", "mic_array_doa"]
+      driver: "respeaker_xvf3800"
+      auto_probe: true
+    - peripheral_id: "obstacle_sensor"
+      kind: "obstacle_sensor"
+      label: "近场避障传感器"
+      installed: false
+      safety_critical: false
+      capabilities: ["obstacle_sensor"]
+      sensor_id: "obstacle_sensor"
+      driver: "tof_obstacle"
+    - peripheral_id: "force_sensor"
+      kind: "force_sensor"
+      label: "末端六维力矩传感器"
+      installed: false
+      safety_critical: false
+      capabilities: ["force_sensor"]
+      driver: "optional_ft_sensor"
+
+safety:
+  # 分关节碰撞力矩保护阈值（Nm），可通过配置文件按电机等级调整：
+  # - J1-J3 (DM-J4340P, URDF 峰值 27 Nm): 水平抬臂静态重力 ~7.2 Nm + 摄像头与减速箱摩擦 ~3.7 Nm -> 18.0 Nm
+  # - J4-J6 (DM-J4310,  URDF 峰值  7 Nm): 腕部正常重力 <= 2.5 Nm -> 6.5 Nm
+  collision_torque_threshold_nm: 18.0
+  collision_torque_thresholds_nm: [18.0, 18.0, 18.0, 6.5, 6.5, 6.5]
+  # 连续 3 个监控周期（60Hz 下约 50 ms）超限触发 FAULT_STOP，防起步单帧 CAN 尖峰误报
+  collision_torque_debounce_ticks: 3

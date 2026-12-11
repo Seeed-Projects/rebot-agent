@@ -1,12 +1,18 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  BookOpen,
   CheckCircle2,
   Copy,
   Cpu,
+  FileCode2,
   KeyRound,
   Layers,
+  Pin,
   PlugZap,
+  Plus,
   RefreshCw,
+  Save,
+  Search,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -17,10 +23,18 @@ import {
   type ContextPreviewPayload,
   type HarnessEntryItem,
   type McpStatusPayload,
+  type MemorySnapshotPayload,
 } from "../api/client";
 import { ModelsPage } from "./ModelsPage";
 
-type AgentSubTab = "harnesses" | "models" | "mcp_context";
+type AgentSubTab = "harnesses" | "models" | "mcp_context" | "memory";
+
+const MEMORY_CATEGORY_LABELS: Record<string, string> = {
+  preferences: "用户偏好",
+  workspace: "桌面与物品",
+  lessons: "经验教训",
+  notes: "通用备注",
+};
 
 export const AgentPage: React.FC<{ onRefreshGlobal?: () => void }> = ({ onRefreshGlobal }) => {
   const [subTab, setSubTab] = useState<AgentSubTab>("harnesses");
@@ -45,6 +59,27 @@ export const AgentPage: React.FC<{ onRefreshGlobal?: () => void }> = ({ onRefres
   const [tokenLabel, setTokenLabel] = useState("my-external-agent");
   const [tokenScope, setTokenScope] = useState<"read_only" | "standard" | "full_motion">("standard");
   const [newlyIssuedToken, setNewlyIssuedToken] = useState<string | null>(null);
+
+  // Persistent Memory (MEMORY.md)
+  const [memorySnap, setMemorySnap] = useState<MemorySnapshotPayload | null>(null);
+  const [memSearch, setMemSearch] = useState("");
+  const [memCatFilter, setMemCatFilter] = useState("");
+  const [memNewContent, setMemNewContent] = useState("");
+  const [memNewCat, setMemNewCat] = useState("preferences");
+  const [memNewPinned, setMemNewPinned] = useState(false);
+  const [memRawMode, setMemRawMode] = useState(false);
+  const [memRawDraft, setMemRawDraft] = useState("");
+  const [memBusy, setMemBusy] = useState(false);
+
+  const loadMemory = useCallback(async (q = memSearch, cat = memCatFilter) => {
+    try {
+      const snap = await api.getMemory({ query: q.trim() || undefined, category: cat || undefined });
+      setMemorySnap(snap);
+      setMemRawDraft(snap.raw_markdown);
+    } catch (err) {
+      setBanner({ kind: "err", text: `加载 MEMORY.md 失败：${String(err)}` });
+    }
+  }, [memSearch, memCatFilter]);
 
   const loadAll = useCallback(async () => {
     try {
@@ -78,7 +113,8 @@ export const AgentPage: React.FC<{ onRefreshGlobal?: () => void }> = ({ onRefres
   useEffect(() => {
     void loadAll();
     void loadContextPreview();
-  }, [loadAll, loadContextPreview]);
+    void loadMemory("", "");
+  }, [loadAll, loadContextPreview, loadMemory]);
 
   const selectHarnessForEdit = (h: HarnessEntryItem) => {
     setEditingHarness(h.harness_id);
@@ -226,6 +262,24 @@ export const AgentPage: React.FC<{ onRefreshGlobal?: () => void }> = ({ onRefres
           }`}
         >
           <PlugZap className="h-3.5 w-3.5" /> MCP 服务与 6 段 Context
+        </button>
+        <button
+          onClick={() => {
+            setSubTab("memory");
+            void loadMemory();
+          }}
+          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+            subTab === "memory"
+              ? "border border-sky-500/40 bg-sky-500/20 text-sky-300"
+              : "border border-transparent text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+          }`}
+        >
+          <BookOpen className="h-3.5 w-3.5" /> 持久化记忆 (MEMORY.md)
+          {memorySnap && memorySnap.total_entries > 0 && (
+            <span className="rounded-full bg-teal-500/20 px-1.5 py-0.2 text-[10px] text-teal-300">
+              {memorySnap.total_entries}
+            </span>
+          )}
         </button>
       </div>
 
@@ -611,10 +665,259 @@ export const AgentPage: React.FC<{ onRefreshGlobal?: () => void }> = ({ onRefres
                 </div>
               );
             })}
+            {ctxPreview.persistent_memory?.markdown && (
+              <div className="rounded-lg border border-teal-500/30 bg-teal-500/5 p-3">
+                <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-teal-300">
+                  <span>本轮自动召回的持久化记忆（MEMORY.md）</span>
+                  <span>
+                    {ctxPreview.persistent_memory.included_entries ?? 0}/{ctxPreview.persistent_memory.total_entries ?? 0} 条
+                  </span>
+                </div>
+                <pre className="max-h-40 overflow-auto font-mono text-[11px] text-slate-300 whitespace-pre-wrap">
+                  {ctxPreview.persistent_memory.markdown}
+                </pre>
+              </div>
+            )}
           </div>
         )}
       </section>
       </>
+      )}
+
+      {/* TAB 4: Persistent Markdown Memory (MEMORY.md) */}
+      {subTab === "memory" && (
+        <section className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-100">
+                <BookOpen className="h-4 w-4 text-teal-400" /> 持久化记忆（MEMORY.md · 跨 Harness 共享）
+              </h3>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                文件路径：<span className="font-mono text-slate-300">{memorySnap?.path || "data/memory/MEMORY.md"}</span>
+                {" · "}共 {memorySnap?.total_entries ?? 0} 条 / {memorySnap?.total_lines ?? 0} 行。支持外部编辑器直接修改并自动热重载；仅存偏好与经验，绝不替代实时传感坐标。
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setMemRawMode((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] text-slate-200 hover:bg-slate-700"
+              >
+                <FileCode2 className="h-3.5 w-3.5" /> {memRawMode ? "切回条目视图" : "直接编辑 MEMORY.md"}
+              </button>
+              <button
+                onClick={() => void loadMemory()}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] text-slate-200 hover:bg-slate-700"
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> 热重载
+              </button>
+              <button
+                disabled={memBusy}
+                onClick={async () => {
+                  setMemBusy(true);
+                  try {
+                    const res = await api.clearMemory();
+                    setMemorySnap(res.memory);
+                    setMemRawDraft(res.memory.raw_markdown);
+                    setBanner({ kind: "ok", text: "已清空 MEMORY.md 并恢复默认模板。" });
+                  } catch (err) {
+                    setBanner({ kind: "err", text: `清空失败：${String(err)}` });
+                  } finally {
+                    setMemBusy(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> 清空
+              </button>
+            </div>
+          </div>
+
+          {memRawMode ? (
+            <div className="space-y-2.5">
+              <textarea
+                value={memRawDraft}
+                onChange={(e) => setMemRawDraft(e.target.value)}
+                rows={18}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-200 focus:border-teal-500 focus:outline-none"
+                placeholder="# ReBot Agent Persistent Memory..."
+              />
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] text-slate-400">
+                  保存时自动执行密钥脱敏与原子写盘，Pydantic AI / Claude Code / Codex 下轮立即生效。
+                </span>
+                <button
+                  disabled={memBusy}
+                  onClick={async () => {
+                    setMemBusy(true);
+                    try {
+                      const res = await api.saveMemoryRaw(memRawDraft);
+                      setMemorySnap(res.memory);
+                      setMemRawDraft(res.memory.raw_markdown);
+                      setBanner({ kind: "ok", text: `已保存 MEMORY.md（解析出 ${res.memory.total_entries} 条记忆）。` });
+                    } catch (err) {
+                      setBanner({ kind: "err", text: `保存 MEMORY.md 失败：${String(err)}` });
+                    } finally {
+                      setMemBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-3.5 py-1.5 font-medium text-white hover:bg-teal-500 disabled:opacity-50"
+                >
+                  <Save className="h-3.5 w-3.5" /> 保存 MEMORY.md
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Add Memory Form */}
+              <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3 md:grid-cols-12">
+                <select
+                  value={memNewCat}
+                  onChange={(e) => setMemNewCat(e.target.value)}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 md:col-span-2"
+                >
+                  <option value="preferences">用户偏好</option>
+                  <option value="workspace">桌面与物品</option>
+                  <option value="lessons">经验教训</option>
+                  <option value="notes">通用备注</option>
+                </select>
+                <input
+                  value={memNewContent}
+                  onChange={(e) => setMemNewContent(e.target.value)}
+                  placeholder="输入要长期记住的偏好或经验（例：蓝色陶瓷水杯易碎，放桌面右侧）"
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200 md:col-span-7"
+                />
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-300 md:col-span-1">
+                  <input
+                    type="checkbox"
+                    checked={memNewPinned}
+                    onChange={(e) => setMemNewPinned(e.target.checked)}
+                    className="rounded border-slate-600"
+                  />
+                  置顶
+                </label>
+                <button
+                  disabled={memBusy || !memNewContent.trim()}
+                  onClick={async () => {
+                    setMemBusy(true);
+                    try {
+                      const res = await api.saveMemoryEntry({
+                        content: memNewContent.trim(),
+                        category: memNewCat,
+                        pinned: memNewPinned,
+                      });
+                      setMemNewContent("");
+                      setMemNewPinned(false);
+                      setMemorySnap(res.memory);
+                      setMemRawDraft(res.memory.raw_markdown);
+                      setBanner({
+                        kind: "ok",
+                        text: `已${res.deduplicated ? "去重更新" : "写入"} MEMORY.md：${res.entry.memory_id}`,
+                      });
+                    } catch (err) {
+                      setBanner({ kind: "err", text: `写入失败：${String(err)}` });
+                    } finally {
+                      setMemBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center justify-center gap-1 rounded-lg bg-teal-600 px-3 py-1.5 font-medium text-white hover:bg-teal-500 disabled:opacity-50 md:col-span-2"
+                >
+                  <Plus className="h-3.5 w-3.5" /> 记住
+                </button>
+              </div>
+
+              {/* Filter & Search Bar */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+                  <input
+                    value={memSearch}
+                    onChange={(e) => setMemSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void loadMemory(memSearch, memCatFilter);
+                    }}
+                    placeholder="按中英文关键词检索记忆..."
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 py-1.5 pl-8 pr-3 text-slate-200"
+                  />
+                </div>
+                <select
+                  value={memCatFilter}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setMemCatFilter(next);
+                    void loadMemory(memSearch, next);
+                  }}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
+                >
+                  <option value="">全部分类</option>
+                  <option value="preferences">用户偏好</option>
+                  <option value="workspace">桌面与物品</option>
+                  <option value="lessons">经验教训</option>
+                  <option value="notes">通用备注</option>
+                </select>
+                <button
+                  onClick={() => void loadMemory(memSearch, memCatFilter)}
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-slate-200 hover:bg-slate-700"
+                >
+                  检索
+                </button>
+              </div>
+
+              {/* Memory Entries List */}
+              <div className="space-y-2">
+                {(memorySnap?.entries || []).length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-slate-800 py-8 text-center text-slate-500">
+                    暂无持久化记忆。可在上方添加，或直接对 Agent 说“记住我喜欢把水杯放右侧”。
+                  </div>
+                ) : (
+                  (memorySnap?.entries || []).map((entry) => (
+                    <div
+                      key={entry.memory_id}
+                      className="flex items-start justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2.5"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[10px] font-medium text-teal-300">
+                            {MEMORY_CATEGORY_LABELS[entry.category] || entry.category}
+                          </span>
+                          {entry.pinned && (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                              <Pin className="h-2.5 w-2.5" /> 置顶
+                            </span>
+                          )}
+                          <span className="font-mono text-[10px] text-slate-500">{entry.memory_id}</span>
+                          <span className="text-[10px] text-slate-500">
+                            {entry.updated_date} · source:{entry.source}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-200">{entry.content}</p>
+                      </div>
+                      <button
+                        disabled={memBusy}
+                        onClick={async () => {
+                          setMemBusy(true);
+                          try {
+                            const res = await api.deleteMemoryEntry(entry.memory_id);
+                            setMemorySnap(res.memory);
+                            setMemRawDraft(res.memory.raw_markdown);
+                            setBanner({ kind: "ok", text: `已删除记忆 ${entry.memory_id}` });
+                          } catch (err) {
+                            setBanner({ kind: "err", text: `删除失败：${String(err)}` });
+                          } finally {
+                            setMemBusy(false);
+                          }
+                        }}
+                        className="rounded p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-300"
+                        title="删除该条记忆"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          )}
+        </section>
       )}
     </div>
   );

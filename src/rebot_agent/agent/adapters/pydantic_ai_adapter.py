@@ -7,7 +7,7 @@ Features:
   Qwen / Gemini / SiliconFlow / Ollama / Anthropic) with encrypted `SecretStore` keys.
 - In zero-API-key simulation/test environments where only mock providers are configured, uses a
   deterministic `FunctionModel` INSIDE the real `pydantic_ai.Agent` loop that issues genuine MCP
-  `ToolCallPart`s (both Direct Tool Calling and DAG `submit_plan`) against `RobotMcpServer`.
+  `ToolCallPart`s (both Direct Tool Calling and DAG `plan_execute`) against `RobotMcpServer`.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -169,6 +170,51 @@ def _detect_alias(text: str, mapping: dict[str, str]) -> str | None:
     return None
 
 
+def _extract_tool_return_dict(content: Any) -> dict[str, Any]:
+    """Normalize a pydantic_ai ToolReturnPart / FunctionToolResultEvent payload into JSON-safe dict.
+
+    When an MCP tool returns `[TextContent(json), ImageContent(...)]`, `pydantic_ai` maps
+    `content` to `list[str | BinaryContent]`. This helper extracts the JSON metadata dict
+    without attempting to JSON-serialize raw `BinaryContent` bytes.
+    """
+    if isinstance(content, dict):
+        return dict(content)
+    if isinstance(content, str):
+        try:
+            parsed = json.loads(content)
+            return dict(parsed) if isinstance(parsed, dict) else {"message": content, "value": parsed}
+        except json.JSONDecodeError:
+            return {"message": content}
+    if isinstance(content, list):
+        extracted: dict[str, Any] = {}
+        image_meta: list[dict[str, Any]] = []
+        for item in content:
+            if isinstance(item, dict) and not extracted:
+                extracted = dict(item)
+            elif isinstance(item, str) and not extracted:
+                try:
+                    parsed = json.loads(item)
+                    if isinstance(parsed, dict):
+                        extracted = dict(parsed)
+                    else:
+                        extracted = {"message": item}
+                except json.JSONDecodeError:
+                    extracted = {"message": item}
+            elif hasattr(item, "data") and hasattr(item, "media_type"):
+                raw_bytes = getattr(item, "data", b"")
+                image_meta.append(
+                    {
+                        "media_type": str(getattr(item, "media_type", "image/jpeg")),
+                        "bytes_size": len(raw_bytes) if isinstance(raw_bytes, (bytes, bytearray)) else 0,
+                    }
+                )
+        if image_meta:
+            extracted.setdefault("media_blocks", image_meta)
+        if extracted:
+            return extracted
+    return {"value": str(content)}
+
+
 def _build_simulation_mcp_model(
     context: AgentContextBundle,
     *,
@@ -177,7 +223,7 @@ def _build_simulation_mcp_model(
     """Deterministic Pydantic AI FunctionModel used ONLY when no real LLM provider is configured.
 
     Runs inside the genuine `pydantic_ai.Agent` loop and issues real MCP tool calls
-    (supporting both Direct Tool Calling and DAG Plan-and-Execute `submit_plan`).
+    (supporting both Direct Tool Calling and DAG Plan-and-Execute `plan_execute`).
     """
     user_text = str(context.user_instruction.get("text") or "").strip()
     pending = context.user_instruction.get("pending_state") or {}
@@ -213,25 +259,61 @@ def _build_simulation_mcp_model(
             return str(z["label"])
         return zid
 
-    def _find_tool_return(messages: list[ModelMessage]) -> tuple[str, dict[str, Any]] | None:
+    def _find_tool_return(messages: list[ModelMessage]) -> tuple[str, dict[str, Any], str] | None:
         for msg in reversed(messages):
             if isinstance(msg, ModelRequest):
                 for part in reversed(msg.parts):
                     if isinstance(part, ToolReturnPart):
-                        content = part.content
-                        if isinstance(content, str):
-                            try:
-                                content = json.loads(content)
-                            except json.JSONDecodeError:
-                                content = {"message": content}
-                        return part.tool_name, dict(content) if isinstance(content, dict) else {"data": content}
+                        return (
+                            part.tool_name,
+                            _extract_tool_return_dict(part.content),
+                            str(getattr(part, "tool_call_id", "") or ""),
+                        )
         return None
 
+    def _extract_track_target_query(text_raw: str) -> tuple[bool, str]:
+        """Extract tracking target query and whether speaker DoA orientation should run first."""
+        low_s = text_raw.lower()
+        if any(k in low_s for k in ("我的脸", "人脸", "对着我拍", "对着我", "拍我", "跟我", "跟随我", "face")):
+            return True, "face"
+        for kw, q in (
+            ("水杯", "水杯"),
+            ("杯子", "水杯"),
+            ("瓶子", "瓶子"),
+            ("手机", "手机"),
+            ("笔记本", "笔记本电脑"),
+            ("键盘", "键盘"),
+            ("鼠标", "鼠标"),
+            ("猫", "猫"),
+            ("狗", "狗"),
+            ("书", "书"),
+            ("玩偶", "玩偶"),
+            ("魔方", "魔方"),
+            ("cup", "cup"),
+            ("bottle", "bottle"),
+            ("phone", "cell phone"),
+            ("person", "person"),
+        ):
+            if kw in low_s:
+                return False, q
+        # Generic pattern: "跟随/追踪/跟拍(一下|那个|这个)?<物体>"
+        m_obj = re.search(r"(?:跟随|追踪|跟踪|跟拍|盯着)(?:一下|这个|那个)?([^\s，,。！？!?.]{1,12})", text_raw)
+        if m_obj:
+            cand = m_obj.group(1).strip("的吧啊呢")
+            if cand and cand not in ("目标", "中央目标", "画面中央", "手持物"):
+                return False, cand
+        return False, ""
+
     def _decide(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        # 1. If an MCP tool already returned in this Agent loop, summarize its real verified output!
+        available_names = {td.name for td in info.function_tools}
+        low = user_text.lower()
+        tracking_snap = context.robot_state.get("tracking") if isinstance(context.robot_state, dict) else None
+        tracking_active = isinstance(tracking_snap, dict) and bool(tracking_snap.get("active"))
+
+        # 1. If an MCP tool already returned in this Agent loop, continue chain or summarize output!
         returned = _find_tool_return(messages)
         if returned is not None:
-            tname, payload = returned
+            tname, payload, call_id = returned
             status = str(payload.get("status") or "")
             msg_text = str(payload.get("message") or "")
             data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
@@ -245,7 +327,83 @@ def _build_simulation_mcp_model(
                     parts=[TextPart(content=f"执行未能完成：{msg_text or payload.get('error_code', 'FAILED')}")]
                 )
 
-            if tname == "detect_objects":
+            # Multi-step visual tracking pipeline:
+            # Step 1 (turn_to_speaker / look_forward) -> Step 2 (vision_detect) -> Step 3 (track_visual_target)
+            if call_id.startswith("call_track_orient_") and "vision_detect" in available_names:
+                _, q_str = _extract_track_target_query(user_text)
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="vision_detect",
+                            args={"query": q_str or "face", "detector": "auto"},
+                            tool_call_id="call_track_detect_2",
+                        )
+                    ]
+                )
+
+            if call_id == "call_track_detect_2" and tname == "vision_detect":
+                best = data.get("best_match") if isinstance(data.get("best_match"), dict) else None
+                bbox = best.get("bbox_norm") if isinstance(best, dict) else None
+                if isinstance(bbox, list) and len(bbox) == 4 and "track_visual_target" in available_names:
+                    _, q_str = _extract_track_target_query(user_text)
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="track_visual_target",
+                                args={
+                                    "bbox": bbox,
+                                    "target_query": q_str or str(best.get("label") or "target"),
+                                    "keep_scale": True,
+                                    "speed_scale": 0.30,
+                                    "duration_sec": 120.0,
+                                },
+                                tool_call_id="call_track_start_3",
+                            )
+                        ]
+                    )
+                return ModelResponse(
+                    parts=[
+                        TextPart(
+                            content=msg_text or "已转向目标方向，但当前画面未检测到目标，请将目标置于镜头前再试。"
+                        )
+                    ]
+                )
+
+            if tname == "vision_detect":
+                best = data.get("best_match") if isinstance(data.get("best_match"), dict) else None
+                if best is not None:
+                    return ModelResponse(
+                        parts=[
+                            TextPart(
+                                content=msg_text
+                                or f"检测到 {best.get('label_zh') or best.get('label')}（置信度 {best.get('confidence', 0):.2f}）。"
+                            )
+                        ]
+                    )
+                return ModelResponse(parts=[TextPart(content=msg_text or "当前画面未检测到目标。")])
+
+            if tname == "tracking_control":
+                return ModelResponse(parts=[TextPart(content=msg_text or "已更新视觉跟拍设置。")])
+
+            if tname == "camera_capture":
+                w = data.get("width")
+                h = data.get("height")
+                dev = data.get("device")
+                dev_label = f"/dev/video{dev}" if isinstance(dev, int) else str(data.get("source") or "camera")
+                saved = data.get("saved_path")
+                if saved:
+                    return ModelResponse(
+                        parts=[
+                            TextPart(
+                                content=f"已获取摄像头画面（{w}×{h}，{dev_label}），快照已保存至 {saved}。"
+                            )
+                        ]
+                    )
+                return ModelResponse(
+                    parts=[TextPart(content=msg_text or f"已获取摄像头实时画面（{w}×{h}，{dev_label}）。")]
+                )
+
+            if tname == "vision_inspect":
                 if status == "accepted":
                     return ModelResponse(parts=[TextPart(content="好的，正在扫描桌面物体，请稍候。")])
                 vlm_desc = str(data.get("vlm_description") or "").strip()
@@ -279,44 +437,140 @@ def _build_simulation_mcp_model(
                     ]
                 )
 
-            if tname == "home_arm":
-                return ModelResponse(parts=[TextPart(content="机械臂已回到初始复位位置。")])
+            if tname in ("arm_control", "gripper_control", "play_emotion", "interaction_control"):
+                return ModelResponse(parts=[TextPart(content=msg_text or f"动作 {tname} 已完成。")])
 
-            if tname == "get_robot_state":
+            if tname == "robot_state":
                 safety_st = (data.get("safety") or {}).get("state", "UNKNOWN")
                 pose = (data.get("arm") or {}).get("ee_pose") or {}
-                return ModelResponse(
-                    parts=[
-                        TextPart(
-                            content=(
-                                f"机械臂当前安全状态为 {safety_st}，"
-                                f"末端位置 ({pose.get('x', 0):.2f}, {pose.get('y', 0):.2f}, {pose.get('z', 0):.2f})m。"
+                if pose:
+                    return ModelResponse(
+                        parts=[
+                            TextPart(
+                                content=(
+                                    f"机械臂当前安全状态为 {safety_st}，"
+                                    f"末端位置 ({pose.get('x', 0):.2f}, {pose.get('y', 0):.2f}, {pose.get('z', 0):.2f})m。"
+                                )
                             )
-                        )
-                    ]
-                )
+                        ]
+                    )
+                return ModelResponse(parts=[TextPart(content=msg_text or f"当前安全状态为 {safety_st}。")])
 
-            if tname == "submit_plan" or tname == "run_skill_workflow":
+            if tname == "memory_manage":
+                if "entries" in data:
+                    entries = data.get("entries") or []
+                    if not entries:
+                        return ModelResponse(parts=[TextPart(content="当前 MEMORY.md 中还没有保存长期记忆。")])
+                    lines = [f"- [{e.get('memory_id')}] ({e.get('category')}) {e.get('content')}" for e in entries[:10]]
+                    return ModelResponse(
+                        parts=[
+                            TextPart(
+                                content=f"已从 MEMORY.md 读取到 {len(entries)} 条持久化记忆：\n" + "\n".join(lines)
+                            )
+                        ]
+                    )
+                return ModelResponse(parts=[TextPart(content=msg_text or "已更新持久化记忆 MEMORY.md。")])
+
+            if tname in ("plan_execute", "skill_manage"):
                 task_id = payload.get("task_id", "")
                 if status == "accepted":
                     return ModelResponse(parts=[TextPart(content=f"已规划并启动任务（{task_id}）：{user_text}。")])
-                return ModelResponse(
-                    parts=[TextPart(content=f"任务“{user_text}”已执行完成并通过传感后置核验。")]
-                )
+                if task_id:
+                    return ModelResponse(
+                        parts=[TextPart(content=f"任务“{user_text}”已执行完成并通过传感后置核验。")]
+                    )
+                return ModelResponse(parts=[TextPart(content=msg_text or f"已完成 {tname}。")])
 
-            if tname == "express_emotion":
-                return ModelResponse(parts=[TextPart(content=msg_text or "好的，已执行互动表情动作。")])
-
-            if tname == "track_target":
+            if tname == "track_visual_target":
                 return ModelResponse(
-                    parts=[TextPart(content="好的，已开始安全跟随您的手部移动，随时说“停止”可中止。")]
+                    parts=[TextPart(content="好的，已开始视觉跟拍目标，随时说“停止”可中止。")]
                 )
 
             return ModelResponse(parts=[TextPart(content=msg_text or f"已完成工具调用 {tname}。")])
 
         # 2. First model step: analyze user instruction and pick Direct Tool Call vs Plan-and-Execute DAG
-        available_names = {td.name for td in info.function_tools}
-        low = user_text.lower()
+
+        # Live tracking voice adjustments when a tracking session is actively running
+        if tracking_active and "tracking_control" in available_names:
+            if any(k in low for k in ("别跟了", "不用拍了", "结束跟拍", "停止跟拍", "stop tracking")):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="tracking_control",
+                            args={"action": "stop", "reason": user_text},
+                            tool_call_id="call_track_stop_1",
+                        )
+                    ]
+                )
+            if any(k in low for k in ("暂停跟拍", "暂停追踪", "pause tracking")):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="tracking_control",
+                            args={"action": "pause"},
+                            tool_call_id="call_track_pause_1",
+                        )
+                    ]
+                )
+            if any(k in low for k in ("继续跟拍", "继续追踪", "继续跟着", "恢复跟拍", "resume tracking")):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="tracking_control",
+                            args={"action": "resume"},
+                            tool_call_id="call_track_resume_1",
+                        )
+                    ]
+                )
+            if any(k in low for k in ("改追", "换追", "换个目标", "切换追踪", "retarget")):
+                _, new_q = _extract_track_target_query(user_text)
+                if new_q:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="tracking_control",
+                                args={"action": "retarget", "target_query": new_q},
+                                tool_call_id="call_track_retarget_1",
+                            )
+                        ]
+                    )
+
+            adj_args: dict[str, Any] = {"action": "adjust"}
+            m_cm = re.search(r"(\d+(?:\.\d+)?)\s*(?:厘米|公分|cm)", low)
+            step_m = min(0.20, max(0.01, float(m_cm.group(1)) / 100.0)) if m_cm else 0.05
+            if any(k in low for k in ("太远", "过来一些", "过来一点", "靠近", "前进", "往前", "向前", "move closer", "closer")):
+                adj_args["forward_m"] = round(step_m, 4)
+            elif any(k in low for k in ("太近", "退后", "后退", "离远", "往后", "向后", "move back", "farther")):
+                adj_args["forward_m"] = round(-step_m, 4)
+            if any(k in low for k in ("居中", "回到中间", "放中间", "正中间", "center")):
+                adj_args["reset_framing"] = True
+            else:
+                if any(k in low for k in ("左边", "往左", "向左", "左一点", "left")):
+                    adj_args["delta_u"] = -0.10
+                elif any(k in low for k in ("右边", "往右", "向右", "右一点", "right")):
+                    adj_args["delta_u"] = 0.10
+                if any(k in low for k in ("上面", "上方", "往上", "向上", "高一点", "up")):
+                    adj_args["delta_v"] = -0.10
+                elif any(k in low for k in ("下面", "下方", "往下", "向下", "低一点", "down")):
+                    adj_args["delta_v"] = 0.10
+            if any(k in low for k in ("放大", "拍大一点", "大一点", "zoom in")):
+                adj_args["scale_factor"] = 1.20
+            elif any(k in low for k in ("缩小", "拍小一点", "小一点", "zoom out")):
+                adj_args["scale_factor"] = 0.80
+            if any(k in low for k in ("不要前后动", "别前后动", "只转动", "关闭跟距")):
+                adj_args["distance_keeping"] = False
+            elif any(k in low for k in ("开启跟距", "保持距离")):
+                adj_args["distance_keeping"] = True
+            if len(adj_args) > 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="tracking_control",
+                            args=adj_args,
+                            tool_call_id="call_track_adjust_1",
+                        )
+                    ]
+                )
 
         # Check system wakeup event (e.g., replan_required)
         sys_evt = context.user_instruction.get("system_event")
@@ -327,7 +581,7 @@ def _build_simulation_mcp_model(
 
         # Match dynamically installed custom skill plugin tools by trigger_keywords/title/name
         for td in tool_defs:
-            if td.get("origin") == "skill_plugin" or str(td.get("canonical_id", "")).startswith("example."):
+            if td.get("origin") == "skill_plugin":
                 tname = str(td.get("name", ""))
                 if tname not in available_names:
                     continue
@@ -352,60 +606,411 @@ def _build_simulation_mcp_model(
                         ]
                     )
 
-        # Robot status query -> Direct Tool Call
-        if any(k in low for k in ("机械臂状态", "当前状态", "设备状态", "安全状态", "robot state")):
-            if "get_robot_state" in available_names:
-                return ModelResponse(
-                    parts=[ToolCallPart(tool_name="get_robot_state", args={}, tool_call_id="call_state_1")]
-                )
-
-        # Home arm -> Direct Tool Call
-        if any(k in low for k in ("复位", "回零", "归位", "回到初始", "home")):
-            if "home_arm" in available_names:
+        # Persistent memory commands (MEMORY.md) -> memory_manage
+        if any(k in low for k in ("查看记忆", "我的记忆", "你记得", "记住什么", "读记忆", "read memory", "my preferences")):
+            if "memory_manage" in available_names:
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name="home_arm",
-                            args={"wait": wait_for_completion},
+                            tool_name="memory_manage",
+                            args={"action": "read"},
+                            tool_call_id="call_mem_read_1",
+                        )
+                    ]
+                )
+
+        for prefix in ("请记住", "帮我记住", "记住：", "记住:", "记住", "remember that ", "remember "):
+            if low.startswith(prefix) and len(user_text.strip()) > len(prefix):
+                fact = user_text.strip()[len(prefix) :].strip(" ：:，,。")
+                if fact and "memory_manage" in available_names:
+                    cat = "workspace" if any(k in fact.lower() for k in ("桌面", "杯", "笔", "积木", "易碎", "区")) else "preferences"
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="memory_manage",
+                                args={"action": "save", "content": fact, "category": cat},
+                                tool_call_id="call_mem_save_1",
+                            )
+                        ]
+                    )
+
+        for prefix in ("删除记忆", "忘掉", "忘记", "清除记忆", "forget "):
+            if low.startswith(prefix) and len(user_text.strip()) > len(prefix):
+                target_q = user_text.strip()[len(prefix) :].strip(" ：:，,。")
+                if target_q and "memory_manage" in available_names:
+                    args: dict[str, Any] = {"action": "delete"}
+                    if target_q.startswith("mem-"):
+                        args["memory_id"] = target_q
+                    else:
+                        args["query"] = target_q
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="memory_manage",
+                                args=args,
+                                tool_call_id="call_mem_del_1",
+                            )
+                        ]
+                    )
+
+        # Direct camera frame capture -> camera_capture
+        if any(
+            k in low
+            for k in (
+                "获取摄像头画面",
+                "摄像头画面",
+                "拍张照",
+                "拍一张照",
+                "拍照",
+                "抓拍",
+                "截取画面",
+                "capture camera",
+                "camera frame",
+                "take a photo",
+            )
+        ):
+            if "camera_capture" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="camera_capture",
+                            args={"view": "primary"},
+                            tool_call_id="call_cam_cap_1",
+                        )
+                    ]
+                )
+            miss_msg = _hw_missing_reply(["camera"], "获取摄像头画面")
+            if miss_msg:
+                return ModelResponse(parts=[TextPart(content=miss_msg)])
+
+        # Robot status query -> robot_state
+        if any(k in low for k in ("机械臂状态", "当前状态", "设备状态", "安全状态", "robot state")):
+            if "robot_state" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="robot_state",
+                            args={"scope": "robot"},
+                            tool_call_id="call_state_1",
+                        )
+                    ]
+                )
+
+        # Park / fold arm safely -> arm_control(action='park')
+        if any(k in low for k in ("收起来", "收臂", "休息吧", "停靠", "准备关机", "park arm", "fold arm")):
+            if "arm_control" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="arm_control",
+                            args={"action": "park", "speed_scale": 0.5, "wait": wait_for_completion},
+                            tool_call_id="call_park_1",
+                        )
+                    ]
+                )
+
+        # Look down at desk (gripper facing straight down) -> arm_control(action='look_desk')
+        if any(
+            k in low
+            for k in (
+                "起来看桌面",
+                "起身看桌面",
+                "抬起来看桌面",
+                "俯视桌面",
+                "低头看桌面",
+                "夹爪朝下",
+                "朝下看桌面",
+                "看桌面姿态",
+                "看桌面位置",
+                "look_desk",
+                "look down at desk",
+                "look at desk",
+            )
+        ):
+            if "arm_control" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="arm_control",
+                            args={"action": "look_desk", "speed_scale": 0.5, "wait": wait_for_completion},
+                            tool_call_id="call_look_desk_1",
+                        )
+                    ]
+                )
+
+        # Look forward horizontally (elevated level posture) -> arm_control(action='look_forward')
+        if any(
+            k in low
+            for k in (
+                "起来看水平",
+                "看水平方向",
+                "起来平视",
+                "平视前方",
+                "平视水平",
+                "水平看前面",
+                "水平看前方",
+                "抬头平视",
+                "平视姿态",
+                "看水平姿态",
+                "look_forward",
+                "look forward",
+                "look horizontally",
+            )
+        ):
+            if "arm_control" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="arm_control",
+                            args={"action": "look_forward", "speed_scale": 0.5, "wait": wait_for_completion},
+                            tool_call_id="call_look_forward_1",
+                        )
+                    ]
+                )
+
+        # Standalone Gripper Open / Close / Half -> gripper_control
+        if any(k in low for k in ("夹爪", "爪子", "gripper")):
+            if "gripper_control" in available_names:
+                if any(k in low for k in ("半开", "一半", "half")):
+                    g_act = "half"
+                elif any(k in low for k in ("闭", "合", "夹紧", "关", "close")):
+                    g_act = "close"
+                else:
+                    g_act = "open"
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="gripper_control",
+                            args={"action": g_act, "wait": wait_for_completion},
+                            tool_call_id="call_grip_1",
+                        )
+                    ]
+                )
+            miss_msg = _hw_missing_reply(["gripper", "arm"], "夹爪控制")
+            if miss_msg:
+                return ModelResponse(parts=[TextPart(content=miss_msg)])
+
+        # Turn toward speaker using ReSpeaker DoA -> interaction_control(action='turn_to_speaker')
+        if any(k in low for k in ("面向我", "看我这边", "转向我", "朝向我", "看着我", "turn to me", "face me")):
+            if "interaction_control" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="interaction_control",
+                            args={"action": "turn_to_speaker", "speed_scale": 0.5, "wait": wait_for_completion},
+                            tool_call_id="call_doa_turn_1",
+                        )
+                    ]
+                )
+            miss_msg = _hw_missing_reply(["mic_array_doa", "arm"], "声源转向")
+            if miss_msg:
+                return ModelResponse(parts=[TextPart(content=miss_msg)])
+
+        # Incremental Cartesian relative jog -> arm_control(action='move_relative')
+        if "arm_control" in available_names and any(
+            k in low
+            for k in (
+                "往前", "向前", "往后", "向后", "往左", "向左", "往右", "向右",
+                "抬高", "往上", "向上", "降低", "往下", "向下",
+                "move forward", "move back", "move left", "move right", "move up", "move down",
+            )
+        ) and not any(k in low for k in ("底座", "关节", "转")):
+            m_cm = re.search(r"(\d+(?:\.\d+)?)\s*(?:厘米|公分|cm)", low)
+            m_mm = re.search(r"(\d+(?:\.\d+)?)\s*(?:毫米|mm)", low)
+            step_m = 0.05
+            if m_cm:
+                step_m = min(0.20, max(0.01, float(m_cm.group(1)) / 100.0))
+            elif m_mm:
+                step_m = min(0.20, max(0.005, float(m_mm.group(1)) / 1000.0))
+            dx, dy, dz = 0.0, 0.0, 0.0
+            if any(k in low for k in ("往前", "向前", "forward")):
+                dx += step_m
+            if any(k in low for k in ("往后", "向后", "back")):
+                dx -= step_m
+            if any(k in low for k in ("往左", "向左", "left")):
+                dy += step_m
+            if any(k in low for k in ("往右", "向右", "right")):
+                dy -= step_m
+            if any(k in low for k in ("抬高", "往上", "向上", "up")):
+                dz += step_m
+            if any(k in low for k in ("降低", "往下", "向下", "down")):
+                dz -= step_m
+            if dx != 0.0 or dy != 0.0 or dz != 0.0:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="arm_control",
+                            args={
+                                "action": "move_relative",
+                                "dx_m": round(dx, 4),
+                                "dy_m": round(dy, 4),
+                                "dz_m": round(dz, 4),
+                                "speed_scale": 0.5,
+                                "wait": wait_for_completion,
+                            },
+                            tool_call_id="call_rel_1",
+                        )
+                    ]
+                )
+
+        # Single-joint voice turn ("底座向左转20度") -> arm_control(action='move_joints')
+        if "arm_control" in available_names and any(k in low for k in ("底座", "一号关节", "j1", "关节")):
+            m_deg = re.search(r"(\d+(?:\.\d+)?)\s*(?:度|deg|°)", low)
+            deg = min(45.0, max(5.0, float(m_deg.group(1)))) if m_deg else 20.0
+            sign = -1.0 if any(k in low for k in ("右", "顺时针", "right")) else 1.0
+            j_idx = 1
+            m_j = re.search(r"(?:第|j)\s*([1-6])", low)
+            if m_j:
+                j_idx = int(m_j.group(1))
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="arm_control",
+                        args={
+                            "action": "move_joints",
+                            "joint_index": j_idx,
+                            "delta_deg": round(sign * deg, 1),
+                            "speed_scale": 0.5,
+                            "wait": wait_for_completion,
+                        },
+                        tool_call_id="call_joint_1",
+                    )
+                ]
+            )
+
+        # Home arm -> arm_control(action='home')
+        if any(k in low for k in ("复位", "回零", "归位", "回到初始", "待机位", "home")):
+            if "arm_control" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="arm_control",
+                            args={"action": "home", "wait": wait_for_completion},
                             tool_call_id="call_home_1",
                         )
                     ]
                 )
 
-        # Hand/target tracking -> Direct Tool Call (persistent service)
-        if any(k in low for k in ("跟着我的手", "跟着手", "追踪手", "手部追踪", "track hand")):
-            if "track_target" in available_names:
+        # Standalone visual detection -> vision_detect
+        if any(k in low for k in ("检测人脸", "识别人脸", "检测目标", "检测物体", "yolo检测", "detect face", "detect object")):
+            if "vision_detect" in available_names:
+                _, det_q = _extract_track_target_query(user_text)
+                if not det_q and any(k in low for k in ("脸", "face")):
+                    det_q = "face"
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name="track_target",
-                            args={"target_type": "hand", "steps": 3, "wait": wait_for_completion},
-                            tool_call_id="call_track_1",
+                            tool_name="vision_detect",
+                            args={"query": det_q, "detector": "auto"},
+                            tool_call_id="call_vdetect_1",
                         )
                     ]
                 )
-            miss_msg = _hw_missing_reply(["camera", "arm"], "目标追踪")
+            miss_msg = _hw_missing_reply(["camera"], "视觉目标检测")
             if miss_msg:
                 return ModelResponse(parts=[TextPart(content=miss_msg)])
 
-        # Emotions -> Direct Tool Call
+        # Multi-step Face / Any-Object Visual Tracking (DoA -> Vision Detect -> NanoTrack IBVS)
+        is_follow_req = any(
+            k in low
+            for k in (
+                "对着我拍",
+                "跟随我的脸",
+                "跟拍我的脸",
+                "追踪人脸",
+                "跟踪人脸",
+                "实时跟随",
+                "跟着我的手",
+                "跟着手",
+                "跟拍",
+                "追踪",
+                "跟踪",
+                "track_visual_target",
+                "track face",
+                "track hand",
+                "follow my face",
+            )
+        )
+        if is_follow_req:
+            if "track_visual_target" in available_names:
+                if any(k in low for k in ("已居中", "已放在画面中央", "跟拍中央", "跟拍画面中央", "跟着我的手", "跟着手", "track hand")):
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="track_visual_target",
+                                args={"duration_sec": 5.0, "wait": wait_for_completion},
+                                tool_call_id="call_visual_follow",
+                            )
+                        ]
+                    )
+                needs_doa, q_str = _extract_track_target_query(user_text)
+                if q_str and "vision_detect" in available_names:
+                    latest_doa = context.world_state.get("latest_doa") if isinstance(context.world_state, dict) else None
+                    if needs_doa and latest_doa and "interaction_control" in available_names:
+                        return ModelResponse(
+                            parts=[
+                                ToolCallPart(
+                                    tool_name="interaction_control",
+                                    args={
+                                        "action": "turn_to_speaker",
+                                        "posture": "look_forward",
+                                        "speed_scale": 0.5,
+                                        "wait": True,
+                                    },
+                                    tool_call_id="call_track_orient_1",
+                                )
+                            ]
+                        )
+                    if "arm_control" in available_names and needs_doa:
+                        return ModelResponse(
+                            parts=[
+                                ToolCallPart(
+                                    tool_name="arm_control",
+                                    args={"action": "look_forward", "speed_scale": 0.5, "wait": True},
+                                    tool_call_id="call_track_orient_1",
+                                )
+                            ]
+                        )
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="vision_detect",
+                                args={"query": q_str, "detector": "auto"},
+                                tool_call_id="call_track_detect_2",
+                            )
+                        ]
+                    )
+                return ModelResponse(parts=[TextPart(content="请把目标放在画面中央，准备好后说「跟拍中央目标」，或告诉我需要追踪的物体名称（如人脸、水杯）。")])
+            miss_msg = _hw_missing_reply(["camera", "arm"], "视觉跟拍")
+            if miss_msg:
+                return ModelResponse(parts=[TextPart(content=miss_msg)])
+
+        # B601 Baked Emotions -> play_emotion(emotion=...)
         for kws, emo in (
-            (("点个头", "点头", "nod"), "nod"),
-            (("摇个头", "摇头", "shake"), "shake"),
-            (("心情不太好", "不开心", "难过", "有点累", "安慰"), "comfort"),
+            (("心情不太好", "不开心", "有点累", "安慰", "安抚", "平静", "冷静", "放松", "calm", "comfort"), "calm"),
+            (("难过", "伤心", "委屈", "沮丧", "sad"), "sad"),
+            (("害怕", "紧张", "退缩", "胆小", "吓坏", "afraid", "scared", "fear"), "afraid"),
+            (("生气", "愤怒", "不满", "气愤", "摇个头", "摇头", "angry", "shake"), "angry"),
+            (("惊讶", "吃惊", "吓一跳", "惊喜", "surprised", "surprise"), "surprised"),
+            (("好奇", "张望", "curious"), "curious"),
+            (
+                ("开心", "高兴", "快乐", "愉悦", "挥挥手", "挥手", "打招呼", "打个招呼", "点个头", "点头", "happy", "wave", "nod", "say hello"),
+                "happy",
+            ),
+            (("中性情绪", "中性姿态", "情绪待机", "neutral"), "neutral"),
         ):
-            if any(k in low for k in kws) and "express_emotion" in available_names:
+            if any(k in low for k in kws) and "play_emotion" in available_names:
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name="express_emotion",
+                            tool_name="play_emotion",
                             args={"emotion": emo, "wait": wait_for_completion},
                             tool_call_id="call_emo_1",
                         )
                     ]
                 )
 
-        # Perception: locate specific object OR detect all desk objects -> Direct Tool Call
+        # Perception: locate specific object (sim) OR inspect desk via camera/VLM -> vision_inspect
         if any(
             k in low
             for k in (
@@ -424,11 +1029,11 @@ def _build_simulation_mcp_model(
                         )
                     ]
                 )
-            if "detect_objects" in available_names:
+            if "vision_inspect" in available_names:
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name="detect_objects",
+                            tool_name="vision_inspect",
                             args={"analyze_with_vlm": True, "query": user_text, "wait": wait_for_completion},
                             tool_call_id="call_det_1",
                         )
@@ -438,16 +1043,22 @@ def _build_simulation_mcp_model(
             if miss_msg:
                 return ModelResponse(parts=[TextPart(content=miss_msg)])
 
-        # Multi-step tidy desk -> Plan-and-Execute DAG via submit_plan
-        if any(k in low for k in ("整理", "收拾", "tidy")) and "submit_plan" in available_names:
+        # Multi-step tidy desk -> Plan-and-Execute DAG via plan_execute (requires sim pick/place tools)
+        if any(k in low for k in ("整理", "收拾", "tidy")) and "plan_execute" in available_names:
             miss_msg = _hw_missing_reply(["camera", "gripper", "arm"], "整理桌面")
             if miss_msg:
                 return ModelResponse(parts=[TextPart(content=miss_msg)])
+            if "pick_object" not in available_names or "place_object" not in available_names:
+                return ModelResponse(
+                    parts=[
+                        TextPart(content="当前实机模式尚未启用 3D 自动抓取与整理技能（待阶段 3 接入真机视觉定位）。")
+                    ]
+                )
             steps: list[dict[str, Any]] = [
                 {
                     "step_id": "s1_scan",
                     "title": "扫描桌面物体",
-                    "skill_id": "perception.detect_objects",
+                    "skill_id": "vision.inspect",
                     "params": {},
                     "depends_on": [],
                     "expected_postconditions": ["world.objects_fresh"],
@@ -469,7 +1080,7 @@ def _build_simulation_mcp_model(
                     {
                         "step_id": pid,
                         "title": f"夹取{label}",
-                        "skill_id": "arm.pick_object",
+                        "skill_id": "sim.pick_object",
                         "params": {"object_id": oid, "speed_scale": 0.55},
                         "depends_on": [prev],
                         "expected_postconditions": ["holding_object"],
@@ -479,7 +1090,7 @@ def _build_simulation_mcp_model(
                     {
                         "step_id": plid,
                         "title": f"放置{label}",
-                        "skill_id": "arm.place_object",
+                        "skill_id": "sim.place_object",
                         "params": {"object_id": oid, "target_zone": zid, "speed_scale": 0.55},
                         "depends_on": [pid],
                         "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
@@ -490,8 +1101,8 @@ def _build_simulation_mcp_model(
                 {
                     "step_id": "s_home",
                     "title": "机械臂复位",
-                    "skill_id": "arm.home",
-                    "params": {},
+                    "skill_id": "arm.control",
+                    "params": {"action": "home"},
                     "depends_on": [prev],
                     "expected_postconditions": ["arm_homed"],
                 }
@@ -499,14 +1110,14 @@ def _build_simulation_mcp_model(
             return ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name="submit_plan",
-                        args={"goal": user_text, "steps": steps, "wait": wait_for_completion},
+                        tool_name="plan_execute",
+                        args={"action": "submit", "goal": user_text, "steps": steps, "wait": wait_for_completion},
                         tool_call_id="call_plan_tidy",
                     )
                 ]
             )
 
-        # Pick-and-place (including clarification follow-up!) -> Plan-and-Execute DAG via submit_plan
+        # Pick-and-place (simulation 3D DAG) -> plan_execute
         target_obj = _detect_alias(user_text, _OBJECT_ALIASES)
         target_zone = _detect_alias(user_text, _ZONE_ALIASES)
         if not target_zone and isinstance(pending, dict) and pending.get("missing_slot") == "target_object":
@@ -523,6 +1134,12 @@ def _build_simulation_mcp_model(
             miss_msg = _hw_missing_reply(["camera", "gripper", "arm"], "视觉抓取/搬运")
             if miss_msg:
                 return ModelResponse(parts=[TextPart(content=miss_msg)])
+            if "pick_object" not in available_names or "place_object" not in available_names:
+                return ModelResponse(
+                    parts=[
+                        TextPart(content="当前实机模式暂未启用 3D 自动抓取搬运技能；您可以先让我前后上下移动或开合夹爪。")
+                    ]
+                )
             if target_obj is None:
                 known = (
                     "、".join(
@@ -545,14 +1162,14 @@ def _build_simulation_mcp_model(
                     {
                         "step_id": "s1_locate_cup",
                         "title": "定位水杯",
-                        "skill_id": "perception.locate_object",
+                        "skill_id": "sim.locate_object",
                         "params": {"target": "cup_1", "refresh_vision": True},
                         "depends_on": [],
                     },
                     {
                         "step_id": "s2_pick_cup",
                         "title": "平稳夹取水杯",
-                        "skill_id": "arm.pick_object",
+                        "skill_id": "sim.pick_object",
                         "params": {"object_id": "cup_1", "speed_scale": speed},
                         "depends_on": ["s1_locate_cup"],
                         "expected_postconditions": ["holding_object"],
@@ -560,7 +1177,7 @@ def _build_simulation_mcp_model(
                     {
                         "step_id": "s3_place_cup",
                         "title": "递送水杯",
-                        "skill_id": "arm.place_object",
+                        "skill_id": "sim.place_object",
                         "params": {"object_id": "cup_1", "target_zone": zid, "speed_scale": speed},
                         "depends_on": ["s2_pick_cup"],
                         "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
@@ -572,14 +1189,14 @@ def _build_simulation_mcp_model(
                     {
                         "step_id": "s1_locate_block",
                         "title": f"定位 {target_obj}",
-                        "skill_id": "perception.locate_object",
+                        "skill_id": "sim.locate_object",
                         "params": {"target": target_obj, "refresh_vision": True},
                         "depends_on": [],
                     },
                     {
                         "step_id": "s2_pick_block",
                         "title": f"夹取 {target_obj}",
-                        "skill_id": "arm.pick_object",
+                        "skill_id": "sim.pick_object",
                         "params": {"object_id": target_obj},
                         "depends_on": ["s1_locate_block"],
                         "expected_postconditions": ["holding_object"],
@@ -588,19 +1205,19 @@ def _build_simulation_mcp_model(
                     {
                         "step_id": "s3_place_block",
                         "title": f"放到 {_zone_label(zid)}",
-                        "skill_id": "arm.place_object",
+                        "skill_id": "sim.place_object",
                         "params": {"object_id": target_obj, "target_zone": zid},
                         "depends_on": ["s2_pick_block"],
                         "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
                         "on_failure": "abort",
                     },
                 ]
-            if "submit_plan" in available_names:
+            if "plan_execute" in available_names:
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name="submit_plan",
-                            args={"goal": user_text, "steps": steps, "wait": wait_for_completion},
+                            tool_name="plan_execute",
+                            args={"action": "submit", "goal": user_text, "steps": steps, "wait": wait_for_completion},
                             tool_call_id="call_plan_pnp",
                         )
                     ]
@@ -961,19 +1578,15 @@ class PydanticAIAdapter(AgentAdapter):
                             elif isinstance(ev, FunctionToolResultEvent):
                                 emitted_any = True
                                 part = ev.part
-                                content = getattr(part, "content", ev.content)
-                                if isinstance(content, str):
-                                    try:
-                                        content = json.loads(content)
-                                    except json.JSONDecodeError:
-                                        content = {"message": content}
+                                raw_content = getattr(part, "content", ev.content)
+                                content = _extract_tool_return_dict(raw_content)
                                 yield AgentStreamEvent(
                                     event_type="tool_result",
                                     harness_id=self.harness_id,
                                     session_id=session_id,
                                     tool_name=getattr(part, "tool_name", None),
                                     tool_call_id=getattr(part, "tool_call_id", None),
-                                    tool_result=content if isinstance(content, dict) else {"value": content},
+                                    tool_result=content,
                                 )
                             elif isinstance(ev, AgentRunResultEvent):
                                 final_text = str(ev.result.output or "")

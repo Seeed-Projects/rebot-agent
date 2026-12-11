@@ -54,6 +54,7 @@ class ContextBuilder:
             include_safety_sim_tools=self._config.include_safety_sim_tools,
             max_recent_tasks=self._config.max_recent_tasks,
             max_recent_receipts=self._config.max_recent_receipts,
+            memory_query=user_text,
         )
 
         # 1. System Prompt
@@ -119,4 +120,5 @@ class ContextBuilder:
             task_context=task_context,
             user_instruction=user_instruction,
             skill_catalog=list(inputs.get("skill_catalog") or []),
+            persistent_memory=dict(inputs.get("persistent_memory") or {}),
         )

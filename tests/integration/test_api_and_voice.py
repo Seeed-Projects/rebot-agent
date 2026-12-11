@@ -96,7 +96,7 @@ def test_api_interact_skills_safety_estop_and_websocket(tmp_path: Path) -> None:
         assert es.status_code == 200
         assert es.json()["safety"]["state"] == "ESTOP_LATCHED"
 
-        blocked = client.post("/api/v1/skills/arm.home/test", json={"params": {}})
+        blocked = client.post("/api/v1/skills/arm.control/test", json={"params": {"action": "home"}})
         assert blocked.status_code == 200
         assert blocked.json()["ok"] is False
         assert blocked.json()["error_code"] == "SAFETY_BLOCKED"
@@ -106,7 +106,7 @@ def test_api_interact_skills_safety_estop_and_websocket(tmp_path: Path) -> None:
         assert rst.json()["ok"] is True
         assert rst.json()["safety"]["state"] == "SAFE_IDLE"
 
-        ok_test = client.post("/api/v1/skills/arm.home/test", json={"params": {}})
+        ok_test = client.post("/api/v1/skills/arm.control/test", json={"params": {"action": "home"}})
         assert ok_test.status_code == 200
         assert ok_test.json()["ok"] is True
 

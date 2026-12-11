@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { Cpu, PlugZap, Plus, Radar, RefreshCw, RotateCcw, ShieldAlert, Trash2, Wrench } from "lucide-react";
+import React from "react";
+import { Cpu, PlugZap, RefreshCw, ShieldAlert, Wrench } from "lucide-react";
 import { api, type SystemOverview, type WorldPayload } from "../api/client";
 import { DeskMap } from "../components/DeskMap";
 import { StatusBadge } from "../components/StatusBadge";
@@ -9,15 +9,16 @@ interface Props {
   world: WorldPayload | null;
   onRefresh: () => void;
   onOpenAgent?: () => void;
+  onOpenHardware?: () => void;
 }
 
-export const OverviewPage: React.FC<Props> = ({ overview, world, onRefresh, onOpenAgent }) => {
-  const [hwBusy, setHwBusy] = useState(false);
-  const [hwNotice, setHwNotice] = useState<string | null>(null);
-  const [customId, setCustomId] = useState("");
-  const [customLabel, setCustomLabel] = useState("");
-  const [customCaps, setCustomCaps] = useState("");
-
+export const OverviewPage: React.FC<Props> = ({
+  overview,
+  world,
+  onRefresh,
+  onOpenAgent,
+  onOpenHardware,
+}) => {
   if (!overview) {
     return <div className="p-6 text-slate-400">正在加载系统概览...</div>;
   }
@@ -27,95 +28,23 @@ export const OverviewPage: React.FC<Props> = ({ overview, world, onRefresh, onOp
   const hwProfile = overview.hardware_profile;
   const peripheralList = hwProfile ? Object.values(hwProfile.peripherals) : [];
   const installedCount = peripheralList.filter((p) => p.installed).length;
+  const onlineCount = peripheralList.filter((p) => p.installed && p.status === "online").length;
 
   const handleResetScene = async () => {
     await api.simResetScene();
     onRefresh();
   };
 
-  const handleTogglePeripheral = async (pid: string, nextInstalled: boolean) => {
-    setHwBusy(true);
-    setHwNotice(null);
-    try {
-      const res = await api.updateHardwareProfile([{ peripheral_id: pid, installed: nextInstalled }]);
-      const blocked = res.unavailable_tools.length;
-      setHwNotice(
-        `已${nextInstalled ? "启用装配" : "设为未装配"}「${pid}」；MCP 工具与 6 段 Context 已实时同步（当前受限工具 ${blocked} 个）。`
-      );
-      onRefresh();
-    } catch (err) {
-      setHwNotice(`更新外设失败：${String(err)}`);
-    } finally {
-      setHwBusy(false);
-    }
-  };
-
-  const handleProbeHardware = async () => {
-    setHwBusy(true);
-    setHwNotice(null);
-    try {
-      await api.probeHardware();
-      setHwNotice("已完成本机摄像头 / ReSpeaker 麦阵实时探测并同步硬件能力档案。");
-      onRefresh();
-    } catch (err) {
-      setHwNotice(`探测失败：${String(err)}`);
-    } finally {
-      setHwBusy(false);
-    }
-  };
-
-  const handleResetHardware = async () => {
-    setHwBusy(true);
-    setHwNotice(null);
-    try {
-      await api.resetHardwareProfile();
-      setHwNotice("已恢复出厂默认硬件装配配置。");
-      onRefresh();
-    } finally {
-      setHwBusy(false);
-    }
-  };
-
-  const handleAddCustomPeripheral = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const pid = customId.trim();
-    if (!pid) return;
-    setHwBusy(true);
-    setHwNotice(null);
-    try {
-      const caps = customCaps
-        .split(",")
-        .map((c) => c.trim())
-        .filter(Boolean);
-      await api.updateHardwareProfile([
-        {
-          peripheral_id: pid,
-          kind: "custom",
-          label: customLabel.trim() || pid,
-          installed: true,
-          safety_critical: false,
-          capabilities: caps.length > 0 ? caps : [pid],
-        },
-      ]);
-      setCustomId("");
-      setCustomLabel("");
-      setCustomCaps("");
-      setHwNotice(`已添加并装配自定义外设「${pid}」。`);
-      onRefresh();
-    } catch (err) {
-      setHwNotice(`添加失败：${String(err)}`);
-    } finally {
-      setHwBusy(false);
-    }
-  };
-
   return (
     <div className="space-y-5">
       {/* Top KPI Cards */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+        <div
+          onClick={onOpenHardware}
+          className="cursor-pointer rounded-xl border border-slate-800 bg-slate-900/70 p-4 transition hover:border-sky-500/40"
+        >
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>机械臂在线状态</span>
+            <span>机械臂与外设状态</span>
             <Wrench className="h-4 w-4 text-sky-400" />
           </div>
           <div className="mt-2 flex items-center gap-2">
@@ -123,8 +52,16 @@ export const OverviewPage: React.FC<Props> = ({ overview, world, onRefresh, onOp
             <StatusBadge value={overview.system.is_simulation ? "SIMULATION" : "HARDWARE"} />
           </div>
           <div className="mt-1 text-xs text-slate-400">
-            {overview.system.hardware_model} · {overview.system.adapter}
+            {overview.system.hardware_model} · 在线外设 {onlineCount}/{installedCount}
           </div>
+          {!overview.system.arm_online && overview.system.arm_connect_error && (
+            <div
+              className="mt-1 truncate text-[11px] text-rose-300"
+              title={overview.system.arm_connect_error}
+            >
+              离线原因：{overview.system.arm_connect_error}
+            </div>
+          )}
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
@@ -176,147 +113,41 @@ export const OverviewPage: React.FC<Props> = ({ overview, world, onRefresh, onOp
         </div>
       </div>
 
+      {/* Quick Link Banner to Unified Hardware Devices Page */}
+      {onOpenHardware && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-slate-300">
+            <Cpu className="h-4 w-4 text-sky-400 shrink-0" />
+            <span>
+              机械臂各关节位置/校零、USB 摄像头设备号预览与 ReSpeaker XVF3800 麦阵控制已统一归入「设备硬件」页。
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenHardware}
+            className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1 font-medium text-sky-200 hover:bg-sky-500/25"
+          >
+            打开设备硬件页 →
+          </button>
+        </div>
+      )}
+
       {/* Main Split: 2D Desk Map + Active Task / Arm Telemetry */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
         <div className="lg:col-span-2 space-y-3">
           <DeskMap world={world} onWorkspaceChanged={onRefresh} />
           {overview.system.is_simulation && (
             <div className="flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
-              <span>当前处于桌面仿真模式（SIMULATION），Layer-1 真实硬件安全核验状态：{overview.safety.layer1_safety_record.verified ? "已核验" : "待实机核验"}。</span>
+              <span>
+                当前处于桌面仿真模式（SIMULATION），Layer-1 真实硬件安全核验状态：
+                {overview.safety.layer1_safety_record.verified ? "已核验" : "待实机核验"}。
+              </span>
               <button
                 onClick={handleResetScene}
                 className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-2.5 py-1 font-medium text-amber-100 hover:bg-amber-500/30"
               >
                 <RefreshCw className="h-3.5 w-3.5" /> 重置模拟桌面
               </button>
-            </div>
-          )}
-
-          {/* Dynamic Hardware Attachment & Capability Profile Panel */}
-          {hwProfile && (
-            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-xs space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-100">
-                    实际硬件装配与能力档案 (Hardware Profile)
-                  </h3>
-                  <p className="text-[11px] text-slate-400">
-                    {hwProfile.summary_text} 未装配外设依赖的工具将自动从 MCP 隐藏，并在 ToolRuntime / DAG 校验门禁拦截。
-                  </p>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    disabled={hwBusy}
-                    onClick={() => void handleProbeHardware()}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-                  >
-                    <Radar className="h-3.5 w-3.5 text-sky-400" /> 探测外设
-                  </button>
-                  <button
-                    disabled={hwBusy}
-                    onClick={() => void handleResetHardware()}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-700 disabled:opacity-50"
-                  >
-                    <RotateCcw className="h-3 w-3" /> 恢复默认
-                  </button>
-                </div>
-              </div>
-
-              {hwNotice && (
-                <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-[11px] text-sky-200">
-                  {hwNotice}
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
-                {peripheralList.map((p) => {
-                  const statusTone =
-                    p.status === "online"
-                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                      : p.status === "not_installed"
-                        ? "border-slate-700 bg-slate-800/70 text-slate-400"
-                        : "border-rose-500/40 bg-rose-500/10 text-rose-300";
-                  return (
-                    <div
-                      key={p.peripheral_id}
-                      className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 space-y-1.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <div className="font-medium text-slate-100">{p.label}</div>
-                          <div className="font-mono text-[10px] text-slate-500">{p.peripheral_id}</div>
-                        </div>
-                        <span className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${statusTone}`}>
-                          {p.status}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap gap-1">
-                        {p.capabilities.map((cap) => (
-                          <span
-                            key={cap}
-                            className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
-                          >
-                            {cap}
-                          </span>
-                        ))}
-                      </div>
-                      {p.reason && <div className="text-[10px] text-amber-300/90">{p.reason}</div>}
-                      <div className="flex items-center justify-between pt-1 border-t border-slate-800/80">
-                        <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            disabled={hwBusy || p.peripheral_id === "arm"}
-                            checked={p.installed}
-                            onChange={(e) => void handleTogglePeripheral(p.peripheral_id, e.target.checked)}
-                          />
-                          <span>{p.installed ? "已装配" : "未装配"}</span>
-                        </label>
-                        {p.kind === "custom" && (
-                          <button
-                            disabled={hwBusy}
-                            onClick={async () => {
-                              await api.deleteHardwarePeripheral(p.peripheral_id);
-                              onRefresh();
-                            }}
-                            className="text-rose-400 hover:text-rose-300"
-                            title="删除自定义外设"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <form onSubmit={(e) => void handleAddCustomPeripheral(e)} className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-800">
-                <input
-                  value={customId}
-                  onChange={(e) => setCustomId(e.target.value)}
-                  placeholder="自定义外设 ID，如 suction_cup"
-                  className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-[11px] text-slate-100"
-                />
-                <input
-                  value={customLabel}
-                  onChange={(e) => setCustomLabel(e.target.value)}
-                  placeholder="显示名称，如 真空吸盘"
-                  className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-100"
-                />
-                <input
-                  value={customCaps}
-                  onChange={(e) => setCustomCaps(e.target.value)}
-                  placeholder="能力标签 (逗号分隔，留空同 ID)"
-                  className="flex-1 min-w-[160px] rounded border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-[11px] text-slate-100"
-                />
-                <button
-                  type="submit"
-                  disabled={hwBusy || !customId.trim()}
-                  className="inline-flex items-center gap-1 rounded bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-50"
-                >
-                  <Plus className="h-3 w-3" /> 添加外设
-                </button>
-              </form>
             </div>
           )}
         </div>
@@ -354,7 +185,11 @@ export const OverviewPage: React.FC<Props> = ({ overview, world, onRefresh, onOp
               <span>夹爪开度: {(overview.world_summary.gripper_feedback.open_ratio * 100).toFixed(0)}%</span>
               <span>
                 持物观测:{" "}
-                <strong className={overview.world_summary.gripper_feedback.is_holding_detected ? "text-emerald-400" : "text-slate-300"}>
+                <strong
+                  className={
+                    overview.world_summary.gripper_feedback.is_holding_detected ? "text-emerald-400" : "text-slate-300"
+                  }
+                >
                   {overview.world_summary.gripper_feedback.is_holding_detected
                     ? overview.world_summary.gripper_feedback.held_object_hint || "已夹持"
                     : "空爪"}

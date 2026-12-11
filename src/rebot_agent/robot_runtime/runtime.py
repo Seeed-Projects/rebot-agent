@@ -23,6 +23,7 @@ from rebot_agent.hardware.base import RobotAdapter
 from rebot_agent.hardware.mock_robot import MockRobotAdapter
 from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
 from rebot_agent.hardware.ros2_bridge import Ros2RobotAdapter
+from rebot_agent.memory.store import MemoryStore
 from rebot_agent.robot_runtime.hardware_profile import HardwareProfileManager
 from rebot_agent.robot_runtime.lease import CallerContext, ControlLeaseManager
 from rebot_agent.robot_runtime.skills.manager import SkillManager
@@ -31,17 +32,21 @@ from rebot_agent.robot_runtime.tools.models import ToolCallResult
 from rebot_agent.robot_runtime.tools.registry import ToolRegistry
 from rebot_agent.robot_runtime.tools.runtime import ToolRuntime
 from rebot_agent.safety.supervisor import SafetySupervisor
-from rebot_agent.skills.mock.manipulation_skills import (
-    HomeArmSkill,
-    MoveToPoseSkill,
-    PickObjectSkill,
-    PlaceObjectSkill,
+from rebot_agent.skills.builtin import (
+    ArmControlSkill,
+    EmotionPlaySkill,
+    GripperControlSkill,
+    InteractionControlSkill,
+    NanoTrackSkill,
+    VisionInspectSkill,
 )
-from rebot_agent.skills.mock.perception_skills import DetectObjectsSkill, LocateObjectSkill
 from rebot_agent.skills.observation import ObservationAdapter
 from rebot_agent.skills.package_manager import SkillPackageManager
 from rebot_agent.skills.registry import SkillRegistry
 from rebot_agent.skills.remote_registry import RemoteSkillRegistryClient
+from rebot_agent.vision.detectors import UnifiedObjectDetector, VlmGrounder
+from rebot_agent.vision.models import resolve_vision_models_dir
+from rebot_agent.vision.tracking_session import TrackingSessionController
 from rebot_agent.world.state_store import WorldStateStore
 
 logger = logging.getLogger("rebot_agent.robot_runtime")
@@ -64,6 +69,7 @@ class RobotRuntime:
         log_buffer: RedactingLogBuffer | None = None,
         replan_callback: ReplanCallback | None = None,
         vision_inspector: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None,
+        vision_grounder: VlmGrounder | None = None,
     ) -> None:
         self.config = config or load_config(config_path=config_path, root_dir=root_dir)
         self._root_dir = Path(root_dir) if root_dir is not None else Path.cwd()
@@ -100,6 +106,19 @@ class RobotRuntime:
             root_dir=self._root_dir,
         )
 
+        # Reusable Vision Detection Engine (YuNet + YOLOv8n + VLM Grounding) & Live Tracking Session Controller
+        self.vision_models_dir = resolve_vision_models_dir(
+            self.config, data_dir=self._data_dir, root_dir=self._root_dir
+        )
+        self.object_detector = UnifiedObjectDetector(
+            self.vision_models_dir,
+            yolo_conf_thresh=self.config.vision.yolo_conf_thresh,
+            yolo_iou_thresh=self.config.vision.yolo_iou_thresh,
+            face_conf_thresh=self.config.vision.face_conf_thresh,
+            vlm_grounder=vision_grounder,
+        )
+        self.tracking_session = TrackingSessionController(self.event_bus)
+
         # Executable Skill SDK Registry + Dynamic .zip Package Manager + Remote Skill Hub
         self.skills = SkillRegistry()
         self._register_default_skills()
@@ -114,8 +133,14 @@ class RobotRuntime:
             root_dir=self._root_dir,
         )
 
-        # Control Lease Arbiter + HardwareProfileManager + Unified ToolManager + Unified SkillManager
+        # Control Lease Arbiter + HardwareProfileManager + Persistent MEMORY.md Store + Unified ToolManager + SkillManager
         self.leases = ControlLeaseManager()
+        self.memory = MemoryStore(
+            self.config.memory,
+            data_dir=self._data_dir,
+            secrets=self.secrets,
+            event_bus=self.event_bus,
+        )
         self.hardware_profile = HardwareProfileManager(
             self.config,
             self.robot,
@@ -160,6 +185,7 @@ class RobotRuntime:
         register_builtin_runtime_tools(self, self.tool_registry)
 
         self._started = False
+        self.robot_connect_error: str | None = None
 
     @property
     def data_dir(self) -> Path:
@@ -178,35 +204,41 @@ class RobotRuntime:
         if kind == "mock":
             return MockRobotAdapter(self.config, motion_step_delay_sec=motion_step_delay_sec)
         if kind in ("rebot_b601_dm", "rebot_b601_rs"):
-            return ReBotB601Adapter(self.config)
+            return ReBotB601Adapter(self.config, root_dir=self._root_dir)
         if kind == "ros2":
             return Ros2RobotAdapter(self.config)
         return MockRobotAdapter(self.config, motion_step_delay_sec=motion_step_delay_sec)
 
     def _register_default_skills(self) -> None:
-        self.skills.register(DetectObjectsSkill())
-        self.skills.register(LocateObjectSkill())
-        self.skills.register(MoveToPoseSkill())
-        self.skills.register(PickObjectSkill())
-        self.skills.register(PlaceObjectSkill())
-        self.skills.register(HomeArmSkill())
-
-        try:
-            from rebot_agent.skills.examples.desk_greeting_skill import DeskGreetingSkill
-            from rebot_agent.skills.mock.emotion_skills import ExpressEmotionSkill
-            from rebot_agent.skills.mock.safety_sim_skills import (
-                SimulateEstopSkill,
-                SimulateObstacleSkill,
+        # 1. Core built-in production/hybrid skills (real B601 hardware + desktop simulation)
+        self.skills.register(ArmControlSkill())
+        self.skills.register(GripperControlSkill())
+        self.skills.register(EmotionPlaySkill(model_name=self.config.hardware.model_name))
+        self.skills.register(InteractionControlSkill())
+        self.skills.register(VisionInspectSkill())
+        self.skills.register(
+            NanoTrackSkill(
+                self.calibration,
+                self.config.hardware.model_name,
+                models_dir=self.vision_models_dir,
+                detector=self.object_detector,
+                session=self.tracking_session,
+                default_hfov_deg=self.config.vision.default_hfov_deg,
+                allow_nominal_urdf_fallback=self.config.vision.allow_nominal_urdf_fallback,
             )
-            from rebot_agent.skills.mock.tracking_skills import TrackTargetSkill
+        )
 
-            self.skills.register(TrackTargetSkill())
-            self.skills.register(ExpressEmotionSkill())
-            self.skills.register(SimulateObstacleSkill())
-            self.skills.register(SimulateEstopSkill())
-            self.skills.register(DeskGreetingSkill())
-        except ImportError:
-            pass
+        # 2. Simulation-only 3D pick-and-place skills (NEVER registered or exposed on real B601 hardware!)
+        if self.robot.is_simulation:
+            from rebot_agent.skills.simulation import (
+                LocateObjectSkill,
+                PickObjectSkill,
+                PlaceObjectSkill,
+            )
+
+            self.skills.register(LocateObjectSkill())
+            self.skills.register(PickObjectSkill())
+            self.skills.register(PlaceObjectSkill())
 
     async def start(self) -> None:
         if self._started:
@@ -215,7 +247,30 @@ class RobotRuntime:
             self.event_bus.bind_loop(asyncio.get_running_loop())
         except RuntimeError:
             pass
-        self.robot.connect()
+        try:
+            self.robot.connect()
+            self.robot_connect_error = None
+        except Exception as exc:
+            # Degraded startup: allow `rebot-agent serve` & Web UI to launch even if serial/CAN is
+            # unplugged, busy, or Layer-1 is not yet verified. SafetySupervisor enters fail-closed
+            # FAULT_STOP so NO physical motion can execute while offline or unverified.
+            self.robot_connect_error = str(exc)
+            logger.warning(
+                "Robot adapter '%s' failed to connect during startup; starting in degraded offline mode "
+                "(Web UI & diagnostics remain available, physical motion stays blocked): %s",
+                self.robot.adapter_name,
+                exc,
+            )
+            if "Layer-1" in str(exc):
+                logger.warning(
+                    "Hint: `configs/hardware_b601_dm.yaml` is the unverified repo template. "
+                    "For verified local B601-DM hardware, launch with `--config data/hardware_b601_dm_local.yaml`."
+                )
+                # Best-effort zero-torque read-only probe so Web UI immediately shows live joint telemetry
+                try:
+                    await asyncio.to_thread(self.robot.probe_read_only)
+                except Exception:
+                    pass
         self.safety.start()
         self.load_persisted_workspace()
         self.calibration.load_persisted_calibration()
@@ -246,9 +301,77 @@ class RobotRuntime:
         except Exception:
             pass
         self.calibration.close()
+        self.object_detector.close()
         self.safety.stop()
-        self.robot.disconnect()
+        try:
+            self.robot.disconnect()
+        except Exception as exc:
+            logger.warning("Robot disconnect during shutdown raised error: %s", exc)
         self._started = False
+
+    async def reconnect_robot(self, *, serial_port: str | None = None) -> dict[str, Any]:
+        """Attempt to (re-)connect the robot adapter and recover SafetySupervisor if healthy."""
+        try:
+            await self.executor.soft_stop_all(reason="Reconnecting robot adapter")
+        except Exception:
+            pass
+        if serial_port is not None:
+            t = dict(self.config.hardware.transport or {})
+            t["serial_port"] = serial_port.strip() or "auto"
+            self.config.hardware.transport = t
+        try:
+            await asyncio.to_thread(self.robot.disconnect)
+        except Exception:
+            pass
+        try:
+            await asyncio.to_thread(self.robot.connect)
+            self.robot_connect_error = None
+        except Exception as exc:
+            self.robot_connect_error = str(exc)
+            self.hardware_profile.refresh_world_snapshot()
+            return {
+                "ok": False,
+                "connected": self.robot.is_online(),
+                "connect_error": self.robot_connect_error,
+                "message": f"机械臂重连失败：{exc}",
+                "diagnostics": self.robot.read_motor_diagnostics(),
+            }
+
+        # Clear any zero-calibration motion block and re-run safety self-check so SafetySupervisor
+        # exits startup offline FAULT_STOP / RECOVERY_REQUIRED cleanly.
+        self.safety.unblock_motion()
+        reset_ok = False
+        reset_msg = "已连接"
+        try:
+            reset_ok, reset_msg = await asyncio.to_thread(
+                self.safety.reset_safety,
+                operator="hardware_reconnect",
+                reason="Operator reconnected robot arm from console",
+            )
+        except Exception as exc:
+            logger.warning("Safety reset after hardware reconnect failed: %s", exc)
+            reset_msg = str(exc)
+
+        self.hardware_profile.refresh_world_snapshot()
+        await self.event_bus.publish(
+            "hardware.reconnected",
+            {
+                "adapter": self.robot.adapter_name,
+                "connected": self.robot.is_online(),
+                "safety_state": self.safety.state.value,
+                "safety_reset_ok": reset_ok,
+            },
+            source="robot_runtime",
+        )
+        return {
+            "ok": True,
+            "connected": self.robot.is_online(),
+            "connect_error": None,
+            "safety_state": self.safety.state.value,
+            "safety_reset_ok": reset_ok,
+            "message": f"机械臂已成功连接（安全状态：{self.safety.state.value}，{reset_msg}）。",
+            "diagnostics": self.robot.read_motor_diagnostics(),
+        }
 
     async def call_tool(
         self,

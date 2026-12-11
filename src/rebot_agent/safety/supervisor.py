@@ -73,6 +73,7 @@ class SafetySupervisor:
         self._monitor_thread: threading.Thread | None = None
         self._last_monitor_tick: float = time.monotonic()
         self._last_monitor_interval_ms: float = 0.0
+        self._collision_over_ticks: int = 0
         self._last_stop_metrics: dict[str, float | None] = {
             "event_to_stop_cmd_ms": None,
             "event_to_rest_ms": None,
@@ -281,19 +282,28 @@ class SafetySupervisor:
             self.trigger_fault_stop("watchdog", f"Watchdog timeout: {names}", trigger_ts=now)
             return
 
-        # 4. Collision torque & joint limit check
-        max_torque = max((abs(t) for t in arm.joint_torques_nm), default=0.0)
-        if max_torque >= self._config.safety.collision_torque_threshold_nm:
-            self.trigger_fault_stop(
-                "collision_detector",
-                f"Collision torque threshold exceeded ({max_torque:.2f}Nm >= {self._config.safety.collision_torque_threshold_nm:.2f}Nm)",
-                trigger_ts=now,
-            )
-            return
+        # 4. Collision torque (per-joint configurable thresholds + short debounce) & joint limit check
+        violation = self._find_collision_torque_violation(arm.joint_torques_nm)
+        if violation is not None:
+            j_idx, abs_t, thresh = violation
+            self._collision_over_ticks += 1
+            req_ticks = max(1, int(self._config.safety.collision_torque_debounce_ticks))
+            if self._collision_over_ticks >= req_ticks:
+                self._collision_over_ticks = 0
+                self.trigger_fault_stop(
+                    "collision_detector",
+                    f"Collision torque threshold exceeded on J{j_idx + 1} ({abs_t:.2f}Nm >= {thresh:.2f}Nm)",
+                    trigger_ts=now,
+                )
+                return
+        else:
+            self._collision_over_ticks = 0
 
         limits = self._config.hardware.arm_limits
+        # Allow a small live-encoder deadband (0.06 rad ≈ 3.4°) for resting zero sag (e.g. B601-DM J2/J3 at 0.0);
+        # MotionGuard still strictly enforces commanded targets within [joint_min_rad, joint_max_rad].
         for idx, pos in enumerate(arm.joint_positions_rad):
-            if pos < limits.joint_min_rad[idx] - 0.02 or pos > limits.joint_max_rad[idx] + 0.02:
+            if pos < limits.joint_min_rad[idx] - 0.06 or pos > limits.joint_max_rad[idx] + 0.06:
                 self.trigger_fault_stop(
                     "joint_limit_monitor",
                     f"Joint J{idx + 1} exceeded safe angle limit ({pos:.3f}rad)",
@@ -329,6 +339,29 @@ class SafetySupervisor:
             elif self._state == SafetyState.SAFE_ACTIVE and not arm.is_moving and self._active_motion_count == 0:
                 self._transition_locked(SafetyState.SAFE_IDLE, "safety_monitor", "Arm stationary")
 
+    def _joint_collision_threshold(self, idx: int) -> float:
+        per_joint = self._config.safety.collision_torque_thresholds_nm
+        if per_joint and idx < len(per_joint):
+            return float(per_joint[idx])
+        return float(self._config.safety.collision_torque_threshold_nm)
+
+    def _effective_collision_thresholds(self) -> list[float]:
+        dof = max(1, int(self._config.hardware.arm_limits.dof))
+        return [round(self._joint_collision_threshold(i), 3) for i in range(dof)]
+
+    def _find_collision_torque_violation(self, torques_nm: list[float]) -> tuple[int, float, float] | None:
+        worst: tuple[int, float, float] | None = None
+        worst_excess = 0.0
+        for idx, raw_t in enumerate(torques_nm):
+            abs_t = abs(float(raw_t))
+            thresh = self._joint_collision_threshold(idx)
+            if abs_t >= thresh:
+                excess = abs_t - thresh
+                if worst is None or excess > worst_excess:
+                    worst = (idx, abs_t, thresh)
+                    worst_excess = excess
+        return worst
+
     def _can_enter_recovery(self, sensors: dict[str, Any], obstacles: list[Any], arm: Any) -> bool:
         if self._robot.is_hardware_estop_active():
             return False
@@ -338,7 +371,7 @@ class SafetySupervisor:
             return False
         if any(o.distance_m <= self._config.safety.obstacle_stop_distance_m for o in obstacles):
             return False
-        if max((abs(t) for t in arm.joint_torques_nm), default=0.0) >= self._config.safety.collision_torque_threshold_nm:
+        if self._find_collision_torque_violation(arm.joint_torques_nm) is not None:
             return False
         if not arm.controller_stopped:
             return False
@@ -500,8 +533,14 @@ class SafetySupervisor:
             return False, f"Cannot reset while sensor(s) offline: {offline}"
         if any(o.distance_m <= self._config.safety.obstacle_stop_distance_m for o in obstacles):
             return False, "Cannot reset while obstacle remains inside STOP zone."
-        if max((abs(t) for t in arm.joint_torques_nm), default=0.0) >= self._config.safety.collision_torque_threshold_nm:
-            return False, "Cannot reset while collision torque remains above threshold."
+        violation = self._find_collision_torque_violation(arm.joint_torques_nm)
+        if violation is not None:
+            j_idx, abs_t, thresh = violation
+            return (
+                False,
+                f"Cannot reset while collision torque remains above threshold on J{j_idx + 1} "
+                f"({abs_t:.2f}Nm >= {thresh:.2f}Nm).",
+            )
 
         try:
             self._robot.clear_estop_latch()
@@ -509,6 +548,7 @@ class SafetySupervisor:
             return False, str(exc)
 
         with self._lock:
+            self._collision_over_ticks = 0
             self._transition_locked(
                 SafetyState.RECOVERY_REQUIRED,
                 operator,
@@ -675,6 +715,8 @@ class SafetySupervisor:
                 "last_monitor_interval_ms": round(self._last_monitor_interval_ms, 3),
                 "monitor_heartbeat_age_ms": round((time.monotonic() - self._last_monitor_tick) * 1000.0, 3),
                 "last_stop_metrics": dict(self._last_stop_metrics),
+                "collision_torque_thresholds_nm": self._effective_collision_thresholds(),
+                "collision_torque_debounce_ticks": max(1, int(self._config.safety.collision_torque_debounce_ticks)),
                 "watchdog_ages_sec": self._watchdog.snapshot(),
                 "layer1_safety_record": self._config.hardware.layer1_safety_record.model_dump(),
                 "simulation_mode": self._robot.is_simulation,

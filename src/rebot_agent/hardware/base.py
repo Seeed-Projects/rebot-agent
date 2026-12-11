@@ -20,12 +20,18 @@ from rebot_agent.world.models import (
     SensorHealth,
 )
 
+DEFAULT_HOME_JOINTS_RAD: list[float] = [0.0, -0.45, -0.55, 0.20, 0.0, 0.0]
+DEFAULT_PARK_JOINTS_RAD: list[float] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+DEFAULT_LOOK_DESK_JOINTS_RAD: list[float] = [0.0, -1.55, -1.45, 1.47, 0.0, 0.0]
+DEFAULT_LOOK_FORWARD_JOINTS_RAD: list[float] = [0.0, -0.70, -1.00, 0.30, 0.0, 0.0]
+
 
 class MotionCommandType(StrEnum):
     MOVE_POSE = "move_pose"
     MOVE_JOINTS = "move_joints"
     SET_GRIPPER = "set_gripper"
     HOME = "home"
+    PARK = "park"
     EMOTION = "emotion"
     TRACK_STEP = "track_step"
 
@@ -124,6 +130,22 @@ class RobotAdapter(ABC):
     ) -> MotionResult:
         ...
 
+    def stream_joint_target(
+        self,
+        joints_rad: list[float],
+        *,
+        speed_scale: float = 1.0,
+        gripper_open_ratio: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        """Non-blocking continuous joint-target update for high-rate servoing & baked emotion playback.
+
+        Must ALWAYS be invoked through `SafetySupervisor.execute_guarded_motion()`.
+        Adapters without a dedicated streaming control loop fall back safely to `move_joints()`.
+        """
+        _ = gripper_open_ratio
+        return self.move_joints(joints_rad, speed_scale=speed_scale, cancel_event=cancel_event)
+
     @abstractmethod
     def set_gripper(
         self,
@@ -141,6 +163,53 @@ class RobotAdapter(ABC):
         cancel_event: threading.Event | None = None,
     ) -> MotionResult:
         ...
+
+    def park(
+        self,
+        *,
+        speed_scale: float = 0.5,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        """Move smoothly to a safe folded/resting park pose prior to disabling torque."""
+        return self.home(speed_scale=speed_scale, cancel_event=cancel_event)
+
+    def get_preset_joints(self, preset: str) -> list[float] | None:
+        """Return configured (or default B601-DM) 6-DOF joint angles in radians for a named preset."""
+        defaults: dict[str, list[float]] = {
+            "home": list(DEFAULT_HOME_JOINTS_RAD),
+            "park": list(DEFAULT_PARK_JOINTS_RAD),
+            "look_desk": list(DEFAULT_LOOK_DESK_JOINTS_RAD),
+            "look_forward": list(DEFAULT_LOOK_FORWARD_JOINTS_RAD),
+        }
+        if preset not in defaults:
+            return None
+        cfg = getattr(self, "_config", None)
+        dof = int(getattr(getattr(getattr(cfg, "hardware", None), "arm_limits", None), "dof", 6))
+        transport = dict(getattr(getattr(cfg, "hardware", None), "transport", None) or {})
+        raw = transport.get(f"{preset}_joints_rad")
+        if isinstance(raw, list) and len(raw) == dof:
+            return [float(v) for v in raw]
+        return defaults[preset][:dof]
+
+    def look_desk(
+        self,
+        *,
+        speed_scale: float = 0.5,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        """Move smoothly to elevated desk-inspection posture (gripper pointing straight down)."""
+        q = self.get_preset_joints("look_desk") or list(DEFAULT_LOOK_DESK_JOINTS_RAD)
+        return self.move_joints(q, speed_scale=speed_scale, cancel_event=cancel_event)
+
+    def look_forward(
+        self,
+        *,
+        speed_scale: float = 0.5,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        """Move smoothly to elevated horizontal forward-looking posture."""
+        q = self.get_preset_joints("look_forward") or list(DEFAULT_LOOK_FORWARD_JOINTS_RAD)
+        return self.move_joints(q, speed_scale=speed_scale, cancel_event=cancel_event)
 
     @abstractmethod
     def soft_stop(self) -> float:
@@ -161,3 +230,75 @@ class RobotAdapter(ABC):
     @abstractmethod
     def clear_estop_latch(self) -> None:
         ...
+
+    # --- Optional Per-Motor Diagnostics, Free-Drive & Zero Calibration Hooks ---
+
+    def read_motor_diagnostics(self) -> dict[str, Any]:
+        """Return per-joint/gripper motor position, torque, limits & connection diagnostics."""
+        arm = self.read_arm_state()
+        grip = self.read_gripper_feedback()
+        motors: list[dict[str, Any]] = []
+        for idx, pos in enumerate(arm.joint_positions_rad):
+            vel = arm.joint_velocities_rad_s[idx] if idx < len(arm.joint_velocities_rad_s) else 0.0
+            tau = arm.joint_torques_nm[idx] if idx < len(arm.joint_torques_nm) else 0.0
+            motors.append(
+                {
+                    "name": f"joint{idx + 1}",
+                    "label": f"J{idx + 1}",
+                    "motor_id": f"0x{idx + 1:02X}",
+                    "model": "sim",
+                    "online": self.is_online(),
+                    "status_code": 1 if self.is_online() else 0,
+                    "status_label": "ENABLED" if self.is_online() else "OFFLINE",
+                    "pos_rad": round(float(pos), 5),
+                    "pos_deg": round(float(pos) * 180.0 / 3.141592653589793, 2),
+                    "vel_rad_s": round(float(vel), 4),
+                    "torque_nm": round(float(tau), 3),
+                    "t_mos_c": None,
+                    "t_rotor_c": None,
+                    "min_rad": -3.14,
+                    "max_rad": 3.14,
+                    "within_limits": True,
+                }
+            )
+        return {
+            "adapter": self.adapter_name,
+            "is_simulation": self.is_simulation,
+            "connected": self.is_online(),
+            "torque_enabled": self.is_online(),
+            "zero_mode": False,
+            "connect_error": None,
+            "serial_port": None,
+            "available_ports": [],
+            "gripper_closed_rad": 0.0,
+            "gripper_open_rad": 1.0,
+            "gripper_open_ratio": grip.open_ratio,
+            "ee_pose": arm.ee_pose.model_dump(),
+            "motors": motors,
+        }
+
+    def probe_read_only(self, *, serial_port: str | None = None) -> dict[str, Any]:
+        """Zero-torque read-only bus telemetry refresh."""
+        return self.read_motor_diagnostics()
+
+    def set_torque_enabled(self, enabled: bool) -> dict[str, Any]:
+        """Enable or disable motor torque (disabled = free-drive for safe manual zeroing)."""
+        return {"ok": False, "message": f"Adapter '{self.adapter_name}' does not support torque toggling."}
+
+    def zero_joints(
+        self,
+        joint_names: list[str] | None = None,
+        *,
+        serial_port: str | None = None,
+    ) -> dict[str, Any]:
+        """Set current physical joint position(s) as motor software zero."""
+        return {"ok": False, "message": f"Adapter '{self.adapter_name}' does not support joint zeroing."}
+
+    def calibrate_gripper_endpoint(
+        self,
+        endpoint: str,
+        *,
+        rad: float | None = None,
+    ) -> dict[str, Any]:
+        """Record current (or provided) gripper motor angle as 'closed' or 'open' endpoint."""
+        return {"ok": False, "message": f"Adapter '{self.adapter_name}' does not support gripper calibration."}

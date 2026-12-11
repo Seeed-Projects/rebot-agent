@@ -185,39 +185,27 @@ class IntentRouter:
                 latency_ms=self._record_latency(t0),
             )
 
-        if any(k in low for k in ("点个头", "点头", "nod")):
-            return IntentResult(
-                intent_type=IntentType.EMOTION,
-                confidence=0.97,
-                fast_path=True,
-                goal=clean,
-                emotion="nod",
-                priority=65,
-                route_source="rule",
-                latency_ms=self._record_latency(t0),
-            )
-        if any(k in low for k in ("摇个头", "摇头", "shake")):
-            return IntentResult(
-                intent_type=IntentType.EMOTION,
-                confidence=0.97,
-                fast_path=True,
-                goal=clean,
-                emotion="shake",
-                priority=65,
-                route_source="rule",
-                latency_ms=self._record_latency(t0),
-            )
-        if any(k in low for k in ("心情不太好", "不开心", "难过", "有点累", "安慰")):
-            return IntentResult(
-                intent_type=IntentType.EMOTION,
-                confidence=0.95,
-                fast_path=True,
-                goal=clean,
-                emotion="comfort",
-                priority=60,
-                route_source="rule",
-                latency_ms=self._record_latency(t0),
-            )
+        for emo_kws, emo_name, prio in (
+            (("心情不太好", "不开心", "有点累", "安慰", "安抚", "平静", "calm"), "calm", 60),
+            (("难过", "伤心", "sad"), "sad", 60),
+            (("害怕", "退缩", "afraid", "scared"), "afraid", 65),
+            (("生气", "愤怒", "摇个头", "摇头", "angry", "shake"), "angry", 65),
+            (("惊讶", "吃惊", "surprised"), "surprised", 65),
+            (("好奇", "curious"), "curious", 65),
+            (("开心", "高兴", "挥手", "打招呼", "点个头", "点头", "happy", "nod", "wave"), "happy", 65),
+            (("中性情绪", "neutral"), "neutral", 60),
+        ):
+            if any(k in low for k in emo_kws):
+                return IntentResult(
+                    intent_type=IntentType.EMOTION,
+                    confidence=0.96,
+                    fast_path=True,
+                    goal=clean,
+                    emotion=emo_name,
+                    priority=prio,
+                    route_source="rule",
+                    latency_ms=self._record_latency(t0),
+                )
 
         if any(
             k in low

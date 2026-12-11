@@ -37,6 +37,7 @@ from rebot_agent.calibration.models import (
     HandEyeMode,
     MonoIntrinsicsResult,
     StereoCalibrationResult,
+    StereoCameraSourceType,
     validate_charuco_spec,
 )
 from rebot_agent.calibration.solvers import (
@@ -151,7 +152,18 @@ class CalibrationService:
             data_dir = self._root_dir / data_dir
         self._storage = CalibrationStorage(data_dir / "calibrations")
         saved_cam_cfg = self._storage.load_camera_config()
-        self._camera = StereoCameraManager(robot, saved_cam_cfg or CameraStreamConfig())
+        if saved_cam_cfg is None:
+            if not robot.is_simulation:
+                # Real hardware defaults to monocular USB camera instead of synthetic mock ChArUco
+                saved_cam_cfg = CameraStreamConfig(
+                    camera_mode=CameraMode.MONOCULAR,
+                    source_type=StereoCameraSourceType.USB_MONO,
+                    left_device=0,
+                    right_device=1,
+                )
+            else:
+                saved_cam_cfg = CameraStreamConfig()
+        self._camera = StereoCameraManager(robot, saved_cam_cfg)
 
         self._lock = threading.RLock()
         self._active_bundle: CalibrationBundle | None = None
@@ -162,6 +174,11 @@ class CalibrationService:
     @property
     def camera(self) -> StereoCameraManager:
         return self._camera
+
+    @property
+    def active_bundle(self) -> CalibrationBundle | None:
+        with self._lock:
+            return self._active_bundle.model_copy(deep=True) if self._active_bundle else None
 
     @property
     def storage(self) -> CalibrationStorage:

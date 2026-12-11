@@ -17,7 +17,7 @@ import { StatusBadge } from "../components/StatusBadge";
 const PRIMARY_CAPABILITY_OPTIONS: Array<{ id: string; label: string; desc: string }> = [
   { id: "planning", label: "Pydantic AI 任务规划", desc: "驱动 Pydantic AI 多步骤 DAG 规划与工具编排" },
   { id: "chat", label: "Pydantic AI 对话", desc: "驱动 Pydantic AI 自然语言回复" },
-  { id: "vision_semantic", label: "摄像头视觉 VLM", desc: "设备侧 detect_objects 多模态识图（所有 Harness 共用）" },
+  { id: "vision_semantic", label: "摄像头视觉 VLM", desc: "设备侧 vision_inspect 多模态识图（所有 Harness 共用）" },
 ];
 
 const ADVANCED_CAPABILITY_OPTIONS: Array<{ id: string; label: string }> = [

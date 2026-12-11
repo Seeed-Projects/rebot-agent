@@ -182,14 +182,14 @@ class TaskPlanner:
                 PlanStep(
                     step_id="s1_locate_block",
                     title="定位积木",
-                    skill_id="perception.locate_object",
+                    skill_id="sim.locate_object",
                     params={"target": "block_1", "refresh_vision": True},
                     depends_on=[],
                 ),
                 PlanStep(
                     step_id="s2_pick_block",
                     title="夹取积木",
-                    skill_id="arm.pick_object",
+                    skill_id="sim.pick_object",
                     params={"object_id": "block_1"},
                     depends_on=["s1_locate_block"],
                     expected_postconditions=["holding_object"],
@@ -198,7 +198,7 @@ class TaskPlanner:
                 PlanStep(
                     step_id="s3_place_block",
                     title="放到左侧收纳区",
-                    skill_id="arm.place_object",
+                    skill_id="sim.place_object",
                     params={"object_id": "block_1", "target_zone": target_zone},
                     depends_on=["s2_pick_block"],
                     expected_postconditions=["object_in_target_zone", "gripper_empty"],
@@ -210,13 +210,13 @@ class TaskPlanner:
                 PlanStep(
                     step_id="s1_locate_cup",
                     title="定位水杯",
-                    skill_id="perception.locate_object",
+                    skill_id="sim.locate_object",
                     params={"target": "cup_1", "refresh_vision": True},
                 ),
                 PlanStep(
                     step_id="s2_pick_cup",
                     title="平稳夹取水杯",
-                    skill_id="arm.pick_object",
+                    skill_id="sim.pick_object",
                     params={"object_id": "cup_1", "speed_scale": 0.45},
                     depends_on=["s1_locate_cup"],
                     expected_postconditions=["holding_object"],
@@ -224,7 +224,7 @@ class TaskPlanner:
                 PlanStep(
                     step_id="s3_place_cup",
                     title="递送水杯",
-                    skill_id="arm.place_object",
+                    skill_id="sim.place_object",
                     params={"object_id": "cup_1", "target_zone": "user_handover", "speed_scale": 0.45},
                     depends_on=["s2_pick_cup"],
                     expected_postconditions=["object_in_target_zone", "gripper_empty"],
@@ -235,7 +235,7 @@ class TaskPlanner:
                 PlanStep(
                     step_id="s1_scan",
                     title="扫描桌面物体",
-                    skill_id="perception.detect_objects",
+                    skill_id="vision.inspect",
                     params={},
                     expected_postconditions=["world.objects_fresh"],
                 )
@@ -257,7 +257,7 @@ class TaskPlanner:
                     PlanStep(
                         step_id=pid,
                         title=f"夹取{name}",
-                        skill_id="arm.pick_object",
+                        skill_id="sim.pick_object",
                         params={"object_id": oid, "speed_scale": 0.55},
                         depends_on=[prev],
                         expected_postconditions=["holding_object"],
@@ -267,7 +267,7 @@ class TaskPlanner:
                     PlanStep(
                         step_id=plid,
                         title=f"放置{name}",
-                        skill_id="arm.place_object",
+                        skill_id="sim.place_object",
                         params={"object_id": oid, "target_zone": zid, "speed_scale": 0.55},
                         depends_on=[pid],
                         expected_postconditions=["object_in_target_zone", "gripper_empty"],
@@ -278,8 +278,8 @@ class TaskPlanner:
                 PlanStep(
                     step_id="s_home",
                     title="机械臂复位",
-                    skill_id="arm.home",
-                    params={},
+                    skill_id="arm.control",
+                    params={"action": "home"},
                     depends_on=[prev],
                     expected_postconditions=["arm_homed"],
                 )
@@ -289,7 +289,7 @@ class TaskPlanner:
                 PlanStep(
                     step_id="s1_detect",
                     title="检测桌面环境",
-                    skill_id="perception.detect_objects",
+                    skill_id="vision.inspect",
                     params={},
                 )
             ]

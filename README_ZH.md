@@ -45,12 +45,12 @@
   - **DAG 按需标定与逐步校验**：`PlanValidator` 按步骤校验硬件需求且仅对视觉依赖步骤强校验 `camera_calibrated`，无摄像头/未标定机械臂仍可顺畅执行 `arm.home`、`arm.move_to_pose`、`emotion.express` 等纯运动 DAG。
   - **全链路实时发现与热持久化**：通过 `get_hardware_profile` 工具、MCP 资源 `robot://hardware`、`/api/v1/hardware/*`、CLI `/hardware` 统一管理，配置热持久化至 `data/hardware_profile_custom.yaml`。
 - **双模控制（Direct Tool Calling + 确定性 DAG Plan-and-Execute）**：单步原子调用与多步 DAG（`submit_plan` / `run_skill_workflow`，支持 `$ref` / `$steps.<id>.output.<k>`、环路静态检查、`PHYSICAL_STATE_CHANGE` 禁盲重、资源互斥锁、乐观锁部分重规划 `replace_remaining_plan` 及 `SkillReceipt`/`ObservationAdapter` 分离后置核验）全部共用同一条安全执行链路。
-- **显式 6 段式 Context Builder**：按轮装配带 Token 预算估算的 6 段上下文（`LocalRobotStateSource` 与远程 `McpRobotStateSource` 快照完全等价），显式注入实时硬件档案、受限工具清单、渐进式 `SKILL.md` 目录以及分通道风格约束（`voice` 短句播报 vs `cli`/`web` 结构化回复）。
+- **显式 6 段式 Context Builder 与 `MEMORY.md` 持久化记忆**：按轮装配带 Token 预算估算的 6 段上下文（`LocalRobotStateSource` 与远程 `McpRobotStateSource` 快照完全等价），并从人类可直接编辑热重载的 `data/memory/MEMORY.md` 中按中英文相关性自动召回用户偏好、物体习惯与操作教训（通过 `read_memory` / `save_memory` / `delete_memory` MCP 工具与 `robot://memory` 跨 Pydantic AI / Claude Code / Codex / BYOA 共享，内置近似去重与密钥脱敏，绝不替代实时传感坐标）。
 - **独立 Voice Channel 与 ReSpeaker 硬件音频管线**：支持 ReSpeaker XVF3800 USB 声源定位（DoA）、本地 `openWakeWord` ONNX 唤醒词、VAD、流式 STT/TTS（OpenAI 兼容 / 火山引擎豆包语音 / Edge TTS / Mock）、播报打断（Barge-in）及本地零 LLM 停止/急停直达旁路。
 - **渐进式技能库与 AST 安全审计 `.zip` 插件生态**：统一管理 `SKILL.md` + 声明式 `workflow.json`（自动传递推导所需硬件）与 `.zip` 动态技能插件（Zip-Slip 检查、AST 静态安全审计、SHA-256 远端 Skill Hub 安装发布、热覆盖恢复）及 AI 技能开发 Skill（`.agents/skills/develop-rebot-skill/SKILL.md`）。
 - **可选 8 页面 React Web 控制台与单/双目相机标定**：
   1. **系统概览**：2D 等比例交互桌面态势图 + **实际硬件装配与能力档案**交互面板（外设开关、USB 探测、增删自定义外设）
-  2. **Agent 与 MCP**：聚合为 3 个清晰子标签——**Agent 引擎（Harness 切换）** · **模型池（Pydantic AI / 视觉 VLM，带活跃 Harness 作用范围横幅）** · **MCP Token 签发与 6 段 Context 实时预览**
+  2. **Agent 与 MCP**：聚合为 4 个清晰子标签——**Agent 引擎（Harness 切换）** · **模型池（Pydantic AI / 视觉 VLM，带活跃 Harness 作用范围横幅）** · **MCP Token 签发与 6 段 Context 实时预览** · **持久化记忆（`MEMORY.md` 条目检索与源码直编）**
   3. **语音服务**：ReSpeaker DoA、openWakeWord 唤醒词、STT/TTS 厂商预设与收音测试
   4. **工具与技能**：原子工具（含 `hw:<cap>` 硬件依赖与 `缺硬件 · MCP已隐藏` 徽章）· `SKILL.md` 知识技能 · `.zip` 动态插件
   5. **相机标定**：单/双目 USB 实时预览、机械臂自动多角度采集、ChArUco 内参/双目/手眼标定与验证落盘
@@ -97,7 +97,7 @@ uv run rebot-agent serve --config configs/default.yaml
 ### 方式 B：纯无前端 CLI 运行（零 Web 后端 / 零浏览器依赖）
 
 ```bash
-# 一键启动交互式无前端终端（内置命令：/hardware /harness /context /state /tools /skills /tasks /stop /estop）
+# 一键启动交互式无前端终端（内置命令：/hardware /memory /harness /context /state /tools /skills /tasks /stop /estop）
 uv run rebot-agent run
 
 # 单次命令行控制（支持 --json 输出结构化结果）
@@ -195,6 +195,7 @@ vibe_rebot/
 │   ├── agent/                   # AgentGateway、独立 :8002 服务、Pydantic AI / Claude Code / Codex / 外部适配器
 │   ├── channels/                # 解耦 VoiceChannel、CliChannel、WebChannel
 │   ├── context/                 # 显式 6 段式 ContextBuilder 与本地/MCP 状态源
+│   ├── memory/                  # 人类可直接编辑的 MEMORY.md 持久化记忆库（热重载、中英混合召回、密钥脱敏）
 │   ├── mcp_server/              # 独立 RobotMcpServer（:8001/mcp 与 stdio）、SHA-256 鉴权、RobotMcpClient
 │   ├── robot_runtime/           # 无前端 RobotRuntime、ControlLease、HardwareProfileManager、工具与技能管理
 │   ├── safety/                  # 独立 60Hz SafetySupervisor、MotionGuard、WatchdogMonitor

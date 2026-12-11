@@ -5,9 +5,7 @@ import {
   Compass,
   Download,
   Mic,
-  MicOff,
   Radio,
-  RefreshCw,
   Save,
   Sparkles,
   Trash2,
@@ -17,14 +15,12 @@ import {
 } from "lucide-react";
 import {
   api,
-  type ReSpeakerDoaReading,
   type SttVendorPreset,
   type TtsVendorPreset,
   type VoiceDevicesPayload,
   type VoiceHardwareStatus,
   type WakeWordModelsCatalog,
 } from "../api/client";
-import { VoiceStateIndicator } from "../components/VoiceStateIndicator";
 
 const STATE_LABELS: Record<string, { label: string; cls: string }> = {
   idle: { label: "未监听", cls: "bg-slate-800 text-slate-300 border-slate-700" },
@@ -39,9 +35,10 @@ const STATE_LABELS: Record<string, { label: string; cls: string }> = {
 
 interface VoicePageProps {
   liveHwStatus?: VoiceHardwareStatus | null;
+  onOpenHardware?: () => void;
 }
 
-export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus }) => {
+export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardware }) => {
   const [cfg, setCfg] = useState<Record<string, unknown>>({});
   const [sttPresets, setSttPresets] = useState<SttVendorPreset[]>([]);
   const [ttsPresets, setTtsPresets] = useState<TtsVendorPreset[]>([]);
@@ -60,8 +57,6 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus }) => {
 
   const [devices, setDevices] = useState<VoiceDevicesPayload | null>(null);
   const [hwStatus, setHwStatus] = useState<VoiceHardwareStatus | null>(null);
-  const [doaReading, setDoaReading] = useState<ReSpeakerDoaReading | null>(null);
-  const [readingDoa, setReadingDoa] = useState(false);
   const [wakeCatalog, setWakeCatalog] = useState<WakeWordModelsCatalog | null>(null);
   const [downloadingWake, setDownloadingWake] = useState(false);
   const [uploadingWake, setUploadingWake] = useState(false);
@@ -69,13 +64,6 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus }) => {
   const [wakeWordsInput, setWakeWordsInput] = useState("");
   const [wakeModelsInput, setWakeModelsInput] = useState("");
   const wakeFileRef = useRef<HTMLInputElement>(null);
-  const historyPane = useRef<HTMLOListElement>(null);
-  const followLatest = useRef(true);
-
-  useEffect(() => {
-    const pane = historyPane.current;
-    if (pane && followLatest.current) pane.scrollTop = pane.scrollHeight;
-  }, [hwStatus?.turns_count]);
 
   const [healthStatus, setHealthStatus] = useState<Record<string, unknown> | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -92,19 +80,7 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus }) => {
   const [testLog, setTestLog] = useState("");
 
   const updateHardwareStatus = (status: VoiceHardwareStatus) => {
-    if (status.doa && (status.doa.available || status.doa.error)) {
-      setDoaReading(status.doa);
-    }
-    setHwStatus((previous) => {
-      if (status.turn_history) return status;
-      // Older servers expose only the last turn. Keep the turns seen by this page.
-      const history = previous && previous.turns_count <= status.turns_count ? previous.turn_history ?? [] : [];
-      if (!status.last_transcript || history.at(-1)?.id === status.turns_count) {
-        return { ...status, turn_history: history };
-      }
-      const entry = { id: status.turns_count, transcript: status.last_transcript, reply: status.last_reply };
-      return { ...status, turn_history: [...history, entry].slice(-30) };
-    });
+    setHwStatus(status);
   };
 
   const loadAll = async () => {
@@ -223,26 +199,6 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus }) => {
     setCfg({ ...cfg, wake_word_models: finalList });
   };
 
-  const handleReadDoa = async () => {
-    setReadingDoa(true);
-    try {
-      const reading = await api.getVoiceHardwareDoa(true);
-      setDoaReading(reading);
-      if (reading.available) {
-        setNotice({
-          kind: "ok",
-          text: `ReSpeaker 方位角：${reading.adjusted_doa_deg ?? reading.doa_deg}°（${reading.speech_detected ? "检测到人声" : "当前静默"}）`,
-        });
-      } else {
-        setNotice({ kind: "err", text: reading.error || "未能读取 ReSpeaker USB 方位角" });
-      }
-    } catch (err) {
-      setNotice({ kind: "err", text: `读取方位角失败：${String(err)}` });
-    } finally {
-      setReadingDoa(false);
-    }
-  };
-
   const handleDownloadWakeModels = async (models?: string[]) => {
     setDownloadingWake(true);
     setNotice(null);
@@ -312,7 +268,6 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus }) => {
         setTestLog(`唤醒词测试失败：${res.error || "未知错误"}`);
         setNotice({ kind: "err", text: res.error || "唤醒词测试失败" });
       } else {
-        if (res.doa) setDoaReading(res.doa);
         const scoreSummary = Object.entries(res.scores || {})
           .map(([k, v]) => `${k}=${Number(v).toFixed(3)}`)
           .join(" | ");
@@ -379,60 +334,6 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus }) => {
     }
   };
 
-  const toggleHardwareListening = async () => {
-    setNotice(null);
-    try {
-      if (hwStatus?.listening) {
-        const r = await api.stopVoiceHardware();
-        updateHardwareStatus(r.hardware);
-        setNotice({ kind: "ok", text: "已停止 ReSpeaker 实时语音监听。" });
-      } else {
-        const parsedWakeWords = parseListInput(wakeWordsInput);
-        const parsedWakeModels = parseListInput(wakeModelsInput);
-        const rawSilence = Number(cfg.vad_silence_sec ?? 0.65);
-        const clampedSilence = Number.isFinite(rawSilence) ? Math.min(3.0, Math.max(0.3, rawSilence)) : 0.65;
-        // Ensure latest device, VAD, wake-word & DoA config is saved before starting
-        await api.updateVoiceConfig({
-          audio_input_device: cfg.audio_input_device,
-          audio_output_device: cfg.audio_output_device,
-          vad_provider: "energy_vad",
-          vad_rms_threshold: Number(cfg.vad_rms_threshold || 450),
-          vad_silence_sec: clampedSilence,
-          hardware_playback_enabled: Boolean(cfg.hardware_playback_enabled ?? true),
-          playback_volume_percent: Number(cfg.playback_volume_percent ?? 100),
-          barge_in_enabled: Boolean(cfg.barge_in_enabled ?? true),
-          task_step_announce_enabled: Boolean(cfg.task_step_announce_enabled ?? true),
-          task_result_announce_enabled: Boolean(cfg.task_result_announce_enabled ?? true),
-          wake_word_enabled: Boolean(cfg.wake_word_enabled),
-          wake_word_provider: String(cfg.wake_word_provider || "mock_wake"),
-          wake_words: parsedWakeWords.length > 0 ? parsedWakeWords : ["小臂", "rebot", "你好机械臂"],
-          wake_word_models: parsedWakeModels.length > 0 ? parsedWakeModels : ["hey_jarvis"],
-          wake_word_threshold: Number(cfg.wake_word_threshold ?? 0.5),
-          wake_word_cooldown_sec: Number(cfg.wake_word_cooldown_sec ?? 2.0),
-          wake_word_session_timeout_sec: Number(cfg.wake_word_session_timeout_sec ?? 10.0),
-          wake_word_auto_download: Boolean(cfg.wake_word_auto_download ?? true),
-          wake_word_reply_enabled: Boolean(cfg.wake_word_reply_enabled ?? true),
-          wake_word_reply_text: String(cfg.wake_word_reply_text ?? "我在，请说。"),
-          doa_enabled: Boolean(cfg.doa_enabled ?? true),
-          doa_angle_offset_deg: Number(cfg.doa_angle_offset_deg ?? 0),
-          doa_poll_interval_sec: Number(cfg.doa_poll_interval_sec ?? 0.25),
-        });
-        const r = await api.startVoiceHardware("respeaker_live");
-        updateHardwareStatus(r.hardware);
-        const wakeHint =
-          cfg.wake_word_enabled && cfg.wake_word_provider === "openwakeword"
-            ? `已开启本地 openWakeWord 待唤醒监听（唤醒词：${(parsedWakeModels.length > 0 ? parsedWakeModels : ["hey_jarvis"]).join(" / ")}）！`
-            : "ReSpeaker 实时语音对话已开启！现在可以直接对着麦克风说话。";
-        setNotice({
-          kind: "ok",
-          text: wakeHint,
-        });
-      }
-    } catch (err) {
-      setNotice({ kind: "err", text: `切换硬件监听失败：${String(err)}` });
-    }
-  };
-
   const runMicRecordTest = async (runAgent: boolean) => {
     setRecording(true);
     setNotice(null);
@@ -443,7 +344,6 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus }) => {
         setTestLog(`录音/识别失败：${res.error || "未知错误"}`);
         setNotice({ kind: "err", text: res.error || "录音测试失败" });
       } else {
-        if (res.doa) setDoaReading(res.doa);
         const lines = [
           `录音完成 (${res.audio_bytes} bytes · 音量 RMS=${res.rms}${res.doa?.available ? ` · DoA=${res.doa.adjusted_doa_deg ?? res.doa.doa_deg}°` : ""})`,
           `STT (${res.provider}, ${res.latency_ms}ms) -> 「${res.transcript || "(未识别到文字)"}」`,
@@ -490,15 +390,6 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus }) => {
   };
 
   const stateMeta = STATE_LABELS[hwStatus?.state || "idle"] || STATE_LABELS.idle;
-  const rmsPct = Math.min(100, Math.round(((hwStatus?.current_rms || 0) / 3000) * 100));
-  const thresholdPct = Math.min(100, Math.round((Number(cfg.vad_rms_threshold || 450) / 3000) * 100));
-  const activeDoa = hwStatus?.doa?.available ? hwStatus.doa : doaReading;
-  const doaAngle = activeDoa?.available ? (activeDoa.adjusted_doa_deg ?? activeDoa.doa_deg ?? 0) : null;
-  const wakeStatus = hwStatus?.wake_word;
-  const wakeThresholdVal = Number(cfg.wake_word_threshold ?? 0.5);
-  const wakePeakVal = Number(wakeStatus?.peak_score ?? 0);
-  const wakePeakPct = Math.min(100, Math.round(wakePeakVal * 100));
-  const wakeThresholdPct = Math.min(100, Math.round(wakeThresholdVal * 100));
 
   return (
     <div className="space-y-5 text-xs">
@@ -523,321 +414,27 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus }) => {
         </div>
       )}
 
-      {/* 1. ReSpeaker XVF3800 Hardware Audio Live Control */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 space-y-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <Radio className="h-4 w-4 text-sky-400" />
-            <h3 className="text-sm font-semibold text-slate-100">ReSpeaker XVF3800 硬件语音控制台</h3>
-            {devices?.respeaker_detected ? (
-              <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
-                已检测到 reSpeaker XVF3800
-              </span>
-            ) : (
-              <span className="rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-[11px] text-slate-400">
-                未检测到 ReSpeaker（使用系统默认音频）
-              </span>
-            )}
-            <span className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${stateMeta.cls}`}>
-              {stateMeta.label}
-            </span>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              onClick={() => void loadAll()}
-              className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-slate-200 hover:bg-slate-700"
-            >
-              <RefreshCw className="h-3.5 w-3.5" /> 刷新设备
-            </button>
-            <button
-              onClick={() => void toggleHardwareListening()}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-medium text-white ${
-                hwStatus?.listening
-                  ? "bg-rose-600 hover:bg-rose-500"
-                  : "bg-emerald-600 hover:bg-emerald-500"
-              }`}
-            >
-              {hwStatus?.listening ? (
-                <>
-                  <MicOff className="h-3.5 w-3.5" /> 停止 ReSpeaker 监听
-                </>
-              ) : (
-                <>
-                  <Mic className="h-3.5 w-3.5" /> 开启 ReSpeaker 实时语音对话
-                </>
-              )}
-            </button>
-          </div>
+      {/* ReSpeaker Hardware Console moved to unified HardwarePage */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/75 px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Radio className="h-4 w-4 text-sky-400" />
+          <span className="font-medium text-slate-100">ReSpeaker XVF3800 硬件语音控制台</span>
+          <span className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${stateMeta.cls}`}>
+            {stateMeta.label}
+          </span>
+          <span className="text-[11px] text-slate-400">
+            {devices?.respeaker_detected ? "已检测到 ReSpeaker XVF3800" : "使用系统默认音频"} · 已移至「设备硬件」页统一管理
+          </span>
         </div>
-
-        {/* High-Visibility Live Voice State Banner: Awaiting Wake vs Listening vs Speaking */}
-        <VoiceStateIndicator
-          hw={hwStatus}
-          variant="banner"
-          wakeModelsHint={selectedWakeModels}
-          sessionTimeoutSec={Number(cfg.wake_word_session_timeout_sec ?? 10)}
-        />
-
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          <label className="space-y-1">
-            <span className="text-slate-400">麦克风输入设备</span>
-            <select
-              value={String(cfg.audio_input_device || "auto")}
-              onChange={(e) => setCfg({ ...cfg, audio_input_device: e.target.value })}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5"
-            >
-              <option value="auto">
-                自动选择（优先 ReSpeaker XVF3800）
-              </option>
-              {(devices?.inputs || []).map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.is_respeaker ? "★ [ReSpeaker] " : ""}
-                  {d.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="space-y-1">
-            <span className="text-slate-400">扬声器输出设备</span>
-            <select
-              value={String(cfg.audio_output_device || "auto")}
-              onChange={(e) => setCfg({ ...cfg, audio_output_device: e.target.value })}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5"
-            >
-              <option value="auto">
-                自动选择（优先 ReSpeaker 模拟输出）
-              </option>
-              {(devices?.outputs || []).map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.is_respeaker ? "★ [ReSpeaker] " : ""}
-                  {d.label}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-
-        {/* Live DoA Compass + RMS Meter + Last Turn */}
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-          {/* ReSpeaker DoA Compass Card */}
-          <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 flex flex-col justify-between gap-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 font-medium text-slate-200">
-                <Compass className="h-3.5 w-3.5 text-sky-400" /> 声源方位角 (DoA)
-              </span>
-              <button
-                disabled={readingDoa}
-                onClick={() => void handleReadDoa()}
-                className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-              >
-                {readingDoa ? "读取中..." : "立即读取"}
-              </button>
-            </div>
-
-            <div className="flex items-center gap-3">
-              <svg viewBox="0 0 100 100" className="h-20 w-20 shrink-0" aria-label="ReSpeaker DoA 方位盘">
-                <circle cx="50" cy="50" r="42" fill="#020617" stroke="#334155" strokeWidth="1.5" />
-                <circle cx="50" cy="50" r="26" fill="none" stroke="#1e293b" strokeDasharray="3 3" strokeWidth="1" />
-                <text x="50" y="16" textAnchor="middle" fill="#94a3b8" fontSize="8">0°</text>
-                <text x="85" y="53" textAnchor="middle" fill="#94a3b8" fontSize="8">90°</text>
-                <text x="50" y="90" textAnchor="middle" fill="#94a3b8" fontSize="8">180°</text>
-                <text x="15" y="53" textAnchor="middle" fill="#94a3b8" fontSize="8">270°</text>
-                {doaAngle !== null && (
-                  <g transform={`rotate(${doaAngle} 50 50)`}>
-                    <line
-                      x1="50"
-                      y1="50"
-                      x2="50"
-                      y2="14"
-                      stroke={activeDoa?.speech_detected ? "#34d399" : "#38bdf8"}
-                      strokeWidth="3"
-                      strokeLinecap="round"
-                    />
-                    <circle
-                      cx="50"
-                      cy="14"
-                      r="4"
-                      fill={activeDoa?.speech_detected ? "#34d399" : "#38bdf8"}
-                    />
-                  </g>
-                )}
-                <circle cx="50" cy="50" r="3.5" fill="#e2e8f0" />
-              </svg>
-
-              <div className="min-w-0 flex-1 space-y-1 text-[11px]">
-                <div className="flex items-baseline gap-2">
-                  <span className="text-xl font-bold tabular-nums text-sky-300">
-                    {doaAngle !== null ? `${doaAngle}°` : "--°"}
-                  </span>
-                  {activeDoa?.available && (
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                        activeDoa.speech_detected
-                          ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                          : "bg-slate-800 text-slate-400 border border-slate-700"
-                      }`}
-                    >
-                      {activeDoa.speech_detected ? "人声活跃" : "静默"}
-                    </span>
-                  )}
-                </div>
-                {activeDoa?.available ? (
-                  <div className="space-y-0.5 text-slate-400">
-                    <div>
-                      原始角度: <span className="font-mono text-slate-300">{activeDoa.doa_deg}°</span>
-                      {activeDoa.firmware_version ? ` · FW ${activeDoa.firmware_version}` : ""}
-                    </div>
-                    {activeDoa.vendor_id && (
-                      <div className="font-mono text-[10px] text-slate-500">
-                        USB {activeDoa.vendor_id}:{activeDoa.product_id || "auto"}
-                      </div>
-                    )}
-                    {activeDoa.azimuth_deg && activeDoa.azimuth_deg.length > 0 && (
-                      <div className="font-mono text-[10px] text-slate-400 truncate" title={activeDoa.azimuth_deg.join(", ")}>
-                        波束: {activeDoa.azimuth_deg.map((d) => `${d}°`).join(" / ")}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <p className="text-[10px] leading-4 text-slate-400 break-words">
-                    {activeDoa?.error || "点击「立即读取」或开启监听即可经 USB 实时获取 XVF3800 声源方位角。"}
-                  </p>
-                )}
-              </div>
-            </div>
-
-            {wakeStatus && wakeStatus.mode === "openwakeword" && (
-              <div
-                className={`rounded border px-2.5 py-1.5 text-[10px] space-y-1.5 ${
-                  wakeStatus.awake || hwStatus?.state === "woken"
-                    ? "border-emerald-400/60 bg-emerald-500/15 text-emerald-100"
-                    : "border-indigo-500/30 bg-indigo-500/10 text-indigo-200"
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-1">
-                  <span className="font-medium">
-                    <Sparkles className="inline h-3 w-3 mr-1" />
-                    {hwStatus?.state === "woken"
-                      ? `已唤醒 (${wakeStatus.last_wake_word}) · 应答「${wakeStatus.last_wake_reply || String(cfg.wake_word_reply_text || "我在，请说。")}」`
-                      : wakeStatus.awake
-                        ? `已唤醒 (${wakeStatus.last_wake_word})，请说指令 · 剩余 ${wakeStatus.awake_remaining_sec}s`
-                        : wakeStatus.last_wake_word
-                          ? `待唤醒 · 上次 ${wakeStatus.last_wake_word} (${wakeStatus.last_wake_score.toFixed(2)})`
-                          : "本地 openWakeWord 待唤醒"}
-                  </span>
-                  <span className="font-mono text-[10px] opacity-85">
-                    累计 {wakeStatus.wake_count ?? 0} 次
-                    {wakeStatus.last_wake_doa_deg != null ? ` · ${wakeStatus.last_wake_doa_deg}°` : ""}
-                  </span>
-                </div>
-                <div className="space-y-0.5">
-                  <div className="flex items-center justify-between text-[10px] opacity-80">
-                    <span>
-                      置信度峰值: <span className="font-mono">{wakePeakVal.toFixed(2)}</span> / 阈值{" "}
-                      <span className="font-mono">{wakeThresholdVal.toFixed(2)}</span>
-                    </span>
-                    <span className="font-mono truncate max-w-[140px]">
-                      {Object.entries(wakeStatus.last_scores || {})
-                        .map(([k, v]) => `${k}:${Number(v).toFixed(2)}`)
-                        .join(" ") || "--"}
-                    </span>
-                  </div>
-                  <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-slate-900/90">
-                    <div
-                      className={`h-full rounded-full transition-all duration-150 ${
-                        wakePeakVal >= wakeThresholdVal ? "bg-emerald-400" : "bg-indigo-400"
-                      }`}
-                      style={{ width: `${wakePeakPct}%` }}
-                    />
-                    <div
-                      className="absolute top-0 bottom-0 w-0.5 bg-amber-300"
-                      style={{ left: `${wakeThresholdPct}%` }}
-                      title="唤醒词触发阈值"
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Live RMS Meter + Turn History */}
-          <div className="lg:col-span-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-2">
-            <div className="flex items-center justify-between text-[11px] text-slate-400">
-              <span>实时收音电平 (RMS: {hwStatus?.current_rms ?? 0} / 触发阈值: {String(cfg.vad_rms_threshold || 450)})</span>
-              <span>已完成对话轮次: {hwStatus?.turns_count ?? 0}</span>
-            </div>
-            <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
-              <div
-                className="h-full rounded-full bg-gradient-to-r from-emerald-500 via-sky-400 to-amber-400 transition-all duration-150"
-                style={{ width: `${rmsPct}%` }}
-              />
-              <div
-                className="absolute top-0 bottom-0 w-0.5 bg-rose-400"
-                style={{ left: `${thresholdPct}%` }}
-                title="VAD 触发阈值"
-              />
-            </div>
-            <ol
-              ref={historyPane}
-              aria-label="最近对话"
-              tabIndex={0}
-              onScroll={(e) => {
-                const pane = e.currentTarget;
-                followLatest.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 12;
-              }}
-              className="h-28 min-h-0 overflow-y-scroll overscroll-y-contain [scrollbar-gutter:stable] [scrollbar-color:#64748b_#0f172a] divide-y divide-slate-800 text-xs leading-5"
-            >
-              {(hwStatus?.turn_history ?? []).map((turn) => (
-                <li key={turn.id} className="py-1">
-                  {turn.transcript && (
-                    <p className="flex gap-2 items-baseline">
-                      <span className="w-10 shrink-0 text-sky-400">你</span>
-                      <span className="whitespace-pre-wrap break-words min-w-0 flex-1">{turn.transcript}</span>
-                      {turn.wake_word && (
-                        <span className="shrink-0 rounded bg-indigo-500/20 px-1.5 py-0.2 text-[10px] text-indigo-300">
-                          {turn.wake_word}
-                        </span>
-                      )}
-                      {turn.doa_deg != null && (
-                        <span className="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.2 font-mono text-[10px] text-sky-300">
-                          {turn.doa_deg}°
-                        </span>
-                      )}
-                      {turn.first_voice_response_ms != null && (
-                        <span
-                          className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.2 font-mono text-[10px] text-emerald-300"
-                          title="说停到首字发声延迟"
-                        >
-                          {turn.first_voice_response_ms >= 1000
-                            ? `${(turn.first_voice_response_ms / 1000).toFixed(2)}s`
-                            : `${Math.round(turn.first_voice_response_ms)}ms`}
-                        </span>
-                      )}
-                    </p>
-                  )}
-                  {turn.reply && (
-                    <p className="flex gap-2">
-                      <span
-                        className={`w-10 shrink-0 ${
-                          turn.kind === "task_step"
-                            ? "text-violet-400"
-                            : turn.kind === "task_result"
-                              ? "text-amber-300"
-                              : "text-emerald-400"
-                        }`}
-                      >
-                        {turn.kind === "task_step" ? "步骤" : turn.kind === "task_result" ? "结果" : "机械臂"}
-                      </span>
-                      <span className="whitespace-pre-wrap break-words min-w-0">{turn.reply}</span>
-                    </p>
-                  )}
-                </li>
-              ))}
-            </ol>
-            {hwStatus?.last_error && <div className="text-xs text-rose-300">异常：{hwStatus.last_error}</div>}
-          </div>
-        </div>
+        {onOpenHardware && (
+          <button
+            type="button"
+            onClick={onOpenHardware}
+            className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1 font-medium text-sky-200 hover:bg-sky-500/25"
+          >
+            前往「设备硬件」控制麦阵与选设备 →
+          </button>
+        )}
       </div>
 
       <section aria-labelledby="voice-settings" className="space-y-3">

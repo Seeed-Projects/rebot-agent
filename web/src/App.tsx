@@ -3,6 +3,7 @@ import {
   Activity,
   Bot,
   Camera,
+  Cpu,
   ListChecks,
   MessageSquareCode,
   Mic,
@@ -16,6 +17,7 @@ import { StatusBadge } from "./components/StatusBadge";
 import { VoiceStateIndicator, getVoiceStateMeta } from "./components/VoiceStateIndicator";
 import { AgentPage } from "./pages/AgentPage";
 import { CalibrationPage } from "./pages/CalibrationPage";
+import { HardwarePage } from "./pages/HardwarePage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { PlaygroundPage } from "./pages/PlaygroundPage";
 import { SafetyLogsPage } from "./pages/SafetyLogsPage";
@@ -23,10 +25,11 @@ import { SkillsPage } from "./pages/SkillsPage";
 import { TasksPage } from "./pages/TasksPage";
 import { VoicePage } from "./pages/VoicePage";
 
-type TabId = "overview" | "agent" | "voice" | "skills" | "calibration" | "tasks" | "playground" | "safety";
+type TabId = "overview" | "hardware" | "agent" | "voice" | "skills" | "calibration" | "tasks" | "playground" | "safety";
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: "overview", label: "系统概览", icon: Activity },
+  { id: "hardware", label: "设备硬件", icon: Cpu },
   { id: "agent", label: "Agent 与 MCP", icon: PlugZap },
   { id: "voice", label: "语音通道", icon: Mic },
   { id: "skills", label: "工具与技能", icon: Wrench },
@@ -134,7 +137,7 @@ export const App: React.FC = () => {
               </select>
             </div>
           )}
-          <VoiceStateIndicator hw={voiceHw} variant="pill" onClick={() => setTab("voice")} />
+          <VoiceStateIndicator hw={voiceHw} variant="pill" onClick={() => setTab("hardware")} />
           {overview && <StatusBadge value={overview.safety.state} />}
           <button
             onClick={handleGlobalEstop}
@@ -164,7 +167,7 @@ export const App: React.FC = () => {
                 >
                   <Icon className="h-4 w-4" />
                   <span className="flex-1 text-left">{item.label}</span>
-                  {item.id === "voice" && voiceHw?.listening && (() => {
+                  {(item.id === "hardware" || item.id === "voice") && voiceHw?.listening && (() => {
                     const vm = getVoiceStateMeta(voiceHw);
                     return (
                       <span
@@ -182,12 +185,30 @@ export const App: React.FC = () => {
         {/* Main Workspace */}
         <main className="flex-1 p-5 overflow-y-auto">
           {tab === "overview" && (
-            <OverviewPage overview={overview} world={world} onRefresh={refresh} onOpenAgent={() => setTab("agent")} />
+            <OverviewPage
+              overview={overview}
+              world={world}
+              onRefresh={refresh}
+              onOpenAgent={() => setTab("agent")}
+              onOpenHardware={() => setTab("hardware")}
+            />
+          )}
+          {tab === "hardware" && (
+            <HardwarePage
+              overview={overview}
+              liveVoiceHw={voiceHw}
+              onRefresh={refresh}
+              onOpenVoiceSettings={() => setTab("voice")}
+            />
           )}
           {tab === "agent" && <AgentPage onRefreshGlobal={refresh} />}
-          {tab === "voice" && <VoicePage liveHwStatus={voiceHw} />}
+          {tab === "voice" && (
+            <VoicePage liveHwStatus={voiceHw} onOpenHardware={() => setTab("hardware")} />
+          )}
           {tab === "skills" && <SkillsPage />}
-          {tab === "calibration" && <CalibrationPage onRefreshGlobal={refresh} />}
+          {tab === "calibration" && (
+            <CalibrationPage onRefreshGlobal={refresh} onOpenHardware={() => setTab("hardware")} />
+          )}
           {tab === "tasks" && <TasksPage />}
           {tab === "playground" && <PlaygroundPage onRefresh={refresh} />}
           {tab === "safety" && <SafetyLogsPage onRefresh={refresh} />}

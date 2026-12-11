@@ -128,7 +128,8 @@ flowchart TB
 |---|---|---|
 | 交互通道层 | `channels/{base,voice_channel,cli_channel,web_channel}.py`、`main.py` | 统一 `AgentChannelTarget`，提供无前端 CLI、独立 VoiceChannel、Web SSE 通道 |
 | 可插拔 Agent 层 | `agent/{gateway,base_adapter,models,http_server}.py`、`agent/adapters/*` | `AgentGateway`、热切换、`PydanticAI` / `ClaudeCode` / `Codex` / `ExternalBridge` 适配器 |
-| 6 段上下文层 | `context/{builder,models,prompts,state_source}.py` | 显式组装 6 段式 `AgentContextBundle` 与本地/远程 MCP 状态源 |
+| 6 段上下文层 | `context/{builder,models,prompts,state_source}.py` | 显式组装 6 段式 `AgentContextBundle`、本地/远程 MCP 状态源与 `MEMORY.md` 相关性记忆召回 |
+| 持久化记忆层 | `memory/store.py` | 纯 Markdown `data/memory/MEMORY.md` 持久化存储、热重载、CJK+英文相关性召回、近似去重与密钥脱敏 |
 | MCP 边界层 | `mcp_server/{server,auth,client}.py` | 独立 Streamable HTTP / stdio MCP 服务、Bearer 鉴权、SHA-256 Token 管理与 `/runtime/*` 控制面 |
 | 统一设备运行时 | `robot_runtime/{runtime,lease,hardware_profile}.py`、`robot_runtime/{tools,skills}/*` | 无前端 `RobotRuntime`、`ControlLeaseManager`、`HardwareProfileManager`、`ToolRegistry`/`ToolRuntime`、`SkillManager` |
 | 规划与执行底座 | `planner/{plan_schema,reference_resolver,condition_eval,validator,planner}.py`、`executor/*` | 结构化 DAG、`save_as`+`$ref`、乐观锁重规划、资源互斥锁、后置传感核验 |
@@ -140,7 +141,7 @@ flowchart TB
 
 ## 5. 模块间依赖方向约束（Static Import Invariants）
 
-1. **`safety/` 严禁导入** `models/`、`intent/`、`planner/`、`executor/`、`voice/`、`api/`、`agent/`、`channels/`、`mcp_server/`、`context/`、`robot_runtime/`。
+1. **`safety/` 严禁导入** `models/`、`intent/`、`planner/`、`executor/`、`voice/`、`api/`、`agent/`、`channels/`、`mcp_server/`、`context/`、`robot_runtime/`、`memory/`。
 2. **`hardware/` 严禁导入** `safety/`、`skills/`、`planner/`、`executor/`、`api/`、`agent/`、`mcp_server/`。
 3. **`robot_runtime/` 与 `mcp_server/` 严禁导入** `api/`、`agent/`、`channels/` —— 保证设备侧运行时与 MCP Server 可完全无前端、无 Agent 独立启动。
 4. **所有机械臂运动原语必须经 `SafetySupervisor.execute_guarded_motion()`**；`reset_safety` / `clear_estop_latch` 严禁注册为 Agent 可调用 MCP 工具。

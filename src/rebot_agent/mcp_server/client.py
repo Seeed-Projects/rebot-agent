@@ -58,6 +58,11 @@ class RobotMcpClient:
                             "title": t.title or t.name,
                             "description": t.description or "",
                             "input_schema": dict(getattr(t, "input_schema", None) or {}),
+                            "annotations": (
+                                t.annotations.model_dump(by_alias=True, exclude_none=True)
+                                if getattr(t, "annotations", None) is not None
+                                else {}
+                            ),
                         }
                         for t in res.tools
                     ]
@@ -70,8 +75,12 @@ class RobotMcpClient:
                     await session.initialize()
                     res = await session.call_tool(name, arguments or {})
                     structured = getattr(res, "structured_content", None)
+                    image_count = sum(1 for b in res.content if getattr(b, "type", None) == "image")
                     if structured and isinstance(structured, dict):
-                        return dict(structured)
+                        out = dict(structured)
+                        if image_count > 0:
+                            out.setdefault("image_blocks", image_count)
+                        return out
                     is_err = bool(getattr(res, "is_error", False))
                     for block in res.content:
                         txt = getattr(block, "text", None)
@@ -79,6 +88,8 @@ class RobotMcpClient:
                             try:
                                 parsed = json.loads(txt)
                                 if isinstance(parsed, dict):
+                                    if image_count > 0:
+                                        parsed.setdefault("image_blocks", image_count)
                                     return parsed
                             except json.JSONDecodeError:
                                 return {"ok": not is_err, "message": txt, "data": {}}
@@ -90,9 +101,48 @@ class RobotMcpClient:
             resp.raise_for_status()
             return dict(resp.json())
 
-    async def fetch_runtime_state(self) -> dict[str, Any]:
+    async def fetch_runtime_state(self, *, query: str = "") -> dict[str, Any]:
+        params = {"query": query} if query else None
         async with httpx.AsyncClient(headers=self._headers(), timeout=10.0) as client:
-            resp = await client.get(f"{self.runtime_base_url}/runtime/state")
+            resp = await client.get(f"{self.runtime_base_url}/runtime/state", params=params)
+            resp.raise_for_status()
+            return dict(resp.json())
+
+    async def get_memory(self, *, query: str = "", category: str = "") -> dict[str, Any]:
+        params = {k: v for k, v in (("query", query), ("category", category)) if v}
+        async with httpx.AsyncClient(headers=self._headers(), timeout=10.0) as client:
+            resp = await client.get(f"{self.runtime_base_url}/runtime/memory", params=params or None)
+            resp.raise_for_status()
+            return dict(resp.json())
+
+    async def save_memory(
+        self,
+        content: str,
+        *,
+        category: str = "preferences",
+        pinned: bool = False,
+        source: str = "cli",
+    ) -> dict[str, Any]:
+        async with httpx.AsyncClient(headers=self._headers(), timeout=10.0) as client:
+            resp = await client.post(
+                f"{self.runtime_base_url}/runtime/memory",
+                json={"content": content, "category": category, "pinned": pinned, "source": source},
+            )
+            resp.raise_for_status()
+            return dict(resp.json())
+
+    async def delete_memory(
+        self, *, memory_id: str = "", query: str = "", clear_all: bool = False
+    ) -> dict[str, Any]:
+        params: dict[str, str] = {}
+        if memory_id:
+            params["memory_id"] = memory_id
+        if query:
+            params["query"] = query
+        if clear_all:
+            params["clear_all"] = "true"
+        async with httpx.AsyncClient(headers=self._headers(), timeout=10.0) as client:
+            resp = await client.delete(f"{self.runtime_base_url}/runtime/memory", params=params)
             resp.raise_for_status()
             return dict(resp.json())
 

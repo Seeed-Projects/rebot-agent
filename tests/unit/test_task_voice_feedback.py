@@ -275,14 +275,14 @@ async def test_multi_step_task_announces_steps_and_respects_toggle(
                 PlanStep(
                     step_id="s1",
                     title="移动到观察位",
-                    skill_id="arm.move_to_pose",
-                    params={"x": 0.35, "y": 0.05, "z": 0.25},
+                    skill_id="arm.control",
+                    params={"action": "move_to_pose", "x": 0.35, "y": 0.05, "z": 0.25},
                 ),
                 PlanStep(
                     step_id="s2",
                     title="机械臂复位",
-                    skill_id="arm.home",
-                    params={},
+                    skill_id="arm.control",
+                    params={"action": "home"},
                     depends_on=["s1"],
                 ),
             ],
@@ -306,14 +306,14 @@ async def test_multi_step_task_announces_steps_and_respects_toggle(
                 PlanStep(
                     step_id="s1",
                     title="移动到测试位",
-                    skill_id="arm.move_to_pose",
-                    params={"x": 0.32, "y": -0.05, "z": 0.24},
+                    skill_id="arm.control",
+                    params={"action": "move_to_pose", "x": 0.32, "y": -0.05, "z": 0.24},
                 ),
                 PlanStep(
                     step_id="s2",
                     title="机械臂复位",
-                    skill_id="arm.home",
-                    params={},
+                    skill_id="arm.control",
+                    params={"action": "home"},
                     depends_on=["s1"],
                 ),
             ],
@@ -324,6 +324,107 @@ async def test_multi_step_task_announces_steps_and_respects_toggle(
 
         assert not any("准备移动到测试位" in s or "准备机械臂复位" in s for s in spoken)
         assert any("静默步骤测试" in s and "已执行完成" in s for s in spoken)
+    finally:
+        loop_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop_task
+        await rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_no_duplicate_task_result_tts_when_tool_already_completed_inline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When Agent already awaits/reads a tool result (e.g. control_gripper wait=True) and speaks it,
+    proactive task_result TTS MUST NOT repeat the same outcome a second time.
+    """
+    rt = _make_runtime(tmp_path, motion_delay=0.005)
+    await rt.start()
+
+    reader = asyncio.StreamReader()
+    proc = SimpleNamespace(stdout=reader, returncode=0)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+
+    voice_cfg = VoiceConfig(
+        vad_rms_threshold=450.0,
+        vad_silence_sec=0.3,
+        hardware_playback_enabled=True,
+        playback_volume_percent=80,
+        task_step_announce_enabled=False,
+        task_result_announce_enabled=True,
+        doa_enabled=False,
+    )
+    pipeline = VoicePipeline(
+        voice_cfg,
+        rt.secrets,
+        rt.event_bus,
+        rt.metrics,
+        data_dir=tmp_path / "data",
+        root_dir=REPO_ROOT,
+    )
+
+    # Simulate an Agent voice turn where LLM invokes `control_gripper(action="close", wait=True)`
+    # and then returns a natural-language summary of the completed tool call.
+    spoken_texts: list[str] = []
+    dialogue_done = asyncio.Event()
+
+    async def fake_process_voice_turn(_runtime, **kwargs):
+        res = await rt.robot_runtime.call_tool("gripper_control", {"action": "close"}, wait=True)
+        reply = "夹爪已闭合，实测开合度百分之二，当前没有夹持物体。"
+        on_reply = kwargs.get("on_reply")
+        if callable(on_reply):
+            on_reply("合上夹爪", reply)
+        on_audio_chunk = kwargs.get("on_audio_chunk")
+        if callable(on_audio_chunk):
+            await on_audio_chunk(b"\x00\x00\x00\x00", "audio/pcm;rate=24000")
+        spoken_texts.append(reply)
+        dialogue_done.set()
+        return {
+            "woken": True,
+            "transcript": "合上夹爪",
+            "reply": reply,
+            "streamed_audio": True,
+            "tts_chunks": [],
+            "interaction": {
+                "task_id": res.task_id,
+                "tool_calls": [
+                    {
+                        "tool_name": "gripper_control",
+                        "args": {"action": "close", "wait": True},
+                        "result": res.model_dump(),
+                    }
+                ],
+            },
+        }
+
+    async def fake_speak_text_stream(text: str, *, on_audio_chunk, preferred_format="pcm") -> bool:
+        spoken_texts.append(text)
+        return True
+
+    monkeypatch.setattr(pipeline, "process_voice_turn", fake_process_voice_turn)
+    monkeypatch.setattr(pipeline, "speak_text_stream", fake_speak_text_stream)
+
+    from rebot_agent.voice import audio_io as aio_mod
+
+    monkeypatch.setattr(aio_mod.StreamingAudioPlayer, "write", AsyncMock())
+    monkeypatch.setattr(aio_mod.StreamingAudioPlayer, "finish", AsyncMock())
+
+    hw = HardwareAudioController(rt.event_bus)
+    hw._listening = True
+    loop_task = asyncio.create_task(hw._listen_loop(rt, pipeline, "", "", "gripper_dedup_sess"))
+
+    try:
+        silence = bytes(FRAME_BYTES)
+        voice = (1800).to_bytes(2, "little") * (FRAME_BYTES // 2)
+        reader.feed_data(voice * 16 + silence * 15)
+
+        await asyncio.wait_for(dialogue_done.wait(), timeout=4.0)
+        # Allow any queued task_result events time to fire if they weren't properly suppressed
+        await asyncio.sleep(0.35)
+
+        assert spoken_texts == ["夹爪已闭合，实测开合度百分之二，当前没有夹持物体。"]
+        kinds = [h.get("kind") for h in hw.status_snapshot()["turn_history"]]
+        assert "task_result" not in kinds
     finally:
         loop_task.cancel()
         with pytest.raises(asyncio.CancelledError):

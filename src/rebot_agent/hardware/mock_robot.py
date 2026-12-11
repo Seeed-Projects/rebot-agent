@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from typing import Any
 
 from rebot_agent.core.config import AppConfig, PeripheralConfig
 from rebot_agent.hardware.base import MotionResult, RobotAdapter
@@ -104,6 +105,10 @@ class MockRobotAdapter(RobotAdapter):
         )
         self._offline_sensors: set[str] = set()
         self._injected_torque_nm: float | None = None
+        self._torque_enabled: bool = True
+        self._zero_mode: bool = False
+        self._gripper_closed_rad: float = 0.0
+        self._gripper_open_rad: float = 1.0
         self._peripherals = [p.model_copy(deep=True) for p in config.hardware.peripherals]
 
         # Simulated tabletop objects (in base_link/camera frame)
@@ -577,8 +582,6 @@ class MockRobotAdapter(RobotAdapter):
         with self._lock:
             if not self._online:
                 return MotionResult(ok=False, message="Robot adapter offline")
-            if not self.is_peripheral_installed("gripper"):
-                return MotionResult(ok=False, message="Gripper is not installed on this robot")
             if self._estop_latched or self._hw_estop_active:
                 return MotionResult(ok=False, message="E-Stop latched; motion rejected")
             self._motion_dispatch_count += 1
@@ -632,6 +635,49 @@ class MockRobotAdapter(RobotAdapter):
             message="Joints reached",
             first_motion_at=first_motion_at,
             details={"joints": list(self._joints)},
+        )
+
+    def stream_joint_target(
+        self,
+        joints_rad: list[float],
+        *,
+        speed_scale: float = 1.0,
+        gripper_open_ratio: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        """Non-blocking single-step joint target update for simulated servoing & emotion playback."""
+        first_motion_at = time.monotonic()
+        with self._lock:
+            if not self._online:
+                return MotionResult(ok=False, message="Robot adapter offline")
+            if self._estop_latched or self._hw_estop_active:
+                return MotionResult(ok=False, message="E-Stop latched; motion rejected")
+            if cancel_event is not None and cancel_event.is_set():
+                return MotionResult(
+                    ok=False,
+                    message="Streaming joint motion cancelled",
+                    first_motion_at=first_motion_at,
+                    details={"cancelled": True},
+                )
+            self._motion_dispatch_count += 1
+            self._soft_stop_requested = False
+            prev = list(self._joints)
+            self._joints = [float(v) for v in joints_rad[:6]]
+            if gripper_open_ratio is not None and self.is_peripheral_installed("gripper"):
+                self._gripper_open_ratio = max(0.0, min(1.0, float(gripper_open_ratio)))
+            diffs = [abs(self._joints[i] - prev[i]) for i in range(6)]
+            moving = max(diffs, default=0.0) > 1e-5
+            self._is_moving = moving
+            self._controller_stopped = not moving
+            self._joint_vels = [
+                min(0.6 * speed_scale, d / 0.03) if moving else 0.0 for d in diffs
+            ]
+            self._last_state_sampled_at = first_motion_at
+        return MotionResult(
+            ok=True,
+            message="Streaming joint target applied",
+            first_motion_at=first_motion_at,
+            details={"joints": list(self._joints), "gripper_open_ratio": self._gripper_open_ratio},
         )
 
     def set_gripper(
@@ -718,6 +764,60 @@ class MockRobotAdapter(RobotAdapter):
         )
         return self.move_pose(home_pose, speed_scale=speed_scale, cancel_event=cancel_event)
 
+    def park(
+        self,
+        *,
+        speed_scale: float = 0.5,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        q_park = self.get_preset_joints("park") or [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        res = self.move_joints(
+            q_park,
+            speed_scale=min(0.6, speed_scale),
+            cancel_event=cancel_event,
+        )
+        if res.ok:
+            with self._lock:
+                self._ee_pos = [0.2603, 0.0, 0.1917]
+                self._ee_rpy = [0.0, 0.0, 0.0]
+        return res
+
+    def look_desk(
+        self,
+        *,
+        speed_scale: float = 0.5,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        q_desk = self.get_preset_joints("look_desk") or [0.0, -1.55, -1.45, 1.47, 0.0, 0.0]
+        res = self.move_joints(
+            q_desk,
+            speed_scale=min(1.0, speed_scale),
+            cancel_event=cancel_event,
+        )
+        if res.ok:
+            with self._lock:
+                self._ee_pos = [0.2590, 0.0, 0.1719]
+                self._ee_rpy = [0.0, round(math.pi / 2.0, 4), 0.0]
+        return res
+
+    def look_forward(
+        self,
+        *,
+        speed_scale: float = 0.5,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        q_fwd = self.get_preset_joints("look_forward") or [0.0, -0.70, -1.00, 0.30, 0.0, 0.0]
+        res = self.move_joints(
+            q_fwd,
+            speed_scale=min(1.0, speed_scale),
+            cancel_event=cancel_event,
+        )
+        if res.ok:
+            with self._lock:
+                self._ee_pos = [0.2956, 0.0, 0.4311]
+                self._ee_rpy = [0.0, 0.0, 0.0]
+        return res
+
     def soft_stop(self) -> float:
         with self._lock:
             now = time.monotonic()
@@ -760,3 +860,159 @@ class MockRobotAdapter(RobotAdapter):
             self._is_moving = False
             self._controller_stopped = True
             self._joint_vels = [0.0] * 6
+
+    # --- Per-Motor Diagnostics, Free-Drive & Zero Calibration (Simulation) ---
+
+    def read_motor_diagnostics(self) -> dict[str, Any]:
+        joint_labels = [
+            "J1 底座旋转",
+            "J2 肩部俯仰",
+            "J3 肘部俯仰",
+            "J4 腕部俯仰",
+            "J5 腕部偏航",
+            "J6 末端滚转",
+        ]
+        arm = self.read_arm_state()
+        grip = self.read_gripper_feedback()
+        limits = self._config.hardware.arm_limits
+        with self._lock:
+            online = self._online
+            torque_en = self._torque_enabled and online
+            zero_mode = self._zero_mode
+            g_closed = self._gripper_closed_rad
+            g_open = self._gripper_open_rad
+            g_rad = g_closed + grip.open_ratio * (g_open - g_closed)
+
+        motors: list[dict[str, Any]] = []
+        for idx, pos in enumerate(arm.joint_positions_rad):
+            lo = limits.joint_min_rad[idx] if idx < len(limits.joint_min_rad) else -3.14
+            hi = limits.joint_max_rad[idx] if idx < len(limits.joint_max_rad) else 3.14
+            vel = arm.joint_velocities_rad_s[idx] if idx < len(arm.joint_velocities_rad_s) else 0.0
+            tau = arm.joint_torques_nm[idx] if idx < len(arm.joint_torques_nm) else 0.0
+            motors.append(
+                {
+                    "name": f"joint{idx + 1}",
+                    "label": joint_labels[idx] if idx < len(joint_labels) else f"J{idx + 1}",
+                    "motor_id": f"0x{idx + 1:02X}",
+                    "model": "SIM-4340P" if idx < 3 else "SIM-4310",
+                    "online": online,
+                    "status_code": 1 if torque_en else 0,
+                    "status_label": "ENABLED" if torque_en else ("DISABLED" if online else "OFFLINE"),
+                    "pos_rad": round(float(pos), 5),
+                    "pos_deg": round(math.degrees(float(pos)), 2),
+                    "vel_rad_s": round(float(vel), 4),
+                    "torque_nm": round(float(tau if torque_en else 0.0), 3),
+                    "t_mos_c": 29.0 if online else None,
+                    "t_rotor_c": 27.0 if online else None,
+                    "min_rad": round(float(lo), 3),
+                    "max_rad": round(float(hi), 3),
+                    "within_limits": bool(lo - 0.06 <= float(pos) <= hi + 0.06),
+                }
+            )
+        if self.is_peripheral_installed("gripper"):
+            motors.append(
+                {
+                    "name": "gripper",
+                    "label": "Gripper 夹爪",
+                    "motor_id": "0x07",
+                    "model": "SIM-4310",
+                    "online": online,
+                    "status_code": 1 if torque_en else 0,
+                    "status_label": "ENABLED" if torque_en else ("DISABLED" if online else "OFFLINE"),
+                    "pos_rad": round(float(g_rad), 5),
+                    "pos_deg": round(math.degrees(float(g_rad)), 2),
+                    "vel_rad_s": 0.0,
+                    "torque_nm": round(float(grip.contact_force_n / 10.0), 3),
+                    "t_mos_c": 28.0 if online else None,
+                    "t_rotor_c": 26.0 if online else None,
+                    "min_rad": round(float(min(g_closed, g_open)), 3),
+                    "max_rad": round(float(max(g_closed, g_open)), 3),
+                    "within_limits": True,
+                }
+            )
+        return {
+            "adapter": self.adapter_name,
+            "is_simulation": True,
+            "connected": online,
+            "torque_enabled": torque_en,
+            "zero_mode": zero_mode,
+            "connect_error": None,
+            "serial_port": "mock://desktop-sim",
+            "available_ports": [],
+            "gripper_closed_rad": round(g_closed, 4),
+            "gripper_open_rad": round(g_open, 4),
+            "gripper_open_ratio": grip.open_ratio,
+            "ee_pose": arm.ee_pose.model_dump(),
+            "motors": motors,
+        }
+
+    def set_torque_enabled(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            self._torque_enabled = bool(enabled)
+            self._zero_mode = not bool(enabled)
+            if not enabled:
+                self._is_moving = False
+                self._controller_stopped = True
+                self._joint_vels = [0.0] * 6
+        return {
+            "ok": True,
+            "torque_enabled": bool(enabled),
+            "zero_mode": not bool(enabled),
+            "message": "仿真电机已重新使能锁定。" if enabled else "仿真电机已释放力矩（自由校零模式）。",
+            "diagnostics": self.read_motor_diagnostics(),
+        }
+
+    def zero_joints(
+        self,
+        joint_names: list[str] | None = None,
+        *,
+        serial_port: str | None = None,
+    ) -> dict[str, Any]:
+        targets = joint_names or [f"joint{i}" for i in range(1, 7)]
+        zeroed: list[str] = []
+        with self._lock:
+            for name in targets:
+                if name == "gripper":
+                    self._gripper_open_ratio = 0.0
+                    zeroed.append("gripper")
+                elif name.startswith("joint"):
+                    idx = int(name[5:]) - 1
+                    if 0 <= idx < len(self._joints):
+                        self._joints[idx] = 0.0
+                        self._joint_vels[idx] = 0.0
+                        zeroed.append(name)
+            self._last_state_sampled_at = time.monotonic()
+        return {
+            "ok": True,
+            "zeroed_joints": zeroed,
+            "message": f"仿真校零完成，已将 {zeroed} 当前位置设为 0.000 rad。",
+            "diagnostics": self.read_motor_diagnostics(),
+        }
+
+    def calibrate_gripper_endpoint(
+        self,
+        endpoint: str,
+        *,
+        rad: float | None = None,
+    ) -> dict[str, Any]:
+        if endpoint not in ("closed", "open"):
+            return {"ok": False, "message": "endpoint 必须为 'closed' 或 'open'。"}
+        with self._lock:
+            cur_rad = (
+                float(rad)
+                if rad is not None
+                else self._gripper_closed_rad + self._gripper_open_ratio * (self._gripper_open_rad - self._gripper_closed_rad)
+            )
+            if endpoint == "closed":
+                self._gripper_closed_rad = cur_rad
+            else:
+                self._gripper_open_rad = cur_rad
+        return {
+            "ok": True,
+            "endpoint": endpoint,
+            "value_rad": round(cur_rad, 4),
+            "gripper_closed_rad": round(self._gripper_closed_rad, 4),
+            "gripper_open_rad": round(self._gripper_open_rad, 4),
+            "message": f"仿真夹爪已标定 {endpoint} = {cur_rad:+.4f} rad。",
+            "diagnostics": self.read_motor_diagnostics(),
+        }

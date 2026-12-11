@@ -109,12 +109,12 @@ def test_mcp_tokens_tools_skills_docs_context_sse_and_ws_agent(tmp_path: Path) -
         r_tools = client.get("/api/v1/tools")
         assert r_tools.status_code == 200
         tool_names = {t["name"] for t in r_tools.json()["tools"]}
-        assert {"get_robot_state", "submit_plan", "home_arm"}.issubset(tool_names)
+        assert {"robot_state", "plan_execute", "arm_control", "gripper_control"}.issubset(tool_names)
         assert "reset_safety" not in tool_names
 
         r_test_tool = client.post(
-            "/api/v1/tools/get_robot_state/test",
-            json={"arguments": {}, "wait": True},
+            "/api/v1/tools/robot_state/test",
+            json={"arguments": {"scope": "robot"}, "wait": True},
         )
         assert r_test_tool.status_code == 200
         assert r_test_tool.json()["ok"] is True
@@ -130,9 +130,9 @@ def test_mcp_tokens_tools_skills_docs_context_sse_and_ws_agent(tmp_path: Path) -
             json={
                 "name": "web-custom-skill",
                 "description": "Web 控制台新建测试技能",
-                "body": "## 步骤\n先调用 `get_robot_state`。",
+                "body": "## 步骤\n先调用 `robot_state`。",
                 "tags": ["web", "test"],
-                "required_tools": ["get_robot_state"],
+                "required_tools": ["robot_state"],
             },
         )
         assert r_upsert.status_code == 200
@@ -140,7 +140,7 @@ def test_mcp_tokens_tools_skills_docs_context_sse_and_ws_agent(tmp_path: Path) -
 
         r_doc = client.get("/api/v1/skills/docs/web-custom-skill")
         assert r_doc.status_code == 200
-        assert "get_robot_state" in r_doc.json()["skill"]["body"]
+        assert "robot_state" in r_doc.json()["skill"]["body"]
 
         r_del_doc = client.delete("/api/v1/skills/docs/web-custom-skill")
         assert r_del_doc.status_code == 200

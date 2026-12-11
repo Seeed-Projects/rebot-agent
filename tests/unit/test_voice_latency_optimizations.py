@@ -117,7 +117,7 @@ async def test_single_pass_streaming_cloud_llm_eliminates_double_call_and_routes
                                 "index": 0,
                                 "id": "call_home_mcp_1",
                                 "type": "function",
-                                "function": {"name": "home_arm", "arguments": '{"wait": true}'},
+                                "function": {"name": "arm_control", "arguments": '{"action": "home", "wait": true}'},
                             }
                         ],
                     }
@@ -186,7 +186,7 @@ async def test_single_pass_streaming_cloud_llm_eliminates_double_call_and_routes
         sys_text = " ".join(str(m.get("content") or "") for m in http_calls[0]["messages"] if m.get("role") == "system")
         assert "1 到 3 句短话" in sys_text
 
-        # 2. Novel action phrasing -> Pydantic AI issues native MCP tool call `home_arm` -> executes arm.home!
+        # 2. Novel action phrasing -> Pydantic AI issues native MCP tool call `arm_control(action="home")` -> executes arm.control!
         res_act = await rt.handle_user_input(
             "把手臂收回去休息吧",
             session_id="s_single",
@@ -196,8 +196,8 @@ async def test_single_pass_streaming_cloud_llm_eliminates_double_call_and_routes
         )
         assert res_act["task"] is not None
         assert res_act["task"]["state"] == TaskState.SUCCEEDED.value
-        assert res_act["task"]["plan"]["steps"][0]["skill_id"] == "arm.home"
-        assert any(tc.get("tool_name") == "home_arm" for tc in res_act["tool_calls"])
+        assert res_act["task"]["plan"]["steps"][0]["skill_id"] == "arm.control"
+        assert any(tc.get("tool_name") == "arm_control" for tc in res_act["tool_calls"])
     finally:
         await rt.stop()
 

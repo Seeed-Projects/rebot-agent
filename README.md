@@ -45,12 +45,12 @@ A modular, engineering-grade embodied AI robotic arm framework built around **pl
   - **Selective DAG Calibration Gating**: `PlanValidator` validates per-step hardware dependencies and enforces `camera_calibrated` only on vision-dependent steps, so camera-less/uncalibrated arms still execute pure-motion DAGs (`arm.home`, `arm.move_to_pose`, `emotion.express`).
   - **Live Hardware Discovery**: Exposed via `get_hardware_profile` tool, MCP resource `robot://hardware`, `/api/v1/hardware/*`, CLI `/hardware`, and persisted in `data/hardware_profile_custom.yaml`.
 - **Dual-Mode Control (Direct Tool Calling + Plan-and-Execute DAG)**: Single atomic tool calls (`home_arm`, `get_robot_state`, `detect_objects`, etc.) and multi-step DAG plans (`submit_plan` / `run_skill_workflow`) both pass through static validation (`$ref` / `$steps.<id>.output.<k>`, cycle check, no blind retry on `PHYSICAL_STATE_CHANGE`), hardware resource locks, optimistic-lock replanning (`replace_remaining_plan`), and sensor-backed post-condition verification (`SkillReceipt` never replaces `ObservationAdapter`).
-- **Explicit 6-Section Context Builder**: Builds deterministic, token-budgeted context snapshots (matching identically between `LocalRobotStateSource` and remote `McpRobotStateSource`), injecting live hardware availability, unavailable tool lists, progressive `SKILL.md` catalogs, and channel-aware response formatting (`voice` vs `cli`/`web`).
+- **Explicit 6-Section Context Builder & Persistent `MEMORY.md`**: Builds deterministic, token-budgeted context snapshots (matching identically between `LocalRobotStateSource` and remote `McpRobotStateSource`), injecting live hardware availability, unavailable tool lists, progressive `SKILL.md` catalogs, channel-aware formatting, and query-recalled persistent memory from human-editable `data/memory/MEMORY.md` (shared across Pydantic AI, Claude Code, Codex, and BYOA via `read_memory` / `save_memory` / `delete_memory` MCP tools and `robot://memory`, with near-duplicate upsert, secret redaction, and strict separation from live physical sensing).
 - **Voice Channel & ReSpeaker Hardware Pipeline**: Standalone `VoiceChannel` supporting ReSpeaker XVF3800 USB DoA, local `openWakeWord` ONNX wake-word detection, VAD, streaming STT/TTS (OpenAI-compatible / Volcengine / Edge TTS / Mock), barge-in interruption, and zero-LLM local stop/E-Stop bypass.
 - **Progressive Skill Library & AST-Audited Plugin Ecosystem**: Combines progressive `SKILL.md` + declarative `workflow.json` (with automatic transitive hardware dependency inference) and hot-installable `.zip` skill packages with Zip-Slip checks, AST static security auditing, SHA-256 remote Skill Hub support, and an AI skill-authoring guide (`.agents/skills/develop-rebot-skill/SKILL.md`).
 - **Optional 8-Page React Web Console & ChArUco Calibration**:
   1. **Overview** (2D interactive desk map + live **Hardware Profile** editor & USB probe)
-  2. **Agent & MCP** (3 converged sub-tabs: **Agent Harnesses** · **Model Pool [Pydantic AI / Camera VLM]** with active-harness scope banner · **MCP Tokens & Live 6-Section Context Preview**)
+  2. **Agent & MCP** (4 converged sub-tabs: **Agent Harnesses** · **Model Pool [Pydantic AI / Camera VLM]** with active-harness scope banner · **MCP Tokens & Live 6-Section Context Preview** · **Persistent Memory (`MEMORY.md`)** with structured CRUD & raw Markdown editor)
   3. **Voice Service** (ReSpeaker DoA, openWakeWord, STT/TTS presets)
   4. **Tools & Skills** (Atomic MCP tools with hardware availability/hidden badges · `SKILL.md` docs · `.zip` plugins)
   5. **Camera Calibration** (Mono/Stereo USB preview, automated multi-pose capture, ChArUco intrinsic/stereo/hand-eye calibration)
@@ -97,7 +97,7 @@ uv run rebot-agent serve --config configs/default.yaml
 ### Mode B: Pure Headless CLI (Zero Web Frontend / Zero Browser)
 
 ```bash
-# Interactive headless REPL (built-in commands: /hardware /harness /context /state /tools /skills /tasks /stop /estop)
+# Interactive headless REPL (built-in commands: /hardware /memory /harness /context /state /tools /skills /tasks /stop /estop)
 uv run rebot-agent run
 
 # Single-shot command execution (supports structured --json output)
@@ -195,6 +195,7 @@ vibe_rebot/
 │   ├── agent/                   # AgentGateway, standalone :8002 server, Pydantic AI / Claude Code / Codex / External adapters
 │   ├── channels/                # Decoupled VoiceChannel, CliChannel, WebChannel
 │   ├── context/                 # Explicit 6-section ContextBuilder & Local/MCP state sources
+│   ├── memory/                  # Human-editable MEMORY.md persistent memory store (hot-reload, CJK+EN recall, secret scrubbing)
 │   ├── mcp_server/              # Standalone RobotMcpServer (:8001/mcp & stdio), SHA-256 auth, RobotMcpClient
 │   ├── robot_runtime/           # Headless RobotRuntime, ControlLease, HardwareProfileManager, Tools & SkillManager
 │   ├── safety/                  # Isolated 60Hz SafetySupervisor, MotionGuard, WatchdogMonitor

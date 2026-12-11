@@ -23,6 +23,7 @@ CLI_HELP = """可用终端控制命令：
   /harness [id]    查看当前 Harness 或热切换 (pydantic_ai | claude_code | codex | external_mcp)
   /context [text]  预览 6 段式 Context Builder 上下文与估算 Token
   /hardware [cmd]  查看或切换外设装配状态 (/hardware | /hardware disable camera | /hardware enable camera | /hardware probe)
+  /memory [cmd]    管理持久化记忆 MEMORY.md (/memory | /memory add <内容> | /memory search <词> | /memory delete <id>)
   /state           查询机械臂与安全状态
   /tools           列出已注册原子工具
   /skills          列出 SKILL.md 技能目录
@@ -195,15 +196,80 @@ class CliChannel:
                         return False, json.dumps(res, ensure_ascii=False, indent=2)
             return False, "在远程网关模式下请直接向 Agent 询问硬件配置，或连接本机运行时使用 /hardware。"
 
+        if cmd == "/memory":
+            if isinstance(self._target, LocalGatewayChannelTarget):
+                rt = getattr(self._target.gateway, "_robot_runtime", None)
+                mcp_cli = getattr(self._target.gateway, "_mcp_client", None)
+                subparts = arg.split(maxsplit=1) if arg else []
+                if rt is not None:
+                    if not subparts:
+                        snap = rt.memory.snapshot()
+                        lines = [f"MEMORY.md ({snap.path}) — 共 {snap.total_entries} 条持久化记忆："]
+                        for e in snap.entries:
+                            pin = "[pin] " if e.pinned else ""
+                            lines.append(f"  - [{e.memory_id}] {pin}({e.category}) {e.content}")
+                        if not snap.entries:
+                            lines.append("  （暂无记忆条目；可用 /memory add <内容> 添加）")
+                        return False, "\n".join(lines)
+                    action = subparts[0].lower()
+                    rest = subparts[1].strip() if len(subparts) > 1 else ""
+                    if action == "add" and rest:
+                        cat = "preferences"
+                        content = rest
+                        first_tok = rest.split(maxsplit=1)
+                        if len(first_tok) == 2 and first_tok[0].lower() in (
+                            "preferences", "workspace", "lessons", "notes", "偏好", "桌面", "经验", "备注"
+                        ):
+                            cat, content = first_tok[0], first_tok[1]
+                        res = rt.memory.save_entry(content, category=cat, source="cli")
+                        return False, f"已保存记忆 [{res['entry']['memory_id']}] ({res['entry']['category']}): {res['entry']['content']}"
+                    if action == "search" and rest:
+                        hits = rt.memory.search(query=rest)
+                        if not hits:
+                            return False, f"未在 MEMORY.md 中找到匹配 '{rest}' 的记忆。"
+                        return False, "\n".join(f"  - [{e.memory_id}] ({e.category}) {e.content}" for e in hits)
+                    if action in ("delete", "del", "rm") and rest:
+                        res = rt.memory.delete_entry(
+                            memory_id=rest if rest.startswith(("mem-", "manual-")) else "",
+                            query="" if rest.startswith(("mem-", "manual-")) else rest,
+                        )
+                        return False, f"已删除 {res['removed_count']} 条记忆。" if res["deleted"] else "未找到匹配记忆。"
+                    if action == "clear":
+                        rt.memory.clear_all()
+                        return False, "已清空 MEMORY.md 并恢复默认模板。"
+                    return False, "用法：/memory | /memory add [category] <内容> | /memory search <关键词> | /memory delete <id或关键词> | /memory clear"
+                if mcp_cli is not None:
+                    if not subparts:
+                        res = await mcp_cli.get_memory()
+                        return False, json.dumps(res, ensure_ascii=False, indent=2)
+                    action = subparts[0].lower()
+                    rest = subparts[1].strip() if len(subparts) > 1 else ""
+                    if action == "add" and rest:
+                        res = await mcp_cli.save_memory(rest)
+                        return False, json.dumps(res, ensure_ascii=False, indent=2)
+                    if action == "search" and rest:
+                        res = await mcp_cli.get_memory(query=rest)
+                        return False, json.dumps(res, ensure_ascii=False, indent=2)
+                    if action in ("delete", "del", "rm") and rest:
+                        res = await mcp_cli.delete_memory(
+                            memory_id=rest if rest.startswith(("mem-", "manual-")) else "",
+                            query="" if rest.startswith(("mem-", "manual-")) else rest,
+                        )
+                        return False, json.dumps(res, ensure_ascii=False, indent=2)
+                    if action == "clear":
+                        res = await mcp_cli.delete_memory(clear_all=True)
+                        return False, json.dumps(res, ensure_ascii=False, indent=2)
+            return False, "在远程网关模式下请直接向 Agent 说“查看记忆/记住...”来管理 MEMORY.md。"
+
         if cmd in ("/state", "/tools", "/skills", "/tasks"):
             if isinstance(self._target, LocalGatewayChannelTarget):
                 rt = getattr(self._target.gateway, "_robot_runtime", None)
                 if rt is not None:
                     tool_map = {
-                        "/state": ("get_robot_state", {}),
-                        "/tools": ("get_capabilities", {}),
-                        "/skills": ("list_skills", {}),
-                        "/tasks": ("list_tasks", {"limit": 10}),
+                        "/state": ("robot_state", {"scope": "robot"}),
+                        "/tools": ("robot_state", {"scope": "capabilities"}),
+                        "/skills": ("skill_manage", {"action": "list"}),
+                        "/tasks": ("task_control", {"action": "list", "limit": 10}),
                     }
                     tname, targs = tool_map[cmd]
                     res = await rt.call_tool(tname, targs)

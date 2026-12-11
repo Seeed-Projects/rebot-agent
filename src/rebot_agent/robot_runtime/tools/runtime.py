@@ -22,6 +22,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("rebot_agent.robot_runtime.tool_runtime")
 
+# Sub-actions on consolidated multi-action tools that are strictly read-only
+_READ_ONLY_ACTIONS: dict[str, set[str]] = {
+    "task_control": {"status", "list"},
+    "skill_manage": {"list", "load", "read_resource"},
+    "memory_manage": {"read"},
+    "interaction_control": {"get_sound_direction"},
+    "tracking_control": {"status"},
+}
+
 
 class ToolRuntime:
     """Single authoritative execution gateway for all atomic Robot Tools."""
@@ -74,7 +83,11 @@ class ToolRuntime:
             )
 
         # 1. Control lease & permission enforcement (strictly from verified CallerContext)
-        requires_mutation = spec.safety_level != SafetyLevel.READ_ONLY
+        action_val = str(raw_args.get("action") or "")
+        if spec.name in _READ_ONLY_ACTIONS and action_val in _READ_ONLY_ACTIONS[spec.name]:
+            requires_mutation = False
+        else:
+            requires_mutation = spec.safety_level != SafetyLevel.READ_ONLY
         allowed, lease_code, lease_msg = self._leases.verify_control(
             ctx_caller, requires_mutation=requires_mutation
         )
@@ -223,10 +236,12 @@ class ToolRuntime:
             should_wait = arg_wait
         else:
             # Default semantics:
-            # - request_response (perception/read) -> wait and return observations immediately
+            # - request_response (perception/read) or read-only sub-action -> wait inline
             # - async_job (motion/manipulation) -> non-blocking accepted + task_id unless wait=True
             # - persistent_service (tracking) -> start and return running + task_id
-            should_wait = spec.execution_mode == ToolExecutionMode.REQUEST_RESPONSE
+            action_val = str(params.get("action") or "")
+            is_read_subaction = spec.name in _READ_ONLY_ACTIONS and action_val in _READ_ONLY_ACTIONS[spec.name]
+            should_wait = spec.execution_mode == ToolExecutionMode.REQUEST_RESPONSE or is_read_subaction
 
         step_id = f"tc_{spec.name}"
         plan = TaskPlan(
@@ -251,6 +266,7 @@ class ToolRuntime:
                 "tool_name": spec.name,
                 "caller_id": caller.caller_id,
                 "session_id": caller.session_id,
+                "waited_inline": bool(should_wait),
             },
         )
 
@@ -268,7 +284,7 @@ class ToolRuntime:
                 ok=True,
                 status="awaiting_confirmation",
                 error_code="CONFIRMATION_REQUIRED",
-                message=record.confirmation_prompt or "高风险或易碎物品操作，请先向用户确认后再调用 confirm_task。",
+                message=record.confirmation_prompt or "高风险或易碎物品操作，请先向用户确认后再调用 task_control(action='confirm', ...)。",
                 tool_name=spec.name,
                 canonical_id=spec.canonical_id,
                 task_id=record.task_id,
@@ -314,7 +330,7 @@ class ToolRuntime:
                 error_code="OK",
                 message=(
                     f"Tool '{spec.name}' accepted and running in background as task '{record.task_id}'. "
-                    "Note: accepted does NOT mean completed; check get_task_status for physical verification."
+                    "Note: accepted does NOT mean completed; check task_control(action='status', task_id=...) for physical verification."
                 ),
                 tool_name=spec.name,
                 canonical_id=spec.canonical_id,

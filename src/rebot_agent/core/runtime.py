@@ -90,6 +90,7 @@ class AgentRuntime:
             log_buffer=self.log_buffer,
             replan_callback=self._handle_dynamic_replan,
             vision_inspector=self._inspect_desk_with_camera_and_vlm,
+            vision_grounder=self._ground_object_with_vlm,
         )
 
         # Backwards-compatible aliases pointing directly to RobotRuntime internals
@@ -98,6 +99,8 @@ class AgentRuntime:
         self.observation = self.robot_runtime.observation
         self.safety = self.robot_runtime.safety
         self.calibration = self.robot_runtime.calibration
+        self.object_detector = self.robot_runtime.object_detector
+        self.tracking_session = self.robot_runtime.tracking_session
         self.skills = self.robot_runtime.skills
         self.skill_packages = self.robot_runtime.skill_packages
         self.remote_skills = self.robot_runtime.remote_skills
@@ -105,6 +108,7 @@ class AgentRuntime:
         self.tool_runtime = self.robot_runtime.tool_runtime
         self.skill_manager = self.robot_runtime.skill_manager
         self.hardware_profile = self.robot_runtime.hardware_profile
+        self.memory = self.robot_runtime.memory
         self.leases = self.robot_runtime.leases
         self.executor = self.robot_runtime.executor
 
@@ -305,6 +309,69 @@ class AgentRuntime:
             "camera_source": meta.get("source"),
         }
 
+    async def _ground_object_with_vlm(self, frame_bgr: Any, query: str) -> dict[str, Any] | None:
+        """Open-vocabulary 2D bounding-box grounding using configured real VISION model."""
+        import json
+        import re
+
+        import cv2
+
+        cap: ModelCapability | None = None
+        for cand_cap in (ModelCapability.VISION_SEMANTIC, ModelCapability.VISION_LOCAL):
+            prov = self.models.primary_provider(cand_cap)
+            if prov is not None and prov.config.kind != "mock":
+                cap = cand_cap
+                break
+        if cap is None:
+            return None
+
+        # Downscale wide frames gently for fast low-token VLM grounding
+        h, w = frame_bgr.shape[:2]
+        if w > 640:
+            scale = 640.0 / w
+            resized = cv2.resize(frame_bgr, (640, max(60, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        else:
+            resized = frame_bgr
+        ok_enc, buf = await asyncio.to_thread(
+            cv2.imencode, ".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+        )
+        if not ok_enc:
+            return None
+
+        img_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+        resp = await self.models.complete(
+            ModelRequest(
+                capability=cap,
+                messages=[
+                    ChatMessage(
+                        role="system",
+                        content=(
+                            "你是机器人视觉定位器。请在图像中寻找用户指定的目标物体，并仅输出严格 JSON（不要 Markdown 代码块）。"
+                            '格式：{"found": true/false, "label": "目标名", "confidence": 0.0~1.0, '
+                            '"bbox_norm": [x1, y1, x2, y2]}。'
+                            "bbox_norm 为归一化坐标（0.0 到 1.0，左上角 [0,0]，右下角 [1,1]）；未找到时 found=false。"
+                        ),
+                    ),
+                    ChatMessage(role="user", content=f"请定位画面中的目标：{query}"),
+                ],
+                images_b64=[img_b64],
+                max_tokens=160,
+                temperature=0.0,
+            )
+        )
+        raw = resp.content.strip()
+        m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        if not m:
+            return None
+        try:
+            parsed = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        parsed["model_name"] = resp.model_name
+        return parsed
+
     async def _handle_dynamic_replan(
         self,
         record: TaskRecord,
@@ -366,7 +433,7 @@ class AgentRuntime:
 
             if len(ordered_steps) == 1:
                 sr = ordered_steps[0]
-                if sr.skill_id == "perception.detect_objects":
+                if sr.skill_id == "vision.inspect":
                     objs = sr.output.get("objects") or []
                     if not objs:
                         return "扫描完成，当前桌面上没有检测到明显物体。"
@@ -387,14 +454,14 @@ class AgentRuntime:
                         return f"扫描完成，当前桌面上有 1 件物品：{labels[0]}。"
                     joined = "、".join(labels[:-1]) + f"和{labels[-1]}"
                     return f"扫描完成，当前桌面上共有 {len(labels)} 件物品：{joined}。"
-                if sr.skill_id == "perception.locate_object" and sr.output.get("pose"):
+                if sr.skill_id == "sim.locate_object" and sr.output.get("pose"):
                     p = sr.output["pose"]
                     zone_name = self._zone_display_name(sr.output.get("zone"))
                     return (
                         f"已找到 {sr.output.get('label', sr.output.get('object_id'))}，"
                         f"位于 ({p['x']:.2f}m, {p['y']:.2f}m, {p['z']:.2f}m)，区域：{zone_name}。"
                     )
-                if sr.skill_id == "arm.home":
+                if sr.skill_id == "arm.control" and sr.output.get("action") == "home":
                     return "机械臂已回到初始复位位置。"
                 reminder = str(sr.output.get("reminder_text") or sr.output.get("summary") or "").strip()
                 msg = str(sr.message or "").strip()

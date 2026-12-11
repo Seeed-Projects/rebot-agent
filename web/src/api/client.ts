@@ -5,6 +5,9 @@ export interface SystemOverview {
     target_platform: string;
     adapter: string;
     arm_online: boolean;
+    arm_connect_error?: string | null;
+    torque_enabled?: boolean;
+    zero_mode?: boolean;
     is_simulation: boolean;
     hardware_model: string;
     driver_version: string;
@@ -200,6 +203,47 @@ export interface CalibrationSession {
   bundle: CalibrationBundle | null;
 }
 
+export interface UsbVideoDevice {
+  index: number;
+  path: string;
+  name?: string;
+  is_capture?: boolean;
+  label: string;
+}
+
+export interface HardwareCameraStatus {
+  camera_config: CameraStreamConfig;
+  usb_devices: UsbVideoDevice[];
+  camera_installed: boolean;
+  camera_status: string;
+  is_simulation?: boolean;
+}
+
+export interface CameraCaptureToolResponse {
+  ok: boolean;
+  status: string;
+  error_code: string;
+  message: string;
+  latency_ms?: number;
+  data: {
+    source?: string;
+    camera_mode?: string;
+    view?: string;
+    device?: number | null;
+    width?: number;
+    height?: number;
+    mime_type?: string;
+    bytes_size?: number;
+    live?: boolean;
+    captured_at?: number;
+    saved_path?: string | null;
+    filename?: string | null;
+    preview_url?: string | null;
+    data_url?: string | null;
+    usb_devices?: UsbVideoDevice[];
+  };
+}
+
 export interface CalibrationStatusPayload {
   is_calibrated: boolean;
   camera_mode: CameraMode;
@@ -210,7 +254,7 @@ export interface CalibrationStatusPayload {
   current_session: CalibrationSession | null;
   camera_config: CameraStreamConfig;
   aruco_dicts: string[];
-  usb_devices: Array<{ index: number; path: string; label: string }>;
+  usb_devices: UsbVideoDevice[];
   history: Array<{
     calibration_version: string;
     updated_at: number;
@@ -1115,6 +1159,107 @@ export const api = {
       hardware_profile: HardwareProfileSnapshot;
       unavailable_tools: UnavailableToolItem[];
     }>("/api/v1/hardware/profile/reset", { method: "POST" }),
+  getArmMotors: () => request<ArmMotorsDiagnostics>("/api/v1/hardware/arm/motors"),
+  probeArmMotors: (serial_port?: string) =>
+    request<{ ok: boolean; diagnostics: ArmMotorsDiagnostics }>("/api/v1/hardware/arm/probe", {
+      method: "POST",
+      body: JSON.stringify({ serial_port: serial_port || null }),
+    }),
+  reconnectArm: (serial_port?: string) =>
+    request<{
+      ok: boolean;
+      connected: boolean;
+      connect_error?: string | null;
+      safety_state?: string;
+      message: string;
+      diagnostics: ArmMotorsDiagnostics;
+    }>("/api/v1/hardware/arm/reconnect", {
+      method: "POST",
+      body: JSON.stringify({ serial_port: serial_port || null }),
+    }),
+  setArmTorque: (enabled: boolean, confirm_arm_supported: boolean) =>
+    request<{
+      ok: boolean;
+      torque_enabled: boolean;
+      zero_mode: boolean;
+      message: string;
+      diagnostics: ArmMotorsDiagnostics;
+    }>("/api/v1/hardware/arm/torque", {
+      method: "POST",
+      body: JSON.stringify({ enabled, confirm_arm_supported }),
+    }),
+  zeroArmJoints: (joints: string[] | null, confirm_zero: boolean, serial_port?: string) =>
+    request<{
+      ok: boolean;
+      zeroed_joints: string[];
+      errors?: string[];
+      message: string;
+      diagnostics: ArmMotorsDiagnostics;
+    }>("/api/v1/hardware/arm/zero", {
+      method: "POST",
+      body: JSON.stringify({ joints, confirm_zero, serial_port: serial_port || null }),
+    }),
+  calibrateGripperEndpoint: (endpoint: "closed" | "open", rad?: number) =>
+    request<{
+      ok: boolean;
+      endpoint: string;
+      value_rad: number;
+      gripper_closed_rad: number;
+      gripper_open_rad: number;
+      message: string;
+      diagnostics: ArmMotorsDiagnostics;
+    }>("/api/v1/hardware/arm/gripper-calibration", {
+      method: "POST",
+      body: JSON.stringify({ endpoint, rad: rad ?? null }),
+    }),
+  getHardwareCamera: () => request<HardwareCameraStatus>("/api/v1/hardware/camera"),
+  updateHardwareCamera: (payload: Partial<CameraStreamConfig>) =>
+    request<HardwareCameraStatus & { ok: boolean }>("/api/v1/hardware/camera", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  captureHardwareCamera: (payload?: {
+    view?: "primary" | "left" | "right" | "stereo";
+    device?: number | null;
+    max_width?: number;
+    jpeg_quality?: number;
+    save_snapshot?: boolean;
+    include_base64?: boolean;
+    draw_corners_overlay?: boolean;
+  }) =>
+    request<CameraCaptureToolResponse>("/api/v1/hardware/camera/capture", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  getMemory: (params?: { query?: string; category?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.query) qs.set("query", params.query);
+    if (params?.category) qs.set("category", params.category);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<MemorySnapshotPayload>(`/api/v1/memory${suffix}`);
+  },
+  saveMemoryEntry: (payload: {
+    content: string;
+    category?: string;
+    pinned?: boolean;
+    memory_id?: string;
+  }) =>
+    request<{ ok: boolean; action: string; deduplicated: boolean; entry: MemoryEntryItem; memory: MemorySnapshotPayload }>(
+      "/api/v1/memory/entries",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  deleteMemoryEntry: (memory_id: string) =>
+    request<{ ok: boolean; deleted: boolean; removed_count: number; memory: MemorySnapshotPayload }>(
+      `/api/v1/memory/entries/${encodeURIComponent(memory_id)}`,
+      { method: "DELETE" }
+    ),
+  saveMemoryRaw: (raw_markdown: string) =>
+    request<{ ok: boolean; memory: MemorySnapshotPayload }>("/api/v1/memory/raw", {
+      method: "PUT",
+      body: JSON.stringify({ raw_markdown }),
+    }),
+  clearMemory: () =>
+    request<{ ok: boolean; memory: MemorySnapshotPayload }>("/api/v1/memory", { method: "DELETE" }),
   updateTool: (tool_name: string, payload: { enabled?: boolean; mcp_exposed?: boolean }) =>
     request<{ ok: boolean; tool: ToolItem }>(`/api/v1/tools/${encodeURIComponent(tool_name)}`, {
       method: "PATCH",
@@ -1333,6 +1478,29 @@ export interface SkillDocDetail extends SkillCatalogDocItem {
   resources: string[];
 }
 
+export interface MemoryEntryItem {
+  memory_id: string;
+  category: string;
+  content: string;
+  updated_date: string;
+  source: string;
+  pinned: boolean;
+  is_manual: boolean;
+}
+
+export interface MemorySnapshotPayload {
+  enabled: boolean;
+  path: string;
+  exists: boolean;
+  raw_markdown: string;
+  entries: MemoryEntryItem[];
+  total_entries: number;
+  total_lines: number;
+  total_chars: number;
+  categories: Record<string, string>;
+  mtime: number;
+}
+
 export interface ContextPreviewPayload {
   snapshot_id: string;
   built_at_wall: number;
@@ -1351,9 +1519,72 @@ export interface ContextPreviewPayload {
     "6_user_instruction": Record<string, unknown>;
   };
   skill_catalog: Array<Record<string, unknown>>;
+  persistent_memory?: {
+    enabled?: boolean;
+    path?: string;
+    total_entries?: number;
+    included_entries?: number;
+    truncated?: boolean;
+    markdown?: string;
+  };
   approx_tokens: {
     system_instructions: number;
     dynamic_turn_context: number;
     tool_schemas_mcp: number;
   };
+}
+
+export interface SerialPortCandidate {
+  device: string;
+  by_id?: string | null;
+  vid: string;
+  pid: string;
+  manufacturer: string;
+  product: string;
+  is_dm_candidate: boolean;
+  is_likely_non_can: boolean;
+}
+
+export interface ArmMotorItem {
+  name: string;
+  label: string;
+  motor_id: string;
+  model: string;
+  online: boolean;
+  status_code?: number | null;
+  status_label: string;
+  pos_rad: number;
+  pos_deg: number;
+  vel_rad_s: number;
+  torque_nm: number;
+  t_mos_c?: number | null;
+  t_rotor_c?: number | null;
+  min_rad: number;
+  max_rad: number;
+  within_limits: boolean;
+}
+
+export interface ArmMotorsDiagnostics {
+  adapter: string;
+  is_simulation: boolean;
+  connected: boolean;
+  torque_enabled: boolean;
+  zero_mode: boolean;
+  layer1_verified?: boolean;
+  safety_state?: string;
+  connect_error?: string | null;
+  serial_port?: string | null;
+  available_ports: SerialPortCandidate[];
+  gripper_closed_rad: number;
+  gripper_open_rad: number;
+  gripper_open_ratio: number;
+  ee_pose: {
+    x: number;
+    y: number;
+    z: number;
+    roll: number;
+    pitch: number;
+    yaw: number;
+  };
+  motors: ArmMotorItem[];
 }

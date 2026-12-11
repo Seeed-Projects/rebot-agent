@@ -49,8 +49,8 @@ async def test_plan_validator_cycle_and_side_effect_retry_stripping(rt: AgentRun
         cyclic = TaskPlan(
             goal="cyclic",
             steps=[
-                PlanStep(step_id="a", title="A", skill_id="perception.detect_objects", depends_on=["b"]),
-                PlanStep(step_id="b", title="B", skill_id="perception.detect_objects", depends_on=["a"]),
+                PlanStep(step_id="a", title="A", skill_id="vision.inspect", depends_on=["b"]),
+                PlanStep(step_id="b", title="B", skill_id="vision.inspect", depends_on=["a"]),
             ],
         )
         res = validator.validate(cyclic, registry=rt.skills, world=rt.world.snapshot(), safety=rt.safety)
@@ -64,7 +64,7 @@ async def test_plan_validator_cycle_and_side_effect_retry_stripping(rt: AgentRun
                 PlanStep(
                     step_id="p1",
                     title="夹取积木",
-                    skill_id="arm.pick_object",
+                    skill_id="sim.pick_object",
                     params={"object_id": "block_1"},
                     on_failure=FailureAction.RETRY_SAFE_ONLY,
                     max_retries=3,
@@ -121,19 +121,17 @@ async def test_all_skills_registered_and_mcp_readonly_boundary(rt: AgentRuntime)
     try:
         skill_ids = {m.skill_id for m in rt.skills.list_manifests()}
         expected = {
-            "perception.detect_objects",
-            "perception.locate_object",
-            "arm.move_to_pose",
-            "arm.pick_object",
-            "arm.place_object",
-            "arm.home",
-            "tracking.track_target",
-            "emotion.express",
-            "safety_sim.obstacle_event",
-            "safety_sim.estop_event",
-            "example.desk_greeting",
+            "arm.control",
+            "gripper.control",
+            "emotion.play",
+            "interaction.control",
+            "vision.inspect",
+            "tracking.nanotrack",
+            "sim.locate_object",
+            "sim.pick_object",
+            "sim.place_object",
         }
-        assert expected.issubset(skill_ids)
+        assert skill_ids == expected
 
         # MCP bridge enforces READ_ONLY and zero hardware resources
         mcp = McpReadOnlyToolSkill(
@@ -148,8 +146,8 @@ async def test_all_skills_registered_and_mcp_readonly_boundary(rt: AgentRuntime)
 
         # Independent skill test works in SAFE_IDLE and is blocked in ESTOP
         res = await rt.skills.test_skill(
-            "example.desk_greeting",
-            {"user_name": "测试员", "wave_cycles": 1},
+            "emotion.play",
+            {"emotion": "happy", "speed_scale": 0.6},
             world=rt.world,
             robot=rt.robot,
             safety=rt.safety,
@@ -157,6 +155,7 @@ async def test_all_skills_registered_and_mcp_readonly_boundary(rt: AgentRuntime)
             event_bus=rt.event_bus,
         )
         assert res.ok is True
-        assert "你好，测试员" in res.output["greeting_text"]
+        assert res.output["emotion"] == "happy"
+        assert res.output["frames_executed"] > 100
     finally:
         await rt.stop()

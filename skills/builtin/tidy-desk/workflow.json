@@ -5,7 +5,7 @@
     {
       "step_id": "s1_scan",
       "title": "扫描桌面物体",
-      "skill_id": "perception.detect_objects",
+      "skill_id": "vision.inspect",
       "params": {},
       "depends_on": [],
       "expected_postconditions": ["world.objects_fresh"]
@@ -13,7 +13,7 @@
     {
       "step_id": "pick_pen_1",
       "title": "夹取签字笔",
-      "skill_id": "arm.pick_object",
+      "skill_id": "sim.pick_object",
       "params": {"object_id": "pen_1", "speed_scale": 0.55},
       "depends_on": ["s1_scan"],
       "expected_postconditions": ["holding_object"]
@@ -21,7 +21,7 @@
     {
       "step_id": "place_pen_1",
       "title": "放置签字笔到文具区",
-      "skill_id": "arm.place_object",
+      "skill_id": "sim.place_object",
       "params": {"object_id": "pen_1", "target_zone": "stationery_zone", "speed_scale": 0.55},
       "depends_on": ["pick_pen_1"],
       "expected_postconditions": ["object_in_target_zone", "gripper_empty"]
@@ -29,7 +29,7 @@
     {
       "step_id": "pick_block_1",
       "title": "夹取积木",
-      "skill_id": "arm.pick_object",
+      "skill_id": "sim.pick_object",
       "params": {"object_id": "block_1", "speed_scale": 0.55},
       "depends_on": ["place_pen_1"],
       "expected_postconditions": ["holding_object"]
@@ -37,7 +37,7 @@
     {
       "step_id": "place_block_1",
       "title": "放置积木到左侧收纳区",
-      "skill_id": "arm.place_object",
+      "skill_id": "sim.place_object",
       "params": {"object_id": "block_1", "target_zone": "left_storage", "speed_scale": 0.55},
       "depends_on": ["pick_block_1"],
       "expected_postconditions": ["object_in_target_zone", "gripper_empty"]
@@ -45,7 +45,7 @@
     {
       "step_id": "pick_cup_1",
       "title": "夹取水杯",
-      "skill_id": "arm.pick_object",
+      "skill_id": "sim.pick_object",
       "params": {"object_id": "cup_1", "speed_scale": 0.45},
       "depends_on": ["place_block_1"],
       "expected_postconditions": ["holding_object"]
@@ -53,7 +53,7 @@
     {
       "step_id": "place_cup_1",
       "title": "放置水杯到杯垫区",
-      "skill_id": "arm.place_object",
+      "skill_id": "sim.place_object",
       "params": {"object_id": "cup_1", "target_zone": "drink_zone", "speed_scale": 0.45},
       "depends_on": ["pick_cup_1"],
       "expected_postconditions": ["object_in_target_zone", "gripper_empty"]
@@ -61,8 +61,8 @@
     {
       "step_id": "s_home",
       "title": "机械臂复位",
-      "skill_id": "arm.home",
-      "params": {},
+      "skill_id": "arm.control",
+      "params": {"action": "home"},
       "depends_on": ["place_cup_1"],
       "expected_postconditions": ["arm_homed"]
     }

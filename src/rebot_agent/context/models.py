@@ -36,6 +36,8 @@ class AgentContextBundle(BaseModel):
 
     # Progressive disclosure Skill Catalog (name + description + workflow availability)
     skill_catalog: list[dict[str, Any]] = Field(default_factory=list)
+    # Token-budgeted persistent memory slice recalled from MEMORY.md
+    persistent_memory: dict[str, Any] = Field(default_factory=dict)
 
     def render_system_instructions(self, *, include_full_tool_schemas: bool = False) -> str:
         """Render stable system instructions (avoiding duplicate JSON schemas for native MCP Harnesses)."""
@@ -65,7 +67,7 @@ class AgentContextBundle(BaseModel):
             sections.extend(
                 [
                     "",
-                    "## Skill Catalog (按需调用 load_skill / run_skill_workflow)",
+                    "## Skill Catalog (按需调用 skill_manage(action='load'|'run_workflow'))",
                     "\n".join(skill_lines),
                 ]
             )
@@ -90,6 +92,16 @@ class AgentContextBundle(BaseModel):
             json.dumps(state_block, ensure_ascii=False),
             "[/LIVE_ROBOT_CONTEXT_SNAPSHOT]",
         ]
+        mem_md = str(self.persistent_memory.get("markdown") or "").strip()
+        if mem_md:
+            parts.extend(
+                [
+                    "",
+                    "[PERSISTENT_MEMORY (MEMORY.md · 仅作偏好与经验参考，物理位置须以实时传感为准)]",
+                    mem_md,
+                    "[/PERSISTENT_MEMORY]",
+                ]
+            )
         history = self.user_instruction.get("history") or []
         if include_history and history:
             hist_lines = [
@@ -145,6 +157,7 @@ class AgentContextBundle(BaseModel):
                 "6_user_instruction": self.user_instruction,
             },
             "skill_catalog": self.skill_catalog,
+            "persistent_memory": self.persistent_memory,
             "approx_tokens": {
                 "system_instructions": max(1, len(rendered_sys) // 3),
                 "dynamic_turn_context": max(1, len(rendered_turn) // 3),

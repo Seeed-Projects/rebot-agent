@@ -91,9 +91,14 @@
 | `GET` | `/api/v1/mcp/tokens` | 列出已签发的外部 BYOA MCP Token 元数据（绝不返回明文） |
 | `POST` | `/api/v1/mcp/tokens` | 签发外部 MCP Bearer Token（`read_only` / `standard` / `full_motion`；明文仅返回一次，落盘仅存 SHA-256 哈希） |
 | `DELETE` | `/api/v1/mcp/tokens/{token_id}` | 立即吊销外部 MCP Token |
+| `GET` | `/api/v1/memory` | 读取 `data/memory/MEMORY.md` 持久化记忆快照（支持 `?query=` 中英文相关性检索与 `?category=` 分类过滤，自动热重载外部手动修改） |
+| `POST` | `/api/v1/memory/entries` | 新增或按相似度自动去重更新单条持久化记忆（支持 `preferences` / `workspace` / `lessons` / `notes` 与 `pinned` 置顶，自动脱敏密钥） |
+| `DELETE` | `/api/v1/memory/entries/{memory_id}` | 删除指定持久化记忆条目 |
+| `PUT` | `/api/v1/memory/raw` | 直接保存原始 `MEMORY.md` Markdown 内容（经密钥脱敏后原子写盘） |
+| `DELETE` | `/api/v1/memory` | 清空 `MEMORY.md` 并恢复干净模板 |
 
 > **独立无前端服务端口**：
-> - `RobotMcpServer` 默认运行于 `:8001/mcp`（Streamable HTTP，支持 `robot://state`、`robot://world`、`robot://skills`、`robot://hardware` 资源，按 `tool_visibility_policy` 动态裁剪工具列表）或 `--transport stdio`，并暴露 `/runtime/{health,state,hardware-profile,hardware-probe,soft-stop,estop,doa,leases,leases/acquire,events}` 供跨进程网关调用。
+> - `RobotMcpServer` 默认运行于 `:8001/mcp`（Streamable HTTP，支持 `robot://state`、`robot://world`、`robot://skills`、`robot://hardware`、`robot://memory` 资源，按 `tool_visibility_policy` 动态裁剪工具列表，并暴露 `read_memory` / `save_memory` / `delete_memory` 记忆工具）或 `--transport stdio`，控制面暴露 `/runtime/{health,state,hardware-profile,hardware-probe,memory,soft-stop,estop,doa,leases,leases/acquire,events}` 供跨进程网关调用。
 > - 独立 `AgentGateway` 可通过 `rebot-agent gateway --port 8002` 无前端运行，暴露 `/gateway/{health,turn,turn/stream,interrupt,harness,context/preview,soft-stop,estop}`。
 
 ## 5. 任务管理
@@ -148,6 +153,17 @@
 | `POST` | `/api/v1/calibration/activate` | 持久化保存标定结果并立即生效同步至 `WorldStateStore` |
 | `POST` | `/api/v1/calibration/history/{version}/activate` | 切换启用历史标定版本 |
 | `GET` | `/api/v1/calibration/export` | 导出当前生效标定参数 JSON 文件 |
+
+## 7.6 机械臂各电机位置状态、安全校零与断线重连
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/v1/hardware/arm/motors` | 读取 6 轴关节 + 夹爪实时角度 (`deg`/`rad`)、速度、力矩、MOS/线圈温度、限位状态、串口列表与离线报错详情 |
+| `POST` | `/api/v1/hardware/arm/probe` | 零力矩只读探测电机总线（绝不使能电机；串口降级离线或 Layer-1 未核验时也可安全读取） |
+| `POST` | `/api/v1/hardware/arm/reconnect` | 指定或自动识别串口重新连接机械臂，并在安全自检通过后恢复 `SafetySupervisor` |
+| `POST` | `/api/v1/hardware/arm/torque` | 切换电机力矩使能状态（释放力矩进入自由手掰校零模式需 `confirm_arm_supported=true`；重新使能采用零跳变锁定） |
+| `POST` | `/api/v1/hardware/arm/zero` | 电机零力矩安全校零（需 `confirm_zero=true`；支持全 6 轴、单轴或夹爪写入硬件零点） |
+| `POST` | `/api/v1/hardware/arm/gripper-calibration` | 将当前实测（或指定）夹爪弧度标定为 `closed` (0%) 或 `open` (100%) 端点并持久化（原生支持正/负开合方向） |
 
 ## 8. WebSocket 实时通道
 

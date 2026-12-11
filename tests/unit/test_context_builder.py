@@ -69,9 +69,20 @@ async def test_context_builder_all_six_sections_and_channel_style(tmp_path: Path
         assert "Direct Tool Calling" in voice_ctx.system_prompt
         assert "Plan-and-Execute" in voice_ctx.system_prompt
 
-        assert len(voice_ctx.tool_definitions) >= 15
+        assert len(voice_ctx.tool_definitions) >= 10
         tool_names = {t["name"] for t in voice_ctx.tool_definitions}
-        assert {"get_robot_state", "submit_plan", "home_arm", "detect_objects", "load_skill"}.issubset(tool_names)
+        assert {
+            "robot_state",
+            "plan_execute",
+            "arm_control",
+            "gripper_control",
+            "play_emotion",
+            "interaction_control",
+            "vision_inspect",
+            "task_control",
+            "skill_manage",
+            "memory_manage",
+        }.issubset(tool_names)
         assert "reset_safety" not in tool_names
 
         assert voice_ctx.robot_state["safety"]["state"] == "SAFE_IDLE"
@@ -87,6 +98,7 @@ async def test_context_builder_all_six_sections_and_channel_style(tmp_path: Path
         assert isinstance(voice_ctx.task_context["recent_tasks"], list)
         assert isinstance(voice_ctx.skill_catalog, list)
         assert any(s["name"] == "pick-and-place" for s in voice_ctx.skill_catalog)
+        assert any(s["name"] == "b601-emotion" for s in voice_ctx.skill_catalog)
 
         assert voice_ctx.user_instruction["text"] == "帮我把桌上的积木放到左侧收纳区"
         assert voice_ctx.user_instruction["channel"] == "voice"

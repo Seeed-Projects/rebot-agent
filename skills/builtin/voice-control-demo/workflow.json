@@ -1,0 +1,52 @@
+{
+  "goal": "B601-DM 阶段 1 纯语音演示：回位、挥手打招呼并完成夹爪开合自检",
+  "priority": 50,
+  "max_replan_attempts": 0,
+  "steps": [
+    {
+      "step_id": "s1_home",
+      "title": "平滑移动到待机位",
+      "skill_id": "arm.control",
+      "params": {
+        "action": "home",
+        "speed_scale": 0.5
+      },
+      "depends_on": []
+    },
+    {
+      "step_id": "s2_happy",
+      "title": "播放开心欢迎情绪",
+      "skill_id": "emotion.play",
+      "params": {
+        "emotion": "happy",
+        "speed_scale": 0.6,
+        "return_posture": "neutral"
+      },
+      "depends_on": [
+        "s1_home"
+      ]
+    },
+    {
+      "step_id": "s3_gripper_close",
+      "title": "闭合夹爪",
+      "skill_id": "gripper.control",
+      "params": {
+        "action": "close"
+      },
+      "depends_on": [
+        "s2_happy"
+      ]
+    },
+    {
+      "step_id": "s4_gripper_open",
+      "title": "张开夹爪",
+      "skill_id": "gripper.control",
+      "params": {
+        "action": "open"
+      },
+      "depends_on": [
+        "s3_gripper_close"
+      ]
+    }
+  ]
+}

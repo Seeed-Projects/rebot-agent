@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from rebot_agent.api.storage import SqliteRepository
 from rebot_agent.api.ws_hub import WebSocketHub
+from rebot_agent.calibration.camera import list_usb_video_devices
 from rebot_agent.calibration.models import (
     ArucoDictionaryName,
     CalibrationCaptureRequest,
@@ -39,6 +40,7 @@ from rebot_agent.core.runtime import AgentRuntime
 from rebot_agent.hardware.mock_robot import MockRobotAdapter
 from rebot_agent.models.presets import LLM_VENDOR_PRESETS, STT_VENDOR_PRESETS, TTS_VENDOR_PRESETS
 from rebot_agent.robot_runtime.lease import CallerContext, LeaseScope
+from rebot_agent.robot_runtime.tools.camera_tools import resolve_captures_dir
 from rebot_agent.voice.audio_io import list_audio_devices
 from rebot_agent.voice.providers import pcm16_rms
 from rebot_agent.voice.wakeword import (
@@ -206,11 +208,11 @@ class SimObstacleBody(BaseModel):
 class CameraConfigUpdateBody(BaseModel):
     camera_mode: str | None = None
     source_type: str | None = None
-    left_device: int | None = None
-    right_device: int | None = None
-    width: int | None = None
-    height: int | None = None
-    fps: int | None = None
+    left_device: int | None = Field(default=None, ge=0, le=64)
+    right_device: int | None = Field(default=None, ge=0, le=64)
+    width: int | None = Field(default=None, ge=160, le=3840)
+    height: int | None = Field(default=None, ge=120, le=2160)
+    fps: int | None = Field(default=None, ge=1, le=60)
     draw_corners_overlay: bool | None = None
     squares_x: int | None = None
     squares_y: int | None = None
@@ -218,6 +220,16 @@ class CameraConfigUpdateBody(BaseModel):
     marker_size_m: float | None = None
     aruco_dict: str | None = None
     min_charuco_corners: int | None = None
+
+
+class CameraCaptureBody(BaseModel):
+    view: str = "primary"
+    device: int | None = Field(default=None, ge=0, le=64)
+    max_width: int = Field(default=640, ge=160, le=1920)
+    jpeg_quality: int = Field(default=80, ge=30, le=95)
+    save_snapshot: bool = True
+    include_base64: bool = False
+    draw_corners_overlay: bool = False
 
 
 class SingleCaptureBody(BaseModel):
@@ -302,10 +314,46 @@ class HardwareProfileUpdateBody(BaseModel):
     replace_all: bool = False
 
 
+class MemoryEntryUpsertBody(BaseModel):
+    content: str
+    category: str = "preferences"
+    pinned: bool = False
+    memory_id: str | None = None
+    source: str = "web"
+
+
+class MemoryRawUpdateBody(BaseModel):
+    raw_markdown: str
+
+
 class SkillWorkflowRunBody(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     wait: bool = False
     auto_confirm: bool = False
+
+
+class ArmReconnectBody(BaseModel):
+    serial_port: str | None = None
+
+
+class ArmProbeBody(BaseModel):
+    serial_port: str | None = None
+
+
+class ArmTorqueBody(BaseModel):
+    enabled: bool
+    confirm_arm_supported: bool = False
+
+
+class ArmZeroBody(BaseModel):
+    joints: list[str] | None = None
+    confirm_zero: bool = False
+    serial_port: str | None = None
+
+
+class GripperCalibBody(BaseModel):
+    endpoint: str  # "closed" | "open"
+    rad: float | None = None
 
 
 def create_app(
@@ -341,7 +389,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await repo.init()
-        await rt.start(start_mcp_http=start_mcp_http)
+        try:
+            await rt.start(start_mcp_http=start_mcp_http)
+        except Exception:
+            await repo.close()
+            raise
         unsub = rt.event_bus.subscribe("*", _on_bus_event)
 
         async def _telemetry_pusher() -> None:
@@ -410,6 +462,9 @@ def create_app(
                 "target_platform": rt.config.system.target_platform,
                 "adapter": rt.robot.adapter_name,
                 "arm_online": rt.robot.is_online(),
+                "arm_connect_error": rt.robot_runtime.robot_connect_error,
+                "torque_enabled": bool(getattr(rt.robot, "_torque_enabled", rt.robot.is_online())),
+                "zero_mode": bool(getattr(rt.robot, "_zero_mode", False)),
                 "is_simulation": rt.robot.is_simulation,
                 "hardware_model": rt.config.hardware.model_name,
                 "driver_version": rt.config.hardware.driver_version,
@@ -1084,6 +1139,252 @@ def create_app(
             "unavailable_tools": rt.tool_registry.list_unavailable_for_hardware(),
         }
 
+    # --- 3.65 Per-Motor Telemetry, Zero Calibration & Reconnect ---
+
+    @app.get("/api/v1/hardware/arm/motors")
+    async def get_arm_motors() -> dict[str, Any]:
+        diag = await asyncio.to_thread(rt.robot.read_motor_diagnostics)
+        if not diag.get("connect_error") and rt.robot_runtime.robot_connect_error:
+            diag["connect_error"] = rt.robot_runtime.robot_connect_error
+        diag["safety_state"] = rt.safety.state.value
+        diag["layer1_verified"] = bool(rt.config.hardware.layer1_safety_record.verified)
+        return diag
+
+    @app.post("/api/v1/hardware/arm/probe")
+    async def probe_arm_motors(body: ArmProbeBody | None = None) -> dict[str, Any]:
+        port = body.serial_port if body is not None else None
+        try:
+            diag = await asyncio.to_thread(rt.robot.probe_read_only, serial_port=port)
+            if not diag.get("connect_error") and rt.robot_runtime.robot_connect_error:
+                diag["connect_error"] = rt.robot_runtime.robot_connect_error
+            diag["safety_state"] = rt.safety.state.value
+            diag["layer1_verified"] = bool(rt.config.hardware.layer1_safety_record.verified)
+            return {"ok": True, "diagnostics": diag}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"只读探测电机状态失败：{exc}") from exc
+
+    @app.post("/api/v1/hardware/arm/reconnect")
+    async def reconnect_arm(body: ArmReconnectBody | None = None) -> dict[str, Any]:
+        port = body.serial_port if body is not None else None
+        return await rt.robot_runtime.reconnect_robot(serial_port=port)
+
+    @app.post("/api/v1/hardware/arm/torque")
+    async def set_arm_torque(body: ArmTorqueBody) -> dict[str, Any]:
+        if not body.enabled and not body.confirm_arm_supported:
+            raise HTTPException(
+                status_code=400,
+                detail="释放电机力矩前必须确认机械臂已被扶稳或处于安全折叠位（confirm_arm_supported=true）。",
+            )
+        try:
+            if not body.enabled:
+                await rt.executor.soft_stop_all(reason="Operator disabled motor torque for zero calibration")
+                rt.safety.block_motion("Motor torque disabled for zero calibration")
+            res = await asyncio.to_thread(rt.robot.set_torque_enabled, body.enabled)
+            if body.enabled and res.get("ok"):
+                rt.robot_runtime.robot_connect_error = None
+                rt.safety.unblock_motion()
+                if rt.safety.state.value in ("FAULT_STOP", "RECOVERY_REQUIRED"):
+                    try:
+                        reset_ok, reset_msg = await asyncio.to_thread(
+                            rt.safety.reset_safety,
+                            operator="torque_reenable",
+                            reason="Operator re-enabled motor torque after zero calibration",
+                        )
+                        res["safety_reset_ok"] = reset_ok
+                        res["safety_reset_message"] = reset_msg
+                        if not reset_ok:
+                            logger.warning("Safety reset after torque re-enable returned False: %s", reset_msg)
+                    except Exception as exc:
+                        logger.warning("Safety reset after torque re-enable raised error: %s", exc)
+                        res["safety_reset_ok"] = False
+                        res["safety_reset_message"] = str(exc)
+                res["safety_state"] = rt.safety.state.value
+            rt.hardware_profile.refresh_world_snapshot()
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/hardware/arm/zero")
+    async def zero_arm_joints(body: ArmZeroBody) -> dict[str, Any]:
+        if not body.confirm_zero:
+            raise HTTPException(
+                status_code=400,
+                detail="执行电机校零前必须显式确认（confirm_zero=true），并确保机械臂已摆正至零点姿态。",
+            )
+        try:
+            await rt.executor.soft_stop_all(reason="Operator requested joint zero calibration")
+            rt.safety.block_motion("Zero calibration in progress (motors disabled)")
+            res = await asyncio.to_thread(
+                rt.robot.zero_joints,
+                body.joints,
+                serial_port=body.serial_port,
+            )
+            rt.world.update_arm_state(rt.robot.read_arm_state())
+            rt.world.update_gripper_feedback(rt.robot.read_gripper_feedback())
+            await rt.event_bus.publish(
+                "hardware.zero_calibrated",
+                {
+                    "ok": res.get("ok", False),
+                    "zeroed_joints": res.get("zeroed_joints", []),
+                },
+                source="api",
+            )
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"校零失败：{exc}") from exc
+
+    @app.post("/api/v1/hardware/arm/gripper-calibration")
+    async def calibrate_gripper(body: GripperCalibBody) -> dict[str, Any]:
+        if body.endpoint not in ("closed", "open"):
+            raise HTTPException(status_code=400, detail="endpoint 必须为 'closed' 或 'open'。")
+        try:
+            res = await asyncio.to_thread(
+                rt.robot.calibrate_gripper_endpoint,
+                body.endpoint,
+                rad=body.rad,
+            )
+            rt.world.update_gripper_feedback(rt.robot.read_gripper_feedback())
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- 3.66 USB Camera Device Configuration & Live Snapshot Capture ---
+
+    @app.get("/api/v1/hardware/camera")
+    async def get_hardware_camera() -> dict[str, Any]:
+        hw_snap = rt.hardware_profile.refresh_world_snapshot()
+        cam_p = hw_snap.peripherals.get("camera")
+        usb_devices = await asyncio.to_thread(list_usb_video_devices)
+        return {
+            "camera_config": rt.calibration.camera.config.model_dump(),
+            "usb_devices": usb_devices,
+            "camera_installed": bool(cam_p.installed) if cam_p else False,
+            "camera_status": cam_p.status if cam_p else "not_installed",
+            "is_simulation": bool(rt.robot.is_simulation),
+        }
+
+    @app.put("/api/v1/hardware/camera")
+    async def update_hardware_camera(body: CameraConfigUpdateBody) -> dict[str, Any]:
+        updates = body.model_dump(exclude_none=True)
+        try:
+            cfg = rt.calibration.update_camera_config(updates)
+            if hasattr(rt.robot, "_usb_cam_cache_at"):
+                rt.robot._usb_cam_cache_at = 0.0  # type: ignore[attr-defined]
+            rt.hardware_profile.probe_peripherals(camera_manager=rt.calibration.camera)
+            hw_snap = rt.hardware_profile.refresh_world_snapshot()
+            cam_p = hw_snap.peripherals.get("camera")
+            usb_devices = await asyncio.to_thread(list_usb_video_devices)
+            rt.log_buffer.record(
+                level="INFO",
+                category="hardware",
+                message=(
+                    f"Updated USB camera config: source={cfg.source_type.value}, "
+                    f"left_device={cfg.left_device}, right_device={cfg.right_device}, "
+                    f"{cfg.width}x{cfg.height}@{cfg.fps}fps"
+                ),
+            )
+            return {
+                "ok": True,
+                "camera_config": cfg.model_dump(),
+                "usb_devices": usb_devices,
+                "camera_installed": bool(cam_p.installed) if cam_p else False,
+                "camera_status": cam_p.status if cam_p else "not_installed",
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/hardware/camera/capture")
+    async def capture_hardware_camera(body: CameraCaptureBody | None = None) -> dict[str, Any]:
+        payload = (body or CameraCaptureBody()).model_dump(exclude_none=True)
+        res = await rt.robot_runtime.call_tool(
+            "camera_capture",
+            payload,
+            caller=CallerContext(
+                caller_id="web_camera_capture",
+                caller_type="web",
+                scope=LeaseScope.READ_ONLY,
+                trusted_internal=True,
+            ),
+        )
+        return res.model_dump()
+
+    @app.get("/api/v1/hardware/camera/captures/{filename}")
+    async def get_camera_capture_file(filename: str) -> Response:
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or not filename.endswith(".jpg")
+        ):
+            raise HTTPException(status_code=400, detail="Invalid capture filename.")
+        captures_dir = resolve_captures_dir(rt).resolve()
+        target = (captures_dir / filename).resolve()
+        if target.parent != captures_dir or not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail="Capture file not found.")
+        return Response(
+            content=target.read_bytes(),
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    # --- 3.7 Persistent Markdown Memory (MEMORY.md) ---
+
+    @app.get("/api/v1/memory")
+    async def get_memory(
+        query: str = Query(default=""),
+        category: str = Query(default=""),
+    ) -> dict[str, Any]:
+        snap = rt.memory.snapshot()
+        payload = snap.model_dump()
+        if query.strip() or category.strip():
+            payload["entries"] = [
+                e.model_dump() for e in rt.memory.search(query=query, category=category)
+            ]
+        return payload
+
+    @app.post("/api/v1/memory/entries")
+    async def upsert_memory_entry(body: MemoryEntryUpsertBody) -> dict[str, Any]:
+        try:
+            res = rt.memory.save_entry(
+                content=body.content,
+                category=body.category,
+                source=body.source or "web",
+                pinned=body.pinned,
+                memory_id=body.memory_id,
+            )
+            rt.log_buffer.record(
+                level="INFO",
+                category="memory",
+                message=f"Saved MEMORY.md entry '{res['entry']['memory_id']}' ({res['entry']['category']})",
+            )
+            return {"ok": True, **res, "memory": rt.memory.snapshot().model_dump()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/v1/memory/entries/{memory_id}")
+    async def delete_memory_entry(memory_id: str) -> dict[str, Any]:
+        res = rt.memory.delete_entry(memory_id=memory_id)
+        if not res["deleted"]:
+            raise HTTPException(status_code=404, detail=f"Memory entry '{memory_id}' not found.")
+        return {"ok": True, **res, "memory": rt.memory.snapshot().model_dump()}
+
+    @app.put("/api/v1/memory/raw")
+    async def save_memory_raw(body: MemoryRawUpdateBody) -> dict[str, Any]:
+        snap = rt.memory.save_raw_markdown(body.raw_markdown)
+        rt.log_buffer.record(
+            level="INFO",
+            category="memory",
+            message=f"Saved raw MEMORY.md ({snap.total_entries} entries, {snap.total_lines} lines)",
+        )
+        return {"ok": True, "memory": snap.model_dump()}
+
+    @app.delete("/api/v1/memory")
+    async def clear_memory_all() -> dict[str, Any]:
+        snap = rt.memory.clear_all()
+        rt.log_buffer.record(level="INFO", category="memory", message="Cleared MEMORY.md to default template")
+        return {"ok": True, "memory": snap.model_dump()}
+
     @app.get("/api/v1/tools")
     async def list_tools() -> dict[str, Any]:
         return {
@@ -1173,8 +1474,8 @@ def create_app(
     @app.post("/api/v1/skills/docs/{skill_name}/run")
     async def run_skill_doc_workflow(skill_name: str, body: SkillWorkflowRunBody) -> dict[str, Any]:
         res = await rt.robot_runtime.call_tool(
-            "run_skill_workflow",
-            {"skill_name": skill_name, "params": body.params, "wait": body.wait},
+            "skill_manage",
+            {"action": "run_workflow", "skill_name": skill_name, "params": body.params, "wait": body.wait},
             caller=CallerContext(
                 caller_id="web_skill_runner",
                 caller_type="web",
