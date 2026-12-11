@@ -37,9 +37,30 @@ from rebot_agent.core.event_bus import Event
 from rebot_agent.mcp_server.auth import CURRENT_CALLER, McpTokenManager
 from rebot_agent.robot_runtime.lease import CallerContext, LeaseScope
 from rebot_agent.robot_runtime.runtime import RobotRuntime
+from rebot_agent.robot_runtime.tools.models import ToolSpec
+from rebot_agent.skills.sdk import SafetyLevel, SideEffectLevel
 from rebot_agent.world.models import UtteranceDoaRecord
 
 logger = logging.getLogger("rebot_agent.mcp_server")
+
+
+def _build_tool_annotations(spec: ToolSpec) -> mcp_types.ToolAnnotations:
+    """Map internal ToolSpec safety/side-effect metadata to standard MCP ToolAnnotations."""
+    is_read_only = (
+        spec.safety_level == SafetyLevel.READ_ONLY
+        and spec.side_effect_level == SideEffectLevel.NONE
+    )
+    is_destructive = (
+        spec.safety_level == SafetyLevel.HIGH_RISK
+        or spec.side_effect_level in (SideEffectLevel.PHYSICAL_STATE_CHANGE, SideEffectLevel.CRITICAL)
+    )
+    return mcp_types.ToolAnnotations(
+        title=spec.title,
+        readOnlyHint=is_read_only,
+        destructiveHint=is_destructive,
+        idempotentHint=is_read_only,
+        openWorldHint=False,
+    )
 
 
 class _McpBearerAuthMiddleware:
@@ -175,6 +196,7 @@ class RobotMcpServer:
                         + f", canonical_id={s.canonical_id}]"
                     ),
                     inputSchema=s.input_schema or {"type": "object", "properties": {}},
+                    annotations=_build_tool_annotations(s),
                 )
                 for s in specs
             ]

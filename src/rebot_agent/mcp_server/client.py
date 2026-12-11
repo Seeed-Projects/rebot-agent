@@ -58,6 +58,11 @@ class RobotMcpClient:
                             "title": t.title or t.name,
                             "description": t.description or "",
                             "input_schema": dict(getattr(t, "input_schema", None) or {}),
+                            "annotations": (
+                                t.annotations.model_dump(by_alias=True, exclude_none=True)
+                                if getattr(t, "annotations", None) is not None
+                                else {}
+                            ),
                         }
                         for t in res.tools
                     ]

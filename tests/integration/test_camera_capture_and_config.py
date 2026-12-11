@@ -90,8 +90,14 @@ async def test_camera_capture_tool_mcp_image_content_gating_and_pydantic_ai(tmp_
                 read, write = streams[0], streams[1]
                 async with ClientSession(read, write) as session:
                     await session.initialize()
-                    tools = {t.name for t in (await session.list_tools()).tools}
-                    assert "camera_capture" in tools
+                    listed_tools = {t.name: t for t in (await session.list_tools()).tools}
+                    assert "camera_capture" in listed_tools
+                    cam_ann = listed_tools["camera_capture"].annotations
+                    assert cam_ann is not None
+                    assert cam_ann.read_only_hint is True
+                    assert cam_ann.destructive_hint is False
+                    assert cam_ann.idempotent_hint is True
+                    assert cam_ann.open_world_hint is False
 
                     mcp_res = await session.call_tool("camera_capture", {"view": "stereo", "max_width": 480})
                     assert mcp_res.is_error is False

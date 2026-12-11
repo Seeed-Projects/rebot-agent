@@ -215,9 +215,19 @@ import json, os, sys
 if "--version" in sys.argv:
     print("codex-cli 0.99.0-stub")
     sys.exit(0)
+argv = sys.argv[1:]
+if "resume" in argv:
+    resume_pos = argv.index("resume")
+    post_resume = argv[resume_pos + 1 :]
+    if "--" in post_resume:
+        post_resume = post_resume[: post_resume.index("--")]
+    for bad in ("--sandbox", "-s", "-C", "--cd"):
+        if bad in post_resume:
+            print(f"error: unexpected argument '{{bad}}' found", file=sys.stderr)
+            sys.exit(2)
 rec = {{
     "cwd": os.getcwd(),
-    "argv": sys.argv[1:],
+    "argv": argv,
     "rebot_mcp_token": os.environ.get("REBOT_MCP_TOKEN", ""),
     "openai_api_key": os.environ.get("OPENAI_API_KEY", ""),
 }}
@@ -293,8 +303,23 @@ for ev in events:
         c1, c2 = calls[0], calls[1]
         assert Path(c1["cwd"]) == tmp_path / "sandboxes" / "codex_cx_sess"
         assert "--sandbox" in c1["argv"] and c1["argv"][c1["argv"].index("--sandbox") + 1] == "read-only"
+        assert "--disable" in c1["argv"] and c1["argv"][c1["argv"].index("--disable") + 1] == "shell_tool"
+        assert 'approval_policy="never"' in c1["argv"]
+        assert 'mcp_servers.rebot.default_tools_approval_mode="approve"' in c1["argv"]
         assert c1["argv"][:1] == ["exec"]
-        assert c2["argv"][:3] == ["exec", "resume", "thr_codex_001"]
+        assert c1["argv"][-2] == "--"
+        assert c2["argv"][:1] == ["exec"]
+        assert "resume" in c2["argv"]
+        resume_idx = c2["argv"].index("resume")
+        assert c2["argv"].index("--sandbox") < resume_idx
+        assert c2["argv"][c2["argv"].index("--sandbox") + 1] == "read-only"
+        assert c2["argv"].index("--disable") < resume_idx
+        assert c2["argv"][c2["argv"].index("--disable") + 1] == "shell_tool"
+        assert c2["argv"].index('approval_policy="never"') < resume_idx
+        assert c2["argv"].index('mcp_servers.rebot.default_tools_approval_mode="approve"') < resume_idx
+        assert c2["argv"].index("-C") < resume_idx
+        assert c2["argv"][resume_idx : resume_idx + 3] == ["resume", "thr_codex_001", "--"]
+        assert len(c2["argv"]) == resume_idx + 4
 
         # Token & API key strictly via env, NEVER in CLI argv!
         assert c1["rebot_mcp_token"] == "rbt_ses_codex_secret_xyz"

@@ -2,7 +2,11 @@
 
 Security design:
 - Spawns `codex exec` in an isolated empty directory (`<sandbox_dir>/codex_<session_id>/`)
-  with `--sandbox read-only --skip-git-repo-check`.
+  with `--sandbox read-only --skip-git-repo-check --disable shell_tool`.
+- Pre-authorizes headless MCP calls (`approval_policy="never"` +
+  `mcp_servers.rebot.default_tools_approval_mode="approve"`) so non-interactive `codex exec`
+  does not reject ReBot MCP tools, while robot motion safety and high-risk confirmation
+  remain enforced inside `SafetySupervisor` and `TaskExecutor`.
 - Passes MCP Bearer token STRICTLY via subprocess environment (`REBOT_MCP_TOKEN`) +
   `-c 'mcp_servers.rebot.bearer_token_env_var="REBOT_MCP_TOKEN"'` (never on command line!).
 - Reuses host Codex CLI auth by default, with optional encrypted `SecretStore` API key override.
@@ -111,21 +115,29 @@ class CodexAdapter(AgentAdapter):
             "--sandbox",
             "read-only",
             "--skip-git-repo-check",
+            "--disable",
+            "shell_tool",
             "-C",
             str(sandbox_dir),
+            "-c",
+            'approval_policy="never"',
             "-c",
             f"mcp_servers.rebot.url={mcp_url_toml}",
             "-c",
             'mcp_servers.rebot.bearer_token_env_var="REBOT_MCP_TOKEN"',
+            "-c",
+            'mcp_servers.rebot.default_tools_approval_mode="approve"',
         ]
         if profile.model.strip():
             common_opts.extend(["--model", profile.model.strip()])
         if profile.extra_args:
             common_opts.extend(profile.extra_args)
 
+        # `codex exec [OPTIONS] <COMMAND> [ARGS]`: parent-only flags such as
+        # `--sandbox` and `-C` must precede the `resume` subcommand.
         if existing_thread:
-            return [binary, "exec", "resume", existing_thread, *common_opts, prompt_text]
-        return [binary, "exec", *common_opts, prompt_text]
+            return [binary, "exec", *common_opts, "resume", existing_thread, "--", prompt_text]
+        return [binary, "exec", *common_opts, "--", prompt_text]
 
     async def stream_turn(
         self,

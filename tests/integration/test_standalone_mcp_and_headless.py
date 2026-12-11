@@ -96,9 +96,19 @@ async def test_standalone_mcp_server_direct_tool_and_dag_and_auth(tmp_path: Path
 
         client = RobotMcpClient(mcp_srv.mcp_url, token=raw_tok)
         tools = await client.list_tools()
-        tool_names = {t["name"] for t in tools}
+        tools_by_name = {t["name"]: t for t in tools}
+        tool_names = set(tools_by_name)
         assert {"robot_state", "arm_control", "plan_execute", "skill_manage"}.issubset(tool_names)
         assert "reset_safety" not in tool_names
+
+        # Verify standard MCP ToolAnnotations across read-only, reversible, and physical-change tiers
+        assert tools_by_name["robot_state"]["annotations"]["readOnlyHint"] is True
+        assert tools_by_name["robot_state"]["annotations"]["destructiveHint"] is False
+        assert tools_by_name["robot_state"]["annotations"]["openWorldHint"] is False
+        assert tools_by_name["arm_control"]["annotations"]["readOnlyHint"] is False
+        assert tools_by_name["arm_control"]["annotations"]["destructiveHint"] is False
+        assert tools_by_name["plan_execute"]["annotations"]["readOnlyHint"] is False
+        assert tools_by_name["plan_execute"]["annotations"]["destructiveHint"] is True
 
         # 3. Direct Tool Call over real MCP Streamable HTTP
         st_res = await client.call_tool("robot_state", {"scope": "robot"})
