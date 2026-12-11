@@ -175,6 +175,8 @@ class SafetyConfig(BaseModel):
     human_min_distance_m: float = 0.22
     warning_speed_scale: float = 0.30
     collision_torque_threshold_nm: float = 10.5
+    collision_torque_thresholds_nm: list[float] | None = None
+    collision_torque_debounce_ticks: int = 1
     high_risk_payload_kg: float = 0.8
     require_confirmation_for_fragile: bool = True
 
@@ -393,6 +395,21 @@ class MemoryConfig(BaseModel):
     auto_inject_into_context: bool = True
 
 
+class VisionConfig(BaseModel):
+    """Configuration for offline/edge object & face detection, NanoTrack, and IBVS visual servoing."""
+
+    models_dir: str = "data/models"
+    default_hfov_deg: float = Field(default=78.0, ge=30.0, le=140.0)
+    yolo_conf_thresh: float = Field(default=0.30, ge=0.05, le=0.95)
+    yolo_iou_thresh: float = Field(default=0.45, ge=0.10, le=0.90)
+    face_conf_thresh: float = Field(default=0.65, ge=0.10, le=0.99)
+    nanotrack_score_thresh: float = Field(default=0.60, ge=0.10, le=0.95)
+    nanotrack_appearance_thresh: float = Field(default=0.55, ge=0.0, le=0.90)
+    default_tracking_speed_scale: float = Field(default=0.30, ge=0.05, le=1.0)
+    lost_timeout_sec: float = Field(default=8.0, ge=1.0, le=60.0)
+    allow_nominal_urdf_fallback: bool = True
+
+
 class AppConfig(BaseModel):
     system: SystemConfig = Field(default_factory=SystemConfig)
     workspace_config: str = "configs/workspace_desk.yaml"
@@ -408,6 +425,7 @@ class AppConfig(BaseModel):
     mcp: McpServerConfig = Field(default_factory=McpServerConfig)
     context: ContextConfig = Field(default_factory=ContextConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    vision: VisionConfig = Field(default_factory=VisionConfig)
 
 
 def _load_yaml_with_extends(path: Path, root_dir: Path) -> dict[str, Any]:

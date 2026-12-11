@@ -32,6 +32,13 @@ from rebot_agent.skills.sdk import (
     SkillManifest,
     SkillResult,
 )
+from rebot_agent.vision.kinematics import (
+    CameraIntrinsics,
+    build_urdf_chain,
+    effective_joint_limits_from_config,
+    solve_optical_displacement,
+    solve_pixel_aim,
+)
 from rebot_agent.world.models import Pose3D
 
 
@@ -42,6 +49,8 @@ class ArmControlInput(BaseModel):
         "look_desk",
         "look_forward",
         "move_relative",
+        "move_camera_relative",
+        "aim_camera",
         "move_joints",
         "move_to_pose",
     ] = Field(
@@ -51,15 +60,37 @@ class ArmControlInput(BaseModel):
             "home（回温和待机位）| park（折叠停靠防坠落）| "
             "look_desk（起来看桌面，夹爪垂直朝下俯视桌面）| "
             "look_forward（起来看水平方向，夹爪水平向前平视）| "
-            "move_relative（相对增量移动 dx_m/dy_m/dz_m）| "
+            "move_relative（base_link 相对增量移动 dx_m/dy_m/dz_m）| "
+            "move_camera_relative（沿相机当前光学坐标系前进/后退/左右/上下/偏航/俯仰，适配任意 J1 朝向）| "
+            "aim_camera（单步光学逆运动学，将镜头对准画面中的归一化像素点或目标框）| "
             "move_joints（全 6 轴或单关节转动）| "
             "move_to_pose（移动到绝对坐标 x/y/z）。"
         ),
     )
     # move_relative parameters
-    dx_m: float = Field(default=0.0, ge=-0.25, le=0.25, description="[move_relative] 前(+)/后(-) 增量（米，单步 ±0.25m）。")
-    dy_m: float = Field(default=0.0, ge=-0.25, le=0.25, description="[move_relative] 左(+)/右(-) 增量（米，单步 ±0.25m）。")
-    dz_m: float = Field(default=0.0, ge=-0.20, le=0.25, description="[move_relative] 上(+)/下(-) 增量（米，单步 -0.20~+0.25m）。")
+    dx_m: float = Field(default=0.0, ge=-0.25, le=0.25, description="[move_relative] base_link 前(+)/后(-) 增量（米，单步 ±0.25m）。")
+    dy_m: float = Field(default=0.0, ge=-0.25, le=0.25, description="[move_relative] base_link 左(+)/右(-) 增量（米，单步 ±0.25m）。")
+    dz_m: float = Field(default=0.0, ge=-0.20, le=0.25, description="[move_relative] base_link 上(+)/下(-) 增量（米，单步 -0.20~+0.25m）。")
+    # move_camera_relative parameters (camera optical frame)
+    forward_m: float = Field(default=0.0, ge=-0.20, le=0.20, description="[move_camera_relative] 沿相机光轴前进(+)/后退(-) 增量（米，如 0.05=前进5cm）。")
+    right_m: float = Field(default=0.0, ge=-0.20, le=0.20, description="[move_camera_relative] 沿相机画面右(+)/左(-) 平移增量（米）。")
+    up_m: float = Field(default=0.0, ge=-0.20, le=0.20, description="[move_camera_relative] 沿相机画面上(+)/下(-) 平移增量（米）。")
+    yaw_deg: float = Field(default=0.0, ge=-45.0, le=45.0, description="[move_camera_relative] 镜头水平向右(+)/向左(-) 转动角度（度）。")
+    pitch_deg: float = Field(default=0.0, ge=-35.0, le=35.0, description="[move_camera_relative] 镜头抬头(+)/低头(-) 角度（度）。")
+    # aim_camera parameters
+    target_uv: tuple[float, float] | None = Field(
+        default=None,
+        description="[aim_camera] 目标在画面中的归一化坐标 [u, v] ∈ [0,1]（左上角为 [0,0]，中心 [0.5,0.5]）。",
+    )
+    target_bbox: tuple[float, float, float, float] | None = Field(
+        default=None,
+        description="[aim_camera] 可选目标归一化框 [x1, y1, x2, y2]，自动取其中心对准。",
+    )
+    anchor_uv: tuple[float, float] = Field(
+        default=(0.5, 0.5),
+        description="[aim_camera] 期望目标落点在画面中的归一化位置（默认中心 [0.5, 0.5]）。",
+    )
+    hfov_deg: float = Field(default=78.0, ge=30.0, le=140.0, description="[aim_camera] 相机水平视场角（度，默认 78°）。")
     # move_joints parameters
     joints_rad: list[float] | None = Field(default=None, description="[move_joints] 6 个关节目标绝对弧度 [J1..J6]。")
     joint_index: int | None = Field(
@@ -87,6 +118,10 @@ class ArmControlOutput(BaseModel):
     measured_joints_rad: list[float] | None = None
     homed: bool | None = None
     parked: bool | None = None
+    achieved_optical_delta_m: list[float] | None = None
+    achieved_yaw_deg: float | None = None
+    achieved_pitch_deg: float | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
@@ -100,7 +135,8 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
             description=(
                 "统一控制 6 轴机械臂运动：回待机位 (home)、折叠停靠 (park)、"
                 "起来看桌面/夹爪朝下 (look_desk)、起来看水平方向/平视 (look_forward)、"
-                "前后左右上下微调 (move_relative)、关节角/底座旋转 (move_joints) 与绝对坐标移动 (move_to_pose)。"
+                "base_link 相对微调 (move_relative)、沿相机光学轴前进/平移/转角 (move_camera_relative)、"
+                "单步光学逆解对准像素目标 (aim_camera)、关节角/底座旋转 (move_joints) 与绝对坐标移动 (move_to_pose)。"
             ),
             version="1.0.0",
             implementation_mode="hybrid",
@@ -129,6 +165,10 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
             return await self._exec_preset_pose(ctx, params, started, preset=params.action)
         if params.action == "move_relative":
             return await self._exec_move_relative(ctx, params, started)
+        if params.action == "move_camera_relative":
+            return await self._exec_move_camera_relative(ctx, params, started)
+        if params.action == "aim_camera":
+            return await self._exec_aim_camera(ctx, params, started)
         if params.action == "move_joints":
             return await self._exec_move_joints(ctx, params, started)
         if params.action == "move_to_pose":
@@ -316,6 +356,222 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
                 "action": "move_relative",
                 "reached_pose": after.ee_pose.model_dump(),
                 "measured_joints_rad": [round(v, 4) for v in after.joint_positions_rad],
+            },
+            started_at=started,
+            finished_at=time.monotonic(),
+            first_motion_at=res.first_motion_at,
+        )
+
+    async def _exec_move_camera_relative(
+        self, ctx: SkillContext, params: ArmControlInput, started: float
+    ) -> SkillResult:
+        if (
+            abs(params.forward_m) < 1e-4
+            and abs(params.right_m) < 1e-4
+            and abs(params.up_m) < 1e-4
+            and abs(params.yaw_deg) < 0.1
+            and abs(params.pitch_deg) < 0.1
+        ):
+            self._last_status = "idle"
+            cur = await asyncio.to_thread(ctx.robot.read_arm_state)
+            return SkillResult(
+                ok=True,
+                error_code=SkillErrorCode.OK,
+                message="相机光轴相对增量为 0，机械臂保持当前位置。",
+                output={"action": "move_camera_relative", "reached_pose": cur.ee_pose.model_dump()},
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+
+        cfg_ref = getattr(ctx.world, "_config", None)
+        model_name = (
+            str(getattr(getattr(cfg_ref, "hardware", None), "model_name", ""))
+            or "Seeed-reBot-Arm-B601-DM"
+        )
+        cur_state = await asyncio.to_thread(ctx.robot.read_arm_state)
+        q_cur = list(cur_state.joint_positions_rad)
+        try:
+            chain, profile = build_urdf_chain(model_name)
+        except (ValueError, FileNotFoundError) as exc:
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.HARDWARE_ERROR,
+                message=f"无法加载机械臂 URDF 运动学模型：{exc}",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+
+        q_min, q_max = effective_joint_limits_from_config(
+            chain, profile, cfg_ref, is_simulation=ctx.robot.is_simulation
+        )
+        ready_pose = ctx.robot.get_preset_joints("look_forward") or list(profile.ready_pose)
+        sol = solve_optical_displacement(
+            chain,
+            q_cur,
+            forward_m=params.forward_m,
+            right_m=params.right_m,
+            up_m=params.up_m,
+            yaw_rad=math.radians(params.yaw_deg),
+            pitch_rad=math.radians(params.pitch_deg),
+            servo_joints=profile.servo_joint_indices,
+            q_min=q_min,
+            q_max=q_max,
+            ready_pose=ready_pose,
+            workspace_radius_m=profile.workspace_radius_m,
+            workspace_z_min_m=profile.workspace_z_min_m,
+            enforce_workspace=not ctx.robot.is_simulation,
+        )
+
+        cmd = MotionCommand(
+            command_type=MotionCommandType.MOVE_JOINTS,
+            target_joints_rad=sol.q_target,
+            speed_scale=params.speed_scale,
+            metadata={"optical_move": True},
+        )
+        verdict, res = await asyncio.to_thread(
+            ctx.safety.execute_guarded_motion,
+            cmd,
+            lambda spd: ctx.robot.move_joints(sol.q_target, speed_scale=spd, cancel_event=ctx.cancel_event),
+        )
+        if not verdict.allowed:
+            return self._fail_blocked(verdict.reason, started)
+        if res is None or not res.ok:
+            return self._fail_motion(ctx, res, "Camera-frame relative move failed.", started)
+        after = await asyncio.to_thread(ctx.robot.read_arm_state)
+        self._last_status = "idle"
+        self._last_error = ""
+        fwd_cm = sol.achieved_optical_delta_m[2] * 100.0
+        warn_suffix = f"（{'；'.join(sol.warnings)}）" if sol.warnings else ""
+        return SkillResult(
+            ok=True,
+            error_code=SkillErrorCode.OK,
+            message=(
+                f"已沿相机光轴移动完成（前进 {fwd_cm:+.1f}cm，右移 {sol.achieved_optical_delta_m[0]*100:+.1f}cm，"
+                f"偏航 {sol.achieved_yaw_deg:+.1f}°，俯仰 {sol.achieved_pitch_deg:+.1f}°）{warn_suffix}。"
+            ),
+            output={
+                "action": "move_camera_relative",
+                "target_joints_rad": [round(v, 4) for v in sol.q_target],
+                "measured_joints_rad": [round(v, 4) for v in after.joint_positions_rad],
+                "reached_pose": after.ee_pose.model_dump(),
+                "achieved_optical_delta_m": list(sol.achieved_optical_delta_m),
+                "achieved_yaw_deg": sol.achieved_yaw_deg,
+                "achieved_pitch_deg": sol.achieved_pitch_deg,
+                "warnings": list(sol.warnings or []),
+            },
+            started_at=started,
+            finished_at=time.monotonic(),
+            first_motion_at=res.first_motion_at,
+        )
+
+    async def _exec_aim_camera(
+        self, ctx: SkillContext, params: ArmControlInput, started: float
+    ) -> SkillResult:
+        uv: tuple[float, float] | None = params.target_uv
+        if uv is None and params.target_bbox is not None:
+            x1, y1, x2, y2 = params.target_bbox
+            if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+                self._last_status = "error"
+                return SkillResult(
+                    ok=False,
+                    error_code=SkillErrorCode.INVALID_PARAMS,
+                    message="aim_camera 的 target_bbox 必须是合法归一化框 [x1, y1, x2, y2]。",
+                    started_at=started,
+                    finished_at=time.monotonic(),
+                )
+            uv = (0.5 * (x1 + x2), 0.5 * (y1 + y2))
+        if uv is None:
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.INVALID_PARAMS,
+                message="aim_camera 需要提供 target_uv 或 target_bbox。",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+        if not (0.0 <= uv[0] <= 1.0 and 0.0 <= uv[1] <= 1.0):
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.INVALID_PARAMS,
+                message="aim_camera 的 target_uv 必须在 [0, 1] 范围内。",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+
+        cfg_ref = getattr(ctx.world, "_config", None)
+        model_name = (
+            str(getattr(getattr(cfg_ref, "hardware", None), "model_name", ""))
+            or "Seeed-reBot-Arm-B601-DM"
+        )
+        cur_state = await asyncio.to_thread(ctx.robot.read_arm_state)
+        q_cur = list(cur_state.joint_positions_rad)
+        try:
+            chain, profile = build_urdf_chain(model_name)
+        except (ValueError, FileNotFoundError) as exc:
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.HARDWARE_ERROR,
+                message=f"无法加载机械臂 URDF 运动学模型：{exc}",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+
+        q_min, q_max = effective_joint_limits_from_config(
+            chain, profile, cfg_ref, is_simulation=ctx.robot.is_simulation
+        )
+        ready_pose = ctx.robot.get_preset_joints("look_forward") or list(profile.ready_pose)
+        intrinsics = CameraIntrinsics.from_hfov(640, 480, params.hfov_deg)
+        sol = solve_pixel_aim(
+            chain,
+            q_cur,
+            uv,
+            anchor_uv=params.anchor_uv,
+            intrinsics=intrinsics,
+            servo_joints=profile.servo_joint_indices,
+            q_min=q_min,
+            q_max=q_max,
+            ready_pose=ready_pose,
+            workspace_radius_m=profile.workspace_radius_m,
+            workspace_z_min_m=profile.workspace_z_min_m,
+            enforce_workspace=not ctx.robot.is_simulation,
+        )
+
+        cmd = MotionCommand(
+            command_type=MotionCommandType.MOVE_JOINTS,
+            target_joints_rad=sol.q_target,
+            speed_scale=params.speed_scale,
+            metadata={"aim_camera": True, "target_uv": list(uv)},
+        )
+        verdict, res = await asyncio.to_thread(
+            ctx.safety.execute_guarded_motion,
+            cmd,
+            lambda spd: ctx.robot.move_joints(sol.q_target, speed_scale=spd, cancel_event=ctx.cancel_event),
+        )
+        if not verdict.allowed:
+            return self._fail_blocked(verdict.reason, started)
+        if res is None or not res.ok:
+            return self._fail_motion(ctx, res, "Aim camera motion failed.", started)
+        after = await asyncio.to_thread(ctx.robot.read_arm_state)
+        self._last_status = "idle"
+        self._last_error = ""
+        return SkillResult(
+            ok=True,
+            error_code=SkillErrorCode.OK,
+            message=(
+                f"已通过光学逆运动学将镜头对准目标 ({uv[0]:.2f}, {uv[1]:.2f}) "
+                f"（偏航 {sol.achieved_yaw_deg:+.1f}°，俯仰 {sol.achieved_pitch_deg:+.1f}°）。"
+            ),
+            output={
+                "action": "aim_camera",
+                "target_joints_rad": [round(v, 4) for v in sol.q_target],
+                "measured_joints_rad": [round(v, 4) for v in after.joint_positions_rad],
+                "reached_pose": after.ee_pose.model_dump(),
+                "achieved_yaw_deg": sol.achieved_yaw_deg,
+                "achieved_pitch_deg": sol.achieved_pitch_deg,
+                "warnings": list(sol.warnings or []),
             },
             started_at=started,
             finished_at=time.monotonic(),

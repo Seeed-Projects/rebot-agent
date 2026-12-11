@@ -43,6 +43,9 @@ from rebot_agent.skills.observation import ObservationAdapter
 from rebot_agent.skills.package_manager import SkillPackageManager
 from rebot_agent.skills.registry import SkillRegistry
 from rebot_agent.skills.remote_registry import RemoteSkillRegistryClient
+from rebot_agent.vision.detectors import UnifiedObjectDetector, VlmGrounder
+from rebot_agent.vision.models import resolve_vision_models_dir
+from rebot_agent.vision.tracking_session import TrackingSessionController
 from rebot_agent.world.state_store import WorldStateStore
 
 logger = logging.getLogger("rebot_agent.robot_runtime")
@@ -65,6 +68,7 @@ class RobotRuntime:
         log_buffer: RedactingLogBuffer | None = None,
         replan_callback: ReplanCallback | None = None,
         vision_inspector: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None,
+        vision_grounder: VlmGrounder | None = None,
     ) -> None:
         self.config = config or load_config(config_path=config_path, root_dir=root_dir)
         self._root_dir = Path(root_dir) if root_dir is not None else Path.cwd()
@@ -100,6 +104,19 @@ class RobotRuntime:
             self.event_bus,
             root_dir=self._root_dir,
         )
+
+        # Reusable Vision Detection Engine (YuNet + YOLOv8n + VLM Grounding) & Live Tracking Session Controller
+        self.vision_models_dir = resolve_vision_models_dir(
+            self.config, data_dir=self._data_dir, root_dir=self._root_dir
+        )
+        self.object_detector = UnifiedObjectDetector(
+            self.vision_models_dir,
+            yolo_conf_thresh=self.config.vision.yolo_conf_thresh,
+            yolo_iou_thresh=self.config.vision.yolo_iou_thresh,
+            face_conf_thresh=self.config.vision.face_conf_thresh,
+            vlm_grounder=vision_grounder,
+        )
+        self.tracking_session = TrackingSessionController(self.event_bus)
 
         # Executable Skill SDK Registry + Dynamic .zip Package Manager + Remote Skill Hub
         self.skills = SkillRegistry()
@@ -197,7 +214,17 @@ class RobotRuntime:
         self.skills.register(GripperControlSkill())
         self.skills.register(InteractionControlSkill())
         self.skills.register(VisionInspectSkill())
-        self.skills.register(NanoTrackSkill(self.calibration, self.config.hardware.model_name))
+        self.skills.register(
+            NanoTrackSkill(
+                self.calibration,
+                self.config.hardware.model_name,
+                models_dir=self.vision_models_dir,
+                detector=self.object_detector,
+                session=self.tracking_session,
+                default_hfov_deg=self.config.vision.default_hfov_deg,
+                allow_nominal_urdf_fallback=self.config.vision.allow_nominal_urdf_fallback,
+            )
+        )
 
         # 2. Simulation-only 3D pick-and-place skills (NEVER registered or exposed on real B601 hardware!)
         if self.robot.is_simulation:
@@ -272,6 +299,7 @@ class RobotRuntime:
         except Exception:
             pass
         self.calibration.close()
+        self.object_detector.close()
         self.safety.stop()
         try:
             self.robot.disconnect()
@@ -307,17 +335,19 @@ class RobotRuntime:
                 "diagnostics": self.robot.read_motor_diagnostics(),
             }
 
-        # Re-run safety self-check so SafetySupervisor exits startup offline FAULT_STOP cleanly
+        # Clear any zero-calibration motion block and re-run safety self-check so SafetySupervisor
+        # exits startup offline FAULT_STOP / RECOVERY_REQUIRED cleanly.
+        self.safety.unblock_motion()
         reset_ok = False
         reset_msg = "已连接"
         try:
             reset_ok, reset_msg = await asyncio.to_thread(
                 self.safety.reset_safety,
-                "hardware_reconnect",
-                "Operator reconnected robot arm from console",
-                operator_confirmed=True,
+                operator="hardware_reconnect",
+                reason="Operator reconnected robot arm from console",
             )
         except Exception as exc:
+            logger.warning("Safety reset after hardware reconnect failed: %s", exc)
             reset_msg = str(exc)
 
         self.hardware_profile.refresh_world_snapshot()

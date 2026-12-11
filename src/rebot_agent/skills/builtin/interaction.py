@@ -80,6 +80,15 @@ class InteractionControlInput(BaseModel):
         default=None,
         description="[turn_to_speaker] 可选目标方位角（度，-180~360）；留空则自动读取 ReSpeaker DoA。",
     )
+    posture: Literal["look_forward", "keep", "home"] = Field(
+        default="look_forward",
+        description=(
+            "[turn_to_speaker] 转向时采用的机械臂仰角姿态："
+            "look_forward（默认，抬头水平平视，适合面向说话人拍摄/人脸跟随）| "
+            "keep（保持当前臂姿仅转 J1，若当前折叠则抬至待机位）| "
+            "home（温和待机位转向）。"
+        ),
+    )
     # express_emotion parameters
     emotion: Literal["nod", "shake", "wave", "happy", "curious", "comfort"] = Field(
         default="nod",
@@ -89,6 +98,10 @@ class InteractionControlInput(BaseModel):
     utterance_id: str | None = Field(
         default=None,
         description="[get_sound_direction] 可选语音轮次 utterance_id；留空返回最近一次 DoA。",
+    )
+    live_probe: bool = Field(
+        default=True,
+        description="[get_sound_direction] 若缓存中无声源记录且连接了 ReSpeaker 麦阵，是否主动实时读取一次 DoA。",
     )
     speed_scale: float = Field(default=0.5, ge=0.1, le=0.8, description="交互动作速度比例（默认 0.5，上限 0.8）。")
 
@@ -135,7 +148,7 @@ class InteractionControlSkill(BaseSkill[InteractionControlInput, InteractionCont
         self._last_status = "running"
 
         if params.action == "get_sound_direction":
-            return self._exec_get_sound_direction(ctx, params, started)
+            return await self._exec_get_sound_direction(ctx, params, started)
         if params.action == "turn_to_speaker":
             return await self._exec_turn_to_speaker(ctx, params, started)
         if params.action == "express_emotion":
@@ -150,10 +163,68 @@ class InteractionControlSkill(BaseSkill[InteractionControlInput, InteractionCont
             finished_at=time.monotonic(),
         )
 
-    def _exec_get_sound_direction(
+    async def _probe_live_doa(self, ctx: SkillContext) -> tuple[int, int, bool] | None:
+        """Best-effort live USB ReSpeaker DoA read when world cache is empty on hardware."""
+        if ctx.robot.is_simulation:
+            return None
+        cfg_ref = getattr(ctx.world, "_config", None)
+        voice_cfg = getattr(cfg_ref, "voice", None)
+        if voice_cfg is not None and not getattr(voice_cfg, "doa_enabled", True):
+            return None
+        try:
+            from rebot_agent.voice.respeaker_doa import ReSpeakerDoaReader
+
+            vid = int(getattr(voice_cfg, "doa_usb_vid", 0x2886)) if voice_cfg is not None else 0x2886
+            pid = getattr(voice_cfg, "doa_usb_pid", None) if voice_cfg is not None else None
+            offset = float(getattr(voice_cfg, "doa_angle_offset_deg", 0.0)) if voice_cfg is not None else 0.0
+
+            def _read_once() -> tuple[int, int, bool] | None:
+                reader = ReSpeakerDoaReader(vid=vid, pid=pid, angle_offset_deg=offset, timeout_ms=500)
+                try:
+                    reading = reader.read()
+                    if reading.available and reading.adjusted_doa_deg is not None:
+                        raw = reading.doa_deg if reading.doa_deg is not None else reading.adjusted_doa_deg
+                        return int(raw), int(reading.adjusted_doa_deg), bool(reading.speech_detected)
+                    return None
+                finally:
+                    reader.close()
+
+            return await asyncio.to_thread(_read_once)
+        except Exception:
+            return None
+
+    async def _exec_get_sound_direction(
         self, ctx: SkillContext, params: InteractionControlInput, started: float
     ) -> SkillResult:
-        rec = ctx.world.get_utterance_doa(params.utterance_id)
+        rec = ctx.world.lookup_utterance_doa(params.utterance_id)
+        if rec is None and params.live_probe:
+            live = await self._probe_live_doa(ctx)
+            if live is not None:
+                raw_deg, adj_deg, speech = live
+                data = {
+                    "available": True,
+                    "utterance_id": params.utterance_id,
+                    "raw_doa_deg": raw_deg,
+                    "adjusted_doa_deg": adj_deg,
+                    "speech_detected": speech,
+                    "age_sec": 0.0,
+                    "fresh": True,
+                    "source": "respeaker_live_usb",
+                }
+                self._last_status = "idle"
+                return SkillResult(
+                    ok=True,
+                    error_code=SkillErrorCode.OK,
+                    message=f"实时读取到 ReSpeaker 声源方位角 {adj_deg}°。",
+                    output={
+                        "action": "get_sound_direction",
+                        "doa_deg": float(adj_deg),
+                        "sound_direction": data,
+                    },
+                    started_at=started,
+                    finished_at=time.monotonic(),
+                )
+
         if rec is None:
             self._last_status = "idle"
             return SkillResult(
@@ -167,24 +238,30 @@ class InteractionControlSkill(BaseSkill[InteractionControlInput, InteractionCont
                 started_at=started,
                 finished_at=time.monotonic(),
             )
-        age_sec = round(max(0.0, time.monotonic() - rec.captured_at), 3)
+        age_sec = round(max(0.0, time.monotonic() - rec.sampled_at), 3)
+        adj = rec.adjusted_doa_deg if rec.adjusted_doa_deg is not None else rec.doa_deg
         data = {
-            "available": True,
+            "available": adj is not None,
             "utterance_id": rec.utterance_id,
-            "raw_doa_deg": rec.raw_doa_deg,
-            "adjusted_doa_deg": rec.adjusted_doa_deg,
-            "vad_active": rec.vad_active,
+            "raw_doa_deg": rec.doa_deg,
+            "adjusted_doa_deg": adj,
+            "speech_detected": rec.speech_detected,
             "age_sec": age_sec,
-            "fresh": age_sec <= 5.0,
+            "fresh": rec.is_fresh(),
+            "source": rec.source,
         }
         self._last_status = "idle"
         return SkillResult(
             ok=True,
             error_code=SkillErrorCode.OK,
-            message=f"说话人方位角 {rec.adjusted_doa_deg}°（采集于 {age_sec}s 前）。",
+            message=(
+                f"说话人方位角 {adj}°（采集于 {age_sec}s 前）。"
+                if adj is not None
+                else "声源方位角记录缺少有效角度。"
+            ),
             output={
                 "action": "get_sound_direction",
-                "doa_deg": float(rec.adjusted_doa_deg),
+                "doa_deg": float(adj) if adj is not None else None,
                 "sound_direction": data,
             },
             started_at=started,
@@ -197,7 +274,15 @@ class InteractionControlSkill(BaseSkill[InteractionControlInput, InteractionCont
         doa_deg = params.azimuth_deg
         if doa_deg is None:
             latest = ctx.world.snapshot().latest_doa
-            if latest is None:
+            if latest is not None and (latest.adjusted_doa_deg is not None or latest.doa_deg is not None):
+                doa_deg = float(
+                    latest.adjusted_doa_deg if latest.adjusted_doa_deg is not None else latest.doa_deg
+                )
+            else:
+                live = await self._probe_live_doa(ctx)
+                if live is not None:
+                    doa_deg = float(live[1])
+            if doa_deg is None:
                 self._last_status = "idle"
                 return SkillResult(
                     ok=False,
@@ -206,22 +291,32 @@ class InteractionControlSkill(BaseSkill[InteractionControlInput, InteractionCont
                     started_at=started,
                     finished_at=time.monotonic(),
                 )
-            doa_deg = float(latest.adjusted_doa_deg)
 
         signed_deg = ((float(doa_deg) + 180.0) % 360.0) - 180.0
         target_j1 = max(-1.57, min(1.57, math.radians(signed_deg)))
 
         cur_state = await asyncio.to_thread(ctx.robot.read_arm_state)
-        q_target = list(cur_state.joint_positions_rad)
-        if abs(q_target[1]) < 0.08 and abs(q_target[2]) < 0.08:
-            q_target = [target_j1, -0.45, -0.55, 0.20, 0.0, 0.0]
-        else:
-            cfg_ref = getattr(ctx.world, "_config", None)
-            if cfg_ref is not None:
-                lim = cfg_ref.hardware.arm_limits
-                for j_i in range(1, min(len(q_target), lim.dof)):
-                    q_target[j_i] = max(lim.joint_min_rad[j_i], min(lim.joint_max_rad[j_i], q_target[j_i]))
+        q_cur = list(cur_state.joint_positions_rad)
+        is_folded = abs(q_cur[1]) < 0.08 and abs(q_cur[2]) < 0.08
+
+        if params.posture == "look_forward":
+            preset = ctx.robot.get_preset_joints("look_forward") or [0.0, -0.70, -1.00, 0.30, 0.0, 0.0]
+            q_target = list(preset)
             q_target[0] = target_j1
+        elif params.posture == "home" or is_folded:
+            preset = ctx.robot.get_preset_joints("home") or [0.0, -0.45, -0.55, 0.20, 0.0, 0.0]
+            q_target = list(preset)
+            q_target[0] = target_j1
+        else:
+            q_target = list(q_cur)
+            q_target[0] = target_j1
+
+        cfg_ref = getattr(ctx.world, "_config", None)
+        if cfg_ref is not None:
+            lim = cfg_ref.hardware.arm_limits
+            for j_i in range(min(len(q_target), lim.dof)):
+                q_target[j_i] = max(lim.joint_min_rad[j_i], min(lim.joint_max_rad[j_i], q_target[j_i]))
+            target_j1 = q_target[0]
 
         cmd = MotionCommand(
             command_type=MotionCommandType.MOVE_JOINTS,

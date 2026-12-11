@@ -130,6 +130,20 @@ class RobotAdapter(ABC):
     ) -> MotionResult:
         ...
 
+    def stream_joint_target(
+        self,
+        joints_rad: list[float],
+        *,
+        speed_scale: float = 1.0,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        """Non-blocking continuous joint-target update for high-rate visual servoing.
+
+        Must ALWAYS be invoked through `SafetySupervisor.execute_guarded_motion()`.
+        Adapters without a dedicated streaming control loop fall back safely to `move_joints()`.
+        """
+        return self.move_joints(joints_rad, speed_scale=speed_scale, cancel_event=cancel_event)
+
     @abstractmethod
     def set_gripper(
         self,

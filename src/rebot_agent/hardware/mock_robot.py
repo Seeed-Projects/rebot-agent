@@ -637,6 +637,46 @@ class MockRobotAdapter(RobotAdapter):
             details={"joints": list(self._joints)},
         )
 
+    def stream_joint_target(
+        self,
+        joints_rad: list[float],
+        *,
+        speed_scale: float = 1.0,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        """Non-blocking single-step joint target update for simulated visual servoing."""
+        first_motion_at = time.monotonic()
+        with self._lock:
+            if not self._online:
+                return MotionResult(ok=False, message="Robot adapter offline")
+            if self._estop_latched or self._hw_estop_active:
+                return MotionResult(ok=False, message="E-Stop latched; motion rejected")
+            if cancel_event is not None and cancel_event.is_set():
+                return MotionResult(
+                    ok=False,
+                    message="Streaming joint motion cancelled",
+                    first_motion_at=first_motion_at,
+                    details={"cancelled": True},
+                )
+            self._motion_dispatch_count += 1
+            self._soft_stop_requested = False
+            prev = list(self._joints)
+            self._joints = [float(v) for v in joints_rad[:6]]
+            diffs = [abs(self._joints[i] - prev[i]) for i in range(6)]
+            moving = max(diffs, default=0.0) > 1e-5
+            self._is_moving = moving
+            self._controller_stopped = not moving
+            self._joint_vels = [
+                min(0.6 * speed_scale, d / 0.03) if moving else 0.0 for d in diffs
+            ]
+            self._last_state_sampled_at = first_motion_at
+        return MotionResult(
+            ok=True,
+            message="Streaming joint target applied",
+            first_motion_at=first_motion_at,
+            details={"joints": list(self._joints)},
+        )
+
     def set_gripper(
         self,
         open_ratio: float,

@@ -37,6 +37,10 @@ hardware:
     park_joints_rad: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     look_desk_joints_rad: [0.0, -1.55, -1.45, 1.47, 0.0, 0.0]
     look_forward_joints_rad: [0.0, -0.70, -1.00, 0.30, 0.0, 0.0]
+    # 折叠停靠位 [0,0,0,0,0,0] 下 J5/J6 底部与 J2 电机壳间距仅 ~3.6 mm（URDF 实测）：
+    # - 从折叠态起身时，先单独抬起 J3 至此角度（-0.35 rad ≈ -20°，留出 ~90 mm 净空），再联动其他关节；
+    # - 回到折叠态时反向操作：先保持 J3 抬起将 J2/J4 归零，最后单独轻放 J3。设为 null 可关闭。
+    unfold_j3_clearance_rad: -0.35
     # 夹爪电机（0x07）标定行程（弧度）：请按实际夹爪实测微调
     gripper_closed_rad: 0.0
     gripper_open_rad: -2.0
@@ -60,9 +64,11 @@ hardware:
     joint_max_rad: [2.80, 0.0, 0.0, 1.57, 1.57, 3.14]
     max_joint_velocity_rad_s: 1.0
     max_ee_speed_m_s: 0.25
-    max_joint_torque_nm: 10.0
+    max_joint_torque_nm: 18.0
   settling:
-    velocity_threshold_rad_s: 0.02
+    # DM4310 12-bit CAN velocity feedback has ±0.0220 rad/s (1-LSB) quantization noise at rest;
+    # keep settling threshold at 0.035 rad/s (~2.0°/s) to avoid false is_moving jitter & settling timeouts.
+    velocity_threshold_rad_s: 0.035
     hold_duration_sec: 0.15
     confirm_timeout_sec: 2.5
   # 适配实际 PC + B601-DM 外设组合：机械臂 + 夹爪 + USB 摄像头 + ReSpeaker 麦阵（无独立避障雷达）
@@ -114,3 +120,12 @@ hardware:
       safety_critical: false
       capabilities: ["force_sensor"]
       driver: "optional_ft_sensor"
+
+safety:
+  # 分关节碰撞力矩保护阈值（Nm），可通过配置文件按电机等级调整：
+  # - J1-J3 (DM-J4340P, URDF 峰值 27 Nm): 水平抬臂静态重力 ~7.2 Nm + 摄像头与减速箱摩擦 ~3.7 Nm -> 18.0 Nm
+  # - J4-J6 (DM-J4310,  URDF 峰值  7 Nm): 腕部正常重力 <= 2.5 Nm -> 6.5 Nm
+  collision_torque_threshold_nm: 18.0
+  collision_torque_thresholds_nm: [18.0, 18.0, 18.0, 6.5, 6.5, 6.5]
+  # 连续 3 个监控周期（60Hz 下约 50 ms）超限触发 FAULT_STOP，防起步单帧 CAN 尖峰误报
+  collision_torque_debounce_ticks: 3

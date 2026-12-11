@@ -64,6 +64,7 @@ def register_state_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
             "locks": rt.executor.resource_locks_snapshot(),
             "control_lease": rt.leases.snapshot(),
             "active_task": world.active_task.model_dump() if world.active_task else None,
+            "tracking": rt.tracking_session.snapshot(),
         }
 
     def _build_world() -> dict[str, Any]:

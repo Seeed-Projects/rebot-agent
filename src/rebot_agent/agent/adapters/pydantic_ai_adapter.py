@@ -259,19 +259,61 @@ def _build_simulation_mcp_model(
             return str(z["label"])
         return zid
 
-    def _find_tool_return(messages: list[ModelMessage]) -> tuple[str, dict[str, Any]] | None:
+    def _find_tool_return(messages: list[ModelMessage]) -> tuple[str, dict[str, Any], str] | None:
         for msg in reversed(messages):
             if isinstance(msg, ModelRequest):
                 for part in reversed(msg.parts):
                     if isinstance(part, ToolReturnPart):
-                        return part.tool_name, _extract_tool_return_dict(part.content)
+                        return (
+                            part.tool_name,
+                            _extract_tool_return_dict(part.content),
+                            str(getattr(part, "tool_call_id", "") or ""),
+                        )
         return None
 
+    def _extract_track_target_query(text_raw: str) -> tuple[bool, str]:
+        """Extract tracking target query and whether speaker DoA orientation should run first."""
+        low_s = text_raw.lower()
+        if any(k in low_s for k in ("我的脸", "人脸", "对着我拍", "对着我", "拍我", "跟我", "跟随我", "face")):
+            return True, "face"
+        for kw, q in (
+            ("水杯", "水杯"),
+            ("杯子", "水杯"),
+            ("瓶子", "瓶子"),
+            ("手机", "手机"),
+            ("笔记本", "笔记本电脑"),
+            ("键盘", "键盘"),
+            ("鼠标", "鼠标"),
+            ("猫", "猫"),
+            ("狗", "狗"),
+            ("书", "书"),
+            ("玩偶", "玩偶"),
+            ("魔方", "魔方"),
+            ("cup", "cup"),
+            ("bottle", "bottle"),
+            ("phone", "cell phone"),
+            ("person", "person"),
+        ):
+            if kw in low_s:
+                return False, q
+        # Generic pattern: "跟随/追踪/跟拍(一下|那个|这个)?<物体>"
+        m_obj = re.search(r"(?:跟随|追踪|跟踪|跟拍|盯着)(?:一下|这个|那个)?([^\s，,。！？!?.]{1,12})", text_raw)
+        if m_obj:
+            cand = m_obj.group(1).strip("的吧啊呢")
+            if cand and cand not in ("目标", "中央目标", "画面中央", "手持物"):
+                return False, cand
+        return False, ""
+
     def _decide(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        # 1. If an MCP tool already returned in this Agent loop, summarize its real verified output!
+        available_names = {td.name for td in info.function_tools}
+        low = user_text.lower()
+        tracking_snap = context.robot_state.get("tracking") if isinstance(context.robot_state, dict) else None
+        tracking_active = isinstance(tracking_snap, dict) and bool(tracking_snap.get("active"))
+
+        # 1. If an MCP tool already returned in this Agent loop, continue chain or summarize output!
         returned = _find_tool_return(messages)
         if returned is not None:
-            tname, payload = returned
+            tname, payload, call_id = returned
             status = str(payload.get("status") or "")
             msg_text = str(payload.get("message") or "")
             data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
@@ -284,6 +326,64 @@ def _build_simulation_mcp_model(
                 return ModelResponse(
                     parts=[TextPart(content=f"执行未能完成：{msg_text or payload.get('error_code', 'FAILED')}")]
                 )
+
+            # Multi-step visual tracking pipeline:
+            # Step 1 (turn_to_speaker / look_forward) -> Step 2 (vision_detect) -> Step 3 (track_visual_target)
+            if call_id.startswith("call_track_orient_") and "vision_detect" in available_names:
+                _, q_str = _extract_track_target_query(user_text)
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="vision_detect",
+                            args={"query": q_str or "face", "detector": "auto"},
+                            tool_call_id="call_track_detect_2",
+                        )
+                    ]
+                )
+
+            if call_id == "call_track_detect_2" and tname == "vision_detect":
+                best = data.get("best_match") if isinstance(data.get("best_match"), dict) else None
+                bbox = best.get("bbox_norm") if isinstance(best, dict) else None
+                if isinstance(bbox, list) and len(bbox) == 4 and "track_visual_target" in available_names:
+                    _, q_str = _extract_track_target_query(user_text)
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="track_visual_target",
+                                args={
+                                    "bbox": bbox,
+                                    "target_query": q_str or str(best.get("label") or "target"),
+                                    "keep_scale": True,
+                                    "speed_scale": 0.30,
+                                    "duration_sec": 120.0,
+                                },
+                                tool_call_id="call_track_start_3",
+                            )
+                        ]
+                    )
+                return ModelResponse(
+                    parts=[
+                        TextPart(
+                            content=msg_text or "已转向目标方向，但当前画面未检测到目标，请将目标置于镜头前再试。"
+                        )
+                    ]
+                )
+
+            if tname == "vision_detect":
+                best = data.get("best_match") if isinstance(data.get("best_match"), dict) else None
+                if best is not None:
+                    return ModelResponse(
+                        parts=[
+                            TextPart(
+                                content=msg_text
+                                or f"检测到 {best.get('label_zh') or best.get('label')}（置信度 {best.get('confidence', 0):.2f}）。"
+                            )
+                        ]
+                    )
+                return ModelResponse(parts=[TextPart(content=msg_text or "当前画面未检测到目标。")])
+
+            if tname == "tracking_control":
+                return ModelResponse(parts=[TextPart(content=msg_text or "已更新视觉跟拍设置。")])
 
             if tname == "camera_capture":
                 w = data.get("width")
@@ -389,8 +489,88 @@ def _build_simulation_mcp_model(
             return ModelResponse(parts=[TextPart(content=msg_text or f"已完成工具调用 {tname}。")])
 
         # 2. First model step: analyze user instruction and pick Direct Tool Call vs Plan-and-Execute DAG
-        available_names = {td.name for td in info.function_tools}
-        low = user_text.lower()
+
+        # Live tracking voice adjustments when a tracking session is actively running
+        if tracking_active and "tracking_control" in available_names:
+            if any(k in low for k in ("别跟了", "不用拍了", "结束跟拍", "停止跟拍", "stop tracking")):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="tracking_control",
+                            args={"action": "stop", "reason": user_text},
+                            tool_call_id="call_track_stop_1",
+                        )
+                    ]
+                )
+            if any(k in low for k in ("暂停跟拍", "暂停追踪", "pause tracking")):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="tracking_control",
+                            args={"action": "pause"},
+                            tool_call_id="call_track_pause_1",
+                        )
+                    ]
+                )
+            if any(k in low for k in ("继续跟拍", "继续追踪", "继续跟着", "恢复跟拍", "resume tracking")):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="tracking_control",
+                            args={"action": "resume"},
+                            tool_call_id="call_track_resume_1",
+                        )
+                    ]
+                )
+            if any(k in low for k in ("改追", "换追", "换个目标", "切换追踪", "retarget")):
+                _, new_q = _extract_track_target_query(user_text)
+                if new_q:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="tracking_control",
+                                args={"action": "retarget", "target_query": new_q},
+                                tool_call_id="call_track_retarget_1",
+                            )
+                        ]
+                    )
+
+            adj_args: dict[str, Any] = {"action": "adjust"}
+            m_cm = re.search(r"(\d+(?:\.\d+)?)\s*(?:厘米|公分|cm)", low)
+            step_m = min(0.20, max(0.01, float(m_cm.group(1)) / 100.0)) if m_cm else 0.05
+            if any(k in low for k in ("太远", "过来一些", "过来一点", "靠近", "前进", "往前", "向前", "move closer", "closer")):
+                adj_args["forward_m"] = round(step_m, 4)
+            elif any(k in low for k in ("太近", "退后", "后退", "离远", "往后", "向后", "move back", "farther")):
+                adj_args["forward_m"] = round(-step_m, 4)
+            if any(k in low for k in ("居中", "回到中间", "放中间", "正中间", "center")):
+                adj_args["reset_framing"] = True
+            else:
+                if any(k in low for k in ("左边", "往左", "向左", "左一点", "left")):
+                    adj_args["delta_u"] = -0.10
+                elif any(k in low for k in ("右边", "往右", "向右", "右一点", "right")):
+                    adj_args["delta_u"] = 0.10
+                if any(k in low for k in ("上面", "上方", "往上", "向上", "高一点", "up")):
+                    adj_args["delta_v"] = -0.10
+                elif any(k in low for k in ("下面", "下方", "往下", "向下", "低一点", "down")):
+                    adj_args["delta_v"] = 0.10
+            if any(k in low for k in ("放大", "拍大一点", "大一点", "zoom in")):
+                adj_args["scale_factor"] = 1.20
+            elif any(k in low for k in ("缩小", "拍小一点", "小一点", "zoom out")):
+                adj_args["scale_factor"] = 0.80
+            if any(k in low for k in ("不要前后动", "别前后动", "只转动", "关闭跟距")):
+                adj_args["distance_keeping"] = False
+            elif any(k in low for k in ("开启跟距", "保持距离")):
+                adj_args["distance_keeping"] = True
+            if len(adj_args) > 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="tracking_control",
+                            args=adj_args,
+                            tool_call_id="call_track_adjust_1",
+                        )
+                    ]
+                )
 
         # Check system wakeup event (e.g., replan_required)
         sys_evt = context.user_instruction.get("system_event")
@@ -711,8 +891,47 @@ def _build_simulation_mcp_model(
                     ]
                 )
 
-        # Real NanoTrack visual target tracking -> track_visual_target
-        if any(k in low for k in ("跟拍", "追踪手持物", "跟踪手持物", "跟着我的手", "跟着手", "追踪手", "track_visual_target", "track hand")):
+        # Standalone visual detection -> vision_detect
+        if any(k in low for k in ("检测人脸", "识别人脸", "检测目标", "检测物体", "yolo检测", "detect face", "detect object")):
+            if "vision_detect" in available_names:
+                _, det_q = _extract_track_target_query(user_text)
+                if not det_q and any(k in low for k in ("脸", "face")):
+                    det_q = "face"
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="vision_detect",
+                            args={"query": det_q, "detector": "auto"},
+                            tool_call_id="call_vdetect_1",
+                        )
+                    ]
+                )
+            miss_msg = _hw_missing_reply(["camera"], "视觉目标检测")
+            if miss_msg:
+                return ModelResponse(parts=[TextPart(content=miss_msg)])
+
+        # Multi-step Face / Any-Object Visual Tracking (DoA -> Vision Detect -> NanoTrack IBVS)
+        is_follow_req = any(
+            k in low
+            for k in (
+                "对着我拍",
+                "跟随我的脸",
+                "跟拍我的脸",
+                "追踪人脸",
+                "跟踪人脸",
+                "实时跟随",
+                "跟着我的手",
+                "跟着手",
+                "跟拍",
+                "追踪",
+                "跟踪",
+                "track_visual_target",
+                "track face",
+                "track hand",
+                "follow my face",
+            )
+        )
+        if is_follow_req:
             if "track_visual_target" in available_names:
                 if any(k in low for k in ("已居中", "已放在画面中央", "跟拍中央", "跟拍画面中央", "跟着我的手", "跟着手", "track hand")):
                     return ModelResponse(
@@ -724,7 +943,44 @@ def _build_simulation_mcp_model(
                             )
                         ]
                     )
-                return ModelResponse(parts=[TextPart(content="请把目标放在画面中央，准备好后说「跟拍中央目标」。")])
+                needs_doa, q_str = _extract_track_target_query(user_text)
+                if q_str and "vision_detect" in available_names:
+                    latest_doa = context.world_state.get("latest_doa") if isinstance(context.world_state, dict) else None
+                    if needs_doa and latest_doa and "interaction_control" in available_names:
+                        return ModelResponse(
+                            parts=[
+                                ToolCallPart(
+                                    tool_name="interaction_control",
+                                    args={
+                                        "action": "turn_to_speaker",
+                                        "posture": "look_forward",
+                                        "speed_scale": 0.5,
+                                        "wait": True,
+                                    },
+                                    tool_call_id="call_track_orient_1",
+                                )
+                            ]
+                        )
+                    if "arm_control" in available_names and needs_doa:
+                        return ModelResponse(
+                            parts=[
+                                ToolCallPart(
+                                    tool_name="arm_control",
+                                    args={"action": "look_forward", "speed_scale": 0.5, "wait": True},
+                                    tool_call_id="call_track_orient_1",
+                                )
+                            ]
+                        )
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="vision_detect",
+                                args={"query": q_str, "detector": "auto"},
+                                tool_call_id="call_track_detect_2",
+                            )
+                        ]
+                    )
+                return ModelResponse(parts=[TextPart(content="请把目标放在画面中央，准备好后说「跟拍中央目标」，或告诉我需要追踪的物体名称（如人脸、水杯）。")])
             miss_msg = _hw_missing_reply(["camera", "arm"], "视觉跟拍")
             if miss_msg:
                 return ModelResponse(parts=[TextPart(content=miss_msg)])

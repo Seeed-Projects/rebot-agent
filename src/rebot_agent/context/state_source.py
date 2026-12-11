@@ -120,6 +120,7 @@ class LocalRobotStateSource:
             },
             "locks": self._rt.executor.resource_locks_snapshot(),
             "control_lease": self._rt.leases.snapshot().get("active_lease"),
+            "tracking": self._rt.tracking_session.snapshot(),
         }
 
         objects_fresh = world.is_fresh("objects", self._rt.config.world.object_ttl_sec, now_m)

@@ -1185,14 +1185,20 @@ def create_app(
                 rt.safety.unblock_motion()
                 if rt.safety.state.value in ("FAULT_STOP", "RECOVERY_REQUIRED"):
                     try:
-                        await asyncio.to_thread(
+                        reset_ok, reset_msg = await asyncio.to_thread(
                             rt.safety.reset_safety,
-                            "torque_reenable",
-                            "Operator re-enabled motor torque after zero calibration",
-                            operator_confirmed=True,
+                            operator="torque_reenable",
+                            reason="Operator re-enabled motor torque after zero calibration",
                         )
-                    except Exception:
-                        pass
+                        res["safety_reset_ok"] = reset_ok
+                        res["safety_reset_message"] = reset_msg
+                        if not reset_ok:
+                            logger.warning("Safety reset after torque re-enable returned False: %s", reset_msg)
+                    except Exception as exc:
+                        logger.warning("Safety reset after torque re-enable raised error: %s", exc)
+                        res["safety_reset_ok"] = False
+                        res["safety_reset_message"] = str(exc)
+                res["safety_state"] = rt.safety.state.value
             rt.hardware_profile.refresh_world_snapshot()
             return res
         except Exception as exc:

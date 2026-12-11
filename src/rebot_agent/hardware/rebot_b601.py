@@ -792,6 +792,64 @@ class ReBotB601Adapter(RobotAdapter):
             return [float(v) for v in raw]
         return list(DEFAULT_DM_LOOK_FORWARD_JOINTS_RAD[: self._dof])
 
+    def _unfold_j3_clearance_rad(self) -> float | None:
+        raw = self._transport().get("unfold_j3_clearance_rad")
+        if raw is None or raw == "":
+            return None
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def _plan_clearance_waypoints(
+        self,
+        q_start: np.ndarray,
+        q_end: np.ndarray,
+    ) -> tuple[list[np.ndarray], str | None]:
+        """Insert J3-first unfold lift / J3-last fold touchdown waypoints on B601-DM so J5/J6
+        bottom clears the J2 motor housing (~3.6 mm nominal gap at park [0,0,0,0,0,0])."""
+        clear_j3 = self._unfold_j3_clearance_rad()
+        if clear_j3 is None or self._dof < 4:
+            return [q_end], None
+        limits = self._config.hardware.arm_limits
+        jmin = np.asarray(limits.joint_min_rad[: self._dof], dtype=np.float64)
+        jmax = np.asarray(limits.joint_max_rad[: self._dof], dtype=np.float64)
+        if clear_j3 >= -0.05 or clear_j3 < float(jmin[2]) or clear_j3 > float(jmax[2]):
+            return [q_end], None
+
+        folded_j2_thresh = -0.25
+        folded_j3_thresh = clear_j3 + 0.08  # e.g. -0.27 rad when clear_j3 = -0.35 rad
+        start_folded = (float(q_start[1]) > folded_j2_thresh) and (float(q_start[2]) > folded_j3_thresh)
+        end_folded = (float(q_end[1]) > folded_j2_thresh) and (float(q_end[2]) > folded_j3_thresh)
+        non_j3_moved = bool(
+            abs(float(q_end[1] - q_start[1])) > 0.04
+            or abs(float(q_end[3] - q_start[3])) > 0.06
+            or abs(float(q_end[0] - q_start[0])) > 0.12
+        )
+
+        waypoints: list[np.ndarray] = []
+        stage: str | None = None
+
+        # 1. Leaving folded park pose: lift ONLY J3 first so J5/J6 rises cleanly off J2 motor housing.
+        if start_folded and non_j3_moved:
+            q_lift = np.clip(q_start.copy(), jmin, jmax)
+            q_lift[2] = float(clear_j3)
+            if float(np.max(np.abs(q_lift - q_start))) > 0.02 and float(np.max(np.abs(q_end - q_lift))) > 0.02:
+                waypoints.append(q_lift)
+                stage = "j3_pre_lift"
+
+        # 2. Returning to folded park pose: bring J1/J2/J4/J5/J6 to park with J3 held lifted, then lower J3 last.
+        if end_folded and (not start_folded) and non_j3_moved:
+            q_pre_park = np.clip(q_end.copy(), jmin, jmax)
+            q_pre_park[2] = float(clear_j3)
+            prev_pt = waypoints[-1] if waypoints else q_start
+            if float(np.max(np.abs(q_pre_park - prev_pt))) > 0.02 and float(np.max(np.abs(q_end - q_pre_park))) > 0.02:
+                waypoints.append(q_pre_park)
+                stage = "j3_post_lower" if stage is None else f"{stage}+j3_post_lower"
+
+        waypoints.append(q_end)
+        return waypoints, stage
+
     def get_preset_joints(self, preset: str) -> list[float] | None:
         if preset == "home":
             return self._home_joints()
@@ -1063,13 +1121,47 @@ class ReBotB601Adapter(RobotAdapter):
     def _control_loop_cb(self, arm_sdk: Any, _dt: float) -> None:
         """High-frequency motor heartbeat callback running on RebotArm's dedicated thread."""
         with self._lock:
-            if self._estop_latched or not self._online or not self._torque_enabled or self._zero_mode:
-                return
+            estop = self._estop_latched
+            online = self._online
+            torque_en = self._torque_enabled
+            zero_mode = self._zero_mode
             q_tgt = self._q_target.copy()
             vlim = self._vlim_target.copy()
             g_tgt = self._gripper_target_rad
             g_age = time.monotonic() - self._gripper_last_cmd_at if self._gripper_last_cmd_at > 0 else 999.0
             has_gripper = bool(getattr(arm_sdk, "has_gripper", False)) and self.is_peripheral_installed("gripper")
+
+        if not online or zero_mode:
+            return
+
+        if estop or not torque_en:
+            # Motors are disabled (E-Stop / FAULT_STOP): NEVER issue torque/position commands,
+            # but keep refreshing read-only telemetry at ~10 Hz so stale pre-stop torques/velocities
+            # decay to real disabled readings and SafetySupervisor can enter RECOVERY_REQUIRED!
+            now = time.monotonic()
+            if now - self._last_fb_poll_at >= 0.10:
+                if self._bus_lock.acquire(blocking=False):
+                    try:
+                        self._last_fb_poll_at = now
+                        q_all, qd_all, tau_all = arm_sdk.get_state(request_feedback=True)
+                        q_arm = np.asarray(q_all[: self._dof], dtype=np.float64)
+                        qd_arm = np.asarray(qd_all[: self._dof], dtype=np.float64)
+                        tau_arm = np.asarray(tau_all[: self._dof], dtype=np.float64)
+                        with self._lock:
+                            self._q_meas = q_arm
+                            self._qd_meas = qd_arm
+                            self._tau_meas = tau_arm
+                            if has_gripper and len(q_all) > self._dof:
+                                self._gripper_pos_rad = float(q_all[self._dof])
+                                self._gripper_vel_rad_s = float(qd_all[self._dof])
+                                self._gripper_torq_nm = float(tau_all[self._dof])
+                            self._last_telemetry_at = now
+                        self._refresh_motor_meta_nonblocking(arm_sdk)
+                    except Exception as exc:
+                        logger.debug("B601 estop read-only telemetry poll error: %s", exc)
+                    finally:
+                        self._bus_lock.release()
+            return
 
         arm_sdk.arm.send_pos_vel(q_tgt, vlim=vlim)
         if has_gripper:
@@ -1192,11 +1284,20 @@ class ReBotB601Adapter(RobotAdapter):
 
     # --- State & Sensor Telemetry ---
 
+    def _compute_gripper_open_ratio(self, pos_rad: float) -> float:
+        closed = self._gripper_closed_rad()
+        opened = self._gripper_open_rad()
+        span = opened - closed
+        if abs(span) < 1e-6:
+            return 0.0
+        return max(0.0, min(1.0, (pos_rad - closed) / span))
+
     def read_arm_state(self) -> ArmState:
         with self._lock:
             q_list = [float(x) for x in self._q_meas]
             qd_list = [float(x) for x in self._qd_meas]
             tau_list = [float(x) for x in self._tau_meas]
+            gripper_pos = float(self._gripper_pos_rad)
             sampled = self._last_telemetry_at
             is_moving = self._is_moving
             ctrl_stopped = self._controller_stopped
@@ -1212,6 +1313,7 @@ class ReBotB601Adapter(RobotAdapter):
         max_vel = max((abs(v) for v in qd_list), default=0.0)
         thresh = self._config.hardware.settling.velocity_threshold_rad_s
         effective_stopped = ctrl_stopped and (max_vel <= thresh) and (not is_moving)
+        grip_ratio = round(self._compute_gripper_open_ratio(gripper_pos), 3)
 
         return ArmState(
             mode="hardware",
@@ -1230,6 +1332,7 @@ class ReBotB601Adapter(RobotAdapter):
                 source="b601_fk",
                 calibration_version=self._config.calibration.camera_to_base_version,
             ),
+            gripper_open_ratio=grip_ratio,
             is_moving=is_moving or (max_vel > thresh),
             controller_stopped=effective_stopped,
             sampled_at=sampled,
@@ -1241,10 +1344,7 @@ class ReBotB601Adapter(RobotAdapter):
             torq_nm = self._gripper_torq_nm
             sampled = self._last_telemetry_at
 
-        closed = self._gripper_closed_rad()
-        opened = self._gripper_open_rad()
-        span = opened - closed
-        ratio = 0.0 if abs(span) < 1e-6 else max(0.0, min(1.0, (pos_rad - closed) / span))
+        ratio = self._compute_gripper_open_ratio(pos_rad)
         # Heuristic contact force & holding estimate from gripper motor torque and partial closure
         contact_n = abs(torq_nm) * 10.0
         holding = (0.06 < ratio < 0.90) and (abs(torq_nm) > 0.15)
@@ -1359,12 +1459,14 @@ class ReBotB601Adapter(RobotAdapter):
                 q_start = self._q_meas.copy()
             q_end = np.asarray(target_joints, dtype=np.float64)
             eff_vel = self._effective_joint_vel(speed_scale)
-            traj, duration = _minimum_jerk_points(
-                q_start,
-                q_end,
-                max_joint_vel_rad_s=eff_vel,
-                step_hz=self._stream_hz,
-            )
+            waypoints, clearance_stage = self._plan_clearance_waypoints(q_start, q_end)
+            if clearance_stage:
+                logger.info(
+                    "B601 %s inserting %s waypoint(s) (J3 clearance=%.2f rad) to clear J2 motor housing.",
+                    action_label,
+                    clearance_stage,
+                    float(self._unfold_j3_clearance_rad() or 0.0),
+                )
 
             first_motion_at = time.monotonic()
             vlim_arr = np.full(self._dof, eff_vel, dtype=np.float64)
@@ -1374,24 +1476,58 @@ class ReBotB601Adapter(RobotAdapter):
                 self._controller_stopped = False
                 self._vlim_target = vlim_arr
 
-            dt_step = (duration / max(1, len(traj) - 1)) if duration > 0 else 0.0
             cancelled = False
             try:
-                for pt in traj:
-                    if (
-                        self._estop_latched
-                        or self._soft_stop_event.is_set()
-                        or (cancel_event is not None and cancel_event.is_set())
-                    ):
-                        cancelled = True
+                seg_start = q_start.copy()
+                for wp_idx, wp in enumerate(waypoints):
+                    traj, duration = _minimum_jerk_points(
+                        seg_start,
+                        wp,
+                        max_joint_vel_rad_s=eff_vel,
+                        step_hz=self._stream_hz,
+                    )
+                    dt_step = (duration / max(1, len(traj) - 1)) if duration > 0 else 0.0
+                    for pt in traj:
+                        if (
+                            self._estop_latched
+                            or self._soft_stop_event.is_set()
+                            or (cancel_event is not None and cancel_event.is_set())
+                        ):
+                            cancelled = True
+                            with self._lock:
+                                # Hold current measured position (prevent sagging/overshoot)
+                                self._q_target = self._q_meas.copy()
+                            break
                         with self._lock:
-                            # Hold current measured position (prevent sagging/overshoot)
-                            self._q_target = self._q_meas.copy()
+                            self._q_target = pt.copy()
+                        if dt_step > 0:
+                            time.sleep(dt_step)
+                    if cancelled:
                         break
-                    with self._lock:
-                        self._q_target = pt.copy()
-                    if dt_step > 0:
-                        time.sleep(dt_step)
+
+                    # For intermediate clearance waypoints, confirm physical J2/J3 actually cleared
+                    # before starting the next segment so J5/J6 never drags over J2 motor housing.
+                    if wp_idx < len(waypoints) - 1:
+                        mid_deadline = time.monotonic() + 1.0
+                        while time.monotonic() < mid_deadline:
+                            if (
+                                self._estop_latched
+                                or self._soft_stop_event.is_set()
+                                or (cancel_event is not None and cancel_event.is_set())
+                            ):
+                                cancelled = True
+                                with self._lock:
+                                    self._q_target = self._q_meas.copy()
+                                break
+                            with self._lock:
+                                j3_err = abs(float(self._q_meas[2] - wp[2]))
+                                j2_err = abs(float(self._q_meas[1] - wp[1]))
+                            if j3_err <= 0.05 and j2_err <= 0.05:
+                                break
+                            time.sleep(0.02)
+                        if cancelled:
+                            break
+                        seg_start = wp.copy()
 
                 # Wait briefly for physical settling near target (or current pose if cancelled)
                 settle_deadline = time.monotonic() + min(3.0, self._config.hardware.settling.confirm_timeout_sec)
@@ -1426,6 +1562,7 @@ class ReBotB601Adapter(RobotAdapter):
                     "action": action_label,
                     "target_joints_rad": [round(float(x), 4) for x in q_end],
                     "effective_vel_rad_s": round(eff_vel, 3),
+                    "clearance_stage": clearance_stage,
                 },
             )
 
@@ -1441,6 +1578,57 @@ class ReBotB601Adapter(RobotAdapter):
             speed_scale=speed_scale,
             cancel_event=cancel_event,
             action_label="move_joints",
+        )
+
+    def stream_joint_target(
+        self,
+        joints_rad: list[float],
+        *,
+        speed_scale: float = 1.0,
+        cancel_event: threading.Event | None = None,
+    ) -> MotionResult:
+        """Atomically update 200Hz motor heartbeat target without blocking/settling per servo frame."""
+        self._assert_layer1_verified()
+        self._assert_within_joint_limits(joints_rad)
+
+        if cancel_event is not None and cancel_event.is_set():
+            return MotionResult(
+                ok=False,
+                message="B601 stream_joint_target cancelled.",
+                details={"cancelled": True, "action": "stream_joint_target"},
+            )
+
+        q_end = np.asarray(joints_rad, dtype=np.float64)
+        eff_vel = self._effective_joint_vel(speed_scale)
+        vlim_arr = np.full(self._dof, eff_vel, dtype=np.float64)
+        first_motion_at = time.monotonic()
+
+        with self._lock:
+            if not self._online or self._arm_sdk is None:
+                return MotionResult(ok=False, message="B601 hardware adapter is not connected.")
+            if not self._torque_enabled or self._zero_mode:
+                return MotionResult(
+                    ok=False,
+                    message="B601 motor torque is disabled (zero-calibration mode); re-enable torque first.",
+                )
+            if self._estop_latched:
+                return MotionResult(ok=False, message="B601 E-Stop is latched; motion rejected.")
+            self._soft_stop_event.clear()
+            self._dispatch_count += 1
+            self._q_target = q_end.copy()
+            self._vlim_target = vlim_arr
+            self._is_moving = True
+            self._controller_stopped = False
+
+        return MotionResult(
+            ok=True,
+            message="B601 streaming joint target updated.",
+            first_motion_at=first_motion_at,
+            details={
+                "action": "stream_joint_target",
+                "target_joints_rad": [round(float(x), 4) for x in q_end],
+                "effective_vel_rad_s": round(eff_vel, 3),
+            },
         )
 
     def move_pose(
@@ -1664,8 +1852,11 @@ class ReBotB601Adapter(RobotAdapter):
         ts = time.monotonic()
         self._soft_stop_event.set()
         with self._lock:
-            # Freeze target at current measured pose so arm holds safely without dropping
+            # Freeze target at current measured pose so arm holds safely without dropping,
+            # and clear streaming motion latch so read_arm_state() reflects real motor velocity settling.
             self._q_target = self._q_meas.copy()
+            self._is_moving = False
+            self._controller_stopped = True
         return ts
 
     def emergency_stop(self, reason: str) -> tuple[float, float]:
@@ -1673,6 +1864,7 @@ class ReBotB601Adapter(RobotAdapter):
         self._soft_stop_event.set()
         with self._lock:
             self._estop_latched = True
+            self._torque_enabled = False
             self._is_moving = False
             self._controller_stopped = True
             arm_sdk = self._arm_sdk
@@ -1697,33 +1889,72 @@ class ReBotB601Adapter(RobotAdapter):
         with self._lock:
             arm_sdk = self._arm_sdk
             online = self._online
+            estop_latched = self._estop_latched
+            torque_enabled = self._torque_enabled
+            zero_mode = self._zero_mode
+            telemetry_age = time.monotonic() - self._last_telemetry_at if self._last_telemetry_at > 0 else 999.0
+            meta_snapshot = dict(self._motor_meta)
         if online and arm_sdk is not None:
-            # Re-verify live motor telemetry & re-lock targets BEFORE re-enabling motors!
-            has_gripper = bool(getattr(arm_sdk, "has_gripper", False)) and self.is_peripheral_installed("gripper")
-            telemetry = poll_verified_motor_states(
-                arm_sdk,
-                arm_dof=self._dof,
-                max_polls=15,
-                poll_interval_s=0.03,
-                require_gripper=has_gripper,
-            )
-            if telemetry.missing_arm_motors or telemetry.faulted_motors:
-                raise RuntimeError(
-                    "Cannot clear E-Stop latch: motor bus telemetry check failed "
-                    f"(missing={telemetry.missing_arm_motors}, faulted={telemetry.faulted_motors})."
+            # Fast-path when the 200Hz control loop is already running cleanly with fresh non-faulted
+            # telemetry (e.g. recovering from a startup-offline FAULT_STOP after reconnect) so we do
+            # not contend with the live USB-CAN bus thread.
+            faulted_cached = [
+                name
+                for name, m in meta_snapshot.items()
+                if int(m.get("fault_code", 0) or 0) != 0
+                or (m.get("status_code") is not None and int(m["status_code"]) >= 0x08)
+            ]
+            if (
+                not estop_latched
+                and torque_enabled
+                and not zero_mode
+                and telemetry_age < 0.5
+                and not faulted_cached
+            ):
+                with self._lock:
+                    self._soft_stop_event.clear()
+                return
+
+            with self._bus_lock:
+                self._stop_zero_poller()
+                # Re-verify live motor telemetry & re-lock targets BEFORE re-enabling motors!
+                has_gripper = bool(getattr(arm_sdk, "has_gripper", False)) and self.is_peripheral_installed("gripper")
+                telemetry = poll_verified_motor_states(
+                    arm_sdk,
+                    arm_dof=self._dof,
+                    max_polls=15,
+                    poll_interval_s=0.03,
+                    require_gripper=has_gripper,
                 )
-            with self._lock:
-                self._q_meas = np.asarray(telemetry.q_all[: self._dof], dtype=np.float64)
-                self._q_target = self._q_meas.copy()
-                if has_gripper and len(telemetry.q_all) > self._dof:
-                    self._gripper_pos_rad = float(telemetry.q_all[self._dof])
-                    self._gripper_target_rad = self._gripper_pos_rad
-                self._estop_latched = False
-                self._soft_stop_event.clear()
-            try:
-                arm_sdk.enable_all()
-            except Exception as exc:
-                logger.warning("B601 enable_all() after estop clear failed: %s", exc)
+                if telemetry.missing_arm_motors or telemetry.faulted_motors:
+                    raise RuntimeError(
+                        "Cannot clear E-Stop latch: motor bus telemetry check failed "
+                        f"(missing={telemetry.missing_arm_motors}, faulted={telemetry.faulted_motors})."
+                    )
+                self._update_motor_meta_from_telemetry(telemetry)
+                init_vlim = np.full(self._dof, self._default_safe_joint_vel(), dtype=np.float64)
+                with self._lock:
+                    self._q_meas = np.asarray(telemetry.q_all[: self._dof], dtype=np.float64)
+                    self._qd_meas = np.asarray(telemetry.qd_all[: self._dof], dtype=np.float64)
+                    self._tau_meas = np.asarray(telemetry.tau_all[: self._dof], dtype=np.float64)
+                    self._q_target = self._q_meas.copy()
+                    self._vlim_target = init_vlim
+                    if has_gripper and len(telemetry.q_all) > self._dof:
+                        self._gripper_pos_rad = float(telemetry.q_all[self._dof])
+                        self._gripper_target_rad = self._gripper_pos_rad
+                    self._last_telemetry_at = time.monotonic()
+                try:
+                    arm_sdk.arm.mode_pos_vel(vlim=init_vlim)
+                    if has_gripper:
+                        arm_sdk.gripper.mode_mit()
+                    arm_sdk.enable_all()
+                except Exception as exc:
+                    logger.warning("B601 enable_all() after estop clear failed: %s", exc)
+                with self._lock:
+                    self._estop_latched = False
+                    self._torque_enabled = True
+                    self._zero_mode = False
+                    self._soft_stop_event.clear()
         else:
             with self._lock:
                 self._estop_latched = False

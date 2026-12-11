@@ -322,14 +322,16 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
     assert rt.robot.is_peripheral_installed("gripper") is True
     assert rt.robot.is_peripheral_installed("obstacle_sensor") is False
 
-    # Hardware mode MUST expose ONLY the 11 real consolidated tools and ZERO simulation/fake tools!
+    # Hardware mode MUST expose ONLY the 13 real consolidated tools and ZERO simulation/fake tools!
     hw_tools = {s.name for s in rt.tool_registry.list_specs(enabled_only=True, mcp_only=True)}
     assert hw_tools == {
         "arm_control",
         "gripper_control",
         "interaction_control",
         "vision_inspect",
+        "vision_detect",
         "track_visual_target",
+        "tracking_control",
         "robot_state",
         "camera_capture",
         "task_control",
@@ -342,6 +344,7 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
     hw_catalog = {s.name: s for s in rt.skill_manager.get_catalog()}
     assert "未注册所需工具" not in hw_catalog["voice-control-demo"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["desk-inspection"].unavailable_reason
+    assert "未注册所需工具" not in hw_catalog["visual-tracking"].unavailable_reason
     assert hw_catalog["pick-and-place"].available is False
     assert "pick_object" in hw_catalog["pick-and-place"].unavailable_reason
     assert hw_catalog["tidy-desk"].available is False
@@ -914,3 +917,250 @@ def test_b601_dm_probe_and_reconnect_release_motorbridge_handles_without_busy_le
     assert bus_state["bus_open"] is False
     assert bus_state["open_motor_handles"] == 0
     assert bus_state["open_ctrl_handles"] == 0
+
+
+def test_b601_reconnect_torque_safety_reset_and_arm_gripper_consistency(tmp_path: Path) -> None:
+    """Regression: reconnect/torque-enable must reset RECOVERY_REQUIRED & clear zero-cal motion block,
+    read_arm_state().gripper_open_ratio must match read_gripper_feedback().open_ratio, and DM4310
+    0.022 rad/s idle quantization noise must not trigger false is_moving=True."""
+    # 1. Gripper open_ratio consistency & DM4310 idle velocity noise tolerance
+    cfg_hw = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg_hw.system.data_dir = str(tmp_path / "hw_consistency")
+    cfg_hw.hardware.layer1_safety_record.verified = True
+    cfg_hw.hardware.transport["control_rate_hz"] = 100.0
+    cfg_hw.hardware.transport["gripper_closed_rad"] = 0.0
+    cfg_hw.hardware.transport["gripper_open_rad"] = -2.0
+    assert cfg_hw.hardware.settling.velocity_threshold_rad_s >= 0.03
+
+    sdk = _FakeRebotArmSDK(initial_joints=[0.0] * 6, initial_gripper=0.25)
+    adapter = ReBotB601Adapter(cfg_hw, root_dir=REPO_ROOT, sdk_arm_factory=lambda _hw: sdk, stream_hz=60.0)
+    adapter.connect()
+    try:
+        # Inject DM4310 1-LSB idle velocity noise (0.022 rad/s) while stationary
+        with adapter._lock:
+            adapter._qd_meas = np.array([-0.0024, -0.0024, -0.0024, -0.0073, 0.0073, -0.022], dtype=np.float64)
+            adapter._gripper_pos_rad = 0.25
+        arm_st = adapter.read_arm_state()
+        grip_fb = adapter.read_gripper_feedback()
+        assert arm_st.gripper_open_ratio == grip_fb.open_ratio == 0.0
+        assert arm_st.is_moving is False
+        assert arm_st.controller_stopped is True
+
+        # Half-open (-1.0 rad) -> both arm & gripper report 0.5
+        with adapter._lock:
+            adapter._gripper_pos_rad = -1.0
+        assert adapter.read_arm_state().gripper_open_ratio == adapter.read_gripper_feedback().open_ratio == 0.5
+
+        # Fully open (-2.0 rad) -> both arm & gripper report 1.0
+        with adapter._lock:
+            adapter._gripper_pos_rad = -2.0
+        assert adapter.read_arm_state().gripper_open_ratio == adapter.read_gripper_feedback().open_ratio == 1.0
+    finally:
+        adapter.disconnect(park_first=False)
+
+    # 2. Web API: zero_calibration + FAULT_STOP/RECOVERY_REQUIRED -> torque re-enable & reconnect MUST reset safety!
+    from fastapi.testclient import TestClient
+
+    from rebot_agent.api.app import create_app
+
+    cfg_sim = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    cfg_sim.system.data_dir = str(tmp_path / "sim_recovery")
+    cfg_sim.system.sqlite_path = str(tmp_path / "sim_recovery" / "sim.db")
+    cfg_sim.skills.installed_dir = str(tmp_path / "sim_recovery" / "installed")
+    rt = AgentRuntime(config=cfg_sim, root_dir=REPO_ROOT, motion_step_delay_sec=0.002)
+    app = create_app(runtime=rt, root_dir=REPO_ROOT, start_mcp_http=False)
+    with TestClient(app) as client:
+        # Simulate startup fault + zero calibration block -> then torque re-enable MUST recover to SAFE_IDLE
+        rt.safety.trigger_fault_stop("startup", "Robot adapter offline during self-check")
+        assert client.post("/api/v1/hardware/arm/zero", json={"joints": ["joint1"], "confirm_zero": True}).status_code == 200
+        assert rt.safety.status_snapshot()["motion_blocked"] is True
+
+        res_t = client.post("/api/v1/hardware/arm/torque", json={"enabled": True, "confirm_arm_supported": True})
+        assert res_t.status_code == 200
+        body_t = res_t.json()
+        assert body_t["ok"] is True
+        assert body_t["safety_reset_ok"] is True
+        assert body_t["safety_state"] == "SAFE_IDLE"
+        snap_after_t = rt.safety.status_snapshot()
+        assert snap_after_t["state"] == "SAFE_IDLE"
+        assert snap_after_t["motion_blocked"] is False
+        assert snap_after_t["motion_block_reason"] == ""
+
+        # Simulate startup fault + zero calibration block -> then reconnect MUST recover to SAFE_IDLE
+        rt.safety.trigger_fault_stop("startup", "Robot adapter offline during self-check")
+        assert client.post("/api/v1/hardware/arm/zero", json={"joints": ["joint1"], "confirm_zero": True}).status_code == 200
+        res_rec = client.post("/api/v1/hardware/arm/reconnect", json={})
+        assert res_rec.status_code == 200
+        body_rec = res_rec.json()
+        assert body_rec["ok"] is True
+        assert body_rec["safety_reset_ok"] is True
+        assert body_rec["safety_state"] == "SAFE_IDLE"
+        snap_after_rec = rt.safety.status_snapshot()
+        assert snap_after_rec["state"] == "SAFE_IDLE"
+        assert snap_after_rec["motion_blocked"] is False
+        assert snap_after_rec["motion_block_reason"] == ""
+
+
+def test_b601_dm_per_joint_collision_thresholds_debounce_and_estop_telemetry_recovery(tmp_path: Path) -> None:
+    """Verify configurable per-joint collision torque thresholds (J1-J3=18Nm, J4-J6=6.5Nm),
+    multi-tick debounce, and post-E-Stop read-only telemetry refresh -> RECOVERY_REQUIRED -> reset_safety."""
+    from rebot_agent.core.event_bus import EventBus
+    from rebot_agent.safety.states import SafetyState
+    from rebot_agent.safety.supervisor import SafetySupervisor
+    from rebot_agent.world.state_store import WorldStateStore
+
+    cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "b601_torque")
+    cfg.hardware.layer1_safety_record.verified = True
+    cfg.hardware.transport["control_rate_hz"] = 100.0
+    cfg.safety.monitor_hz = 60.0
+
+    # 1. Verify B601-DM config file specifies per-joint thresholds & debounce
+    assert cfg.safety.collision_torque_thresholds_nm == [18.0, 18.0, 18.0, 6.5, 6.5, 6.5]
+    assert cfg.safety.collision_torque_debounce_ticks == 3
+
+    class _RealisticEstopSDK(_FakeRebotArmSDK):
+        def estop(self) -> None:
+            super().estop()
+            with self._lock:
+                # Physical motors drop to zero torque & settle to zero velocity once disabled
+                self.tau[:] = 0.0
+                self.qd[:] = 0.0
+
+        def enable_all(self) -> None:
+            with self._lock:
+                self.estopped = False
+            super().enable_all()
+
+    sdk = _RealisticEstopSDK(initial_joints=[0.0, -0.1, -0.2, 0.05, 0.0, 0.0], initial_gripper=0.0)
+    adapter = ReBotB601Adapter(cfg, root_dir=REPO_ROOT, sdk_arm_factory=lambda _hw: sdk, stream_hz=60.0)
+    adapter.connect()
+    bus = EventBus()
+    world = WorldStateStore(cfg)
+    sup = SafetySupervisor(cfg, adapter, world, bus)
+    sup.start()
+    try:
+        assert sup.state == SafetyState.SAFE_IDLE
+        snap0 = sup.status_snapshot()
+        assert snap0["collision_torque_thresholds_nm"] == [18.0, 18.0, 18.0, 6.5, 6.5, 6.5]
+        assert snap0["collision_torque_debounce_ticks"] == 3
+
+        # 2. Normal B601-DM elbow lifting torque (-11.5 Nm on J3) MUST NOT trip 18.0 Nm threshold!
+        with sdk._lock:
+            sdk.tau[2] = -11.5
+        time.sleep(0.15)
+        assert sup.state == SafetyState.SAFE_IDLE
+
+        # 2b. Single transient 1-tick spike on J4 MUST NOT trip when debounce_ticks=3
+        sup.stop()
+        with sdk._lock:
+            sdk.tau[3] = 7.2
+        with adapter._lock:
+            adapter._tau_meas[3] = 7.2
+        sup._supervision_step(time.monotonic())
+        assert sup.state == SafetyState.SAFE_IDLE
+        sup._supervision_step(time.monotonic())
+        assert sup.state == SafetyState.SAFE_IDLE
+        # Clearing before 3rd tick resets the debounce counter
+        with sdk._lock:
+            sdk.tau[3] = 0.0
+        with adapter._lock:
+            adapter._tau_meas[3] = 0.0
+        sup._supervision_step(time.monotonic())
+        assert sup.state == SafetyState.SAFE_IDLE
+        assert sup._collision_over_ticks == 0
+        sup.start()
+
+        # 3. Sustained wrist J4 torque exceeding 6.5 Nm (7.2 Nm) MUST trip FAULT_STOP after debounce
+        with sdk._lock:
+            sdk.tau[2] = -2.0
+            sdk.tau[3] = 7.2
+
+        # Wait for collision_detector -> FAULT_STOP -> post-E-Stop read-only poll -> RECOVERY_REQUIRED!
+        deadline = time.monotonic() + 2.0
+        saw_recovery = False
+        while time.monotonic() < deadline:
+            if sup.state == SafetyState.RECOVERY_REQUIRED:
+                saw_recovery = True
+                break
+            time.sleep(0.03)
+        assert saw_recovery is True, f"Expected RECOVERY_REQUIRED after estop torque decay, got {sup.state}"
+
+        # Verify incident identifies exact joint J4 and its 6.5 Nm threshold
+        incidents = sup.status_snapshot()["recent_incidents"]
+        fault_inc = [i for i in incidents if i["new_state"] == "FAULT_STOP"]
+        assert fault_inc
+        assert "J4" in fault_inc[-1]["reason"]
+        assert "6.50Nm" in fault_inc[-1]["reason"]
+
+        # Verify adapter refreshed telemetry to ~0 Nm after estop and did NOT send motion commands while estopped
+        assert adapter.is_estop_latched is True
+        assert adapter.read_motor_diagnostics()["torque_enabled"] is False
+        assert max(abs(t) for t in adapter.read_arm_state().joint_torques_nm) < 0.1
+        cmds_before = len(sdk.commanded_positions)
+        time.sleep(0.12)
+        assert len(sdk.commanded_positions) == cmds_before
+
+        # 4. Explicit operator safety reset MUST now succeed (no longer deadlocked on stale torque!)
+        ok_reset, msg_reset = sup.reset_safety(operator="tester", reason="cleared_j4_fault")
+        assert ok_reset is True, msg_reset
+        assert sup.state == SafetyState.SAFE_IDLE
+        assert adapter.is_estop_latched is False
+        assert adapter.read_motor_diagnostics()["torque_enabled"] is True
+    finally:
+        sup.stop()
+        adapter.disconnect(park_first=False)
+
+
+def test_b601_dm_j3_first_unfold_and_j3_last_park_clearance(tmp_path: Path) -> None:
+    """Verify B601-DM lifts ONLY J3 first when unfolding from park [0,0,0,0,0,0] (clearing J2 motor
+    housing) and holds J3 lifted until J2 returns to 0 when parking back down."""
+    cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "b601_unfold")
+    cfg.hardware.layer1_safety_record.verified = True
+    cfg.hardware.transport["control_rate_hz"] = 120.0
+    assert cfg.hardware.transport["unfold_j3_clearance_rad"] == pytest.approx(-0.35, abs=1e-4)
+
+    sdk = _FakeRebotArmSDK(initial_joints=[0.0] * 6, initial_gripper=0.0)
+    adapter = ReBotB601Adapter(cfg, root_dir=REPO_ROOT, sdk_arm_factory=lambda _hw: sdk, stream_hz=80.0)
+    adapter.connect()
+    try:
+        # 1. Unfold from park -> look_forward: J3 MUST clear -0.35 rad BEFORE J2 starts moving!
+        sdk.commanded_positions.clear()
+        res_fwd = adapter.look_forward(speed_scale=1.0)
+        assert res_fwd.ok is True
+        assert res_fwd.details.get("clearance_stage") == "j3_pre_lift"
+
+        # Find first commanded pose where J2 moved away from 0 by > 0.02 rad
+        j2_moved_idx = next(
+            (i for i, q in enumerate(sdk.commanded_positions) if abs(q[1]) > 0.02),
+            None,
+        )
+        assert j2_moved_idx is not None
+        # At the instant J2 begins moving, J3 MUST already have lifted past -0.34 rad!
+        assert sdk.commanded_positions[j2_moved_idx][2] <= -0.34
+        # And while J3 was lifting before j2_moved_idx, J2 stayed flat near 0
+        assert all(abs(q[1]) <= 0.02 for q in sdk.commanded_positions[:j2_moved_idx])
+
+        # 2. Moving between two elevated poses (look_forward -> look_desk) needs NO clearance detour
+        res_desk = adapter.look_desk(speed_scale=1.0)
+        assert res_desk.ok is True
+        assert res_desk.details.get("clearance_stage") is None
+
+        # 3. Parking from look_desk -> [0,0,0,0,0,0]: J2 MUST reach ~0 while J3 is still lifted <= -0.34!
+        sdk.commanded_positions.clear()
+        res_park = adapter.park(speed_scale=1.0)
+        assert res_park.ok is True
+        assert res_park.details.get("clearance_stage") == "j3_post_lower"
+
+        # Find first commanded pose where J3 lowered above -0.33 rad (descending toward 0)
+        j3_lower_idx = next(
+            (i for i, q in enumerate(sdk.commanded_positions) if q[2] > -0.33),
+            None,
+        )
+        assert j3_lower_idx is not None
+        # Before J3 starts its final descent to 0, J2 MUST already have returned near 0!
+        assert abs(sdk.commanded_positions[j3_lower_idx][1]) <= 0.02
+        assert np.allclose(adapter.read_arm_state().joint_positions_rad, [0.0] * 6, atol=0.03)
+    finally:
+        adapter.disconnect(park_first=False)
