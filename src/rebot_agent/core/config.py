@@ -214,7 +214,11 @@ class ModelsConfig(BaseModel):
 
 
 class VoiceConfig(BaseModel):
-    vad_provider: str = "mock_vad"
+    vad_provider: str = "silero_vad"  # silero_vad (Silero VAD v6 ONNX) | energy_vad | mock_vad
+    vad_threshold: float = Field(default=0.5, ge=0.05, le=0.95)
+    vad_neg_threshold: float | None = Field(default=None, ge=0.01, le=0.95)
+    vad_model_path: str = ""
+    vad_auto_download: bool = True
     vad_rms_threshold: float = 450.0
     vad_silence_sec: float = 0.65
     wake_word_provider: str = "mock_wake"  # mock_wake | openwakeword
@@ -262,6 +266,19 @@ class VoiceConfig(BaseModel):
         if value is None:
             return 0.65
         return max(0.3, min(3.0, float(value)))
+
+    @field_validator("vad_threshold", mode="before")
+    @classmethod
+    def _clamp_vad_threshold(cls, value: Any) -> float:
+        if value is None:
+            return 0.5
+        return max(0.05, min(0.95, float(value)))
+
+    @property
+    def effective_vad_neg_threshold(self) -> float:
+        if self.vad_neg_threshold is not None:
+            return max(0.01, min(float(self.vad_threshold), float(self.vad_neg_threshold)))
+        return max(0.01, round(float(self.vad_threshold) - 0.15, 4))
 
     @property
     def active_stt_key_ref(self) -> str:

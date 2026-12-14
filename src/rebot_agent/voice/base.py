@@ -42,9 +42,28 @@ class VadProvider(ABC):
     def name(self) -> str:
         ...
 
+    @property
+    def supports_speech_prob(self) -> bool:
+        return False
+
     @abstractmethod
     def is_speech(self, pcm_bytes: bytes) -> bool:
         ...
+
+    def speech_probability(self, pcm_bytes: bytes) -> float:
+        """Return speech probability in [0.0, 1.0] for a PCM16 chunk or audio clip."""
+        return 1.0 if self.is_speech(pcm_bytes) else 0.0
+
+    def process_stream_chunk(self, pcm16_bytes: bytes) -> float:
+        """Process a streaming 16kHz 16-bit mono PCM chunk and return speech probability [0.0, 1.0]."""
+        return self.speech_probability(pcm16_bytes)
+
+    def reset_stream(self) -> None:  # noqa: B027
+        """Reset streaming audio/recurrent state if applicable."""
+
+    def health_info(self) -> dict[str, Any]:
+        """Return diagnostic health summary for /api/v1/voice/test."""
+        return {"provider": self.name, "ok": True, "ready": True}
 
 
 class WakeWordProvider(ABC):

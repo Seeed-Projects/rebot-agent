@@ -164,7 +164,11 @@ models:
     vision_semantic: ["mock-cloud-llm", "mock-local-slm"]
 
 voice:
-  vad_provider: "mock_vad"
+  vad_provider: "silero_vad" # silero_vad (Silero VAD v6 ONNX) | energy_vad | mock_vad
+  vad_threshold: 0.5
+  vad_rms_threshold: 450.0
+  vad_silence_sec: 0.65
+  vad_auto_download: true
   wake_word_provider: "mock_wake" # mock_wake | openwakeword
   wake_words: ["小臂", "rebot", "你好机械臂"]
   wake_word_models: ["hey_jarvis"]

@@ -17,6 +17,7 @@ import {
   api,
   type SttVendorPreset,
   type TtsVendorPreset,
+  type VadServiceStatus,
   type VoiceDevicesPayload,
   type VoiceHardwareStatus,
   type WakeWordModelsCatalog,
@@ -57,6 +58,8 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
 
   const [devices, setDevices] = useState<VoiceDevicesPayload | null>(null);
   const [hwStatus, setHwStatus] = useState<VoiceHardwareStatus | null>(null);
+  const [vadStatus, setVadStatus] = useState<VadServiceStatus | null>(null);
+  const [downloadingVad, setDownloadingVad] = useState(false);
   const [wakeCatalog, setWakeCatalog] = useState<WakeWordModelsCatalog | null>(null);
   const [downloadingWake, setDownloadingWake] = useState(false);
   const [uploadingWake, setUploadingWake] = useState(false);
@@ -90,6 +93,9 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
       setCfg(c);
       setWakeWordsInput(Array.isArray(c.wake_words) ? c.wake_words.map(String).join(", ") : "小臂, rebot, 你好机械臂");
       setWakeModelsInput(Array.isArray(c.wake_word_models) ? c.wake_word_models.map(String).join(", ") : "hey_jarvis");
+      if (vc.vad_status) {
+        setVadStatus(vc.vad_status);
+      }
       if (vc.wakeword_models_catalog) {
         setWakeCatalog(vc.wakeword_models_catalog);
       }
@@ -295,8 +301,19 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
       const parsedWakeModels = parseListInput(wakeModelsInput);
       const rawSilence = Number(cfg.vad_silence_sec ?? 0.65);
       const clampedSilence = Number.isFinite(rawSilence) ? Math.min(3.0, Math.max(0.3, rawSilence)) : 0.65;
+      const rawVadThreshold = Number(cfg.vad_threshold ?? 0.5);
+      const clampedVadThreshold = Number.isFinite(rawVadThreshold)
+        ? Math.min(0.95, Math.max(0.05, rawVadThreshold))
+        : 0.5;
+      const rawNeg = cfg.vad_neg_threshold;
+      const parsedNeg =
+        rawNeg === "" || rawNeg === null || rawNeg === undefined
+          ? null
+          : Math.min(clampedVadThreshold, Math.max(0.01, Number(rawNeg)));
       const payload: Record<string, unknown> = {
         ...cfg,
+        vad_threshold: clampedVadThreshold,
+        vad_neg_threshold: parsedNeg !== null && Number.isFinite(parsedNeg) ? parsedNeg : null,
         vad_silence_sec: clampedSilence,
         wake_words: parsedWakeWords.length > 0 ? parsedWakeWords : ["小臂", "rebot", "你好机械臂"],
         wake_word_models: parsedWakeModels.length > 0 ? parsedWakeModels : ["hey_jarvis"],
@@ -312,6 +329,9 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
 
       const res = await api.updateVoiceConfig(payload);
       setCfg(res.config);
+      if (res.vad_status) {
+        setVadStatus(res.vad_status);
+      }
       if (res.wakeword_models_catalog) {
         setWakeCatalog(res.wakeword_models_catalog);
       }
@@ -729,10 +749,64 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
         </div>
       </div>
 
-      {/* VAD, WakeWord (openWakeWord), DoA and playback settings */}
+      {/* VAD (Silero v6 / Energy), WakeWord (openWakeWord), DoA and playback settings */}
         <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <h3 className="text-sm font-semibold">VAD 灵敏度、本地唤醒词 (openWakeWord)、DoA 与播报策略</h3>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold">VAD (Silero v6)、本地唤醒词 (openWakeWord)、DoA 与播报策略</h3>
+            {String(cfg.vad_provider || "silero_vad") === "silero_vad" && (
+              <div className="flex items-center gap-2 text-[11px]">
+                <span
+                  className={`rounded-full border px-2 py-0.5 ${
+                    vadStatus?.ready
+                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                      : "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                  }`}
+                >
+                  {vadStatus?.ready
+                    ? `Silero VAD ${vadStatus.version || "v6"} ONNX 就绪`
+                    : "Silero VAD v6 模型未下载"}
+                </span>
+                <button
+                  type="button"
+                  disabled={downloadingVad}
+                  onClick={async () => {
+                    setDownloadingVad(true);
+                    setNotice(null);
+                    try {
+                      const res = await api.downloadVadModel(false);
+                      if (res.vad_status) setVadStatus(res.vad_status);
+                      setNotice({
+                        kind: "ok",
+                        text: res.downloaded
+                          ? `Silero VAD ${res.version} ONNX 模型下载完成 (${Math.round(res.size_bytes / 1024)} KB)`
+                          : `Silero VAD ${res.version} ONNX 模型已就绪 (${Math.round(res.size_bytes / 1024)} KB)`,
+                      });
+                    } catch (err) {
+                      setNotice({ kind: "err", text: `下载 Silero VAD v6 模型失败：${String(err)}` });
+                    } finally {
+                      setDownloadingVad(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                >
+                  <Download className="h-3 w-3" /> {downloadingVad ? "下载中..." : "检查/下载 v6 模型"}
+                </button>
+              </div>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <label className="space-y-1">
+              <span className="text-slate-400">VAD 引擎</span>
+              <select
+                value={String(cfg.vad_provider || "silero_vad")}
+                onChange={(e) => setCfg({ ...cfg, vad_provider: e.target.value })}
+                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+              >
+                <option value="silero_vad">Silero VAD v6 (ONNX 神经网络 · 推荐)</option>
+                <option value="energy_vad">RMS 能量门限 (极轻量)</option>
+                <option value="mock_vad">Mock VAD (仅离线测试)</option>
+              </select>
+            </label>
             <label className="space-y-1">
               <span className="text-slate-400">语言</span>
               <input
@@ -741,34 +815,99 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
                 className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
               />
             </label>
-            <label className="space-y-1">
-              <span className="text-slate-400">人声触发阈值 (RMS)</span>
-              <input
-                type="number"
-                min={100}
-                max={3000}
-                step={50}
-                value={Number(cfg.vad_rms_threshold || 450)}
-                onChange={(e) => setCfg({ ...cfg, vad_rms_threshold: Number(e.target.value) })}
-                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-slate-400">静音断句时长 (秒 · 推荐 0.5–0.8)</span>
-              <input
-                type="number"
-                min={0.3}
-                max={3.0}
-                step={0.05}
-                value={Number(cfg.vad_silence_sec ?? 0.65)}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setCfg({ ...cfg, vad_silence_sec: Number.isFinite(v) ? v : 0.65 });
-                }}
-                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono"
-              />
-            </label>
+            {String(cfg.vad_provider || "silero_vad") === "silero_vad" ? (
+              <>
+                <label className="space-y-1">
+                  <span className="text-slate-400">Silero 语音概率阈值 (0.05–0.95)</span>
+                  <input
+                    type="number"
+                    min={0.05}
+                    max={0.95}
+                    step={0.05}
+                    value={Number(cfg.vad_threshold ?? 0.5)}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setCfg({ ...cfg, vad_threshold: Number.isFinite(v) ? v : 0.5 });
+                    }}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">静音断句时长 (秒 · 推荐 0.5–0.8)</span>
+                  <input
+                    type="number"
+                    min={0.3}
+                    max={3.0}
+                    step={0.05}
+                    value={Number(cfg.vad_silence_sec ?? 0.65)}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setCfg({ ...cfg, vad_silence_sec: Number.isFinite(v) ? v : 0.65 });
+                    }}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono"
+                  />
+                </label>
+              </>
+            ) : (
+              <>
+                <label className="space-y-1">
+                  <span className="text-slate-400">人声触发阈值 (RMS)</span>
+                  <input
+                    type="number"
+                    min={100}
+                    max={3000}
+                    step={50}
+                    value={Number(cfg.vad_rms_threshold || 450)}
+                    onChange={(e) => setCfg({ ...cfg, vad_rms_threshold: Number(e.target.value) })}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">静音断句时长 (秒 · 推荐 0.5–0.8)</span>
+                  <input
+                    type="number"
+                    min={0.3}
+                    max={3.0}
+                    step={0.05}
+                    value={Number(cfg.vad_silence_sec ?? 0.65)}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setCfg({ ...cfg, vad_silence_sec: Number.isFinite(v) ? v : 0.65 });
+                    }}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono"
+                  />
+                </label>
+              </>
+            )}
           </div>
+          {String(cfg.vad_provider || "silero_vad") === "silero_vad" && (
+            <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-400">
+              <label className="flex items-center gap-2">
+                <span>断句回滞阈值 (留空自动 = 触发阈值 − 0.15)</span>
+                <input
+                  type="number"
+                  min={0.01}
+                  max={0.95}
+                  step={0.05}
+                  placeholder={Math.max(0.01, Number(cfg.vad_threshold ?? 0.5) - 0.15).toFixed(2)}
+                  value={cfg.vad_neg_threshold === null || cfg.vad_neg_threshold === undefined ? "" : String(cfg.vad_neg_threshold)}
+                  onChange={(e) => {
+                    const raw = e.target.value.trim();
+                    setCfg({ ...cfg, vad_neg_threshold: raw === "" ? null : Number(raw) });
+                  }}
+                  className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-200"
+                />
+              </label>
+              <label className="flex items-center gap-1.5 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg.vad_auto_download ?? true)}
+                  onChange={(e) => setCfg({ ...cfg, vad_auto_download: e.target.checked })}
+                />
+                缺失模型时自动下载 Silero VAD v6 ONNX
+              </label>
+            </div>
+          )}
 
           <label className="flex items-center gap-3 text-slate-300">
             播报音量

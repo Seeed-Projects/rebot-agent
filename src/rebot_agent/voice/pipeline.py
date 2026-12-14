@@ -42,6 +42,7 @@ from rebot_agent.voice.providers import (
     OpenAICompatSttProvider,
     OpenAICompatTtsProvider,
 )
+from rebot_agent.voice.silero_vad import SileroVadProvider, resolve_silero_model_path
 from rebot_agent.voice.volcengine import VolcengineSttProvider, VolcengineTtsProvider
 from rebot_agent.voice.wakeword import OpenWakeWordProvider
 
@@ -141,6 +142,22 @@ class VoicePipeline:
     @property
     def config(self) -> VoiceConfig:
         return self._config.model_copy(deep=True)
+
+    @property
+    def vad_provider(self) -> VadProvider:
+        return self._vad
+
+    @property
+    def vad_models_dir(self) -> Path:
+        return self._data_dir / "models" / "vad"
+
+    @property
+    def vad_model_path(self) -> Path:
+        return resolve_silero_model_path(
+            model_path=self._config.vad_model_path,
+            models_dir=self.vad_models_dir,
+            root_dir=self._root_dir,
+        )
 
     @property
     def wake_provider(self) -> WakeWordProvider:
@@ -252,11 +269,19 @@ class VoicePipeline:
         return str(preset["default_base_url"]) if preset else ""
 
     def _rebuild_providers(self) -> None:
-        self._vad = (
-            EnergyVadProvider(threshold_rms=self._config.vad_rms_threshold)
-            if self._config.vad_provider == "energy_vad"
-            else MockVadProvider()
-        )
+        if self._config.vad_provider == "silero_vad":
+            self._vad = SileroVadProvider(
+                threshold=self._config.vad_threshold,
+                neg_threshold=self._config.vad_neg_threshold,
+                model_path=self._config.vad_model_path,
+                models_dir=self.vad_models_dir,
+                root_dir=self._root_dir,
+                auto_download=self._config.vad_auto_download,
+            )
+        elif self._config.vad_provider == "energy_vad":
+            self._vad = EnergyVadProvider(threshold_rms=self._config.vad_rms_threshold)
+        else:
+            self._vad = MockVadProvider()
         if self._config.wake_word_provider == "openwakeword":
             self._wake = OpenWakeWordProvider(
                 models=self._config.wake_word_models,
@@ -679,8 +704,15 @@ class VoicePipeline:
             "wake_word_models": list(self._config.wake_word_models),
             "threshold": self._config.wake_word_threshold,
         }
+        vad_health = {
+            **self._vad.health_info(),
+            "threshold": self._config.vad_threshold,
+            "neg_threshold": self._config.effective_vad_neg_threshold,
+            "threshold_rms": self._config.vad_rms_threshold,
+            "silence_sec": self._config.vad_silence_sec,
+        }
         return {
-            "vad": {"provider": self._vad.name, "threshold_rms": self._config.vad_rms_threshold, "ok": True},
+            "vad": vad_health,
             "wake_word": wake_health,
             "stt": {
                 "vendor": self._config.stt_vendor,

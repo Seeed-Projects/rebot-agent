@@ -361,6 +361,11 @@ class HardwareAudioController:
         self._active_output: str = ""
         self._current_rms: float = 0.0
         self._peak_rms: float = 0.0
+        self._vad_mode: str = "silero_vad"
+        self._vad_version: str = ""
+        self._current_vad_prob: float = 0.0
+        self._peak_vad_prob: float = 0.0
+        self._vad_error: str = ""
         self._last_transcript: str = ""
         self._last_reply: str = ""
         self._last_error: str = ""
@@ -493,6 +498,13 @@ class HardwareAudioController:
             "output_device": self._active_output,
             "current_rms": round(self._current_rms, 1),
             "peak_rms": round(self._peak_rms, 1),
+            "vad": {
+                "mode": self._vad_mode,
+                "version": self._vad_version,
+                "prob": round(self._current_vad_prob, 4),
+                "peak_prob": round(self._peak_vad_prob, 4),
+                "error": self._vad_error,
+            },
             "last_transcript": self._last_transcript,
             "last_reply": self._last_reply,
             "last_error": self._last_error,
@@ -672,6 +684,11 @@ class HardwareAudioController:
         self._listening = True
         use_oww = bool(cfg.wake_word_enabled and cfg.wake_word_provider == "openwakeword")
         self._wake_mode = "openwakeword" if use_oww else ("keyword" if cfg.wake_word_enabled else "off")
+        self._vad_mode = str(getattr(cfg, "vad_provider", "silero_vad") or "silero_vad")
+        self._vad_version = str(getattr(getattr(voice_pipeline, "vad_provider", None), "version", ""))
+        self._current_vad_prob = 0.0
+        self._peak_vad_prob = 0.0
+        self._vad_error = ""
         self._set_state("awaiting_wake" if use_oww else "listening")
 
         self._listen_task = asyncio.create_task(
@@ -695,6 +712,8 @@ class HardwareAudioController:
             self._listen_task = None
         self._record_proc = None
         self._current_rms = 0.0
+        self._current_vad_prob = 0.0
+        self._peak_vad_prob = 0.0
         self._set_state("idle")
         return self.status_snapshot()
 
@@ -1372,6 +1391,9 @@ class HardwareAudioController:
             pre_roll: deque[bytes] = deque(maxlen=10)  # ~300ms pre-roll
             oww_buf = bytearray()
             loaded_wake_provider: Any = None
+            loaded_vad_provider: Any = None
+            vad_fallback_energy = False
+            vad_stream_dirty = False
             speech_buf = bytearray()
             in_speech = False
             onset_hits = 0
@@ -1383,6 +1405,31 @@ class HardwareAudioController:
             tail_keep_frames = 8  # ~240ms tail so soft Chinese final syllables aren't clipped
             max_speech_frames = int(12.0 * 1000 / FRAME_MS)
             min_speech_bytes = int(SAMPLE_RATE * SAMPLE_WIDTH * 0.35)
+
+            def reset_vad_stream(provider: Any) -> None:
+                nonlocal vad_stream_dirty
+                self._current_vad_prob = 0.0
+                if vad_stream_dirty and provider is not None and hasattr(provider, "reset_stream"):
+                    with contextlib.suppress(Exception):
+                        provider.reset_stream()
+                vad_stream_dirty = False
+
+            async def eval_silero_prob(provider: Any, pcm_frame: bytes) -> float | None:
+                nonlocal vad_fallback_energy, vad_stream_dirty
+                try:
+                    prob = float(await asyncio.to_thread(provider.process_stream_chunk, pcm_frame))
+                    vad_stream_dirty = True
+                    self._current_vad_prob = prob
+                    self._peak_vad_prob = max(self._peak_vad_prob * 0.94, prob)
+                    return prob
+                except Exception as exc:
+                    logger.warning("Silero VAD v6 runtime failed (%s); falling back to RMS energy VAD.", exc)
+                    vad_fallback_energy = True
+                    self._vad_mode = "energy_vad_fallback"
+                    self._vad_error = str(exc)
+                    self._current_vad_prob = 0.0
+                    return None
+
             announce_worker = asyncio.create_task(announce_task_events(), name="respeaker-task-announce")
             doa_task = asyncio.create_task(poll_doa_loop(), name="respeaker-doa-poll")
             if hasattr(self._event_bus, "subscribe"):
@@ -1406,6 +1453,47 @@ class HardwareAudioController:
                 cfg = voice_pipeline.config
                 threshold = max(80.0, float(cfg.vad_rms_threshold))
                 silence_limit = max(6, int(float(cfg.vad_silence_sec) * 1000 / FRAME_MS))
+                silero_threshold = float(getattr(cfg, "vad_threshold", 0.5))
+                silero_neg_threshold = float(
+                    getattr(cfg, "effective_vad_neg_threshold", max(0.01, silero_threshold - 0.15))
+                )
+
+                vad_provider = getattr(voice_pipeline, "vad_provider", None)
+                want_silero = (
+                    getattr(cfg, "vad_provider", "") == "silero_vad"
+                    and vad_provider is not None
+                    and bool(getattr(vad_provider, "supports_speech_prob", False))
+                )
+                if want_silero:
+                    if loaded_vad_provider is not vad_provider:
+                        loaded_vad_provider = vad_provider
+                        vad_fallback_energy = False
+                        vad_stream_dirty = False
+                        try:
+                            if hasattr(vad_provider, "ensure_loaded"):
+                                await asyncio.to_thread(vad_provider.ensure_loaded)
+                            self._vad_mode = "silero_vad"
+                            self._vad_version = str(getattr(vad_provider, "version", "v6"))
+                            self._vad_error = ""
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to load Silero VAD v6 (%s); falling back to RMS energy VAD.", exc
+                            )
+                            vad_fallback_energy = True
+                            self._vad_mode = "energy_vad_fallback"
+                            self._vad_version = str(getattr(vad_provider, "version", "v6"))
+                            self._vad_error = str(exc)
+                    use_silero = not vad_fallback_energy
+                else:
+                    loaded_vad_provider = None
+                    vad_fallback_energy = False
+                    use_silero = False
+                    self._vad_mode = (
+                        cfg.vad_provider if cfg.vad_provider in ("energy_vad", "mock_vad") else "energy_vad"
+                    )
+                    self._vad_version = ""
+                    self._vad_error = ""
+                    self._current_vad_prob = 0.0
 
                 # Keep draining mic pipe while wake confirmation audio plays (+ short echo guard)
                 # so the robot never captures its own "我在，请说。" reply as user speech.
@@ -1415,6 +1503,7 @@ class HardwareAudioController:
                     oww_buf.clear()
                     pre_roll.clear()
                     speech_buf.clear()
+                    reset_vad_stream(vad_provider)
                     in_speech = False
                     onset_hits = 0
                     active_speech_frames = 0
@@ -1476,6 +1565,7 @@ class HardwareAudioController:
                                 oww_buf.clear()
                                 pre_roll.clear()
                                 speech_buf.clear()
+                                reset_vad_stream(vad_provider)
                                 in_speech = False
                                 onset_hits = 0
                                 active_speech_frames = 0
@@ -1525,6 +1615,7 @@ class HardwareAudioController:
                         if now_mono >= self._awake_until_mono:
                             if self._awake_until_mono > 0.0:
                                 self._awake_until_mono = 0.0
+                            reset_vad_stream(vad_provider)
                             if not has_active_turn() and self._state != "awaiting_wake":
                                 self._set_state("awaiting_wake")
                             continue
@@ -1536,11 +1627,25 @@ class HardwareAudioController:
 
                 # If currently playing back TTS, watch for user barge-in speech
                 if playing and not in_speech:
-                    allow_energy_barge = (
+                    allow_barge = (
                         cfg.barge_in_enabled
                         and (not use_oww or time.monotonic() < self._awake_until_mono)
                     )
-                    if allow_energy_barge and rms >= threshold * 1.8:
+                    is_barge_speech = False
+                    if allow_barge:
+                        if use_silero and vad_provider is not None:
+                            barge_prob = await eval_silero_prob(vad_provider, frame)
+                            if barge_prob is not None:
+                                barge_threshold = min(0.95, max(silero_threshold + 0.15, 0.65))
+                                is_barge_speech = barge_prob >= barge_threshold
+                            else:
+                                is_barge_speech = rms >= threshold * 1.8
+                        else:
+                            is_barge_speech = rms >= threshold * 1.8
+                    else:
+                        reset_vad_stream(vad_provider)
+
+                    if is_barge_speech:
                         onset_hits += 1
                         if onset_hits >= 3:
                             if hasattr(voice_pipeline, "interrupt_tts"):
@@ -1560,9 +1665,16 @@ class HardwareAudioController:
                         pre_roll.append(frame)
                     continue
 
+                vad_prob: float | None = None
+                if use_silero and vad_provider is not None:
+                    vad_prob = await eval_silero_prob(vad_provider, frame)
+
                 if not in_speech:
                     pre_roll.append(frame)
-                    if rms >= threshold:
+                    speech_hit = (
+                        vad_prob >= silero_threshold if vad_prob is not None else (rms >= threshold)
+                    )
+                    if speech_hit:
                         onset_hits += 1
                         if onset_hits >= 2:
                             in_speech = True
@@ -1581,7 +1693,12 @@ class HardwareAudioController:
                         onset_hits = 0
                 else:
                     speech_buf.extend(frame)
-                    if rms < threshold * 0.60:
+                    is_silence_frame = (
+                        vad_prob < silero_neg_threshold
+                        if vad_prob is not None
+                        else (rms < threshold * 0.60)
+                    )
+                    if is_silence_frame:
                         silence_frames += 1
                     else:
                         silence_frames = 0
@@ -1620,6 +1737,7 @@ class HardwareAudioController:
                         utterance_pcm = bytes(speech_buf[: len(speech_buf) - trim_bytes])
                         speech_buf.clear()
                         pre_roll.clear()
+                        reset_vad_stream(vad_provider)
                         in_speech = False
                         onset_hits = 0
                         active_speech_frames = 0

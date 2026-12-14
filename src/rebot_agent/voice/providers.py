@@ -11,6 +11,7 @@ import threading
 import time
 import wave
 from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 
@@ -69,6 +70,15 @@ class EnergyVadProvider(VadProvider):
     def is_speech(self, pcm_bytes: bytes) -> bool:
         return pcm16_rms(pcm_bytes) >= self._threshold
 
+    def health_info(self) -> dict[str, Any]:
+        return {
+            "provider": self.name,
+            "ok": True,
+            "ready": True,
+            "threshold_rms": self._threshold,
+            "message": f"RMS 能量 VAD 就绪 (阈值 {self._threshold:.0f})",
+        }
+
 
 class MockVadProvider(VadProvider):
     @property
@@ -77,6 +87,14 @@ class MockVadProvider(VadProvider):
 
     def is_speech(self, pcm_bytes: bytes) -> bool:
         return len(pcm_bytes) > 0 and any(b != 0 for b in pcm_bytes[:64])
+
+    def health_info(self) -> dict[str, Any]:
+        return {
+            "provider": self.name,
+            "ok": True,
+            "ready": True,
+            "message": "Mock VAD 就绪",
+        }
 
 
 class KeywordWakeWordProvider(WakeWordProvider):

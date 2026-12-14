@@ -500,6 +500,28 @@ export interface WakeWordModelsCatalog {
   custom: WakeWordCustomModel[];
 }
 
+export interface VadLiveStatus {
+  mode: string;
+  version?: string;
+  prob: number;
+  peak_prob: number;
+  error?: string;
+}
+
+export interface VadServiceStatus {
+  provider: string;
+  version?: string;
+  ok: boolean;
+  ready?: boolean;
+  loaded?: boolean;
+  threshold?: number;
+  neg_threshold?: number;
+  threshold_rms?: number;
+  model_path?: string;
+  auto_download?: boolean;
+  message?: string;
+}
+
 export interface VoiceHardwareStatus {
   listening: boolean;
   state: string;
@@ -508,6 +530,7 @@ export interface VoiceHardwareStatus {
   output_device: string;
   current_rms: number;
   peak_rms: number;
+  vad?: VadLiveStatus;
   last_transcript: string;
   last_reply: string;
   last_error: string;
@@ -790,6 +813,7 @@ export const api = {
       stt_presets?: SttVendorPreset[];
       tts_presets?: TtsVendorPreset[];
       hardware?: VoiceHardwareStatus;
+      vad_status?: VadServiceStatus;
       wakeword_models_catalog?: WakeWordModelsCatalog;
     }>("/api/v1/voice/config"),
   updateVoiceConfig: (payload: Record<string, unknown>) =>
@@ -800,8 +824,18 @@ export const api = {
       tts_key_masked: string;
       has_stt_key?: boolean;
       has_tts_key?: boolean;
+      vad_status?: VadServiceStatus;
       wakeword_models_catalog?: WakeWordModelsCatalog;
     }>("/api/v1/voice/config", { method: "PUT", body: JSON.stringify(payload) }),
+  downloadVadModel: (force = false) =>
+    request<{
+      ok: boolean;
+      version: string;
+      model_path: string;
+      downloaded: boolean;
+      size_bytes: number;
+      vad_status?: VadServiceStatus;
+    }>(`/api/v1/voice/vad/download?force=${force ? "true" : "false"}`, { method: "POST" }),
   getVoiceDevices: () => request<VoiceDevicesPayload>("/api/v1/voice/devices"),
   getVoiceHardwareStatus: () => request<VoiceHardwareStatus>("/api/v1/voice/hardware/status"),
   getVoiceHardwareDoa: (include_azimuth = false) =>

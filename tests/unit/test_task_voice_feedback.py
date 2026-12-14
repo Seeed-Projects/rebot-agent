@@ -144,6 +144,7 @@ async def test_hardware_audio_announces_desk_scan_result_after_completion(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
 
     voice_cfg = VoiceConfig(
+        vad_provider="energy_vad",
         vad_rms_threshold=450.0,
         vad_silence_sec=0.3,
         hardware_playback_enabled=True,
@@ -232,6 +233,7 @@ async def test_multi_step_task_announces_steps_and_respects_toggle(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
 
     voice_cfg = VoiceConfig(
+        vad_provider="energy_vad",
         vad_rms_threshold=450.0,
         vad_silence_sec=0.3,
         hardware_playback_enabled=True,
@@ -346,6 +348,7 @@ async def test_no_duplicate_task_result_tts_when_tool_already_completed_inline(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
 
     voice_cfg = VoiceConfig(
+        vad_provider="energy_vad",
         vad_rms_threshold=450.0,
         vad_silence_sec=0.3,
         hardware_playback_enabled=True,

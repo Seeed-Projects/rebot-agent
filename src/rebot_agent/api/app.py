@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import time
 import contextlib
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
@@ -44,6 +44,7 @@ from rebot_agent.robot_runtime.lease import CallerContext, LeaseScope
 from rebot_agent.robot_runtime.tools.camera_tools import resolve_captures_dir
 from rebot_agent.voice.audio_io import list_audio_devices
 from rebot_agent.voice.providers import pcm16_rms
+from rebot_agent.voice.silero_vad import download_silero_vad_model
 from rebot_agent.voice.wakeword import (
     OpenWakeWordProvider,
     delete_custom_wakeword_model,
@@ -87,6 +88,10 @@ class NetworkModeBody(BaseModel):
 
 class VoiceConfigUpdateBody(BaseModel):
     vad_provider: str | None = None
+    vad_threshold: float | None = Field(default=None, ge=0.05, le=0.95)
+    vad_neg_threshold: float | None = Field(default=None, ge=0.01, le=0.95)
+    vad_model_path: str | None = None
+    vad_auto_download: bool | None = None
     vad_rms_threshold: float | None = None
     vad_silence_sec: float | None = Field(default=None, ge=0.3, le=3.0)
     wake_word_provider: str | None = None
@@ -738,6 +743,7 @@ def create_app(
             "stt_presets": STT_VENDOR_PRESETS,
             "tts_presets": TTS_VENDOR_PRESETS,
             "hardware": audio_hw.status_snapshot(),
+            "vad_status": voice.vad_provider.health_info(),
             "wakeword_models_catalog": list_openwakeword_models(voice.wake_word_models_dir),
         }
 
@@ -746,6 +752,8 @@ def create_app(
         updates = body.model_dump(exclude_none=True)
         if "doa_usb_pid" in body.model_fields_set and body.doa_usb_pid is None:
             updates["doa_usb_pid"] = None
+        if "vad_neg_threshold" in body.model_fields_set and body.vad_neg_threshold is None:
+            updates["vad_neg_threshold"] = None
         stt_key = updates.pop("stt_api_key", None)
         tts_key = updates.pop("tts_api_key", None)
         updated = voice.update_config(updates)
@@ -771,8 +779,27 @@ def create_app(
             "tts_key_masked": rt.secrets.get_masked(updated.active_tts_key_ref),
             "has_stt_key": rt.secrets.has_secret(updated.active_stt_key_ref),
             "has_tts_key": rt.secrets.has_secret(updated.active_tts_key_ref),
+            "vad_status": voice.vad_provider.health_info(),
             "wakeword_models_catalog": list_openwakeword_models(voice.wake_word_models_dir),
         }
+
+    @app.post("/api/v1/voice/vad/download")
+    async def download_vad_model_endpoint(force: bool = Query(default=False)) -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(
+                download_silero_vad_model, voice.vad_model_path, force=force
+            )
+            rt.log_buffer.record(
+                level="INFO",
+                category="voice",
+                message=(
+                    f"Silero VAD {res['version']} model ready at {res['model_path']} "
+                    f"(downloaded={res['downloaded']}, bytes={res['size_bytes']})"
+                ),
+            )
+            return {**res, "vad_status": voice.vad_provider.health_info()}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"下载 Silero VAD v6 模型失败: {exc}") from exc
 
     @app.get("/api/v1/voice/devices")
     async def get_voice_devices() -> dict[str, Any]:

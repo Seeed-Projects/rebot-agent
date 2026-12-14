@@ -171,6 +171,12 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
   const stateMeta = STATE_LABELS[hwStatus?.state || "idle"] || STATE_LABELS.idle;
   const rmsPct = Math.min(100, Math.round(((hwStatus?.current_rms || 0) / 3000) * 100));
   const thresholdPct = Math.min(100, Math.round((Number(cfg.vad_rms_threshold || 450) / 3000) * 100));
+  const vadMode = hwStatus?.vad?.mode || String(cfg.vad_provider || "silero_vad");
+  const isSileroVad = vadMode === "silero_vad";
+  const vadProb = Number(hwStatus?.vad?.prob ?? 0);
+  const vadThresholdVal = Number(cfg.vad_threshold ?? 0.5);
+  const vadProbPct = Math.min(100, Math.round(vadProb * 100));
+  const vadThresholdPct = Math.min(100, Math.round(vadThresholdVal * 100));
   const activeDoa = hwStatus?.doa?.available ? hwStatus.doa : doaReading;
   const doaAngle = activeDoa?.available ? (activeDoa.adjusted_doa_deg ?? activeDoa.doa_deg ?? null) : null;
   const wakeStatus = hwStatus?.wake_word ?? null;
@@ -449,23 +455,50 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
           )}
         </div>
 
-        {/* Live RMS Meter + Turn History */}
+        {/* Live Silero VAD v6 + RMS Meter + Turn History */}
         <div className="lg:col-span-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-2">
           <div className="flex items-center justify-between text-[11px] text-slate-400">
-            <span>实时收音电平 (RMS: {hwStatus?.current_rms ?? 0} / 触发阈值: {String(cfg.vad_rms_threshold || 450)})</span>
+            {isSileroVad ? (
+              <span>
+                Silero VAD {hwStatus?.vad?.version || "v6"} 语音概率:{" "}
+                <span className="font-mono text-slate-200">{vadProb.toFixed(2)}</span> / 阈值{" "}
+                <span className="font-mono">{vadThresholdVal.toFixed(2)}</span> · RMS:{" "}
+                <span className="font-mono">{hwStatus?.current_rms ?? 0}</span>
+              </span>
+            ) : (
+              <span>实时收音电平 (RMS: {hwStatus?.current_rms ?? 0} / 触发阈值: {String(cfg.vad_rms_threshold || 450)})</span>
+            )}
             <span>已完成对话轮次: {hwStatus?.turns_count ?? 0}</span>
           </div>
-          <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
-            <div
-              className="h-full rounded-full bg-gradient-to-r from-emerald-500 via-sky-400 to-amber-400 transition-all duration-150"
-              style={{ width: `${rmsPct}%` }}
-            />
-            <div
-              className="absolute top-0 bottom-0 w-0.5 bg-rose-400"
-              style={{ left: `${thresholdPct}%` }}
-              title="VAD 触发阈值"
-            />
-          </div>
+          {isSileroVad ? (
+            <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className={`h-full rounded-full transition-all duration-150 ${
+                  vadProb >= vadThresholdVal
+                    ? "bg-gradient-to-r from-emerald-500 to-teal-300"
+                    : "bg-gradient-to-r from-sky-600 to-sky-400"
+                }`}
+                style={{ width: `${vadProbPct}%` }}
+              />
+              <div
+                className="absolute top-0 bottom-0 w-0.5 bg-rose-400"
+                style={{ left: `${vadThresholdPct}%` }}
+                title="Silero VAD v6 触发阈值"
+              />
+            </div>
+          ) : (
+            <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-emerald-500 via-sky-400 to-amber-400 transition-all duration-150"
+                style={{ width: `${rmsPct}%` }}
+              />
+              <div
+                className="absolute top-0 bottom-0 w-0.5 bg-rose-400"
+                style={{ left: `${thresholdPct}%` }}
+                title="VAD 触发阈值"
+              />
+            </div>
+          )}
           <ol
             ref={historyPane}
             aria-label="最近对话"

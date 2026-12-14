@@ -7,7 +7,7 @@
 | **真实硬件驱动** | `ReBotB601Adapter` 与 `Ros2RobotAdapter` 已定义完整接口与 Layer-1 安全阻断门禁，但尚未绑定实机 CAN/MotorBridge 驱动实例 | 当前主机未连接真实 B601 机械臂，所有硬件相关指标在验收报告中严格标为 `PENDING_VERIFICATION` |
 | **外部深度抓取插件契约** | 已提供 `grasp_plugin.py` 契约校验框架与 Mock 验证，真实抓取插件 I/O 样例待接入 | 接入后将契约状态从 `PENDING_VERIFICATION` 升级为 `VERIFIED_WITH_SAMPLES` |
 | **运动学与碰撞几何** | `MotionGuard` 当前使用工作空间 AABB 包围盒、禁区、球形最大臂展及关节角限位；尚未接入 Pinocchio + FCL 全连杆三维自碰撞/环境网格碰撞检测 | 实机部署时建议对接 `reBotArm_control_py` 内置 Pinocchio + FCL |
-| **本地语音引擎** | 默认内置轻量 `EnergyVadProvider`、`MockSttProvider`、`MockTtsProvider` 及 OpenAI Compatible 远程语音接口；原生本地 Whisper/Sherpa-ONNX 推理进程作为独立可选服务接入 | 推荐使用本地 HTTP 兼容封装（如 faster-whisper-server / sherpa-onnx-http），保持主进程轻量 |
+| **本地语音引擎** | 默认内置本地 ONNX `SileroVadProvider`（Silero VAD v6）、轻量 `EnergyVadProvider`、`MockSttProvider`、`MockTtsProvider` 及 OpenAI Compatible / 火山豆包远程语音接口；原生本地 Whisper/Sherpa-ONNX 推理进程作为独立可选服务接入 | 推荐使用本地 HTTP 兼容封装（如 faster-whisper-server / sherpa-onnx-http），保持主进程轻量 |
 | **认证与权限** | Web 管理控制台面向局域网/本地单机调试，暂未内置多用户 RBAC 登录鉴权 | 暴露至公网或多人共享网络前应增加反向代理鉴权或 JWT 中间件 |
 
 ## 2. 后续优化路线图

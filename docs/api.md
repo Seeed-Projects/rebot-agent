@@ -37,7 +37,8 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/v1/voice/config` | 查询 VAD / 唤醒词 / STT / TTS 配置、脱敏密钥状态、厂商预设目录及 ReSpeaker 硬件监听状态 |
-| `PUT` | `/api/v1/voice/config` | 更新 STT/TTS 厂商预设、模型/音色、可选自定义 Base URL、加密 API Key、VAD 参数及输入输出设备，并持久化至 `voice_custom.yaml` |
+| `PUT` | `/api/v1/voice/config` | 更新 STT/TTS 厂商预设、模型/音色、可选自定义 Base URL、加密 API Key、VAD 参数（含 Silero VAD v6 阈值/回滞）及输入输出设备，并持久化至 `voice_custom.yaml` |
+| `POST` | `/api/v1/voice/vad/download` | 检查并下载 Silero VAD v6 ONNX 模型至 `data/models/vad/silero_vad_v6.onnx` |
 | `GET` | `/api/v1/voice/devices` | 枚举本机 PulseAudio/PipeWire 麦克风与扬声器设备（自动识别并优先推荐 `reSpeaker XVF3800`） |
 | `POST` | `/api/v1/voice/hardware/start` | 开启 ReSpeaker 实时持续监听 + VAD 自动断句 + STT/LLM/TTS 闭环播报 |
 | `POST` | `/api/v1/voice/hardware/stop` | 停止 ReSpeaker 监听与本机扬声器播报 |
