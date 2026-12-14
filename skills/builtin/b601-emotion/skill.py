@@ -17,18 +17,6 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from rebot_agent.hardware.base import MotionCommand, MotionCommandType
-from rebot_agent.skills.builtin.emotion.player import (
-    EMOTION_LABELS_ZH,
-    FACE_LIMIT_DEG,
-    BakedEmotionBank,
-    BuildId,
-    EmotionName,
-    compute_frame_pacing_dt,
-    lerobot_frame_to_motor_rad,
-    load_baked_bank,
-    motor_pan_to_face_deg,
-    resolve_arm_build,
-)
 from rebot_agent.skills.sdk import (
     BaseSkill,
     HardwareResource,
@@ -38,6 +26,21 @@ from rebot_agent.skills.sdk import (
     SkillErrorCode,
     SkillManifest,
     SkillResult,
+)
+
+from .player import (
+    EMOTION_LABELS_ZH,
+    FACE_LIMIT_DEG,
+    SPEED_RANGE,
+    BakedEmotionBank,
+    BuildId,
+    EmotionName,
+    at_speed,
+    compute_frame_pacing_dt,
+    lerobot_frame_to_motor_rad,
+    load_baked_bank,
+    motor_pan_to_face_deg,
+    resolve_arm_build,
 )
 
 logger = logging.getLogger("rebot_agent.skills.emotion")
@@ -78,6 +81,16 @@ class EmotionPlayInput(BaseModel):
         le=1.0,
         description="情绪动作速度安全倍率（0.1~1.0，默认 0.8；实机仍严格受配置中的硬件安全速度上限约束）。",
     )
+    playback_speed: float = Field(
+        default=1.0,
+        ge=SPEED_RANGE[0],
+        le=SPEED_RANGE[1],
+        description=(
+            "可选情绪片段节奏重采样倍率（0.5~2.0，默认 1.0，对应上游 --speed）；"
+            "采用三次 Hermite 插值重采样并保持实时驱动提前量（lead_s）。"
+            "非 1.0 倍速未经烘焙仿真预检，实机仍受 speed_scale 与硬件安全速度上限约束。"
+        ),
+    )
     animate_gripper: bool = Field(
         default=True,
         description="是否同步播放烘焙轨迹中的夹爪开合表情（未安装夹爪或检测到正夹持物品时自动跳过以防掉落）。",
@@ -88,7 +101,7 @@ class EmotionPlayInput(BaseModel):
             "播放完成后的收尾姿态："
             "neutral（默认，平滑停留在情绪直立中性位，便于连续对话/连续情绪）| "
             "home（回到桌面待机位）| "
-            "park（先将底座回正再平滑折叠至停靠位）| "
+            "park（先将底座转回配置的停靠方位角，再平滑折叠至停靠位）| "
             "keep（原地保持当前姿态）。"
         ),
     )
@@ -107,6 +120,7 @@ class EmotionPlayOutput(BaseModel):
     gripper_animated: bool
     return_posture: str
     duration_sec: float
+    playback_speed: float = 1.0
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -125,12 +139,12 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
             skill_id="emotion.play",
             name="B601 情绪肢体表达",
             description=(
-                "基于 Seeed reBot B601-DM/RS 仿真校验的 30Hz 烘焙情绪动作库，播放 8 种拟人情绪肢体语言："
-                "neutral(中性) / happy(开心) / afraid(害怕) / curious(好奇) / sad(难过) / "
-                "angry(生气) / surprised(惊讶) / calm(平静安抚)。支持单段或序列连播、面向观众或声源方位 "
-                "(face_deg / use_doa)、夹爪同步微表情（持物自动防掉落）及安全展开/收尾。"
+                "基于 Seeed reBot B601-DM/RS 仿真校验的 Format 3 30Hz 烘焙情绪动作库，直播 8 种拟人情绪肢体语言："
+                "neutral(中性) / happy(开心·1.5x 轻快节奏) / afraid(害怕) / curious(好奇) / sad(难过) / "
+                "angry(生气) / surprised(惊讶) / calm(平静安抚)。内置分片段驱动延迟提前量补偿，支持单段/序列连播、"
+                "节奏重采样 (playback_speed 0.5–2.0x)、面向观众或声源方位 (face_deg / use_doa)、夹爪微表情及安全展开/收尾。"
             ),
-            version="2.0.0",
+            version="3.0.0",
             implementation_mode="hybrid",
             category="emotion",
             preconditions=["safety_ready"],
@@ -254,7 +268,22 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
     def _is_folded(q_rad: list[float]) -> bool:
         if len(q_rad) < 3:
             return False
-        return abs(float(q_rad[1])) < 0.08 and abs(float(q_rad[2])) < 0.08
+        # Cover shoulder/elbow resting slightly short of mechanical stops (~10 deg ≈ 0.175 rad),
+        # while staying safely below upright home (~0.45 / 0.55 rad).
+        return abs(float(q_rad[1])) < 0.18 and abs(float(q_rad[2])) < 0.18
+
+    @staticmethod
+    def _park_pan_deg_from_world(ctx: SkillContext, build: BuildId) -> float:
+        cfg_ref = getattr(ctx.world, "_config", None)
+        transport = getattr(getattr(cfg_ref, "hardware", None), "transport", None)
+        if isinstance(transport, dict):
+            raw = transport.get("park_joints_rad")
+            if isinstance(raw, list) and len(raw) >= 1:
+                try:
+                    return motor_pan_to_face_deg(float(raw[0]), build)
+                except (TypeError, ValueError):
+                    pass
+        return 0.0
 
     @staticmethod
     def _guarded_move_joints(
@@ -372,10 +401,11 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
             elif params.animate_gripper and not gripper_installed:
                 warnings.append("当前未装配夹爪外设，已跳过夹爪表情同步。")
 
-            neutral_straight_rad, neutral_grip = lerobot_frame_to_motor_rad(
+            start_pan_deg = motor_pan_to_face_deg(q_cur[0], build) if folded_start else 0.0
+            neutral_unfold_rad, _ = lerobot_frame_to_motor_rad(
                 bank.neutral_deg,
                 build,
-                face_deg=0.0,
+                face_deg=start_pan_deg,
                 joint_min_rad=jmin,
                 joint_max_rad=jmax,
             )
@@ -390,16 +420,17 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
             transition_speed = min(0.7, max(0.35, float(params.speed_scale)))
 
             # Safety rule from b601-emotion: NEVER rotate J1 pan while folded!
-            # Unfold straight ahead first (ReBotB601Adapter automatically injects J3-first clearance on DM),
-            # then turn pan to face_deg once upright.
-            if folded_start and abs(face_deg) > 1.0:
+            # Unfold in place at the arm's current resting pan bearing (whether straight ahead 0° or
+            # upstream -90° right-turned rest pose; DM adapter also injects J3-first clearance),
+            # then turn pan to face_deg only after reaching upright neutral.
+            if folded_start and abs(face_deg - start_pan_deg) > 1.0:
                 if ctx.cancel_event.is_set():
                     return fail(SkillErrorCode.CANCELLED, "情绪动作在展开前已取消。")
                 ok, err_code, msg, t_mot = self._guarded_move_joints(
                     ctx,
-                    neutral_straight_rad,
+                    neutral_unfold_rad,
                     speed_scale=transition_speed,
-                    metadata={"phase": "unfold", "build": build},
+                    metadata={"phase": "unfold", "build": build, "unfold_pan_deg": round(start_pan_deg, 1)},
                 )
                 first_motion_at = first_motion_at or t_mot
                 if not ok:
@@ -423,6 +454,12 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
 
             # Stream each baked emotion clip frame-by-frame through MotionGuard
             band_arr = bank.identified_band_deg
+            playback_speed = float(params.playback_speed)
+            resample_speed = abs(playback_speed - 1.0) > 1e-6
+            if resample_speed:
+                warnings.append(
+                    f"情绪片段按 {playback_speed:g}x 节奏重采样播放（非烘焙默认 1.0x，实机仍受硬件安全限速约束）。"
+                )
             nominal_dt = (1.0 / bank.fps) / max(0.25, float(params.speed_scale))
             q_prev = list(neutral_faced_rad)
             last_temp_check = -math.inf
@@ -430,6 +467,8 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
 
             for emo_name in sequence:
                 motion = bank.motions[emo_name]
+                if resample_speed:
+                    motion = at_speed(motion, playback_speed, bank.fps, bank.lead_filter)
                 frames = motion.active_frames_deg
                 leads = motion.active_lead
 
@@ -555,13 +594,22 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
                     )
                 dispatched_stream = False
             elif params.return_posture == "park":
-                # Safety rule: turn back to straight ahead (face=0) BEFORE folding to rest!
-                if abs(face_deg) > 1.0:
+                # Safety rule: turn back to configured park pan bearing (0° default, or -90° if configured)
+                # while still upright BEFORE folding to rest!
+                park_pan_deg = self._park_pan_deg_from_world(ctx, build)
+                if abs(face_deg - park_pan_deg) > 1.0:
+                    neutral_park_pan_rad, _ = lerobot_frame_to_motor_rad(
+                        bank.neutral_deg,
+                        build,
+                        face_deg=park_pan_deg,
+                        joint_min_rad=jmin,
+                        joint_max_rad=jmax,
+                    )
                     ok, err_code, msg, _ = self._guarded_move_joints(
                         ctx,
-                        neutral_straight_rad,
+                        neutral_park_pan_rad,
                         speed_scale=transition_speed,
-                        metadata={"phase": "turn_center_before_park", "build": build},
+                        metadata={"phase": "turn_before_park", "build": build, "park_pan_deg": round(park_pan_deg, 1)},
                     )
                     if not ok:
                         return fail(err_code, msg)
@@ -602,6 +650,7 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
                 gripper_animated=animate_gripper,
                 return_posture=params.return_posture,
                 duration_sec=duration_sec,
+                playback_speed=round(playback_speed, 2),
                 warnings=warnings,
             )
             return SkillResult(

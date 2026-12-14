@@ -34,7 +34,6 @@ from rebot_agent.robot_runtime.tools.runtime import ToolRuntime
 from rebot_agent.safety.supervisor import SafetySupervisor
 from rebot_agent.skills.builtin import (
     ArmControlSkill,
-    EmotionPlaySkill,
     GripperControlSkill,
     InteractionControlSkill,
     NanoTrackSkill,
@@ -210,10 +209,11 @@ class RobotRuntime:
         return MockRobotAdapter(self.config, motion_step_delay_sec=motion_step_delay_sec)
 
     def _register_default_skills(self) -> None:
-        # 1. Core built-in production/hybrid skills (real B601 hardware + desktop simulation)
+        # 1. Core built-in primitive skills (real B601 hardware + desktop simulation).
+        #    Self-contained vertical skill packages (e.g. `skills/builtin/b601-emotion/` declaring
+        #    `entry_point` in SKILL.md) are auto-discovered, AST-audited, and registered by SkillManager.
         self.skills.register(ArmControlSkill())
         self.skills.register(GripperControlSkill())
-        self.skills.register(EmotionPlaySkill(model_name=self.config.hardware.model_name))
         self.skills.register(InteractionControlSkill())
         self.skills.register(VisionInspectSkill())
         self.skills.register(

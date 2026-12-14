@@ -22,6 +22,7 @@ import yaml
 from rebot_agent.core.config import AppConfig
 from rebot_agent.core.event_bus import EventBus
 from rebot_agent.planner.plan_schema import FailureAction, PlanStep, TaskPlan
+from rebot_agent.robot_runtime.skills.loader import load_self_contained_skill
 from rebot_agent.robot_runtime.skills.models import (
     SkillCatalogItem,
     SkillEntry,
@@ -38,6 +39,37 @@ logger = logging.getLogger("rebot_agent.robot_runtime.skills")
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
 _SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_INTERNAL_RESOURCE_DIRS = frozenset({"__pycache__", "motions", "assets", "scripts", "models"})
+_BLOCKED_RESOURCE_SUFFIXES = frozenset({".py", ".pyc", ".pyo", ".so", ".onnx", ".pt", ".bin", ".zip"})
+_PACKAGE_BUILTIN_SKILLS_DIR = Path(__file__).resolve().parents[4] / "skills" / "builtin"
+
+
+def _is_exposed_resource(skill_dir: Path, candidate: Path) -> bool:
+    """Return True iff `candidate` is a safe document/workflow resource readable via `read_resource`."""
+    base = skill_dir.resolve()
+    resolved = candidate.resolve()
+    if base not in resolved.parents or not resolved.is_file():
+        return False
+    rel = resolved.relative_to(base)
+    if rel.name == "SKILL.md":
+        return False
+    if any(part.startswith(".") or part in _INTERNAL_RESOURCE_DIRS for part in rel.parts[:-1]):
+        return False
+    if rel.name.startswith(".") or rel.suffix.lower() in _BLOCKED_RESOURCE_SUFFIXES:
+        return False
+    return True
+
+
+def _max_py_mtime(skill_dir: Path) -> float:
+    latest = 0.0
+    for pyf in skill_dir.rglob("*.py"):
+        if "__pycache__" in pyf.parts:
+            continue
+        try:
+            latest = max(latest, pyf.stat().st_mtime)
+        except OSError:
+            continue
+    return latest
 
 
 def parse_skill_markdown(raw_text: str) -> tuple[dict[str, Any], str]:
@@ -81,8 +113,17 @@ class SkillManager:
         self._lock = threading.RLock()
         self._doc_skills: dict[str, SkillEntry] = {}
         self._disabled_docs: set[str] = set()
+        # Maps directory skill name -> (registered skill_id, resolved skill_dir, max_py_mtime, origin)
+        self._dir_backed_skills: dict[str, tuple[str, Path, float, str]] = {}
+        self._load_errors: dict[str, str] = {}
         self._ensure_dirs()
         self.refresh(notify=False)
+
+    @property
+    def load_errors(self) -> dict[str, str]:
+        """Most recent directory skill load/AST-audit errors keyed by skill directory name."""
+        with self._lock:
+            return dict(self._load_errors)
 
     def set_hardware_profile(self, hardware_profile: HardwareProfileManager) -> None:
         self._hardware_profile = hardware_profile
@@ -98,6 +139,8 @@ class SkillManager:
     def _library_dirs(self) -> list[tuple[str, Path]]:
         dirs: list[tuple[str, Path]] = []
         builtin_dir = self._root_dir / "skills" / "builtin"
+        if not builtin_dir.is_dir() and _PACKAGE_BUILTIN_SKILLS_DIR.is_dir():
+            builtin_dir = _PACKAGE_BUILTIN_SKILLS_DIR
         dirs.append(("builtin", builtin_dir))
         dirs.append(("custom", self.custom_skills_dir))
         dirs.append(("learned", self.learned_skills_dir))
@@ -120,8 +163,10 @@ class SkillManager:
         self.learned_skills_dir.mkdir(parents=True, exist_ok=True)
 
     def refresh(self, *, notify: bool = True) -> list[str]:
-        """Scan filesystem skill libraries and sync with installed Python skill packages."""
+        """Scan filesystem skill libraries, register self-contained vertical skill packages, and sync tools."""
         scanned: dict[str, SkillEntry] = {}
+        new_dir_backed: dict[str, tuple[str, Path, float, str]] = {}
+        load_errors: dict[str, str] = {}
         for origin, base_dir in self._library_dirs():
             if not base_dir.exists() or not base_dir.is_dir():
                 continue
@@ -130,13 +175,28 @@ class SkillManager:
                 if not md_file.exists():
                     continue
                 try:
-                    entry = self._load_skill_dir(skill_dir, origin=origin)
+                    entry, backed_record = self._load_skill_dir(skill_dir, origin=origin)
                     scanned[entry.name] = entry
+                    if backed_record is not None:
+                        new_dir_backed[entry.name] = backed_record
                 except Exception as exc:
-                    logger.warning("Failed to load SKILL.md from %s: %s", skill_dir, exc)
+                    load_errors[skill_dir.name] = str(exc)
+                    logger.warning("Failed to load skill from %s: %s", skill_dir, exc)
 
         with self._lock:
+            prev_backed = dict(self._dir_backed_skills)
             self._doc_skills = scanned
+            self._dir_backed_skills = new_dir_backed
+            self._load_errors = load_errors
+
+        # Unregister any directory-backed vertical skill whose folder was deleted from disk
+        active_sids = {rec[0] for rec in new_dir_backed.values()}
+        for old_name, (old_sid, _old_dir, _old_mtime, old_origin) in prev_backed.items():
+            if old_name not in new_dir_backed and old_sid not in active_sids:
+                if self._skill_registry.get(old_sid) is not None:
+                    cur_manifest = self._skill_registry.get_manifest(old_sid)
+                    if cur_manifest.origin == old_origin:
+                        self._skill_registry.unregister(old_sid, restore_builtin=True)
 
         self._tool_registry.sync_from_skill_registry(notify=notify)
         if notify:
@@ -148,7 +208,12 @@ class SkillManager:
             )
         return sorted(scanned.keys())
 
-    def _load_skill_dir(self, skill_dir: Path, *, origin: str) -> SkillEntry:
+    def _load_skill_dir(
+        self,
+        skill_dir: Path,
+        *,
+        origin: str,
+    ) -> tuple[SkillEntry, tuple[str, Path, float, str] | None]:
         raw = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
         meta, body = parse_skill_markdown(raw)
         name = str(meta.get("name") or skill_dir.name).strip()
@@ -163,10 +228,82 @@ class SkillManager:
         if wf_path.exists():
             workflow = json.loads(wf_path.read_text(encoding="utf-8"))
 
-        execution_type = str(
-            meta.get("execution_type")
-            or ("workflow" if workflow is not None else "knowledge")
+        # Self-contained vertical skill package support: SKILL.md frontmatter `entry_point`
+        # (or optional fallback `skill.yaml` `entry_point`) loads & registers a BaseSkill in-place.
+        entry_point = str(meta.get("entry_point") or "").strip()
+        if not entry_point and (skill_dir / "skill.yaml").is_file():
+            try:
+                yaml_meta = yaml.safe_load((skill_dir / "skill.yaml").read_text(encoding="utf-8")) or {}
+                if isinstance(yaml_meta, dict):
+                    entry_point = str(yaml_meta.get("entry_point") or "").strip()
+            except Exception:
+                entry_point = ""
+
+        backed_skill_id: str | None = None
+        backed_tool_name: str | None = None
+        backed_record: tuple[str, Path, float, str] | None = None
+        if entry_point:
+            resolved_dir = skill_dir.resolve()
+            py_mtime = _max_py_mtime(resolved_dir)
+            prev = self._dir_backed_skills.get(name)
+            reuse_existing = (
+                prev is not None
+                and prev[1] == resolved_dir
+                and prev[2] == py_mtime
+                and self._skill_registry.get(prev[0]) is not None
+            )
+            if reuse_existing:
+                assert prev is not None
+                sid = prev[0]
+            else:
+                skill_obj = load_self_contained_skill(
+                    resolved_dir,
+                    entry_point,
+                    skill_name=name,
+                    audit_ast=True,
+                    reload=(prev is not None),
+                )
+                manifest = skill_obj.manifest()
+                sid = manifest.skill_id
+                existing = self._skill_registry.get(sid)
+                if existing is not None:
+                    cur_meta = self._skill_registry.get_manifest(sid)
+                    # Never clobber an uploaded/remote .zip override when refreshing a builtin directory
+                    if origin == "builtin" and cur_meta.origin not in ("builtin", origin):
+                        pass
+                    else:
+                        was_enabled = cur_meta.enabled
+                        self._skill_registry.register(
+                            skill_obj,
+                            overwrite=True,
+                            origin=origin,
+                            tags=tags or None,
+                        )
+                        if not was_enabled:
+                            self._skill_registry.set_enabled(sid, False)
+                else:
+                    self._skill_registry.register(
+                        skill_obj,
+                        overwrite=False,
+                        origin=origin,
+                        tags=tags or None,
+                    )
+
+            backed_skill_id = sid
+            backed_tool_name = canonical_to_mcp_name(sid)
+            if backed_tool_name not in required_tools:
+                required_tools.append(backed_tool_name)
+            backed_record = (sid, resolved_dir, py_mtime, origin)
+
+        default_exec_type = (
+            "tool_plugin"
+            if backed_skill_id is not None
+            else ("workflow" if workflow is not None else "knowledge")
         )
+        execution_type = str(meta.get("execution_type") or default_exec_type)
+        if backed_skill_id is not None and execution_type == "knowledge":
+            execution_type = "tool_plugin"
+
         raw_status = str(meta.get("status") or "active").lower()
         try:
             status = SkillLifecycleStatus(raw_status)
@@ -174,28 +311,36 @@ class SkillManager:
             status = SkillLifecycleStatus.ACTIVE
         if name in self._disabled_docs:
             status = SkillLifecycleStatus.DISABLED
+        if backed_skill_id is not None and self._skill_registry.get(backed_skill_id) is not None:
+            if not self._skill_registry.get_manifest(backed_skill_id).enabled:
+                status = SkillLifecycleStatus.DISABLED
 
         resources: list[str] = []
         for f in sorted(skill_dir.rglob("*")):
-            if f.is_file() and f.name != "SKILL.md" and "__pycache__" not in f.parts:
+            if _is_exposed_resource(skill_dir, f):
                 resources.append(f.relative_to(skill_dir).as_posix())
 
-        return SkillEntry(
-            name=name,
-            description=description,
-            version=version,
-            origin=origin,
-            execution_type=execution_type,
-            status=status,
-            tags=tags,
-            required_tools=required_tools,
-            required_hardware=required_hardware,
-            has_workflow=workflow is not None,
-            editable=(origin in ("custom", "learned")),
-            body=body,
-            path=str(skill_dir),
-            workflow=workflow,
-            resources=resources,
+        return (
+            SkillEntry(
+                name=name,
+                description=description,
+                version=version,
+                origin=origin,
+                execution_type=execution_type,
+                status=status,
+                tags=tags,
+                required_tools=required_tools,
+                required_hardware=required_hardware,
+                has_workflow=workflow is not None,
+                backed_tool_name=backed_tool_name,
+                backed_skill_id=backed_skill_id,
+                editable=(origin in ("custom", "learned")),
+                body=body,
+                path=str(skill_dir),
+                workflow=workflow,
+                resources=resources,
+            ),
+            backed_record,
         )
 
     def _effective_skill_hardware(self, entry: SkillEntry) -> list[str]:
@@ -238,9 +383,16 @@ class SkillManager:
 
     def _synthesized_plugin_skills(self) -> list[SkillEntry]:
         """Expose dynamically installed .zip Python BaseSkill packages in the unified Skill catalog."""
+        with self._lock:
+            doc_backed_ids = {
+                entry.backed_skill_id for entry in self._doc_skills.values() if entry.backed_skill_id
+            }
         items: list[SkillEntry] = []
         for m in self._skill_registry.list_manifests(enabled_only=False):
             if m.origin == "builtin" and not m.skill_id.startswith("example."):
+                continue
+            # Self-contained vertical skill packages already have a canonical SKILL.md catalog entry
+            if m.skill_id in doc_backed_ids and m.origin in ("builtin", "custom", "learned"):
                 continue
             tool_name = canonical_to_mcp_name(m.skill_id)
             kw_line = (
@@ -309,7 +461,7 @@ class SkillManager:
         return None
 
     def read_resource(self, skill_name: str, rel_path: str) -> str:
-        """Read a resource file inside a skill directory with strict path-traversal protection."""
+        """Read a safe document resource inside a skill directory (blocks traversal & internal code/assets)."""
         entry = self.load_skill(skill_name)
         if entry is None or not entry.path:
             raise KeyError(f"Skill '{skill_name}' not found or has no local directory.")
@@ -319,6 +471,11 @@ class SkillManager:
             raise ValueError(f"Path traversal blocked: '{rel_path}' escapes skill directory.")
         if not candidate.exists() or not candidate.is_file():
             raise FileNotFoundError(f"Resource '{rel_path}' not found in skill '{skill_name}'.")
+        if not _is_exposed_resource(base, candidate):
+            raise ValueError(
+                f"Resource '{rel_path}' in skill '{skill_name}' is internal implementation/asset data "
+                "and cannot be read via read_resource."
+            )
         return candidate.read_text(encoding="utf-8")
 
     def save_doc_skill(

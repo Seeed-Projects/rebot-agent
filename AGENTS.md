@@ -36,7 +36,7 @@
 uv run rebot-agent serve --config configs/default.yaml
 
 # Python 静态检查
-uv run ruff check src tests scripts skill_templates examples
+uv run ruff check src skills tests scripts skill_templates examples
 
 # 全量自动化测试（单元 + 集成 + 2A/S1-S9 场景 + 技能模板）
 uv run pytest tests skill_templates/starter_skill/test_skill.py -v
