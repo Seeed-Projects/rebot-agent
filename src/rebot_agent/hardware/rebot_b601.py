@@ -672,11 +672,13 @@ class ReBotB601Adapter(RobotAdapter):
         self._zero_poll_thread: threading.Thread | None = None
         self._last_meta_poll_at: float = 0.0
 
-        # Resolve isolated data_dir for persisting gripper stroke calibration (never touches repo root in tests)
+        # Resolve isolated data_dir for persisting gripper stroke calibration & motion speed
         data_path = Path(self._config.system.data_dir)
         self._data_dir = data_path if data_path.is_absolute() else (self._root_dir / data_path)
         self._gripper_calib_file = self._data_dir / "b601_gripper_calibration.json"
+        self._motion_speed_file = self._data_dir / "b601_motion_speed.json"
         self._load_persisted_gripper_calibration()
+        self._load_persisted_motion_speed()
 
         # Cached live telemetry updated by background control loop
         self._q_meas = np.zeros(self._dof, dtype=np.float64)
@@ -721,18 +723,95 @@ class ReBotB601Adapter(RobotAdapter):
 
     def _default_safe_joint_vel(self) -> float:
         t = self._transport()
-        # Physical robot safety rule: unknown/default <= 0.50 rad/s
-        return max(0.05, min(0.50, float(t.get("default_joint_velocity_rad_s", 0.50))))
+        # Safe conservative default <= 0.45 rad/s when unset; explicit config or operator speed
+        # adjustment is strictly bounded by [0.10, _max_safe_joint_vel()].
+        raw = float(t.get("default_joint_velocity_rad_s", 0.45))
+        return max(0.10, min(self._max_safe_joint_vel(), raw))
 
     def _max_safe_joint_vel(self) -> float:
         t = self._transport()
         lim = float(self._config.hardware.arm_limits.max_joint_velocity_rad_s)
-        # Physical robot safety rule: hard ceiling <= 1.00 rad/s unless explicitly raised in transport
+        # Hard ceiling <= min(arm_limits.max_joint_velocity_rad_s, max_safe_joint_velocity_rad_s)
         return max(0.10, min(lim, float(t.get("max_safe_joint_velocity_rad_s", 1.00))))
 
     def _effective_joint_vel(self, speed_scale: float) -> float:
         scaled = self._default_safe_joint_vel() * max(0.10, min(2.0, float(speed_scale)))
         return max(0.05, min(self._max_safe_joint_vel(), scaled))
+
+    def _load_persisted_motion_speed(self) -> None:
+        if not self._motion_speed_file.exists():
+            return
+        try:
+            raw = json.loads(self._motion_speed_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            if "default_joint_velocity_rad_s" in raw:
+                val = float(raw["default_joint_velocity_rad_s"])
+                if math.isfinite(val):
+                    clamped = max(0.10, min(self._max_safe_joint_vel(), val))
+                    t = dict(self._config.hardware.transport or {})
+                    t["default_joint_velocity_rad_s"] = round(clamped, 3)
+                    self._config.hardware.transport = t
+        except Exception as exc:
+            logger.debug("Failed to load persisted B601 motion speed: %s", exc)
+
+    def _save_persisted_motion_speed(self) -> None:
+        try:
+            self._motion_speed_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "default_joint_velocity_rad_s": round(self._default_safe_joint_vel(), 3),
+                "updated_at": time.time(),
+            }
+            self._motion_speed_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.warning("Failed to persist B601 motion speed: %s", exc)
+
+    def get_motion_speed_config(self) -> dict[str, Any]:
+        default_v = self._default_safe_joint_vel()
+        max_v = self._max_safe_joint_vel()
+        hard_lim = float(self._config.hardware.arm_limits.max_joint_velocity_rad_s)
+        return {
+            "default_joint_velocity_rad_s": round(default_v, 3),
+            "default_joint_velocity_deg_s": round(math.degrees(default_v), 1),
+            "min_joint_velocity_rad_s": 0.10,
+            "max_safe_joint_velocity_rad_s": round(max_v, 3),
+            "hard_limit_joint_velocity_rad_s": round(hard_lim, 3),
+            "speed_percent": int(round(default_v / max(max_v, 0.01) * 100)),
+        }
+
+    def set_motion_speed_config(
+        self,
+        *,
+        default_joint_velocity_rad_s: float,
+    ) -> dict[str, Any]:
+        req = float(default_joint_velocity_rad_s)
+        if not math.isfinite(req):
+            return {
+                "ok": False,
+                "message": "关节速度参数无效。",
+                "speed_config": self.get_motion_speed_config(),
+                "diagnostics": self.read_motor_diagnostics(),
+            }
+        max_v = self._max_safe_joint_vel()
+        clamped = round(max(0.10, min(max_v, req)), 3)
+        with self._lock:
+            t = dict(self._config.hardware.transport or {})
+            t["default_joint_velocity_rad_s"] = clamped
+            self._config.hardware.transport = t
+            if self._online and self._torque_enabled and not self._estop_latched and not self._is_moving:
+                self._vlim_target = np.full(self._dof, clamped, dtype=np.float64)
+        self._save_persisted_motion_speed()
+        cfg = self.get_motion_speed_config()
+        clamp_note = f"（已按安全上限 {max_v:.2f} rad/s 自动限幅）" if abs(clamped - req) > 1e-3 else ""
+        return {
+            "ok": True,
+            "speed_config": cfg,
+            "message": (
+                f"已更新机械臂基准关节速度为 {clamped:.2f} rad/s（{cfg['default_joint_velocity_deg_s']:.1f}°/s）"
+                f"并持久化保存{clamp_note}。"
+            ),
+            "diagnostics": self.read_motor_diagnostics(),
+        }
 
     def _gripper_closed_rad(self) -> float:
         return float(self._transport().get("gripper_closed_rad", 0.0))
@@ -2130,6 +2209,7 @@ class ReBotB601Adapter(RobotAdapter):
             "gripper_closed_rad": round(closed_rad, 4),
             "gripper_open_rad": round(open_rad, 4),
             "gripper_open_ratio": grip.open_ratio,
+            "speed_config": self.get_motion_speed_config(),
             "ee_pose": arm.ee_pose.model_dump(),
             "motors": motors,
         }

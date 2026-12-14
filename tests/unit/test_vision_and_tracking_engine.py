@@ -336,6 +336,55 @@ def test_ibvs_optical_forward_5cm_reanchors_scale_and_safety_guard() -> None:
     assert sf.check_measurement((0.05, 0.05, 0.25, 0.25), 0.90, 0.30)[0] == "reject"
 
 
+def test_tracking_safety_filter_aligned_with_hardware_vlim_avoids_false_following_fault() -> None:
+    """Regression test: aligning IBVS qdot_max with motor vlim & lead_band < max_following_error
+    prevents false following-error aborts during continuous real-arm tracking at 15fps.
+    """
+    chain, profile = build_urdf_chain("Seeed-reBot-Arm-B601-DM")
+    intr = CameraIntrinsics.from_hfov(1920, 1080, 78.0)
+    q_meas = np.array([-1.76, -0.30, -0.40, 0.0, 0.0, 0.0], dtype=np.float64)
+    q_ref = q_meas.copy()
+
+    hw_base_vel = 0.60
+    ibvs = IBVSServoController(
+        chain,
+        IBVSParams(distance_keeping=True),
+        ready_pose=profile.ready_pose,
+        servo_joint_indices=profile.servo_joint_indices,
+    )
+    ibvs.set_reference((0.50, 0.10, 0.66, 0.58), anchor_uv=(0.50, 0.50))
+    sf = TrackingSafetyFilter(
+        chain,
+        profile,
+        wrist_hold_pose=(0.0, 0.0),
+        speed_scale=0.30,
+        hardware_velocity_cap_rad_s=hw_base_vel * 0.85,
+        enforce_workspace=True,
+    )
+
+    dt = 1.0 / 15.0
+    # Simulate off-center moving target for 4 seconds (60 frames) with motor rate-limited at vlim
+    for step in range(60):
+        shift = 0.12 * math.sin(step * 0.12)
+        box = (0.55 + shift, 0.12, 0.71 + shift, 0.60)
+        out = ibvs.compute(box, intr, q_meas, dt)
+        dec = sf.filter_servo_step(
+            q_ref,
+            q_meas,
+            out.qdot_full,
+            dt,
+            lock_wrist=True,
+            check_following_error=True,
+            enable_anti_windup=True,
+        )
+        assert dec.fault_reason is None, f"Unexpected following error at step {step}: {dec.fault_reason}"
+        peak_servo_vel = float(np.max(sf.qdot_max))
+        dispatch_scale = min(1.0, max(sf.speed_scale, (peak_servo_vel * 1.20) / hw_base_vel))
+        vlim = hw_base_vel * dispatch_scale
+        q_meas = q_meas + np.clip(dec.q_ref - q_meas, -vlim * dt, vlim * dt)
+        q_ref = dec.q_ref.copy()
+
+
 @pytest.mark.asyncio
 async def test_interaction_get_sound_direction_and_turn_to_speaker_look_forward(tmp_path: Path) -> None:
     cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)

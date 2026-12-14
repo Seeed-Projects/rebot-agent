@@ -105,7 +105,15 @@ def register_state_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
             },
             "obstacles": [o.model_dump() for o in world.obstacles],
             "human": world.human.model_dump(),
-            "latest_doa": world.latest_doa.model_dump() if world.latest_doa else None,
+            "latest_doa": (
+                {
+                    **world.latest_doa.model_dump(),
+                    "age_sec": round(max(0.0, now_m - world.latest_doa.sampled_at), 3),
+                    "fresh": world.latest_doa.is_fresh(now_m),
+                }
+                if world.latest_doa
+                else None
+            ),
         }
 
     def _build_safety() -> dict[str, Any]:

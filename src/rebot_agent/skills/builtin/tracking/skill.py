@@ -357,6 +357,20 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                 anchor_uv=params.anchor_uv,
                 target_height_ratio=params.target_height_ratio,
             )
+            def _current_hw_base_vel() -> float | None:
+                if ctx.robot.is_simulation:
+                    return None
+                getter = getattr(ctx.robot, "get_motion_speed_config", None)
+                if not callable(getter):
+                    return None
+                try:
+                    scfg = getter()
+                    val = float(scfg.get("default_joint_velocity_rad_s", 0.0))
+                    return val if val > 0.0 else None
+                except Exception:
+                    return None
+
+            init_hw_vel = _current_hw_base_vel()
             safety_filter = TrackingSafetyFilter(
                 chain,
                 profile,
@@ -364,6 +378,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                 q_max=q_max,
                 wrist_hold_pose=(float(q0[4]), float(q0[5])),
                 speed_scale=params.speed_scale,
+                hardware_velocity_cap_rad_s=(init_hw_vel * 0.85) if init_hw_vel is not None else None,
                 enforce_workspace=not ctx.robot.is_simulation,
             )
 
@@ -626,6 +641,12 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                 if not np.isfinite(qdot_cmd).all():
                     return fail(SkillErrorCode.HARDWARE_ERROR, "无效的关节反馈或伺服解")
 
+                hw_base_vel = _current_hw_base_vel()
+                if hw_base_vel is not None:
+                    # Keep IBVS reference velocity <= 85% of hardware baseline vlim so motors
+                    # always have headroom to track q_ref smoothly while obeying operator speed slider.
+                    safety_filter.set_hardware_velocity_cap(hw_base_vel * 0.85)
+
                 if ctx.robot.is_simulation:
                     q_ref = q_meas.copy()
 
@@ -654,10 +675,19 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                 if ctx.cancel_event.is_set():
                     break
                 if live_state_str == "tracking" and float(np.max(np.abs(target - q_meas))) > 1e-5:
+                    dispatch_speed_scale = safety_filter.speed_scale
+                    if hw_base_vel is not None:
+                        peak_servo_vel = float(np.max(safety_filter.qdot_max))
+                        # Ensure motor vlim (= hw_base_vel * dispatch_speed_scale) stays >= 1.2x
+                        # upper-layer IBVS rate limit without ever exceeding hw_base_vel (scale <= 1.0).
+                        dispatch_speed_scale = min(
+                            1.0,
+                            max(safety_filter.speed_scale, (peak_servo_vel * 1.20) / max(hw_base_vel, 0.05)),
+                        )
                     cmd = MotionCommand(
                         command_type=MotionCommandType.TRACK_STEP,
                         target_joints_rad=target.tolist(),
-                        speed_scale=safety_filter.speed_scale,
+                        speed_scale=dispatch_speed_scale,
                         requires_calibration_check=(geom_info.geometry_source == "calibrated"),
                         metadata={
                             "geometry_source": geom_info.geometry_source,

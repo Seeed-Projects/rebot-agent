@@ -3,6 +3,7 @@ import { AlertCircle, Camera, CheckCircle2, Play, RefreshCw, Save, Square } from
 import {
   api,
   type CameraCaptureToolResponse,
+  type CameraLiveStats,
   type CameraSourceType,
   type CameraStreamConfig,
   type UsbVideoDevice,
@@ -13,13 +14,16 @@ interface Props {
 }
 
 const RESOLUTION_PRESETS: Array<{ label: string; width: number; height: number }> = [
-  { label: "640 × 480 (推荐稳定)", width: 640, height: 480 },
+  { label: "640 × 480 (推荐稳定 · 跟拍低延迟)", width: 640, height: 480 },
   { label: "1280 × 720 (HD · MJPG)", width: 1280, height: 720 },
   { label: "1920 × 1080 (FHD · MJPG)", width: 1920, height: 1080 },
 ];
 
+const FPS_PRESETS: number[] = [10, 15, 20, 30, 60];
+
 export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
   const [camCfg, setCamCfg] = useState<CameraStreamConfig | null>(null);
+  const [camStats, setCamStats] = useState<CameraLiveStats | null>(null);
   const [usbDevices, setUsbDevices] = useState<UsbVideoDevice[]>([]);
   const [cameraInstalled, setCameraInstalled] = useState(true);
   const [cameraStatus, setCameraStatus] = useState("unknown");
@@ -35,6 +39,9 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
     try {
       const res = await api.getHardwareCamera();
       setCamCfg(res.camera_config);
+      if (res.camera_stats) {
+        setCamStats(res.camera_stats);
+      }
       setUsbDevices(res.usb_devices || []);
       setCameraInstalled(res.camera_installed);
       setCameraStatus(res.camera_status);
@@ -43,9 +50,28 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
     }
   }, []);
 
+  const pollCameraStats = useCallback(async () => {
+    try {
+      const res = await api.getHardwareCamera();
+      if (res.camera_stats) {
+        setCamStats(res.camera_stats);
+      }
+      setCameraStatus(res.camera_status);
+    } catch {
+      // Ignore transient poll errors during live stream
+    }
+  }, []);
+
   useEffect(() => {
     void loadCamera();
   }, [loadCamera]);
+
+  // Periodically refresh actual resolution & measured FPS without overwriting user's form draft
+  useEffect(() => {
+    const intervalMs = livePreview ? 1000 : 3000;
+    const timer = setInterval(() => void pollCameraStats(), intervalMs);
+    return () => clearInterval(timer);
+  }, [livePreview, pollCameraStats]);
 
   if (!camCfg) {
     return null;
@@ -67,6 +93,9 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
         fps: camCfg.fps,
       });
       setCamCfg(res.camera_config);
+      if (res.camera_stats) {
+        setCamStats(res.camera_stats);
+      }
       setUsbDevices(res.usb_devices || []);
       setCameraStatus(res.camera_status);
       setStreamKey((k) => k + 1);
@@ -78,7 +107,7 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
             : res.camera_config.source_type;
       setNotice({
         kind: "ok",
-        text: `USB 摄像头配置已保存并持久化（${res.camera_config.source_type} · ${devSummary} · ${res.camera_config.width}×${res.camera_config.height}），相机标定页与 camera_capture 工具将自动同步使用该配置。`,
+        text: `USB 摄像头配置已保存并持久化（${res.camera_config.source_type} · ${devSummary} · ${res.camera_config.width}×${res.camera_config.height} @ ${res.camera_config.fps} fps），相机标定页、视觉跟拍与 camera_capture 工具将自动同步使用该配置。`,
       });
       onRefreshGlobal?.();
     } catch (err) {
@@ -106,6 +135,9 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
         save_snapshot: true,
       });
       setCaptureRes(res);
+      if (res.camera_stats) {
+        setCamStats(res.camera_stats);
+      }
       setPreviewNonce((n) => n + 1);
       setLivePreview(false);
       if (res.ok) {
@@ -137,6 +169,11 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
   const hasLeftInOptions = orderedOptions.some((d) => d.index === camCfg.left_device);
   const hasRightInOptions = orderedOptions.some((d) => d.index === camCfg.right_device);
   const curResValue = `${camCfg.width}x${camCfg.height}`;
+  const liveWidth = camStats?.actual_width ?? camCfg.width;
+  const liveHeight = camStats?.actual_height ?? camCfg.height;
+  const liveReportedFps = camStats?.reported_fps ?? camCfg.fps;
+  const liveMeasuredFps = camStats?.measured_fps ?? 0;
+  const liveFourcc = camStats?.fourcc || "";
 
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-xs space-y-3">
@@ -148,11 +185,20 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
               USB 摄像头设备号与实时预览 (camera_capture / 标定共用)
             </h3>
             <p className="text-[11px] text-slate-400">
-              在此统一配置摄像头类型、数据源与 <span className="font-mono text-slate-300">/dev/videoN</span> 设备号（已自动启用 V4L2 MJPG 防超时）。
+              在此统一配置摄像头类型、分辨率、目标帧率与 <span className="font-mono text-slate-300">/dev/videoN</span> 设备号（已自动启用 V4L2 MJPG 防超时）。
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 font-mono text-[10px] text-sky-200"
+            title="当前画面实际分辨率、驱动协商帧率与实测采集帧率"
+          >
+            画面 {liveWidth}×{liveHeight} · 目标 {camCfg.fps} fps
+            {camStats?.has_live_frame ? ` · 协商 ${liveReportedFps} fps` : ""}
+            {liveMeasuredFps > 0 ? ` · 实测 ${liveMeasuredFps.toFixed(1)} fps` : ""}
+            {liveFourcc ? ` · ${liveFourcc}` : ""}
+          </span>
           <span
             className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
               !cameraInstalled
@@ -241,6 +287,66 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
                 )}
               </select>
             </label>
+          </div>
+
+          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-slate-300 font-medium">目标采集帧率 (FPS)</span>
+              <span className="font-mono text-[11px] text-sky-300">
+                当前配置: {camCfg.fps} fps
+                {liveMeasuredFps > 0
+                  ? ` · 实测 ${liveMeasuredFps.toFixed(1)} fps`
+                  : camStats?.has_live_frame
+                    ? ` · 驱动协商 ${liveReportedFps} fps`
+                    : ""}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <input
+                type="range"
+                aria-label="摄像头目标帧率"
+                min={1}
+                max={60}
+                step={1}
+                value={camCfg.fps}
+                onChange={(e) => {
+                  const nextFps = Math.max(1, Math.min(60, Number(e.target.value) || 15));
+                  setCamCfg({ ...camCfg, fps: nextFps });
+                }}
+                className="h-2 flex-1 min-w-[140px] cursor-pointer accent-sky-500"
+              />
+              <input
+                type="number"
+                aria-label="摄像头目标帧率数值"
+                min={1}
+                max={60}
+                value={camCfg.fps}
+                onChange={(e) => {
+                  const nextFps = Math.max(1, Math.min(60, Number(e.target.value) || 1));
+                  setCamCfg({ ...camCfg, fps: nextFps });
+                }}
+                className="w-16 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-center font-mono text-slate-100"
+              />
+              <div className="flex flex-wrap items-center gap-1">
+                {FPS_PRESETS.map((presetFps) => (
+                  <button
+                    key={presetFps}
+                    type="button"
+                    onClick={() => setCamCfg({ ...camCfg, fps: presetFps })}
+                    className={`rounded border px-2 py-0.5 font-mono text-[10px] ${
+                      camCfg.fps === presetFps
+                        ? "border-sky-400 bg-sky-500/20 text-sky-200"
+                        : "border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
+                    }`}
+                  >
+                    {presetFps}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="text-[10px] text-slate-500">
+              调整帧率后点击「保存设备配置」或直接开启实时流即生效；高帧率视觉跟拍推荐 640×480 @ 30 fps（实际帧率以 USB 摄像头 MJPG 硬件支持为准）。
+            </div>
           </div>
 
           {isUsb && (
@@ -381,9 +487,17 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
                   alt="Live USB Camera Stream"
                   className="max-h-[210px] w-full rounded object-contain"
                 />
-                <div className="flex items-center justify-between text-[10px] font-mono text-emerald-300">
-                  <span>LIVE STREAM · {camCfg.source_type}</span>
-                  <span>{isUsb ? `/dev/video${camCfg.left_device}` : camCfg.camera_mode}</span>
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono text-emerald-300">
+                  <span>
+                    LIVE · {liveWidth}×{liveHeight}
+                    {liveMeasuredFps > 0
+                      ? ` @ ${liveMeasuredFps.toFixed(1)} fps`
+                      : ` @ ${liveReportedFps} fps`}
+                    {liveFourcc ? ` (${liveFourcc})` : ""}
+                  </span>
+                  <span>
+                    {camCfg.source_type} · {isUsb ? `/dev/video${camCfg.left_device}` : camCfg.camera_mode}
+                  </span>
                 </div>
               </div>
             ) : captureRes?.ok && captureRes.data.preview_url ? (
@@ -393,15 +507,18 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
                   alt="Captured USB Camera Frame"
                   className="max-h-[210px] w-full rounded object-contain"
                 />
-                <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono text-slate-400">
                   <span>
-                    {captureRes.data.width}×{captureRes.data.height} ·{" "}
+                    采集 {captureRes.data.capture_width ?? captureRes.data.width}×
+                    {captureRes.data.capture_height ?? captureRes.data.height}
+                    {captureRes.data.reported_fps ? ` @ ${captureRes.data.reported_fps} fps` : ""} ·{" "}
                     {typeof captureRes.data.device === "number"
                       ? `/dev/video${captureRes.data.device}`
                       : captureRes.data.source}
                   </span>
                   <span>
-                    {captureRes.data.bytes_size ? `${(captureRes.data.bytes_size / 1024).toFixed(1)} KB` : ""}
+                    预览 {captureRes.data.width}×{captureRes.data.height}
+                    {captureRes.data.bytes_size ? ` · ${(captureRes.data.bytes_size / 1024).toFixed(1)} KB` : ""}
                   </span>
                 </div>
               </div>

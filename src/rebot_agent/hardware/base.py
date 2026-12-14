@@ -273,8 +273,34 @@ class RobotAdapter(ABC):
             "gripper_closed_rad": 0.0,
             "gripper_open_rad": 1.0,
             "gripper_open_ratio": grip.open_ratio,
+            "speed_config": self.get_motion_speed_config(),
             "ee_pose": arm.ee_pose.model_dump(),
             "motors": motors,
+        }
+
+    def get_motion_speed_config(self) -> dict[str, Any]:
+        """Return active default/min/max safe joint velocity bounds for UI & servo alignment."""
+        default_v = 0.45
+        max_v = 0.90
+        return {
+            "default_joint_velocity_rad_s": default_v,
+            "default_joint_velocity_deg_s": round(default_v * 180.0 / 3.141592653589793, 1),
+            "min_joint_velocity_rad_s": 0.10,
+            "max_safe_joint_velocity_rad_s": max_v,
+            "hard_limit_joint_velocity_rad_s": 1.00,
+            "speed_percent": int(round(default_v / max(max_v, 0.01) * 100)),
+        }
+
+    def set_motion_speed_config(
+        self,
+        *,
+        default_joint_velocity_rad_s: float,
+    ) -> dict[str, Any]:
+        """Adjust runtime baseline joint velocity within configured hard safety bounds."""
+        return {
+            "ok": False,
+            "message": f"Adapter '{self.adapter_name}' does not support runtime speed adjustment.",
+            "speed_config": self.get_motion_speed_config(),
         }
 
     def probe_read_only(self, *, serial_port: str | None = None) -> dict[str, Any]:

@@ -1167,3 +1167,32 @@ def test_b601_dm_j3_first_unfold_and_j3_last_park_clearance(tmp_path: Path) -> N
         assert np.allclose(adapter.read_arm_state().joint_positions_rad, [0.0] * 6, atol=0.03)
     finally:
         adapter.disconnect(park_first=False)
+
+
+def test_b601_dm_motion_speed_config_clamp_and_persistence(tmp_path: Path) -> None:
+    """Verify ReBotB601Adapter speed adjustment respects hard safety ceiling and persists in data_dir."""
+    cfg1 = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg1.system.data_dir = str(tmp_path / "b601_speed")
+    adapter1 = ReBotB601Adapter(cfg1, root_dir=REPO_ROOT)
+
+    init_cfg = adapter1.get_motion_speed_config()
+    assert init_cfg["default_joint_velocity_rad_s"] == pytest.approx(0.45, abs=1e-3)
+    assert init_cfg["max_safe_joint_velocity_rad_s"] == pytest.approx(0.90, abs=1e-3)
+
+    # Set to 0.72 rad/s -> persisted under isolated tmp_path
+    res_set = adapter1.set_motion_speed_config(default_joint_velocity_rad_s=0.72)
+    assert res_set["ok"] is True
+    assert res_set["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(0.72, abs=1e-3)
+    assert (tmp_path / "b601_speed" / "b601_motion_speed.json").exists()
+
+    # Request above max_safe (0.90) -> clamped strictly to 0.90
+    res_hi = adapter1.set_motion_speed_config(default_joint_velocity_rad_s=1.80)
+    assert res_hi["ok"] is True
+    assert res_hi["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(0.90, abs=1e-3)
+
+    # Set back to 0.65 and verify reload in fresh adapter instance
+    adapter1.set_motion_speed_config(default_joint_velocity_rad_s=0.65)
+    cfg2 = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg2.system.data_dir = str(tmp_path / "b601_speed")
+    adapter2 = ReBotB601Adapter(cfg2, root_dir=REPO_ROOT)
+    assert adapter2.get_motion_speed_config()["default_joint_velocity_rad_s"] == pytest.approx(0.65, abs=1e-3)

@@ -801,7 +801,7 @@ class HardwareAudioController:
                     cur_key = (reading.adjusted_doa_deg, reading.speech_detected)
                     if cur_key != last_published:
                         last_published = cur_key
-                        self._event_bus.publish_threadsafe(
+                        await self._event_bus.publish(
                             "voice.doa_updated",
                             reading.model_dump(),
                             source="respeaker_doa",
@@ -1377,6 +1377,7 @@ class HardwareAudioController:
             onset_hits = 0
             active_speech_frames = 0
             silence_frames = 0
+            utterance_speech_doa: int | None = None
             live_stt_sent_bytes = 0
             live_stt_failed = False
             tail_keep_frames = 8  # ~240ms tail so soft Chinese final syllables aren't clipped
@@ -1418,6 +1419,7 @@ class HardwareAudioController:
                     onset_hits = 0
                     active_speech_frames = 0
                     silence_frames = 0
+                    utterance_speech_doa = None
                     live_stt_sent_bytes = 0
                     live_stt_failed = False
                     continue
@@ -1478,6 +1480,7 @@ class HardwareAudioController:
                                 onset_hits = 0
                                 active_speech_frames = 0
                                 silence_frames = 0
+                                utterance_speech_doa = None
                                 live_stt_sent_bytes = 0
                                 live_stt_failed = False
                                 reply_text = str(cfg.wake_word_reply_text or "").strip()
@@ -1565,6 +1568,11 @@ class HardwareAudioController:
                             in_speech = True
                             active_speech_frames = onset_hits
                             silence_frames = 0
+                            utterance_speech_doa = (
+                                self._last_doa.adjusted_doa_deg
+                                if self._last_doa.available and self._last_doa.speech_detected
+                                else None
+                            )
                             live_stt_sent_bytes = 0
                             live_stt_failed = False
                             speech_buf = bytearray(b"".join(pre_roll))
@@ -1578,6 +1586,12 @@ class HardwareAudioController:
                     else:
                         silence_frames = 0
                         active_speech_frames += 1
+                        if (
+                            self._last_doa.available
+                            and self._last_doa.speech_detected
+                            and self._last_doa.adjusted_doa_deg is not None
+                        ):
+                            utterance_speech_doa = self._last_doa.adjusted_doa_deg
 
                     # Start live streaming ASR once speech is sustained (~120ms) so WS handshake & upload
                     # overlap with the user's speech instead of waiting for end-of-utterance silence.
@@ -1614,10 +1628,15 @@ class HardwareAudioController:
                         live_stt_failed = False
                         if len(utterance_pcm) >= min_speech_bytes:
                             turn_doa = (
-                                self._last_doa.adjusted_doa_deg
-                                if self._last_doa.available
-                                else (self._last_wake_doa_deg if use_oww else None)
+                                utterance_speech_doa
+                                if utterance_speech_doa is not None
+                                else (
+                                    self._last_doa.adjusted_doa_deg
+                                    if self._last_doa.available
+                                    else (self._last_wake_doa_deg if use_oww else None)
+                                )
                             )
+                            utterance_speech_doa = None
                             item_wake_word = self._last_wake_word if use_oww else None
                             turn_live_stt = live_stt
                             live_stt = None
@@ -1634,6 +1653,7 @@ class HardwareAudioController:
                             stt_tasks.add(stt_t)
                             stt_t.add_done_callback(stt_tasks.discard)
                         else:
+                            utterance_speech_doa = None
                             await abort_live_stt()
                             if not has_active_turn():
                                 self._set_state(idle_listen_state())

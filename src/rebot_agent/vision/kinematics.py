@@ -138,8 +138,8 @@ B601_DM_PROFILE = ArmTrackingProfile(
     qddot_max=(4.5, 2.5, 2.5, 3.0, 3.0, 2.0),
     workspace_radius_m=(0.15, 0.65),
     workspace_z_min_m=0.14,
-    max_following_error_rad=0.18,
-    following_error_grace_s=0.25,
+    max_following_error_rad=0.24,
+    following_error_grace_s=0.60,
     anti_lunge_dlogh=0.15,
     anti_lunge_jump_diag=0.50,
 )
@@ -159,8 +159,8 @@ B601_RS_PROFILE = ArmTrackingProfile(
     qddot_max=(5.0, 2.5, 2.5, 3.0, 2.0, 2.0),
     workspace_radius_m=(0.18, 0.68),
     workspace_z_min_m=0.14,
-    max_following_error_rad=0.18,
-    following_error_grace_s=0.25,
+    max_following_error_rad=0.24,
+    following_error_grace_s=0.60,
     anti_lunge_dlogh=0.15,
     anti_lunge_jump_diag=0.50,
 )

@@ -199,6 +199,31 @@ class WorldStateStore:
             self._utterance_doas.append(copied)
             self._latest_doa = copied
 
+    def record_live_doa(
+        self, record: UtteranceDoaRecord, *, protect_utterance_sec: float = 3.0
+    ) -> None:
+        """Update latest_doa from continuous ReSpeaker polling without evicting utterance bindings.
+
+        Preserves recent utterance-bound DoA measurements during active turns and prevents
+        ambient silence (`speech_detected=False`) from overwriting a fresh spoken DoA.
+        """
+        with self._lock:
+            copied = record.model_copy(deep=True)
+            cur = self._latest_doa
+            now = copied.sampled_at
+            if cur is None:
+                self._latest_doa = copied
+                return
+            cur_is_utterance = cur.utterance_id != "live_poll" and cur.source != "respeaker_live_poll"
+            cur_age = max(0.0, now - cur.sampled_at)
+            if copied.speech_detected:
+                if cur_is_utterance and cur_age < protect_utterance_sec:
+                    return
+                self._latest_doa = copied
+                return
+            if (not cur.speech_detected and not cur_is_utterance) or not cur.is_fresh(now):
+                self._latest_doa = copied
+
     def lookup_utterance_doa(self, utterance_id: str | None = None) -> UtteranceDoaRecord | None:
         """Look up a bound DoA measurement by utterance_id (or return latest if omitted)."""
         with self._lock:

@@ -14,6 +14,7 @@ import logging
 import math
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -213,6 +214,99 @@ class StereoCameraManager:
         self._tex_cache_key: tuple[Any, ...] | None = None
         self._tex_cache_bgr: np.ndarray | None = None
         self._rays_cache: dict[tuple[str, int, int], np.ndarray] = {}
+        # Live resolution & frame-rate telemetry (updated on each captured frame)
+        self._frame_timestamps: deque[float] = deque(maxlen=30)
+        self._actual_width: int = 0
+        self._actual_height: int = 0
+        self._reported_fps: float = 0.0
+        self._actual_fourcc: str = ""
+        self._last_frame_mono: float = 0.0
+
+    @staticmethod
+    def _decode_fourcc(code: float) -> str:
+        val = int(round(code))
+        if val <= 0:
+            return ""
+        chars = [chr((val >> (8 * i)) & 0xFF) for i in range(4)]
+        text = "".join(c for c in chars if 32 <= ord(c) < 127).strip()
+        return text
+
+    def _reset_live_stats_locked(self) -> None:
+        self._frame_timestamps.clear()
+        self._actual_width = 0
+        self._actual_height = 0
+        self._reported_fps = 0.0
+        self._actual_fourcc = ""
+        self._last_frame_mono = 0.0
+
+    def _compute_measured_fps_locked(self, now: float) -> float:
+        recent = [ts for ts in self._frame_timestamps if (now - ts) <= 2.5]
+        if len(recent) < 2:
+            return 0.0
+        span = recent[-1] - recent[0]
+        if span <= 1e-4:
+            return 0.0
+        return (len(recent) - 1) / span
+
+    def _record_frame_stats_locked(
+        self,
+        width: int,
+        height: int,
+        *,
+        cap: cv2.VideoCapture | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.monotonic() if now is None else now
+        self._actual_width = int(width)
+        self._actual_height = int(height)
+        self._last_frame_mono = ts
+        self._frame_timestamps.append(ts)
+        if cap is not None:
+            get_prop = getattr(cap, "get", None)
+            if callable(get_prop):
+                rep = float(get_prop(cv2.CAP_PROP_FPS) or 0.0)
+                if 0.5 <= rep <= 240.0:
+                    self._reported_fps = rep
+                fourcc = self._decode_fourcc(float(get_prop(cv2.CAP_PROP_FOURCC) or 0.0))
+                if fourcc:
+                    self._actual_fourcc = fourcc
+        else:
+            self._reported_fps = float(self._config.fps)
+            self._actual_fourcc = "SIM"
+        measured = self._compute_measured_fps_locked(ts)
+        return {
+            "actual_width": self._actual_width,
+            "actual_height": self._actual_height,
+            "reported_fps": round(self._reported_fps, 1) if self._reported_fps > 0 else float(self._config.fps),
+            "measured_fps": round(measured, 1),
+            "fourcc": self._actual_fourcc,
+        }
+
+    def get_live_stream_stats(self) -> dict[str, Any]:
+        """Return non-blocking snapshot of configured vs actual resolution and frame rate."""
+        with self._lock:
+            cfg = self._config
+            now = time.monotonic()
+            measured = self._compute_measured_fps_locked(now)
+            has_live = self._actual_width > 0 and self._actual_height > 0
+            age = round(max(0.0, now - self._last_frame_mono), 2) if self._last_frame_mono > 0 else None
+            stream_active = bool(self._last_frame_mono > 0 and (now - self._last_frame_mono) <= 2.5)
+            return {
+                "configured_width": int(cfg.width),
+                "configured_height": int(cfg.height),
+                "configured_fps": int(cfg.fps),
+                "actual_width": int(self._actual_width if has_live else cfg.width),
+                "actual_height": int(self._actual_height if has_live else cfg.height),
+                "has_live_frame": has_live,
+                "reported_fps": (
+                    round(self._reported_fps, 1) if self._reported_fps > 0 else float(cfg.fps)
+                ),
+                "measured_fps": round(measured, 1) if stream_active else 0.0,
+                "fourcc": self._actual_fourcc
+                or ("SIM" if cfg.source_type in SIMULATION_SOURCE_TYPES else ""),
+                "stream_active": stream_active,
+                "last_frame_age_sec": age,
+            }
 
     @property
     def config(self) -> CameraStreamConfig:
@@ -268,6 +362,7 @@ class StereoCameraManager:
             self._config = new_cfg
             if need_reopen:
                 self._release_captures_locked()
+                self._reset_live_stats_locked()
                 self._usb_fail_cooldown_until = 0.0
                 self._usb_last_error = ""
             return self._config.model_copy(deep=True)
@@ -361,11 +456,15 @@ class StereoCameraManager:
                     ok, frame = self._cap_left.read()
                     if ok and frame is not None and frame.size > 0:
                         self._usb_last_error = ""
+                        stats_meta = self._record_frame_stats_locked(
+                            frame.shape[1], frame.shape[0], cap=self._cap_left
+                        )
                         return frame.copy(), None, {
                             "source": "usb_mono",
                             "camera_mode": CameraMode.MONOCULAR.value,
                             "live": True,
                             "device": cfg.left_device,
+                            **stats_meta,
                         }
                     # Release stuck V4L2 fd immediately; if HD/FHD timed out, fallback once to 640x480
                     self._release_captures_locked()
@@ -381,12 +480,16 @@ class StereoCameraManager:
                                     cfg.height,
                                 )
                                 self._usb_last_error = ""
+                                stats_meta = self._record_frame_stats_locked(
+                                    frame_fb.shape[1], frame_fb.shape[0], cap=self._cap_left
+                                )
                                 return frame_fb.copy(), None, {
                                     "source": "usb_mono",
                                     "camera_mode": CameraMode.MONOCULAR.value,
                                     "live": True,
                                     "device": cfg.left_device,
                                     "resolution_fallback": "640x480",
+                                    **stats_meta,
                                 }
                         self._release_captures_locked()
                     open_err = (
@@ -410,11 +513,15 @@ class StereoCameraManager:
                         mid = frame.shape[1] // 2
                         left = frame[:, :mid].copy()
                         right = frame[:, mid : mid * 2].copy()
+                        stats_meta = self._record_frame_stats_locked(
+                            left.shape[1], left.shape[0], cap=self._cap_left
+                        )
                         return left, right, {
                             "source": "usb_sbs",
                             "camera_mode": CameraMode.STEREO.value,
                             "live": True,
                             "device": cfg.left_device,
+                            **stats_meta,
                         }
                     self._release_captures_locked()
                     open_err = f"USB 并排双目 /dev/video{cfg.left_device} 读取超时或画面异常。"
@@ -437,11 +544,15 @@ class StereoCameraManager:
                     ok_r, right = self._cap_right.read()
                     if ok_l and ok_r and left is not None and right is not None:
                         self._usb_last_error = ""
+                        stats_meta = self._record_frame_stats_locked(
+                            left.shape[1], left.shape[0], cap=self._cap_left
+                        )
                         return left, right, {
                             "source": "usb_dual",
                             "camera_mode": CameraMode.STEREO.value,
                             "live": True,
                             "devices": [cfg.left_device, cfg.right_device],
+                            **stats_meta,
                         }
                     self._release_captures_locked()
                     open_err = f"双 USB 摄像头 (/dev/video{cfg.left_device}, /dev/video{cfg.right_device}) 读取超时。"
@@ -453,21 +564,25 @@ class StereoCameraManager:
             ee_6d = self._current_ee_pose_6d_locked()
             if cfg.source_type == StereoCameraSourceType.MOCK_MONO:
                 frame = self._render_synthetic_charuco_mono(cfg, ee_6d, mode)
+                stats_meta = self._record_frame_stats_locked(frame.shape[1], frame.shape[0])
                 return frame, None, {
                     "source": "mock_mono",
                     "camera_mode": CameraMode.MONOCULAR.value,
                     "live": True,
                     "hand_eye_mode": mode.value,
                     "ee_pose": ee_6d,
+                    **stats_meta,
                 }
 
             left, right = self._render_synthetic_charuco_stereo(cfg, ee_6d, mode)
+            stats_meta = self._record_frame_stats_locked(left.shape[1], left.shape[0])
             return left, right, {
                 "source": "mock_stereo",
                 "camera_mode": CameraMode.STEREO.value,
                 "live": True,
                 "hand_eye_mode": mode.value,
                 "ee_pose": ee_6d,
+                **stats_meta,
             }
 
     def capture_stereo_frames(self) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:

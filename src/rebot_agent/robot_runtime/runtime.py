@@ -201,12 +201,20 @@ class RobotRuntime:
     def _build_robot_adapter(self, motion_step_delay_sec: float) -> RobotAdapter:
         kind = self.config.hardware.adapter
         if kind == "mock":
-            return MockRobotAdapter(self.config, motion_step_delay_sec=motion_step_delay_sec)
+            return MockRobotAdapter(
+                self.config,
+                motion_step_delay_sec=motion_step_delay_sec,
+                root_dir=self._root_dir,
+            )
         if kind in ("rebot_b601_dm", "rebot_b601_rs"):
             return ReBotB601Adapter(self.config, root_dir=self._root_dir)
         if kind == "ros2":
             return Ros2RobotAdapter(self.config)
-        return MockRobotAdapter(self.config, motion_step_delay_sec=motion_step_delay_sec)
+        return MockRobotAdapter(
+            self.config,
+            motion_step_delay_sec=motion_step_delay_sec,
+            root_dir=self._root_dir,
+        )
 
     def _register_default_skills(self) -> None:
         # 1. Core built-in primitive skills (real B601 hardware + desktop simulation).

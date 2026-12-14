@@ -678,3 +678,170 @@ async def test_fast_failover_disables_hidden_sdk_retries_and_trips_quota_breaker
         assert rt.models._health["openai-gpt"].is_available() is True
     finally:
         await rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_subagent_does_not_inherit_foreground_pydantic_ai_deadline(tmp_path: Path) -> None:
+    """Regression test: dispatching a Layer-2 Subagent from inside Layer-1 Foreground Agent's
+    `pydantic_ai` run MUST NOT inherit Layer-1's short `run_deadline` ContextVar (e.g. 20s).
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from pydantic_ai._cancel import inherited_run_deadline, provide_run_deadline
+
+    observed_deadlines: list[Any] = []
+
+    class _DeadlineCheckAdapter(AgentAdapter):
+        harness_id = "deadline_worker"
+        display_name = "Deadline Check Worker"
+        description = "Verifies clean ContextVar isolation for Layer-2 Subagent tasks."
+
+        async def health_check(self, profile: HarnessProfileConfig) -> HarnessHealth:
+            return HarnessHealth(harness_id=self.harness_id, available=True, ready=True)
+
+        async def stream_turn(
+            self,
+            *,
+            session_id: str,
+            context: AgentContextBundle,
+            profile: HarnessProfileConfig,
+            mcp_url: str,
+            mcp_token: str,
+            **kwargs: Any,
+        ) -> AsyncIterator[AgentStreamEvent]:
+            observed_deadlines.append(inherited_run_deadline())
+            await asyncio.sleep(0.25)
+            yield AgentStreamEvent(
+                event_type="turn_complete",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                text="已完成独立上下文执行",
+            )
+
+        async def interrupt(self, session_id: str) -> None:
+            return None
+
+    rt = _make_runtime(tmp_path)
+    await rt.start()
+    try:
+        rt.agent_gateway.registry.register(_DeadlineCheckAdapter())
+        rt.agent_gateway._config.active_harness = "deadline_worker"
+        rt.agent_gateway._config.harnesses["deadline_worker"] = HarnessProfileConfig(
+            enabled=True, timeout_sec=60.0
+        )
+
+        short_parent_deadline = datetime.now(UTC) + timedelta(seconds=0.10)
+        with provide_run_deadline(short_parent_deadline):
+            assert inherited_run_deadline() == short_parent_deadline
+            res = await rt.agent_gateway.subagents.dispatch(
+                goal="保持跟拍香蕉，后退 10 厘米",
+                parent_session_id="s_ctx_iso",
+                channel="web",
+            )
+
+        assert res["ok"] is True
+        job = await rt.agent_gateway.subagents.wait_for_job(res["job_id"], timeout=3.0)
+        assert job is not None
+        assert job.state == SubagentState.SUCCEEDED
+        assert observed_deadlines == [None]
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_tracking_control_adjust_subagent_timeout_does_not_soft_stop_active_tracking(
+    tmp_path: Path,
+) -> None:
+    """Regression test: if a Subagent only ran lock-free `tracking_control(adjust)` and then
+    timed out generating its summary text, SubagentManager MUST NOT call `soft_stop_all`
+    (which would kill the healthy background `track_visual_target` session).
+    Conversely, a timed-out Subagent that launched `arm_control` MUST still call `soft_stop_all`.
+    """
+
+    class _TimeoutAfterToolAdapter(AgentAdapter):
+        harness_id = "timeout_after_tool"
+        display_name = "Timeout After Tool"
+        description = "Simulates LLM summary timeout after invoking a tool."
+
+        def __init__(self) -> None:
+            self.tool_to_call = "tracking_control"
+            self.tool_args: dict[str, Any] = {"action": "adjust", "forward_m": -0.10}
+
+        async def health_check(self, profile: HarnessProfileConfig) -> HarnessHealth:
+            return HarnessHealth(harness_id=self.harness_id, available=True, ready=True)
+
+        async def stream_turn(
+            self,
+            *,
+            session_id: str,
+            context: AgentContextBundle,
+            profile: HarnessProfileConfig,
+            mcp_url: str,
+            mcp_token: str,
+            **kwargs: Any,
+        ) -> AsyncIterator[AgentStreamEvent]:
+            yield AgentStreamEvent(
+                event_type="tool_call",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                tool_call_id="tc_1",
+                tool_name=self.tool_to_call,
+                tool_args=dict(self.tool_args),
+            )
+            yield AgentStreamEvent(
+                event_type="tool_result",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                tool_call_id="tc_1",
+                tool_name=self.tool_to_call,
+                tool_result={"ok": True, "status": "success", "task_id": "task_bg_track"},
+            )
+            yield AgentStreamEvent(
+                event_type="error",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                text="Pydantic AI 执行失败：响应超时（已耗时 120.0s / 上限 120s），已自动停止。",
+                metadata={"error": "响应超时"},
+            )
+
+        async def interrupt(self, session_id: str) -> None:
+            return None
+
+    rt = _make_runtime(tmp_path)
+    await rt.start()
+    try:
+        adapter = _TimeoutAfterToolAdapter()
+        rt.agent_gateway.registry.register(adapter)
+        rt.agent_gateway._config.active_harness = adapter.harness_id
+        rt.agent_gateway._config.harnesses[adapter.harness_id] = HarnessProfileConfig(
+            enabled=True, timeout_sec=60.0
+        )
+
+        soft_stop_mock = AsyncMock(return_value={"ok": True, "stopped_task_ids": []})
+        rt.agent_gateway.trigger_local_soft_stop = soft_stop_mock  # type: ignore[method-assign]
+
+        # Case 1: Lock-free tracking_control(adjust) -> timeout MUST NOT soft-stop active tracking!
+        res1 = await rt.agent_gateway.subagents.dispatch(
+            goal="后退一点",
+            parent_session_id="s_track_adj",
+            channel="web",
+        )
+        job1 = await rt.agent_gateway.subagents.wait_for_job(res1["job_id"], timeout=3.0)
+        assert job1 is not None
+        assert job1.state == SubagentState.TIMED_OUT
+        assert soft_stop_mock.await_count == 0
+
+        # Case 2: Physical arm_control motion -> timeout MUST still issue soft_stop_all for safety!
+        adapter.tool_to_call = "arm_control"
+        adapter.tool_args = {"action": "move_relative", "dx_m": -0.05}
+        res2 = await rt.agent_gateway.subagents.dispatch(
+            goal="向后移动 5 厘米",
+            parent_session_id="s_arm_move",
+            channel="web",
+        )
+        job2 = await rt.agent_gateway.subagents.wait_for_job(res2["job_id"], timeout=3.0)
+        assert job2 is not None
+        assert job2.state == SubagentState.TIMED_OUT
+        assert soft_stop_mock.await_count == 1
+    finally:
+        await rt.stop()

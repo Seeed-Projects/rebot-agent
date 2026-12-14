@@ -410,6 +410,7 @@ class TrackingSafetyFilter:
         q_max: Sequence[float] | None = None,
         wrist_hold_pose: tuple[float, float] = (0.0, 0.0),
         speed_scale: float = 0.30,
+        hardware_velocity_cap_rad_s: float | None = None,
         integrator_leak_hz: float = 0.5,
         enforce_workspace: bool = True,
     ) -> None:
@@ -420,6 +421,11 @@ class TrackingSafetyFilter:
         self.integrator_leak_hz = float(integrator_leak_hz)
         self.enforce_workspace = bool(enforce_workspace)
         self._speed_scale = float(np.clip(speed_scale, 0.05, 1.0))
+        self._hw_vel_cap: float | None = (
+            max(0.05, float(hardware_velocity_cap_rad_s))
+            if hardware_velocity_cap_rad_s is not None and hardware_velocity_cap_rad_s > 0.0
+            else None
+        )
 
         if q_min is not None and q_max is not None:
             self.q_min = np.asarray(q_min, dtype=np.float64).reshape(6)
@@ -436,10 +442,19 @@ class TrackingSafetyFilter:
         self._base_qddot_max = np.asarray(profile.qddot_max, dtype=np.float64).reshape(6)
         self.qdot_max = self._base_qdot_max * self._speed_scale
         self.qddot_max = self._base_qddot_max * self._speed_scale
+        self._recompute_rate_limits()
 
         self._prev_qd: np.ndarray = np.zeros(6, dtype=np.float64)
         self._prev_box_norm: tuple[float, float, float, float] | None = None
         self._following_err_elapsed: float = 0.0
+
+    def _recompute_rate_limits(self) -> None:
+        scaled = self._base_qdot_max * self._speed_scale
+        if self._hw_vel_cap is not None:
+            self.qdot_max = np.minimum(scaled, self._hw_vel_cap)
+        else:
+            self.qdot_max = scaled
+        self.qddot_max = self._base_qddot_max * self._speed_scale
 
     @property
     def speed_scale(self) -> float:
@@ -447,8 +462,16 @@ class TrackingSafetyFilter:
 
     def set_speed_scale(self, scale: float) -> None:
         self._speed_scale = float(np.clip(scale, 0.05, 1.0))
-        self.qdot_max = self._base_qdot_max * self._speed_scale
-        self.qddot_max = self._base_qddot_max * self._speed_scale
+        self._recompute_rate_limits()
+
+    def set_hardware_velocity_cap(self, cap_rad_s: float | None) -> None:
+        """Align upper-layer IBVS joint velocity limits with actual motor vlim to avoid windup."""
+        self._hw_vel_cap = (
+            max(0.05, float(cap_rad_s))
+            if cap_rad_s is not None and cap_rad_s > 0.0
+            else None
+        )
+        self._recompute_rate_limits()
 
     def reset_runtime_state(self) -> None:
         self._prev_qd = np.zeros(6, dtype=np.float64)
@@ -535,10 +558,12 @@ class TrackingSafetyFilter:
                 warnings.append(f"J{i + 1} 触及上软限位")
 
         # 4. Position integration + deadzone anti-windup
+        # Keep lead_band strictly below max_following_error_rad so normal anti-windup clamping
+        # never trips false following-error faults while real physical stalls still trip cleanly.
         q_next = q_ref + qd * dt
         q_next_before_windup = q_next.copy()
         if enable_anti_windup and self.integrator_leak_hz > 0.0 and dt > 1e-5:
-            lead_band = max(0.10, self.profile.max_following_error_rad)
+            lead_band = min(0.12, 0.55 * self.profile.max_following_error_rad)
             for j in self.servo_joints:
                 q_next[j] = float(np.clip(q_next[j], q_m[j] - lead_band, q_m[j] + lead_band))
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import time
 import contextlib
 import logging
 from contextlib import asynccontextmanager
@@ -371,6 +372,10 @@ class ArmZeroBody(BaseModel):
 class GripperCalibBody(BaseModel):
     endpoint: str  # "closed" | "open"
     rad: float | None = None
+
+
+class ArmSpeedBody(BaseModel):
+    default_joint_velocity_rad_s: float = Field(ge=0.05, le=2.0)
 
 
 def create_app(
@@ -931,11 +936,19 @@ def create_app(
             if doa_dump is not None:
                 result["doa"] = doa_dump
             if body.run_agent and stt_res.text:
+                doa_deg = (
+                    int(doa_dump["adjusted_doa_deg"])
+                    if isinstance(doa_dump, dict)
+                    and doa_dump.get("available")
+                    and doa_dump.get("adjusted_doa_deg") is not None
+                    else None
+                )
                 interaction = await rt.handle_user_input(
                     stt_res.text,
                     session_id=body.session_id,
                     modality="voice",
                     wait_for_completion=False,
+                    doa_deg=doa_deg,
                 )
                 reply = str(interaction.get("reply", ""))
                 chunks, first_ms = await voice.synthesize_chunks(reply, strict=True)
@@ -1294,6 +1307,42 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.put("/api/v1/hardware/arm/speed")
+    async def update_arm_speed(body: ArmSpeedBody) -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(
+                rt.robot.set_motion_speed_config,
+                default_joint_velocity_rad_s=body.default_joint_velocity_rad_s,
+            )
+            if not res.get("ok"):
+                raise HTTPException(status_code=400, detail=str(res.get("message") or "速度更新失败"))
+            diag = res.get("diagnostics")
+            if isinstance(diag, dict):
+                if not diag.get("connect_error") and rt.robot_runtime.robot_connect_error:
+                    diag["connect_error"] = rt.robot_runtime.robot_connect_error
+                diag["safety_state"] = rt.safety.state.value
+                diag["layer1_verified"] = bool(rt.config.hardware.layer1_safety_record.verified)
+            scfg = res.get("speed_config") or {}
+            rt.log_buffer.record(
+                level="INFO",
+                category="hardware",
+                message=(
+                    f"Updated arm baseline joint speed: "
+                    f"{scfg.get('default_joint_velocity_rad_s')} rad/s "
+                    f"(max_safe={scfg.get('max_safe_joint_velocity_rad_s')} rad/s)"
+                ),
+            )
+            await rt.event_bus.publish(
+                "hardware.speed_updated",
+                {"speed_config": scfg},
+                source="api",
+            )
+            return res
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     # --- 3.66 USB Camera Device Configuration & Live Snapshot Capture ---
 
     @app.get("/api/v1/hardware/camera")
@@ -1303,6 +1352,7 @@ def create_app(
         usb_devices = await asyncio.to_thread(list_usb_video_devices)
         return {
             "camera_config": rt.calibration.camera.config.model_dump(),
+            "camera_stats": rt.calibration.camera.get_live_stream_stats(),
             "usb_devices": usb_devices,
             "camera_installed": bool(cam_p.installed) if cam_p else False,
             "camera_status": cam_p.status if cam_p else "not_installed",
@@ -1332,6 +1382,7 @@ def create_app(
             return {
                 "ok": True,
                 "camera_config": cfg.model_dump(),
+                "camera_stats": rt.calibration.camera.get_live_stream_stats(),
                 "usb_devices": usb_devices,
                 "camera_installed": bool(cam_p.installed) if cam_p else False,
                 "camera_status": cam_p.status if cam_p else "not_installed",
@@ -1352,7 +1403,9 @@ def create_app(
                 trusted_internal=True,
             ),
         )
-        return res.model_dump()
+        out = res.model_dump()
+        out["camera_stats"] = rt.calibration.camera.get_live_stream_stats()
+        return out
 
     @app.get("/api/v1/hardware/camera/captures/{filename}")
     async def get_camera_capture_file(filename: str) -> Response:
@@ -1860,7 +1913,8 @@ def create_app(
         async def _mjpeg_gen():
             try:
                 while True:
-                    fps = max(2, min(30, rt.calibration.camera.config.fps))
+                    t_frame = time.monotonic()
+                    fps = max(1, min(60, rt.calibration.camera.config.fps))
                     jpeg, _ = await asyncio.to_thread(
                         rt.calibration.camera.render_preview_jpeg, draw_corners=overlay
                     )
@@ -1869,7 +1923,8 @@ def create_app(
                             b"--frame\r\n"
                             b"Content-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
                         )
-                    await asyncio.sleep(1.0 / fps)
+                    elapsed = time.monotonic() - t_frame
+                    await asyncio.sleep(max(0.001, (1.0 / fps) - elapsed))
             except asyncio.CancelledError:
                 return
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -1976,7 +1977,13 @@ class PydanticAIAdapter(AgentAdapter):
                     except BaseException as exc:
                         await _q.put(("err", exc))
 
-                prod_task = asyncio.create_task(_producer(), name=f"pydantic-ai-{session_id}")
+                # Isolate producer task in a clean ContextVar context so an outer Agent's
+                # deadline can never prematurely cut short this turn's own `attempt_timeout`.
+                prod_task = asyncio.create_task(
+                    _producer(),
+                    name=f"pydantic-ai-{session_id}",
+                    context=contextvars.Context(),
+                )
                 self._active_tasks[session_id] = prod_task
                 try:
                     while True:
@@ -2070,12 +2077,20 @@ class PydanticAIAdapter(AgentAdapter):
                     if cancel_token.cancelled:
                         return
                     raise
-                except TimeoutError:
-                    last_err = f"响应超时（超过 {attempt_timeout:.0f} 秒），已自动停止。"
+                except TimeoutError as exc:
+                    elapsed_s = round(time.monotonic() - t0, 1)
+                    last_err = (
+                        f"响应超时（已耗时 {elapsed_s:.1f}s / 上限 {attempt_timeout:.0f}s），已自动停止。"
+                    )
                     if self._model_router is not None and provider_id in self._model_router._health:
                         self._model_router._health[provider_id].record_failure(last_err)
                     logger.warning(
-                        "PydanticAIAdapter candidate '%s' timed out after %.1fs", model_label, attempt_timeout
+                        "PydanticAIAdapter candidate '%s' timed out after %.1fs (limit=%.1fs, exc=%s: %s)",
+                        model_label,
+                        elapsed_s,
+                        attempt_timeout,
+                        type(exc).__name__,
+                        exc,
                     )
                     if emitted_any or idx + 1 >= len(candidates) or (time.monotonic() - t0) >= eff_timeout:
                         break

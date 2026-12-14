@@ -219,20 +219,7 @@ class VoiceChannel:
         doa_deg: int | None = None,
     ) -> dict[str, Any]:
         """Process a single voice utterance (audio bytes or transcript hint) through the bound Agent."""
-        if doa_deg is not None:
-            utt_id = f"utt_{uuid.uuid4().hex[:10]}"
-            try:
-                await self._target.report_utterance_doa(
-                    UtteranceDoaRecord(
-                        utterance_id=utt_id,
-                        doa_deg=doa_deg,
-                        adjusted_doa_deg=doa_deg,
-                        speech_detected=True,
-                        sampled_at=time.monotonic(),
-                    )
-                )
-            except Exception:
-                pass
+        utt_id = f"utt_{uuid.uuid4().hex[:10]}" if doa_deg is not None else None
         return await self.pipeline.process_voice_turn(
             self._shim,  # type: ignore[arg-type]
             audio_bytes=audio_bytes,
@@ -241,5 +228,6 @@ class VoiceChannel:
             auto_confirm=auto_confirm,
             wait_for_completion=wait_for_completion,
             synthesize=synthesize,
+            utterance_id=utt_id,
             doa_deg=doa_deg,
         )

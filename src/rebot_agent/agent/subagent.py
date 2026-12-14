@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import time
 from collections import deque
@@ -51,6 +52,39 @@ _TOOL_LABELS: dict[str, str] = {
     "task_control": "查询/控制设备任务",
     "memory_manage": "读写长期记忆",
 }
+
+
+_NON_MOTION_SUBAGENT_TOOLS: frozenset[str] = frozenset(
+    {"robot_state", "memory_manage", "camera_capture", "vision_detect"}
+)
+
+
+def _step_invokes_robot_motion(step: SubagentStepTrace) -> bool:
+    """Return True if a Subagent step may have started a physical robot motion task."""
+    tname = step.tool_name
+    if tname in _NON_MOTION_SUBAGENT_TOOLS:
+        return False
+    action = str((step.args or {}).get("action") or "").strip().lower()
+    if tname == "tracking_control":
+        # Lock-free live framing/distance/retarget/pause/resume/status NEVER launches a new arm task;
+        # timing out during LLM reply generation after such an adjustment must NOT kill active tracking!
+        return action == "stop"
+    if tname == "task_control":
+        return action not in ("status", "list")
+    if tname == "skill_manage":
+        return action == "run_workflow"
+    if tname == "interaction_control":
+        return action != "get_sound_direction"
+    return True
+
+
+def _should_soft_stop_on_timeout(job: SubagentJob) -> bool:
+    """Decide whether a TIMED_OUT Subagent should issue soft_stop_all on the robot.
+
+    Prevents a timed-out read-only or lock-free `tracking_control(adjust)` Subagent from
+    accidentally cancelling an already-running persistent visual tracking session.
+    """
+    return any(_step_invokes_robot_motion(st) for st in job.steps)
 
 
 def _summarize_tool_call(tool_name: str, args: dict[str, Any]) -> str:
@@ -219,6 +253,9 @@ class SubagentManager:
             self._steer_requested_job_id = None
             self._cancel_requested_job_id = None
 
+            # Run Layer-2 Subagent in a fresh ContextVar context so it NEVER inherits
+            # Layer-1 Foreground Agent's short `pydantic_ai.run_deadline` (e.g. 20s)
+            # when dispatched from inside ForegroundSubagentToolset.call_tool().
             self._active_task = asyncio.create_task(
                 self._run_job(
                     job,
@@ -228,6 +265,7 @@ class SubagentManager:
                     wait_for_completion=wait_for_completion,
                 ),
                 name=f"subagent-{job.job_id}",
+                context=contextvars.Context(),
             )
 
         await self._publish(
@@ -756,8 +794,10 @@ class SubagentManager:
         if self._cancel_requested_job_id == job.job_id:
             return
 
-        # Settle arm if timed out while a robot task might still be running
-        if job.state == SubagentState.TIMED_OUT:
+        # Settle arm if timed out while THIS Subagent may have started a physical motion task.
+        # Do NOT kill an unrelated already-running persistent tracking session when a pure
+        # read-only or lock-free `tracking_control(adjust)` Subagent times out!
+        if job.state == SubagentState.TIMED_OUT and _should_soft_stop_on_timeout(job):
             with contextlib.suppress(Exception):
                 await self._gateway.trigger_local_soft_stop(reason=job.error or "Subagent timed out")
 

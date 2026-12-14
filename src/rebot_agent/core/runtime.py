@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -26,7 +28,7 @@ from rebot_agent.core.config import (
     WorkspaceConfig,
     load_config,
 )
-from rebot_agent.core.event_bus import EventBus
+from rebot_agent.core.event_bus import Event, EventBus
 from rebot_agent.core.logging import RedactingLogBuffer, configure_logging
 from rebot_agent.core.metrics import MetricsCollector
 from rebot_agent.core.secrets import SecretStore
@@ -40,6 +42,7 @@ from rebot_agent.models.router import ModelRouter
 from rebot_agent.planner.plan_schema import PlanStep, TaskPlan
 from rebot_agent.planner.planner import TaskPlanner
 from rebot_agent.robot_runtime.runtime import RobotRuntime
+from rebot_agent.world.models import UtteranceDoaRecord
 
 logger = logging.getLogger("rebot_agent.runtime")
 
@@ -154,6 +157,30 @@ class AgentRuntime:
             summarizer=self.summarize_task_result,
         )
         self.web_channel = WebChannel(self.channel_target)
+
+        def _on_voice_doa_updated(event: Event) -> None:
+            payload = event.payload or {}
+            if not payload.get("available"):
+                return
+            adj = payload.get("adjusted_doa_deg")
+            raw = payload.get("doa_deg")
+            if adj is None and raw is None:
+                return
+            sampled_at = payload.get("sampled_at")
+            wall_time = payload.get("wall_time")
+            self.robot_runtime.world.record_live_doa(
+                UtteranceDoaRecord(
+                    utterance_id="live_poll",
+                    doa_deg=int(raw) if raw is not None else int(adj),
+                    adjusted_doa_deg=int(adj) if adj is not None else int(raw),
+                    speech_detected=bool(payload.get("speech_detected", False)),
+                    sampled_at=float(sampled_at) if sampled_at is not None else time.monotonic(),
+                    wall_time=float(wall_time) if wall_time is not None else time.time(),
+                    source="respeaker_live_poll",
+                )
+            )
+
+        self.event_bus.subscribe("voice.doa_updated", _on_voice_doa_updated)
 
         self._started = False
 
@@ -404,12 +431,30 @@ class AgentRuntime:
         auto_confirm: bool = False,
         wait_for_completion: bool = False,
         on_reply_delta: Callable[[str], Any] | None = None,
+        utterance_id: str | None = None,
+        doa_deg: int | None = None,
+        wake_word: str | None = None,
     ) -> dict[str, Any]:
+        del wake_word
         channel = "voice" if modality == "voice" else ("cli" if modality == "cli" else "web")
+        utt_id = utterance_id
+        if doa_deg is not None:
+            utt_id = utt_id or f"utt_{uuid.uuid4().hex[:10]}"
+            self.robot_runtime.world.record_utterance_doa(
+                UtteranceDoaRecord(
+                    utterance_id=utt_id,
+                    doa_deg=doa_deg,
+                    adjusted_doa_deg=doa_deg,
+                    speech_detected=True,
+                    sampled_at=time.monotonic(),
+                )
+            )
         result = await self.agent_gateway.handle_turn(
             text,
             session_id=session_id,
             channel=channel,
+            utterance_id=utt_id,
+            doa_deg=doa_deg,
             auto_confirm=auto_confirm,
             wait_for_completion=wait_for_completion,
             on_reply_delta=on_reply_delta,

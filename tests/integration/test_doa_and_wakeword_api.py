@@ -210,3 +210,185 @@ def test_openwakeword_api_test_upload_download_and_voice_gating(
         assert r_woken["woken"] is True
         assert r_woken["wake_word"] == "hey_jarvis"
         assert r_woken["wake_match"]["score"] == pytest.approx(0.91)
+
+
+@pytest.mark.asyncio
+async def test_voice_pipeline_forwards_doa_to_world_state_and_context(tmp_path: Path) -> None:
+    cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "doa_forward_test.db")
+    cfg.voice.wake_word_enabled = False
+    rt = AgentRuntime(config=cfg, root_dir=REPO_ROOT, motion_step_delay_sec=0.005)
+    await rt.start()
+    try:
+        captured_turns: list[dict[str, object]] = []
+        orig_handle_turn = rt.agent_gateway.handle_turn
+
+        async def _spy_handle_turn(*args, **kwargs):
+            captured_turns.append(
+                {
+                    "doa_deg": kwargs.get("doa_deg"),
+                    "utterance_id": kwargs.get("utterance_id"),
+                }
+            )
+            return await orig_handle_turn(*args, **kwargs)
+
+        rt.agent_gateway.handle_turn = _spy_handle_turn  # type: ignore[method-assign]
+
+        # 1. Non-streaming path via VoiceChannel._shim (matches hardware live listening shim)
+        res1 = await rt.voice_channel.pipeline.process_voice_turn(
+            rt.voice_channel._shim,  # type: ignore[arg-type]
+            transcript_hint="现在声源方位角是多少度？",
+            session_id="doa_sess",
+            synthesize=False,
+            doa_deg=354,
+            wake_word="hey_jarvis",
+        )
+        assert res1["woken"] is True
+        assert res1["doa_deg"] == 354
+        assert captured_turns[-1]["doa_deg"] == 354
+        utt1 = captured_turns[-1]["utterance_id"]
+        assert isinstance(utt1, str) and utt1.startswith("utt_")
+
+        latest = rt.robot_runtime.world.snapshot().latest_doa
+        assert latest is not None
+        assert latest.utterance_id == utt1
+        assert latest.adjusted_doa_deg == 354
+        assert latest.speech_detected is True
+        looked_up = rt.robot_runtime.world.lookup_utterance_doa(utt1)
+        assert looked_up is not None and looked_up.adjusted_doa_deg == 354
+
+        # Verify robot_state(scope="world") and ContextBuilder both expose fresh latest_doa
+        world_tool = await rt.robot_runtime.call_tool("robot_state", {"scope": "world"})
+        assert world_tool.ok is True
+        assert world_tool.data["latest_doa"]["adjusted_doa_deg"] == 354
+        assert world_tool.data["latest_doa"]["fresh"] is True
+        assert world_tool.data["latest_doa"]["age_sec"] >= 0.0
+
+        # 2. Streaming TTS path (on_audio_chunk provided, as used by HardwareAudioController)
+        streamed_chunks: list[bytes] = []
+
+        async def _on_chunk(raw: bytes, _mime: str) -> None:
+            streamed_chunks.append(raw)
+
+        res2 = await rt.voice_channel.pipeline.process_voice_turn(
+            rt.voice_channel._shim,  # type: ignore[arg-type]
+            transcript_hint="你好",
+            session_id="doa_sess",
+            synthesize=True,
+            on_audio_chunk=_on_chunk,
+            doa_deg=128,
+            wake_word="hey_jarvis",
+        )
+        assert res2["woken"] is True
+        assert captured_turns[-1]["doa_deg"] == 128
+        latest2 = rt.robot_runtime.world.snapshot().latest_doa
+        assert latest2 is not None and latest2.adjusted_doa_deg == 128
+
+        # 3. Direct AgentRuntime.handle_user_input also binds DoA cleanly
+        await rt.handle_user_input(
+            "现在几点了",
+            session_id="doa_sess",
+            modality="voice",
+            doa_deg=42,
+        )
+        assert captured_turns[-1]["doa_deg"] == 42
+        latest3 = rt.robot_runtime.world.snapshot().latest_doa
+        assert latest3 is not None and latest3.adjusted_doa_deg == 42
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_live_doa_poll_syncs_world_without_clobbering_utterance_doa(tmp_path: Path) -> None:
+    import time
+
+    from rebot_agent.world.models import UtteranceDoaRecord
+
+    cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "doa_live_sync_test.db")
+    rt = AgentRuntime(config=cfg, root_dir=REPO_ROOT, motion_step_delay_sec=0.005)
+    await rt.start()
+    try:
+        t0 = time.monotonic()
+        # 1. Initial ambient poll populates latest_doa so text queries see live DoA immediately
+        await rt.event_bus.publish(
+            "voice.doa_updated",
+            {
+                "available": True,
+                "doa_deg": 9,
+                "adjusted_doa_deg": 9,
+                "speech_detected": False,
+                "sampled_at": t0,
+                "wall_time": time.time(),
+            },
+            source="respeaker_doa",
+        )
+        snap1 = rt.robot_runtime.world.snapshot()
+        assert snap1.latest_doa is not None
+        assert snap1.latest_doa.adjusted_doa_deg == 9
+        assert snap1.latest_doa.source == "respeaker_live_poll"
+
+        # 2. Spoken utterance DoA binds to utterance_id and overrides ambient poll
+        rt.robot_runtime.world.record_utterance_doa(
+            UtteranceDoaRecord(
+                utterance_id="utt_speak_1",
+                doa_deg=354,
+                adjusted_doa_deg=354,
+                speech_detected=True,
+                sampled_at=t0 + 0.5,
+            )
+        )
+        # 3. Ambient silence poll must NOT overwrite the fresh spoken utterance DoA
+        await rt.event_bus.publish(
+            "voice.doa_updated",
+            {
+                "available": True,
+                "doa_deg": 12,
+                "adjusted_doa_deg": 12,
+                "speech_detected": False,
+                "sampled_at": t0 + 1.0,
+                "wall_time": time.time(),
+            },
+            source="respeaker_doa",
+        )
+        snap2 = rt.robot_runtime.world.snapshot()
+        assert snap2.latest_doa is not None
+        assert snap2.latest_doa.utterance_id == "utt_speak_1"
+        assert snap2.latest_doa.adjusted_doa_deg == 354
+
+        # 4. Speech poll within protection window (<3s) also keeps utterance binding intact
+        await rt.event_bus.publish(
+            "voice.doa_updated",
+            {
+                "available": True,
+                "doa_deg": 180,
+                "adjusted_doa_deg": 180,
+                "speech_detected": True,
+                "sampled_at": t0 + 1.5,
+                "wall_time": time.time(),
+            },
+            source="respeaker_doa",
+        )
+        assert rt.robot_runtime.world.snapshot().latest_doa.adjusted_doa_deg == 354  # type: ignore[union-attr]
+
+        # 5. After protection window (>3s), new speech updates latest_doa without evicting utt_speak_1
+        await rt.event_bus.publish(
+            "voice.doa_updated",
+            {
+                "available": True,
+                "doa_deg": 180,
+                "adjusted_doa_deg": 180,
+                "speech_detected": True,
+                "sampled_at": t0 + 5.0,
+                "wall_time": time.time(),
+            },
+            source="respeaker_doa",
+        )
+        snap3 = rt.robot_runtime.world.snapshot()
+        assert snap3.latest_doa is not None
+        assert snap3.latest_doa.adjusted_doa_deg == 180
+        assert rt.robot_runtime.world.lookup_utterance_doa("utt_speak_1") is not None
+    finally:
+        await rt.stop()

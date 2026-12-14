@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Crosshair,
@@ -7,6 +7,7 @@ import {
   PlugZap,
   Radar,
   RefreshCw,
+  SlidersHorizontal,
   Unlock,
 } from "lucide-react";
 import { api, type ArmMotorsDiagnostics } from "../api/client";
@@ -19,6 +20,9 @@ export const ArmMotorsPanel: React.FC<Props> = ({ onRefreshGlobal }) => {
   const [diag, setDiag] = useState<ArmMotorsDiagnostics | null>(null);
   const [selectedPort, setSelectedPort] = useState<string>("auto");
   const [busy, setBusy] = useState(false);
+  const [speedSaving, setSpeedSaving] = useState(false);
+  const [speedDraft, setSpeedDraft] = useState<number | null>(null);
+  const isDraggingSpeedRef = useRef(false);
   const [armSupportedConfirmed, setArmSupportedConfirmed] = useState(false);
   const [notice, setNotice] = useState<{ kind: "ok" | "err" | "warn"; text: string } | null>(null);
 
@@ -26,6 +30,9 @@ export const ArmMotorsPanel: React.FC<Props> = ({ onRefreshGlobal }) => {
     try {
       const data = await api.getArmMotors();
       setDiag(data);
+      if (data.speed_config && !isDraggingSpeedRef.current) {
+        setSpeedDraft(data.speed_config.default_joint_velocity_rad_s);
+      }
     } catch {
       // Keep previous snapshot during transient network hiccups
     }
@@ -132,8 +139,40 @@ export const ArmMotorsPanel: React.FC<Props> = ({ onRefreshGlobal }) => {
     }
   };
 
+  const handleCommitSpeed = async (targetRadS: number) => {
+    setSpeedSaving(true);
+    setNotice(null);
+    try {
+      const res = await api.updateArmSpeed(targetRadS);
+      setDiag(res.diagnostics);
+      setSpeedDraft(res.speed_config.default_joint_velocity_rad_s);
+      setNotice({ kind: res.ok ? "ok" : "err", text: res.message });
+      onRefreshGlobal();
+    } catch (err) {
+      setNotice({ kind: "err", text: `更新运动速度失败：${String(err)}` });
+      if (diag?.speed_config) {
+        setSpeedDraft(diag.speed_config.default_joint_velocity_rad_s);
+      }
+    } finally {
+      isDraggingSpeedRef.current = false;
+      setSpeedSaving(false);
+    }
+  };
+
   const motors = diag?.motors || [];
   const gripperMotor = motors.find((m) => m.name === "gripper");
+  const speedCfg = diag?.speed_config;
+  const minVel = speedCfg?.min_joint_velocity_rad_s ?? 0.1;
+  const maxVel = speedCfg?.max_safe_joint_velocity_rad_s ?? 0.9;
+  const activeVel = speedDraft ?? speedCfg?.default_joint_velocity_rad_s ?? 0.45;
+  const activeDegS = (activeVel * 180) / Math.PI;
+  const activePct = Math.round((activeVel / Math.max(maxVel, 0.01)) * 100);
+  const speedPresets = [
+    { label: "超慢", val: Math.min(maxVel, 0.25) },
+    { label: "标准", val: Math.min(maxVel, 0.45) },
+    { label: "较快", val: Math.min(maxVel, 0.65) },
+    { label: "上限", val: maxVel },
+  ].filter((item, idx, arr) => idx === arr.findIndex((other) => Math.abs(other.val - item.val) < 0.01));
 
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-xs space-y-3">
@@ -355,6 +394,84 @@ export const ArmMotorsPanel: React.FC<Props> = ({ onRefreshGlobal }) => {
             )}
           </tbody>
         </table>
+      </div>
+
+      {/* Motion Speed Slider Control */}
+      <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <SlidersHorizontal className="h-3.5 w-3.5 text-sky-400" />
+            <span className="font-semibold text-slate-200">
+              机械臂运动基准速度调节 (Joint Velocity)
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+            <span className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-sky-200 font-semibold">
+              {activeVel.toFixed(2)} rad/s ({activeDegS.toFixed(1)}°/s · {activePct}%)
+            </span>
+            <span className="text-[10px] text-slate-400">
+              安全范围: {minVel.toFixed(2)} ~ {maxVel.toFixed(2)} rad/s
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <input
+            type="range"
+            aria-label="机械臂基准关节速度"
+            min={minVel}
+            max={maxVel}
+            step={0.05}
+            disabled={speedSaving}
+            value={Math.min(maxVel, Math.max(minVel, activeVel))}
+            onPointerDown={() => {
+              isDraggingSpeedRef.current = true;
+            }}
+            onChange={(e) => {
+              isDraggingSpeedRef.current = true;
+              setSpeedDraft(Number(e.target.value));
+            }}
+            onPointerUp={(e) => {
+              const v = Number((e.target as HTMLInputElement).value);
+              void handleCommitSpeed(v);
+            }}
+            onPointerCancel={() => {
+              isDraggingSpeedRef.current = false;
+            }}
+            onKeyUp={(e) => {
+              const v = Number((e.target as HTMLInputElement).value);
+              void handleCommitSpeed(v);
+            }}
+            className="h-2 flex-1 min-w-[180px] cursor-pointer accent-sky-500"
+          />
+          <div className="flex flex-wrap items-center gap-1.5">
+            {speedPresets.map((p) => {
+              const selected = Math.abs(activeVel - p.val) < 0.02;
+              return (
+                <button
+                  key={p.label}
+                  type="button"
+                  disabled={speedSaving}
+                  onClick={() => {
+                    setSpeedDraft(p.val);
+                    void handleCommitSpeed(p.val);
+                  }}
+                  className={`rounded border px-2 py-1 font-mono text-[10px] transition ${
+                    selected
+                      ? "border-sky-400 bg-sky-500/20 text-sky-200"
+                      : "border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700"
+                  } disabled:opacity-40`}
+                >
+                  {p.label} {p.val.toFixed(2)}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <p className="text-[10px] text-slate-400">
+          滑动松手即时生效并持久化，同时作用于普通关节/位姿运动及 NanoTrack 实时视觉跟拍（系统自动对齐电机限速与视觉伺服速率，受硬件安全上限保护）。
+        </p>
       </div>
 
       {/* Zero Calibration & Torque Control Bar */}

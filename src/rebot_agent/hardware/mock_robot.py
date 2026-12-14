@@ -4,9 +4,11 @@ fault injection, and deterministic contract/scenario testing.
 
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from rebot_agent.core.config import AppConfig, PeripheralConfig
@@ -54,8 +56,19 @@ class MockRobotAdapter(RobotAdapter):
     feedback, and deterministic fault injection for 2A & Phase 4 verification.
     """
 
-    def __init__(self, config: AppConfig, *, motion_step_delay_sec: float = 0.01) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        motion_step_delay_sec: float = 0.01,
+        root_dir: str | Path | None = None,
+    ) -> None:
         self._config = config
+        self._root_dir = Path(root_dir) if root_dir is not None else Path.cwd()
+        data_path = Path(self._config.system.data_dir)
+        self._data_dir = data_path if data_path.is_absolute() else (self._root_dir / data_path)
+        self._motion_speed_file = self._data_dir / "b601_motion_speed.json"
+        self._load_persisted_motion_speed()
         self._lock = threading.RLock()
         self._online = False
         self._motion_step_delay_sec = motion_step_delay_sec
@@ -942,8 +955,90 @@ class MockRobotAdapter(RobotAdapter):
             "gripper_closed_rad": round(g_closed, 4),
             "gripper_open_rad": round(g_open, 4),
             "gripper_open_ratio": grip.open_ratio,
+            "speed_config": self.get_motion_speed_config(),
             "ee_pose": arm.ee_pose.model_dump(),
             "motors": motors,
+        }
+
+    def _max_safe_joint_vel(self) -> float:
+        t = dict(self._config.hardware.transport or {})
+        lim = float(self._config.hardware.arm_limits.max_joint_velocity_rad_s)
+        return max(0.10, min(lim, float(t.get("max_safe_joint_velocity_rad_s", min(lim, 1.00)))))
+
+    def _default_safe_joint_vel(self) -> float:
+        t = dict(self._config.hardware.transport or {})
+        raw = float(t.get("default_joint_velocity_rad_s", 0.45))
+        return max(0.10, min(self._max_safe_joint_vel(), raw))
+
+    def _load_persisted_motion_speed(self) -> None:
+        if not self._motion_speed_file.exists():
+            return
+        try:
+            raw = json.loads(self._motion_speed_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and "default_joint_velocity_rad_s" in raw:
+                val = float(raw["default_joint_velocity_rad_s"])
+                if math.isfinite(val):
+                    clamped = max(0.10, min(self._max_safe_joint_vel(), val))
+                    t = dict(self._config.hardware.transport or {})
+                    t["default_joint_velocity_rad_s"] = round(clamped, 3)
+                    self._config.hardware.transport = t
+        except Exception:
+            pass
+
+    def _save_persisted_motion_speed(self) -> None:
+        try:
+            self._motion_speed_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "default_joint_velocity_rad_s": round(self._default_safe_joint_vel(), 3),
+                "updated_at": time.time(),
+            }
+            self._motion_speed_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def get_motion_speed_config(self) -> dict[str, Any]:
+        default_v = self._default_safe_joint_vel()
+        max_v = self._max_safe_joint_vel()
+        hard_lim = float(self._config.hardware.arm_limits.max_joint_velocity_rad_s)
+        return {
+            "default_joint_velocity_rad_s": round(default_v, 3),
+            "default_joint_velocity_deg_s": round(math.degrees(default_v), 1),
+            "min_joint_velocity_rad_s": 0.10,
+            "max_safe_joint_velocity_rad_s": round(max_v, 3),
+            "hard_limit_joint_velocity_rad_s": round(hard_lim, 3),
+            "speed_percent": int(round(default_v / max(max_v, 0.01) * 100)),
+        }
+
+    def set_motion_speed_config(
+        self,
+        *,
+        default_joint_velocity_rad_s: float,
+    ) -> dict[str, Any]:
+        req = float(default_joint_velocity_rad_s)
+        if not math.isfinite(req):
+            return {
+                "ok": False,
+                "message": "关节速度参数无效。",
+                "speed_config": self.get_motion_speed_config(),
+                "diagnostics": self.read_motor_diagnostics(),
+            }
+        max_v = self._max_safe_joint_vel()
+        clamped = round(max(0.10, min(max_v, req)), 3)
+        with self._lock:
+            t = dict(self._config.hardware.transport or {})
+            t["default_joint_velocity_rad_s"] = clamped
+            self._config.hardware.transport = t
+        self._save_persisted_motion_speed()
+        cfg = self.get_motion_speed_config()
+        clamp_note = f"（已按安全上限 {max_v:.2f} rad/s 自动限幅）" if abs(clamped - req) > 1e-3 else ""
+        return {
+            "ok": True,
+            "speed_config": cfg,
+            "message": (
+                f"已更新仿真机械臂基准关节速度为 {clamped:.2f} rad/s（{cfg['default_joint_velocity_deg_s']:.1f}°/s）"
+                f"并持久化保存{clamp_note}。"
+            ),
+            "diagnostics": self.read_motor_diagnostics(),
         }
 
     def set_torque_enabled(self, enabled: bool) -> dict[str, Any]:

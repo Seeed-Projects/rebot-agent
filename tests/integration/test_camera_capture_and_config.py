@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from pathlib import Path
 
 import httpx2
@@ -187,7 +188,7 @@ def test_hardware_camera_usb_device_config_persistence_and_capture_rest_api(tmp_
         assert client.get("/api/v1/hardware/camera/captures/not_found.jpg").status_code == 404
         assert client.get("/api/v1/hardware/camera/captures/secret.txt").status_code == 400
 
-        # 3. Update USB camera device index to /dev/video4 (usb_mono, 1280x720) -> persisted to disk!
+        # 3. Update USB camera device index to /dev/video4 (usb_mono, 1280x720@30fps) -> persisted to disk!
         r_put = client.put(
             "/api/v1/hardware/camera",
             json={
@@ -196,18 +197,24 @@ def test_hardware_camera_usb_device_config_persistence_and_capture_rest_api(tmp_
                 "right_device": 5,
                 "width": 1280,
                 "height": 720,
+                "fps": 30,
             },
         )
         assert r_put.status_code == 200
-        put_cfg = r_put.json()["camera_config"]
+        put_body = r_put.json()
+        put_cfg = put_body["camera_config"]
         assert put_cfg["camera_mode"] == "monocular"
         assert put_cfg["source_type"] == "usb_mono"
         assert put_cfg["left_device"] == 4
         assert put_cfg["right_device"] == 5
         assert put_cfg["width"] == 1280
         assert put_cfg["height"] == 720
+        assert put_cfg["fps"] == 30
+        assert put_body["camera_stats"]["configured_fps"] == 30
+        assert put_body["camera_stats"]["configured_width"] == 1280
+        assert put_body["camera_stats"]["configured_height"] == 720
 
-    # 4. Restart runtime -> USB device index 4 & usb_mono persist cleanly!
+    # 4. Restart runtime -> USB device index 4, usb_mono & 30fps persist cleanly!
     rt2 = _make_agent_runtime(tmp_path)
     app2 = create_app(runtime=rt2, root_dir=REPO_ROOT, start_mcp_http=False)
     with TestClient(app2) as client2:
@@ -219,6 +226,64 @@ def test_hardware_camera_usb_device_config_persistence_and_capture_rest_api(tmp_
         assert cfg2["left_device"] == 4
         assert cfg2["width"] == 1280
         assert cfg2["height"] == 720
+        assert cfg2["fps"] == 30
+
+
+def test_hardware_arm_speed_slider_api_clamp_and_persistence(tmp_path: Path) -> None:
+    """Verify PUT /api/v1/hardware/arm/speed updates speed, clamps to hard ceiling & persists."""
+    rt1 = _make_agent_runtime(tmp_path)
+    app1 = create_app(runtime=rt1, root_dir=REPO_ROOT, start_mcp_http=False)
+    with TestClient(app1) as client1:
+        r0 = client1.get("/api/v1/hardware/arm/motors")
+        assert r0.status_code == 200
+        scfg0 = r0.json()["speed_config"]
+        assert scfg0["min_joint_velocity_rad_s"] == pytest.approx(0.10)
+        assert scfg0["default_joint_velocity_rad_s"] <= scfg0["max_safe_joint_velocity_rad_s"]
+
+        # Adjust speed to 0.70 rad/s
+        r1 = client1.put("/api/v1/hardware/arm/speed", json={"default_joint_velocity_rad_s": 0.70})
+        assert r1.status_code == 200
+        body1 = r1.json()
+        assert body1["ok"] is True
+        assert body1["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(0.70, abs=1e-3)
+        assert body1["diagnostics"]["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(0.70, abs=1e-3)
+
+        # Request above max_safe -> strictly clamped to max_safe_joint_velocity_rad_s
+        r_hi = client1.put("/api/v1/hardware/arm/speed", json={"default_joint_velocity_rad_s": 1.90})
+        assert r_hi.status_code == 200
+        max_safe = r_hi.json()["speed_config"]["max_safe_joint_velocity_rad_s"]
+        assert r_hi.json()["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(max_safe, abs=1e-3)
+
+        # Set to 0.65 rad/s and verify persistence across restart
+        r_set = client1.put("/api/v1/hardware/arm/speed", json={"default_joint_velocity_rad_s": 0.65})
+        assert r_set.status_code == 200
+
+    rt2 = _make_agent_runtime(tmp_path)
+    app2 = create_app(runtime=rt2, root_dir=REPO_ROOT, start_mcp_http=False)
+    with TestClient(app2) as client2:
+        r_after = client2.get("/api/v1/hardware/arm/motors")
+        assert r_after.status_code == 200
+        assert r_after.json()["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(0.65, abs=1e-3)
+
+
+def test_camera_live_stream_stats_measures_resolution_and_fps(tmp_path: Path) -> None:
+    """Verify StereoCameraManager records actual resolution & measured FPS across consecutive captures."""
+    rt = _make_agent_runtime(tmp_path)
+    cam = rt.calibration.camera
+    cam.update_config({"source_type": "mock_mono", "width": 640, "height": 480, "fps": 30})
+    assert cam.get_live_stream_stats()["has_live_frame"] is False
+
+    cam.capture_frames()
+    time.sleep(0.04)
+    cam.capture_frames()
+    stats = cam.get_live_stream_stats()
+    assert stats["has_live_frame"] is True
+    assert stats["actual_width"] == 640
+    assert stats["actual_height"] == 480
+    assert stats["configured_fps"] == 30
+    assert stats["reported_fps"] == 30.0
+    assert stats["measured_fps"] > 0.0
+    assert stats["stream_active"] is True
 
 
 @pytest.mark.asyncio

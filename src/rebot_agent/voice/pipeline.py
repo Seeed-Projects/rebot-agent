@@ -398,6 +398,44 @@ class VoicePipeline:
             self._is_speaking = False
         return chunks, first_resp_ms
 
+    @staticmethod
+    async def _invoke_handle_user_input(
+        runtime: Any,
+        text: str,
+        *,
+        session_id: str,
+        modality: str,
+        auto_confirm: bool,
+        wait_for_completion: bool,
+        on_reply_delta: Callable[[str], Any] | None = None,
+        utterance_id: str | None = None,
+        doa_deg: int | None = None,
+        wake_word: str | None = None,
+    ) -> dict[str, Any]:
+        fn = runtime.handle_user_input
+        kwargs: dict[str, Any] = {
+            "session_id": session_id,
+            "modality": modality,
+            "auto_confirm": auto_confirm,
+            "wait_for_completion": wait_for_completion,
+        }
+        if on_reply_delta is not None:
+            kwargs["on_reply_delta"] = on_reply_delta
+        optional_extra = {
+            "utterance_id": utterance_id,
+            "doa_deg": doa_deg,
+            "wake_word": wake_word,
+        }
+        try:
+            params = inspect.signature(fn).parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            for key, val in optional_extra.items():
+                if accepts_var_kw or key in params:
+                    kwargs[key] = val
+        except (TypeError, ValueError):
+            kwargs.update(optional_extra)
+        return await fn(text, **kwargs)
+
     async def process_voice_turn(
         self,
         runtime: AgentRuntime,
@@ -411,6 +449,7 @@ class VoicePipeline:
         synthesize: bool = True,
         wake_verified: bool = False,
         wake_word: str | None = None,
+        utterance_id: str | None = None,
         doa_deg: int | None = None,
         stt_result: SttResult | None = None,
         on_audio_chunk: Callable[[bytes, str], Any] | None = None,
@@ -532,13 +571,17 @@ class VoicePipeline:
 
             tts_task = asyncio.create_task(_tts_consumer(), name="voice-tts-stream")
             try:
-                interaction = await runtime.handle_user_input(
+                interaction = await self._invoke_handle_user_input(
+                    runtime,
                     text,
                     session_id=session_id,
                     modality="voice",
                     auto_confirm=auto_confirm,
                     wait_for_completion=wait_for_completion,
                     on_reply_delta=_on_reply_delta,
+                    utterance_id=utterance_id,
+                    doa_deg=doa_deg,
+                    wake_word=wake_word,
                 )
                 reply = interaction.get("reply", "")
                 if on_reply is not None:
@@ -566,12 +609,16 @@ class VoicePipeline:
                     await asyncio.gather(tts_task, return_exceptions=True)
                 self._is_speaking = False
         else:
-            interaction = await runtime.handle_user_input(
+            interaction = await self._invoke_handle_user_input(
+                runtime,
                 text,
                 session_id=session_id,
                 modality="voice",
                 auto_confirm=auto_confirm,
                 wait_for_completion=wait_for_completion,
+                utterance_id=utterance_id,
+                doa_deg=doa_deg,
+                wake_word=wake_word,
             )
             reply = interaction.get("reply", "")
             if on_reply is not None:

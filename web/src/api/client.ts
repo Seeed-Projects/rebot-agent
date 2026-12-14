@@ -213,8 +213,23 @@ export interface UsbVideoDevice {
   label: string;
 }
 
+export interface CameraLiveStats {
+  configured_width: number;
+  configured_height: number;
+  configured_fps: number;
+  actual_width: number;
+  actual_height: number;
+  has_live_frame: boolean;
+  reported_fps: number;
+  measured_fps: number;
+  fourcc: string;
+  stream_active: boolean;
+  last_frame_age_sec: number | null;
+}
+
 export interface HardwareCameraStatus {
   camera_config: CameraStreamConfig;
+  camera_stats?: CameraLiveStats;
   usb_devices: UsbVideoDevice[];
   camera_installed: boolean;
   camera_status: string;
@@ -227,6 +242,7 @@ export interface CameraCaptureToolResponse {
   error_code: string;
   message: string;
   latency_ms?: number;
+  camera_stats?: CameraLiveStats;
   data: {
     source?: string;
     camera_mode?: string;
@@ -234,6 +250,11 @@ export interface CameraCaptureToolResponse {
     device?: number | null;
     width?: number;
     height?: number;
+    capture_width?: number;
+    capture_height?: number;
+    reported_fps?: number;
+    measured_fps?: number;
+    fourcc?: string;
     mime_type?: string;
     bytes_size?: number;
     live?: boolean;
@@ -1237,6 +1258,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ endpoint, rad: rad ?? null }),
     }),
+  updateArmSpeed: (default_joint_velocity_rad_s: number) =>
+    request<{
+      ok: boolean;
+      speed_config: ArmMotionSpeedConfig;
+      message: string;
+      diagnostics: ArmMotorsDiagnostics;
+    }>("/api/v1/hardware/arm/speed", {
+      method: "PUT",
+      body: JSON.stringify({ default_joint_velocity_rad_s }),
+    }),
   getHardwareCamera: () => request<HardwareCameraStatus>("/api/v1/hardware/camera"),
   updateHardwareCamera: (payload: Partial<CameraStreamConfig>) =>
     request<HardwareCameraStatus & { ok: boolean }>("/api/v1/hardware/camera", {
@@ -1655,6 +1686,15 @@ export interface ArmMotorItem {
   within_limits: boolean;
 }
 
+export interface ArmMotionSpeedConfig {
+  default_joint_velocity_rad_s: number;
+  default_joint_velocity_deg_s: number;
+  min_joint_velocity_rad_s: number;
+  max_safe_joint_velocity_rad_s: number;
+  hard_limit_joint_velocity_rad_s: number;
+  speed_percent: number;
+}
+
 export interface ArmMotorsDiagnostics {
   adapter: string;
   is_simulation: boolean;
@@ -1669,6 +1709,7 @@ export interface ArmMotorsDiagnostics {
   gripper_closed_rad: number;
   gripper_open_rad: number;
   gripper_open_ratio: number;
+  speed_config?: ArmMotionSpeedConfig;
   ee_pose: {
     x: number;
     y: number;
