@@ -182,7 +182,8 @@ class ToolRegistry:
                     "type": "boolean",
                     "default": False,
                     "description": (
-                        "是否等待机械臂动作完成并返回后置传感核验结果；false 则立即返回 task_id（非阻塞）。"
+                        "是否等待动作完成并返回后置传感核验结果；单步动作（如复位/折叠/俯视/平视/微调/开合夹爪/表情）建议传 true 一次等到位；"
+                        "仅需要非阻塞返回 task_id 时传 false（切勿传 false 后循环轮询 task_control status）。"
                     ),
                 }
             input_schema = {**input_schema, "properties": props}

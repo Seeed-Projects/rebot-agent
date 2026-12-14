@@ -15,7 +15,7 @@ vibe_rebot/
 ├── pyproject.toml             # Python 依赖（含 mcp, pydantic-ai-slim）、CLI 入口、Ruff & Pytest 配置
 ├── .env.example               # 环境变量模板（真实密钥禁止提交至 Git）
 ├── configs/                   # 静态出厂 YAML 配置模板（受版本控制）
-├── skills/builtin/            # 内置 SKILL.md 知识与 workflow.json 声明式工作流库
+├── skills/builtin/            # 内置技能库：知识/工作流技能 + 自包含垂类技能包（如 b601-emotion/ 含 SKILL.md、skill.py、player.py、motions/）
 ├── data/                      # 运行时持久化目录（用户数据，测试严禁直接读写！）
 ├── docs/                      # 工程治理与接口规范文档（含 architecture_diagram.html 与 assets/architecture_{en,zh}.svg）
 ├── examples/                  # 示例远端技能商店（Skill Hub）及示例插件包
@@ -42,6 +42,7 @@ src/rebot_agent/
 │   ├── secrets.py             # Fernet 静态加密 SecretStore & 全局脱敏（含 rbt_ses_/rbt_ext_ Token）
 │   ├── logging.py             # 脱敏日志处理器与环形内存日志缓冲
 │   ├── event_bus.py           # 带单调 sequence 的异步 + 线程安全发布/订阅 EventBus
+│   ├── stop_keywords.py       # 零 LLM 确定性停机词归一化分类器（急停/软停，防停靠位等误伤）
 │   ├── metrics.py             # 单调时钟延迟直方图、计数器与 CPU/RAM 采样
 │   └── runtime.py             # AgentRuntime 一体化组合 Facade（装配 RobotRuntime + MCP + Gateway + Channels）
 │
@@ -60,9 +61,10 @@ src/rebot_agent/
 │   │   ├── skill_tools.py     # skill_manage（list / load / read_resource / run_workflow）
 │   │   ├── memory_tools.py    # memory_manage（read / save / delete）
 │   │   └── builtin_tools.py   # 聚合注册入口
-│   └── skills/                # 渐进式 SKILL.md + workflow.json + 插件统一管理
+│   └── skills/                # 渐进式 SKILL.md + 自包含垂类技能包 + workflow.json + 插件统一管理
 │       ├── models.py          # SkillCatalogItem（含 required_hardware / available / missing_hardware）、SkillDocEntry
-│       └── manager.py         # SkillManager（目录扫描、传递硬件依赖推导、渐进加载、防路径穿越、工作流转 DAG、CRUD）
+│       ├── loader.py          # 自包含垂类包隔离命名空间加载器 (`_rebot_skill_pkg.<name>`) 与 AST 安全审计门禁
+│       └── manager.py         # SkillManager（目录扫描、自包含 BaseSkill 热发现/注册、传递硬件依赖推导、资源白名单隔离、工作流转 DAG）
 │
 ├── mcp_server/                # [独立 Robot MCP Server & 跨进程客户端]
 │   ├── auth.py                # McpTokenManager（临时会话 Token + 外部 SHA-256 哈希 Token 持久化）
@@ -78,13 +80,14 @@ src/rebot_agent/
 ├── memory/                    # [纯 Markdown 持久化记忆层 (MEMORY.md)]
 │   └── store.py               # MemoryStore（人类可直接编辑热重载、CJK+英文混合召回、Token 预算裁剪、去重与密钥脱敏）
 │
-├── agent/                     # [可插拔 Agent Harness 与编排网关]
-│   ├── models.py              # AgentStreamEvent、AgentTurnResult、HarnessHealth
-│   ├── base_adapter.py        # AgentAdapter ABC 与 HarnessRegistry（预留本地离线 LLM 扩展口）
-│   ├── gateway.py             # AgentGateway（会话串行/代次隔离、5步热切换、本地零LLM急停/软停、事件唤醒）
-│   ├── http_server.py         # 独立无前端 AgentGateway HTTP/SSE 服务（:8002）
+├── agent/                     # [三层协同双循环 Agent 编排层]
+│   ├── models.py              # AgentStreamEvent、AgentTurnResult、HarnessHealth、SubagentJob、SubagentStepTrace
+│   ├── base_adapter.py        # AgentAdapter ABC 与 HarnessRegistry（支持预算/工具裁剪/角色路由）
+│   ├── subagent.py            # Layer 2 SubagentManager（单活调度、实时步骤进度、Steering、停稳取消）与 ForegroundSubagentToolset
+│   ├── gateway.py             # AgentGateway（Layer 1 轻量主交互 + Layer 2 Subagent 读写分离、5步热切换、零LLM停机）
+│   ├── http_server.py         # 独立无前端 AgentGateway HTTP/SSE 服务（:8002，含 /agent/subagent/*）
 │   └── adapters/
-│       ├── pydantic_ai_adapter.py    # 默认 Harness：Pydantic AI + MCPToolset + ModelRouter BYOM 复用
+│       ├── pydantic_ai_adapter.py    # 默认 Harness：Pydantic AI + OpenAI Responses API 兼容 + CancellationToken 真中断 + 预算管控
 │       ├── claude_code_adapter.py    # Claude Code CLI（空沙箱 / --tools "" / --strict-mcp-config / stream-json）
 │       ├── codex_adapter.py          # Codex CLI（read-only 沙箱 / env 注入 REBOT_MCP_TOKEN / JSONL）
 │       └── external_bridge_adapter.py # External Agent（BYOA 纯 MCP / 可选 HTTP+SSE Bridge 转发）
@@ -100,10 +103,9 @@ src/rebot_agent/
 ├── safety/                    # [独立安全监督层] 60Hz 独立线程、MotionGuard、Watchdog（严禁导入上层）
 ├── calibration/               # [单目 / 双目与手眼标定层]
 ├── skills/                    # [底层 BaseSkill SDK、ObservationAdapter、.zip AST 审计包管理与 Remote Hub]
-│   ├── builtin/               # 6 大真实/混合内置技能（实机 & 仿真通用）
+│   ├── builtin/               # 5 大底座原语技能（实机 & 仿真通用；垂类自包含技能包见仓库顶层 skills/builtin/）
 │   │   ├── arm.py             # arm.control -> arm_control（home / park / look_desk / look_forward / move_relative / move_joints / move_to_pose）
 │   │   ├── gripper.py         # gripper.control -> gripper_control（open / close / half / set）
-│   │   ├── emotion/           # emotion.play -> play_emotion（B601-DM/RS 30Hz 烘焙 8 情绪肢体表达，含 assets/b601*.json）
 │   │   ├── interaction.py     # interaction.control -> interaction_control（turn_to_speaker / get_sound_direction）
 │   │   ├── vision.py          # vision.inspect -> vision_inspect（USB 摄像头抓拍 + VLM 识图 / 桌面观测）
 │   │   └── tracking/          # tracking.nanotrack -> track_visual_target（真实 ONNX NanoTrack 眼在手上伺服）

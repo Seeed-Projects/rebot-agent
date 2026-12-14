@@ -55,6 +55,14 @@ export const AgentPage: React.FC<{ onRefreshGlobal?: () => void }> = ({ onRefres
   const [endpointInput, setEndpointInput] = useState("");
   const [apiKeyInput, setApiKeyInput] = useState("");
 
+  // Dual-loop architecture settings (Layer 1 Foreground + Layer 2 Subagent)
+  const [dualLoopEnabled, setDualLoopEnabled] = useState(true);
+  const [fgModelInput, setFgModelInput] = useState("");
+  const [fgMaxSteps, setFgMaxSteps] = useState(4);
+  const [fgTimeoutSec, setFgTimeoutSec] = useState(20);
+  const [subMaxSteps, setSubMaxSteps] = useState(20);
+  const [subTimeoutSec, setSubTimeoutSec] = useState(120);
+
   // External MCP token creation
   const [tokenLabel, setTokenLabel] = useState("my-external-agent");
   const [tokenScope, setTokenScope] = useState<"read_only" | "standard" | "full_motion">("standard");
@@ -86,6 +94,12 @@ export const AgentPage: React.FC<{ onRefreshGlobal?: () => void }> = ({ onRefres
       const [ag, mcp] = await Promise.all([api.getAgentConfig(), api.getMcpStatus()]);
       setAgentCfg(ag);
       setMcpStatus(mcp);
+      setDualLoopEnabled(ag.config.dual_loop_enabled !== false);
+      setFgModelInput(ag.config.foreground_model || "");
+      setFgMaxSteps(ag.config.foreground_max_steps ?? 4);
+      setFgTimeoutSec(ag.config.foreground_timeout_sec ?? 20);
+      setSubMaxSteps(ag.config.subagent_default_max_steps ?? 20);
+      setSubTimeoutSec(ag.config.subagent_default_timeout_sec ?? 120);
       const selected = ag.harnesses.find((h) => h.harness_id === editingHarness) || ag.harnesses[0];
       if (selected) {
         setModelInput(selected.profile.model || "");
@@ -156,6 +170,25 @@ export const AgentPage: React.FC<{ onRefreshGlobal?: () => void }> = ({ onRefres
       setBanner({ kind: "err", text: `检测失败：${String(err)}` });
     } finally {
       setTestingId(null);
+    }
+  };
+
+  const handleSaveDualLoop = async () => {
+    setBanner(null);
+    try {
+      await api.updateAgentConfig({
+        dual_loop_enabled: dualLoopEnabled,
+        foreground_model: fgModelInput.trim(),
+        foreground_max_steps: fgMaxSteps,
+        foreground_timeout_sec: fgTimeoutSec,
+        subagent_default_max_steps: subMaxSteps,
+        subagent_default_timeout_sec: subTimeoutSec,
+      });
+      setBanner({ kind: "ok", text: "已保存三层协同（Layer 1 主 Agent + Layer 2 Subagent）配置。" });
+      await loadAll();
+      onRefreshGlobal?.();
+    } catch (err) {
+      setBanner({ kind: "err", text: `保存双循环配置失败：${String(err)}` });
     }
   };
 
@@ -453,6 +486,90 @@ export const AgentPage: React.FC<{ onRefreshGlobal?: () => void }> = ({ onRefres
               className="rounded-lg bg-sky-600 px-4 py-1.5 font-medium text-white hover:bg-sky-500"
             >
               保存 Harness 配置
+            </button>
+          </div>
+        </div>
+
+        {/* Three-Layer Dual-Loop Orchestration Config */}
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold text-slate-200">
+                三层协同 · 前后台双循环配置（Layer 1 主交互 + Layer 2 执行 Subagent）
+              </div>
+              <div className="text-[11px] text-slate-400">
+                主 Agent 固定走进程内轻量 Pydantic AI（只读 + subagent_control，默认复用模型池 chat/intent_fast 快路由），所有机械臂动作由上方激活的 Harness 作为后台 Subagent 独占执行。
+              </div>
+            </div>
+            <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={dualLoopEnabled}
+                onChange={(e) => setDualLoopEnabled(e.target.checked)}
+              />
+              启用双循环隔离
+            </label>
+          </div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
+            <label className="space-y-1 md:col-span-2">
+              <span className="text-slate-400">Layer 1 主 Agent 模型覆盖（可选）</span>
+              <input
+                value={fgModelInput}
+                onChange={(e) => setFgModelInput(e.target.value)}
+                placeholder="留空自动走模型池 chat / intent_fast 快路由"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">前台步数 / 超时(s)</span>
+              <div className="flex gap-1.5">
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={fgMaxSteps}
+                  onChange={(e) => setFgMaxSteps(Number(e.target.value) || 4)}
+                  className="w-1/2 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-slate-100"
+                />
+                <input
+                  type="number"
+                  min={5}
+                  max={120}
+                  value={fgTimeoutSec}
+                  onChange={(e) => setFgTimeoutSec(Number(e.target.value) || 20)}
+                  className="w-1/2 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-slate-100"
+                />
+              </div>
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Subagent 步数上限</span>
+              <input
+                type="number"
+                min={1}
+                max={60}
+                value={subMaxSteps}
+                onChange={(e) => setSubMaxSteps(Number(e.target.value) || 20)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Subagent 超时(s)</span>
+              <input
+                type="number"
+                min={10}
+                max={600}
+                value={subTimeoutSec}
+                onChange={(e) => setSubTimeoutSec(Number(e.target.value) || 120)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+              />
+            </label>
+          </div>
+          <div className="flex justify-end">
+            <button
+              onClick={() => void handleSaveDualLoop()}
+              className="rounded-lg bg-violet-600 px-4 py-1.5 font-medium text-white hover:bg-violet-500"
+            >
+              保存双循环配置
             </button>
           </div>
         </div>

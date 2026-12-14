@@ -203,6 +203,12 @@ skills:
 
 agent:
   active_harness: "pydantic_ai" # pydantic_ai | claude_code | codex | external_mcp
+  dual_loop_enabled: true # Layer 1 主交互 Agent + Layer 2 后台执行 Subagent 严格读写分离
+  foreground_model: "" # 留空则自动走模型池 chat / intent_fast 快路由
+  foreground_max_steps: 4
+  foreground_timeout_sec: 20.0
+  subagent_default_max_steps: 20
+  subagent_default_timeout_sec: 120.0
   prefer_plan_for_multi_step: true
   local_fast_stop_enabled: true
   wakeup_on_replan: true

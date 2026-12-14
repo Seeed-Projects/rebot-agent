@@ -47,6 +47,9 @@ class ContextBuilder:
         system_event: dict[str, Any] | None = None,
         loaded_skills: list[str] | None = None,
         exclude_latest_user_turn: bool = True,
+        role: str = "default",
+        subagent_snapshot: dict[str, Any] | None = None,
+        allowed_tool_names: set[str] | frozenset[str] | None = None,
     ) -> AgentContextBundle:
         """Assemble a complete, timestamped 6-section AgentContextBundle."""
         inputs = await self._state_source.fetch_context_inputs(
@@ -61,12 +64,29 @@ class ContextBuilder:
         system_prompt = build_system_prompt(
             channel=channel,
             custom_override=self._config.system_prompt_override,
+            role=role,
         )
 
-        # 2. Tool Definitions (hardware-aware)
-        tool_defs: list[dict[str, Any]] = list(inputs.get("tool_definitions") or [])
+        # 2. Tool Definitions (hardware-aware & role-scoped)
+        all_tool_defs: list[dict[str, Any]] = list(inputs.get("tool_definitions") or [])
         unavailable_tools: list[dict[str, Any]] = list(inputs.get("unavailable_tools") or [])
-        tool_guide = build_tool_usage_guide(tool_defs, unavailable_tools)
+        if allowed_tool_names is not None:
+            tool_defs = [t for t in all_tool_defs if str(t.get("name") or "") in allowed_tool_names]
+            if role == "foreground":
+                tool_defs.append(
+                    {
+                        "name": "subagent_control",
+                        "canonical_id": "agent.subagent_control",
+                        "execution_mode": "request_response",
+                        "safety_level": "low_risk",
+                        "side_effect_level": "reversible",
+                        "description": "派发、查进度、纠偏或中止后台机械臂任务。",
+                        "can_use_in_plan": False,
+                    }
+                )
+        else:
+            tool_defs = all_tool_defs
+        tool_guide = build_tool_usage_guide(tool_defs, unavailable_tools, role=role)
 
         # 3 & 4. Robot State & World State
         robot_state: dict[str, Any] = dict(inputs.get("robot_state") or {})
@@ -75,6 +95,8 @@ class ContextBuilder:
         # 5. Task Context
         task_context: dict[str, Any] = dict(inputs.get("task_context") or {})
         task_context["loaded_skills"] = list(loaded_skills or [])
+        if subagent_snapshot is not None:
+            task_context["subagent"] = subagent_snapshot
 
         # 6. User Instruction + bounded history
         raw_history = self._conversations.get_history(
@@ -111,6 +133,7 @@ class ContextBuilder:
         return AgentContextBundle(
             channel=channel,
             session_id=session_id,
+            role=role,
             system_prompt=system_prompt,
             tool_definitions=tool_defs,
             unavailable_tools=unavailable_tools,
@@ -119,6 +142,6 @@ class ContextBuilder:
             world_state=world_state,
             task_context=task_context,
             user_instruction=user_instruction,
-            skill_catalog=list(inputs.get("skill_catalog") or []),
+            skill_catalog=[] if role == "foreground" else list(inputs.get("skill_catalog") or []),
             persistent_memory=dict(inputs.get("persistent_memory") or {}),
         )

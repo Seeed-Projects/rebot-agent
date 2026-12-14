@@ -18,6 +18,7 @@ from rebot_agent.core.config import VoiceConfig
 from rebot_agent.core.event_bus import EventBus
 from rebot_agent.core.metrics import MetricsCollector
 from rebot_agent.core.secrets import SecretStore
+from rebot_agent.core.stop_keywords import classify_stop_intent
 from rebot_agent.models.presets import STT_VENDOR_PRESETS, TTS_VENDOR_PRESETS
 
 if TYPE_CHECKING:
@@ -462,7 +463,9 @@ class VoicePipeline:
             }
 
         # Optional wake-word gating (bypassed if already acoustically verified or auxiliary soft-stop keyword)
-        is_soft_stop = any(k in text.lower() for k in self._config.soft_stop_keywords)
+        is_soft_stop = (
+            classify_stop_intent(text, extra_soft_stop_keywords=self._config.soft_stop_keywords) is not None
+        )
         if self._config.wake_word_enabled and not wake_verified and not is_soft_stop:
             detected, cleaned = self._wake.detect(text, self._config.wake_words)
             if not detected:

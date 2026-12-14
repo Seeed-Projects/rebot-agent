@@ -18,6 +18,7 @@ import wave
 from collections import deque
 from typing import TYPE_CHECKING, Any
 
+from rebot_agent.core.stop_keywords import classify_stop_intent
 from rebot_agent.voice.providers import pcm16_rms
 from rebot_agent.voice.respeaker_doa import ReSpeakerDoaReader, ReSpeakerDoaReading
 from rebot_agent.voice.wakeword import OWW_CHUNK_BYTES
@@ -716,17 +717,18 @@ class HardwareAudioController:
         if in_dev:
             cmd.append(f"--device={in_dev}")
 
-        pending: asyncio.Queue[tuple[bytes, bool, str | None, int | None, LiveSttSession | None]] = (
-            asyncio.Queue(maxsize=2)
-        )
         announce_queue: asyncio.Queue[tuple[str, str, str | None, str]] = asyncio.Queue(maxsize=32)
         playback_lock = asyncio.Lock()
+        fg_turn_lock = asyncio.Lock()
         latest_step_by_task: dict[str, str] = {}
         finished_tasks: set[str] = set()
         suppressed_cancel_tasks: set[str] = set()
         reported_in_turn_tasks: set[str] = set()
         voice_initiated_tasks: set[str] = set()
-        worker: asyncio.Task[None] | None = None
+        voice_initiated_jobs: set[str] = set()
+        stt_tasks: set[asyncio.Task[None]] = set()
+        active_fg_task: asyncio.Task[None] | None = None
+        active_stop_task: asyncio.Task[None] | None = None
         announce_worker: asyncio.Task[None] | None = None
         doa_task: asyncio.Task[None] | None = None
         wake_reply_task: asyncio.Task[None] | None = None
@@ -737,6 +739,13 @@ class HardwareAudioController:
         playing = False
         wake_replying = False
         echo_guard_until_mono = 0.0
+
+        def has_active_turn() -> bool:
+            return bool(
+                (active_fg_task is not None and not active_fg_task.done())
+                or (active_stop_task is not None and not active_stop_task.done())
+                or stt_tasks
+            )
 
         def can_stream_stt() -> bool:
             return bool(
@@ -909,10 +918,27 @@ class HardwareAudioController:
             topic = getattr(event, "topic", "")
             if not isinstance(payload, dict):
                 return
+            cfg = voice_pipeline.config
+            if topic in ("agent.subagent_completed", "agent.subagent_failed"):
+                if not cfg.task_result_announce_enabled:
+                    return
+                if payload.get("waited_inline") or payload.get("has_running_robot_task"):
+                    return
+                if not payload.get("is_real_llm"):
+                    return
+                if str(payload.get("parent_session_id") or "") != session_id:
+                    return
+                job_id = str(payload.get("job_id") or "")
+                summary = str(payload.get("final_summary") or payload.get("error") or "").strip()
+                if not job_id or not summary:
+                    return
+                with contextlib.suppress(asyncio.QueueFull):
+                    announce_queue.put_nowait(("subagent_result", job_id, None, summary))
+                return
+
             task_id = str(payload.get("task_id") or "")
             if not task_id:
                 return
-            cfg = voice_pipeline.config
 
             if topic == "task.step_started":
                 total_steps = int(payload.get("total_steps") or 1)
@@ -993,11 +1019,16 @@ class HardwareAudioController:
                             continue
                         if step_id and latest_step_by_task.get(task_id) != step_id:
                             continue
-                        if in_speech or not pending.empty():
+                        if in_speech or has_active_turn():
                             continue
-                    elif kind == "task_result":
+                    elif kind in ("task_result", "subagent_result"):
                         if not cfg.task_result_announce_enabled:
                             continue
+                        # Wait briefly for any in-flight foreground ack turn to finish speaking
+                        # instead of silently dropping terminal result announcements.
+                        if active_fg_task is not None and not active_fg_task.done():
+                            with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                                await asyncio.wait_for(asyncio.shield(active_fg_task), timeout=8.0)
 
                     async with playback_lock:
                         if not self._listening:
@@ -1010,12 +1041,12 @@ class HardwareAudioController:
                                 step_id and latest_step_by_task.get(task_id) != step_id
                             ):
                                 continue
-                            if in_speech or not pending.empty():
+                            if in_speech or has_active_turn():
                                 continue
                         # Record feedback immediately for Web UI / conversation history
                         _record_task_feedback(kind, task_id, text)
                         spoke = False
-                        if not in_speech and pending.empty():
+                        if not in_speech and (kind != "task_step" or not has_active_turn()):
                             spoke = await _speak_proactive_text(text)
                         if (
                             kind == "task_result"
@@ -1024,179 +1055,273 @@ class HardwareAudioController:
                         ):
                             voice_initiated_tasks.discard(task_id)
                             refresh_awake_window()
+                        elif kind == "subagent_result" and (spoke or task_id in voice_initiated_jobs):
+                            voice_initiated_jobs.discard(task_id)
+                            refresh_awake_window()
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     logger.warning("Proactive task announcement failed (%s): %s", kind, exc)
                 finally:
                     announce_queue.task_done()
-                    if self._listening and not playing and not in_speech and pending.empty():
+                    if self._listening and not playing and not in_speech and not has_active_turn():
                         self._set_state(idle_listen_state())
 
-        async def process_turns() -> None:
+        async def _execute_voice_turn(
+            *,
+            wav_bytes: bytes,
+            stt_res: Any,
+            wake_verified: bool,
+            wake_word: str | None,
+            turn_doa: int | None,
+        ) -> None:
             nonlocal playing, echo_guard_until_mono
-            while True:
-                pcm, wake_verified, wake_word, turn_doa, active_live_stt = await pending.get()
-                self._set_state("processing")
-                turn_entry: dict[str, Any] | None = None
+            self._set_state("processing")
+            turn_entry: dict[str, Any] | None = None
 
-                def record_reply(
-                    transcript: str,
-                    reply: str,
-                    *,
-                    _doa: int | None = turn_doa,
-                    _wake: str | None = wake_word,
-                ) -> None:
-                    nonlocal turn_entry
-                    self._turns_count += 1
-                    self._last_transcript = transcript
-                    self._last_reply = reply
-                    entry: dict[str, Any] = {
-                        "id": self._turns_count,
-                        "transcript": self._last_transcript,
-                        "reply": self._last_reply,
-                        "kind": "dialogue",
-                    }
-                    if _doa is not None:
-                        entry["doa_deg"] = _doa
-                    if _wake:
-                        entry["wake_word"] = _wake
-                    self._turn_history.append(entry)
-                    turn_entry = entry
-                    self._last_error = ""
+            def record_reply(
+                transcript: str,
+                reply: str,
+                *,
+                _doa: int | None = turn_doa,
+                _wake: str | None = wake_word,
+            ) -> None:
+                nonlocal turn_entry
+                self._turns_count += 1
+                self._last_transcript = transcript
+                self._last_reply = reply
+                entry: dict[str, Any] = {
+                    "id": self._turns_count,
+                    "transcript": self._last_transcript,
+                    "reply": self._last_reply,
+                    "kind": "dialogue",
+                }
+                if _doa is not None:
+                    entry["doa_deg"] = _doa
+                if _wake:
+                    entry["wake_word"] = _wake
+                self._turn_history.append(entry)
+                turn_entry = entry
+                self._last_error = ""
 
-                player: StreamingAudioPlayer | None = None
-                turn_woken = False
-                async with playback_lock:
-                    try:
-                        live_stt_result = None
-                        if active_live_stt is not None:
-                            try:
-                                live_stt_result = await active_live_stt.finish()
-                            except asyncio.CancelledError:
-                                await active_live_stt.abort()
-                                raise
-                            except Exception as exc:
-                                logger.warning(
-                                    "Live streaming ASR failed (%s); falling back to batch WAV transcription.",
-                                    exc,
-                                )
-                                await active_live_stt.abort()
-                                live_stt_result = None
+            player: StreamingAudioPlayer | None = None
+            turn_woken = False
+            playback_acquired = False
+            try:
+                cfg = voice_pipeline.config
+                should_play = bool(cfg.hardware_playback_enabled and cfg.playback_volume_percent > 0)
+                use_streaming_play = should_play and bool(
+                    getattr(voice_pipeline, "supports_streaming_turn", False)
+                )
 
-                        cfg = voice_pipeline.config
-                        should_play = bool(cfg.hardware_playback_enabled and cfg.playback_volume_percent > 0)
-                        use_streaming_play = should_play and bool(
-                            getattr(voice_pipeline, "supports_streaming_turn", False)
-                        )
+                turn_kwargs: dict[str, Any] = {
+                    "audio_bytes": wav_bytes,
+                    "session_id": session_id,
+                    "wait_for_completion": False,
+                    "on_reply": record_reply,
+                    "synthesize": should_play,
+                    "wake_verified": wake_verified,
+                    "wake_word": wake_word,
+                    "doa_deg": turn_doa,
+                }
+                if stt_res is not None:
+                    turn_kwargs["stt_result"] = stt_res
 
-                        turn_kwargs: dict[str, Any] = {
-                            "audio_bytes": pcm_to_wav_bytes(pcm),
-                            "session_id": session_id,
-                            "wait_for_completion": False,
-                            "on_reply": record_reply,
-                            "synthesize": should_play,
-                            "wake_verified": wake_verified,
-                            "wake_word": wake_word,
-                            "doa_deg": turn_doa,
-                        }
-                        if live_stt_result is not None:
-                            turn_kwargs["stt_result"] = live_stt_result
+                if use_streaming_play:
+                    player = StreamingAudioPlayer(
+                        output_device=out_dev,
+                        volume_percent=cfg.playback_volume_percent,
+                    )
 
-                        if use_streaming_play:
-                            player = StreamingAudioPlayer(
-                                output_device=out_dev,
-                                volume_percent=cfg.playback_volume_percent,
-                            )
-                            self._stream_player = player
-
-                            async def _on_audio_chunk(
-                                raw_bytes: bytes,
-                                mime_type: str,
-                                _player: StreamingAudioPlayer = player,
-                            ) -> None:
-                                nonlocal playing
-                                if not playing:
-                                    playing = True
-                                    self._set_state("speaking")
-                                await _player.write(raw_bytes, mime_type)
-
-                            turn_kwargs["on_audio_chunk"] = _on_audio_chunk
-                            turn_kwargs["preferred_audio_format"] = "pcm"
-
-                        turn = await voice_pipeline.process_voice_turn(runtime, **turn_kwargs)
-                        if turn_entry is not None and turn.get("first_voice_response_ms") is not None:
-                            turn_entry["first_voice_response_ms"] = round(
-                                float(turn["first_voice_response_ms"]), 1
-                            )
-                        if turn_entry is not None and turn.get("latencies_ms"):
-                            turn_entry["latencies_ms"] = turn["latencies_ms"]
-
-                        interaction = turn.get("interaction") or {}
-                        intent_dump = interaction.get("intent") or {}
-                        # Suppress duplicate proactive task_result TTS for any task whose terminal
-                        # result was ALREADY returned to the Agent in this turn's tool calls
-                        # (either inline wait=True or via task_control(action="status")).
-                        for tc in interaction.get("tool_calls") or []:
-                            if not isinstance(tc, dict):
-                                continue
-                            res_d = tc.get("result") if isinstance(tc.get("result"), dict) else {}
-                            args_d = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-                            res_tid = str(res_d.get("task_id") or "")
-                            res_status = str(res_d.get("status") or "").lower()
-                            if res_tid and res_status in (
-                                "success",
-                                "succeeded",
-                                "failed",
-                                "error",
-                                "blocked",
-                                "cancelled",
-                            ):
-                                reported_in_turn_tasks.add(res_tid)
-                            if tc.get("tool_name") == "task_control" and str(args_d.get("action") or "") == "status":
-                                data_d = res_d.get("data") if isinstance(res_d.get("data"), dict) else {}
-                                polled_state = str(data_d.get("state") or "").upper()
-                                polled_tid = str(data_d.get("task_id") or args_d.get("task_id") or "")
-                                if polled_tid and polled_state in ("SUCCEEDED", "FAILED", "CANCELLED"):
-                                    reported_in_turn_tasks.add(polled_tid)
-
-                        if intent_dump.get("intent_type") == "STOP_CANCEL" and interaction.get("task_id"):
-                            suppressed_cancel_tasks.add(str(interaction["task_id"]))
-                        elif wake_verified and interaction.get("task_id"):
-                            voice_initiated_tasks.add(str(interaction["task_id"]))
-
-                        if not turn["woken"]:
-                            if not turn["transcript"]:
-                                self._set_state(idle_listen_state(), error="未识别到语音，请再说一次。")
-                            continue
-
-                        turn_woken = True
-                        if player is not None and turn.get("streamed_audio"):
-                            await player.finish()
-                        elif should_play and turn.get("tts_chunks"):
+                    async def _on_audio_chunk(
+                        raw_bytes: bytes,
+                        mime_type: str,
+                        _player: StreamingAudioPlayer = player,
+                    ) -> None:
+                        nonlocal playing, playback_acquired
+                        # Acquire playback_lock lazily ONLY when audio actually starts playing!
+                        if not playback_acquired:
+                            await playback_lock.acquire()
+                            playback_acquired = True
+                            self._stream_player = _player
+                        if not playing:
                             playing = True
                             self._set_state("speaking")
-                            await self.play_tts_chunks(
-                                turn["tts_chunks"],
-                                output_device=out_dev,
-                                volume_percent=cfg.playback_volume_percent,
-                            )
-                    except Exception as exc:
-                        self._set_state(idle_listen_state(), error=str(exc) or type(exc).__name__)
-                    finally:
-                        if player is not None and self._stream_player is player:
-                            with contextlib.suppress(Exception):
-                                await player.finish()
-                            self._stream_player = None
-                        if playing:
-                            playing = False
-                            echo_guard_until_mono = time.monotonic() + 0.15
-                        if self._listening and turn_woken:
-                            # Reset fresh follow-up listening window AFTER playback completes
-                            refresh_awake_window()
-                        pending.task_done()
-                        if self._listening:
-                            self._set_state(idle_listen_state())
+                        await _player.write(raw_bytes, mime_type)
+
+                    turn_kwargs["on_audio_chunk"] = _on_audio_chunk
+                    turn_kwargs["preferred_audio_format"] = "pcm"
+
+                turn = await voice_pipeline.process_voice_turn(runtime, **turn_kwargs)
+                if turn_entry is not None and turn.get("first_voice_response_ms") is not None:
+                    turn_entry["first_voice_response_ms"] = round(
+                        float(turn["first_voice_response_ms"]), 1
+                    )
+                if turn_entry is not None and turn.get("latencies_ms"):
+                    turn_entry["latencies_ms"] = turn["latencies_ms"]
+
+                interaction = turn.get("interaction") or {}
+                intent_dump = interaction.get("intent") or {}
+                if interaction.get("subagent_job_id"):
+                    voice_initiated_jobs.add(str(interaction["subagent_job_id"]))
+                # Suppress duplicate proactive task_result TTS for any task whose terminal
+                # result was ALREADY returned to the Agent in this turn's tool calls.
+                for tc in interaction.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    if tc.get("tool_name") == "subagent_control":
+                        continue
+                    res_d = tc.get("result") if isinstance(tc.get("result"), dict) else {}
+                    args_d = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                    res_tid = str(res_d.get("task_id") or "")
+                    res_status = str(res_d.get("status") or "").lower()
+                    if res_tid and res_status in (
+                        "success",
+                        "succeeded",
+                        "failed",
+                        "error",
+                        "blocked",
+                        "cancelled",
+                    ):
+                        reported_in_turn_tasks.add(res_tid)
+                    if tc.get("tool_name") == "task_control" and str(args_d.get("action") or "") == "status":
+                        data_d = res_d.get("data") if isinstance(res_d.get("data"), dict) else {}
+                        polled_state = str(data_d.get("state") or "").upper()
+                        polled_tid = str(data_d.get("task_id") or args_d.get("task_id") or "")
+                        if polled_tid and polled_state in ("SUCCEEDED", "FAILED", "CANCELLED"):
+                            reported_in_turn_tasks.add(polled_tid)
+
+                if intent_dump.get("intent_type") == "STOP_CANCEL" and interaction.get("task_id"):
+                    suppressed_cancel_tasks.add(str(interaction["task_id"]))
+                elif wake_verified and interaction.get("task_id"):
+                    voice_initiated_tasks.add(str(interaction["task_id"]))
+
+                if not turn["woken"]:
+                    if not turn["transcript"]:
+                        self._set_state(idle_listen_state(), error="未识别到语音，请再说一次。")
+                    return
+
+                turn_woken = True
+                if player is not None and turn.get("streamed_audio"):
+                    await player.finish()
+                elif should_play and turn.get("tts_chunks"):
+                    async with playback_lock:
+                        playing = True
+                        self._set_state("speaking")
+                        await self.play_tts_chunks(
+                            turn["tts_chunks"],
+                            output_device=out_dev,
+                            volume_percent=cfg.playback_volume_percent,
+                        )
+            except asyncio.CancelledError:
+                if player is not None:
+                    player.stop()
+                raise
+            except Exception as exc:
+                self._set_state(idle_listen_state(), error=str(exc) or type(exc).__name__)
+            finally:
+                if player is not None and self._stream_player is player:
+                    with contextlib.suppress(Exception):
+                        await player.finish()
+                    self._stream_player = None
+                if playback_acquired:
+                    playback_lock.release()
+                if playing:
+                    playing = False
+                    echo_guard_until_mono = time.monotonic() + 0.15
+                if self._listening and turn_woken:
+                    refresh_awake_window()
+                if self._listening and not in_speech and not playing:
+                    self._set_state(idle_listen_state())
+
+        async def _handle_captured_utterance(
+            pcm: bytes,
+            wake_verified: bool,
+            wake_word: str | None,
+            turn_doa: int | None,
+            active_live_stt: LiveSttSession | None,
+        ) -> None:
+            """Layer-0 concurrent STT completion + zero-LLM stop bypass + Layer-1 foreground dispatch."""
+            nonlocal active_fg_task, active_stop_task
+            wav_bytes = pcm_to_wav_bytes(pcm)
+            stt_res = None
+            if active_live_stt is not None:
+                try:
+                    stt_res = await active_live_stt.finish()
+                except asyncio.CancelledError:
+                    await active_live_stt.abort()
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Live streaming ASR failed (%s); falling back to batch WAV transcription.",
+                        exc,
+                    )
+                    await active_live_stt.abort()
+                    stt_res = None
+
+            if stt_res is None and hasattr(voice_pipeline, "transcribe"):
+                try:
+                    stt_res = await voice_pipeline.transcribe(wav_bytes)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._set_state(idle_listen_state(), error=str(exc) or type(exc).__name__)
+                    return
+
+            text = (stt_res.text or "").strip() if stt_res is not None else ""
+            if stt_res is not None and not text:
+                if not has_active_turn() or len(stt_tasks) <= 1:
+                    self._set_state(idle_listen_state(), error="未识别到语音，请再说一次。")
+                return
+
+            cfg = voice_pipeline.config
+            stop_kind = (
+                classify_stop_intent(
+                    text,
+                    extra_soft_stop_keywords=cfg.soft_stop_keywords,
+                )
+                if text
+                else None
+            )
+
+            # Layer-0 high-priority stop bypass: NEVER wait behind any foreground turn!
+            if stop_kind is not None:
+                if hasattr(voice_pipeline, "interrupt_tts"):
+                    voice_pipeline.interrupt_tts()
+                self.stop_playback()
+                if active_fg_task is not None and not active_fg_task.done():
+                    active_fg_task.cancel()
+                if active_stop_task is not None and not active_stop_task.done():
+                    active_stop_task.cancel()
+                active_stop_task = asyncio.create_task(
+                    _execute_voice_turn(
+                        wav_bytes=wav_bytes,
+                        stt_res=stt_res,
+                        wake_verified=True,
+                        wake_word=wake_word,
+                        turn_doa=turn_doa,
+                    ),
+                    name="respeaker-stop-turn",
+                )
+                return
+
+            # Normal utterance -> serialize fast Layer-1 foreground turns without dropping back-to-back speech,
+            # while Layer-0 stop commands always cancel & bypass fg_turn_lock immediately.
+            async def _run_serialized_fg() -> None:
+                async with fg_turn_lock:
+                    await _execute_voice_turn(
+                        wav_bytes=wav_bytes,
+                        stt_res=stt_res,
+                        wake_verified=wake_verified,
+                        wake_word=wake_word,
+                        turn_doa=turn_doa,
+                    )
+
+            prev_fg = active_fg_task
+            active_fg_task = asyncio.create_task(_run_serialized_fg(), name="respeaker-fg-turn")
+            if prev_fg is not None and not prev_fg.done():
+                stt_tasks.add(prev_fg)
+                prev_fg.add_done_callback(stt_tasks.discard)
 
         async def play_wake_ack() -> None:
             nonlocal wake_replying, echo_guard_until_mono
@@ -1257,7 +1382,6 @@ class HardwareAudioController:
             tail_keep_frames = 8  # ~240ms tail so soft Chinese final syllables aren't clipped
             max_speech_frames = int(12.0 * 1000 / FRAME_MS)
             min_speech_bytes = int(SAMPLE_RATE * SAMPLE_WIDTH * 0.35)
-            worker = asyncio.create_task(process_turns(), name="respeaker-turns")
             announce_worker = asyncio.create_task(announce_task_events(), name="respeaker-task-announce")
             doa_task = asyncio.create_task(poll_doa_loop(), name="respeaker-doa-poll")
             if hasattr(self._event_bus, "subscribe"):
@@ -1267,6 +1391,8 @@ class HardwareAudioController:
                     "task.failed",
                     "task.cancelled",
                     "task.preempted_by_safety",
+                    "agent.subagent_completed",
+                    "agent.subagent_failed",
                 ):
                     task_event_unsubs.append(self._event_bus.subscribe(topic, _on_task_event))
 
@@ -1312,7 +1438,7 @@ class HardwareAudioController:
                             prewarm_task = asyncio.create_task(
                                 prewarm_wake_reply(), name="respeaker-wake-prewarm"
                             )
-                        if not in_speech and not playing and pending.empty():
+                        if not in_speech and not playing and not has_active_turn():
                             self._set_state("awaiting_wake")
 
                     now_mono = time.monotonic()
@@ -1390,11 +1516,13 @@ class HardwareAudioController:
                         continue
 
                     now_mono = time.monotonic()
-                    if not in_speech and not playing and pending.empty() and self._state != "processing":
+                    # Strict openWakeWord gating: once awake window expires, ALWAYS require wake word
+                    # (including "Hey Jarvis" before saying "停止" during a running background task).
+                    if not in_speech and not playing:
                         if now_mono >= self._awake_until_mono:
                             if self._awake_until_mono > 0.0:
                                 self._awake_until_mono = 0.0
-                            if self._state != "awaiting_wake":
+                            if not has_active_turn() and self._state != "awaiting_wake":
                                 self._set_state("awaiting_wake")
                             continue
                 else:
@@ -1405,7 +1533,11 @@ class HardwareAudioController:
 
                 # If currently playing back TTS, watch for user barge-in speech
                 if playing and not in_speech:
-                    if cfg.barge_in_enabled and rms >= threshold * 1.8:
+                    allow_energy_barge = (
+                        cfg.barge_in_enabled
+                        and (not use_oww or time.monotonic() < self._awake_until_mono)
+                    )
+                    if allow_energy_barge and rms >= threshold * 1.8:
                         onset_hits += 1
                         if onset_hits >= 3:
                             if hasattr(voice_pipeline, "interrupt_tts"):
@@ -1489,17 +1621,21 @@ class HardwareAudioController:
                             item_wake_word = self._last_wake_word if use_oww else None
                             turn_live_stt = live_stt
                             live_stt = None
-                            try:
-                                pending.put_nowait(
-                                    (utterance_pcm, use_oww, item_wake_word, turn_doa, turn_live_stt)
-                                )
-                            except asyncio.QueueFull:
-                                if turn_live_stt is not None:
-                                    asyncio.create_task(turn_live_stt.abort())
-                                self._set_state("processing", error="前面的对话仍在处理，请稍后重复刚才的话。")
+                            stt_t = asyncio.create_task(
+                                _handle_captured_utterance(
+                                    utterance_pcm,
+                                    use_oww,
+                                    item_wake_word,
+                                    turn_doa,
+                                    turn_live_stt,
+                                ),
+                                name="respeaker-utterance-stt",
+                            )
+                            stt_tasks.add(stt_t)
+                            stt_t.add_done_callback(stt_tasks.discard)
                         else:
                             await abort_live_stt()
-                            if pending.empty():
+                            if not has_active_turn():
                                 self._set_state(idle_listen_state())
         except asyncio.CancelledError:
             raise
@@ -1517,10 +1653,19 @@ class HardwareAudioController:
                     with contextlib.suppress(Exception):
                         unsub()
             await abort_live_stt()
-            for bg_task in (prewarm_task, wake_reply_task, doa_task, announce_worker, worker):
-                if bg_task is not None:
+            bg_all: list[asyncio.Task[Any] | None] = [
+                prewarm_task,
+                wake_reply_task,
+                doa_task,
+                announce_worker,
+                active_fg_task,
+                active_stop_task,
+                *list(stt_tasks),
+            ]
+            for bg_task in bg_all:
+                if bg_task is not None and not bg_task.done():
                     bg_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
                         await bg_task
             self.stop_playback()
             if self._record_proc is not None and self._record_proc.returncode is None:

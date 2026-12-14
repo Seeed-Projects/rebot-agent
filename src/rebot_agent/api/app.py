@@ -270,6 +270,12 @@ class HarnessSwitchBody(BaseModel):
 
 
 class AgentConfigUpdateBody(BaseModel):
+    dual_loop_enabled: bool | None = None
+    foreground_model: str | None = None
+    foreground_max_steps: int | None = Field(default=None, ge=1, le=20)
+    foreground_timeout_sec: float | None = Field(default=None, ge=5.0, le=120.0)
+    subagent_default_max_steps: int | None = Field(default=None, ge=1, le=60)
+    subagent_default_timeout_sec: float | None = Field(default=None, ge=10.0, le=600.0)
     prefer_plan_for_multi_step: bool | None = None
     local_fast_stop_enabled: bool | None = None
     wakeup_on_replan: bool | None = None
@@ -279,6 +285,17 @@ class AgentConfigUpdateBody(BaseModel):
     harness_api_keys: dict[str, str] | None = Field(
         default=None, description="仅写入，后端加密存储，绝不明文回传"
     )
+
+
+class SubagentCancelBody(BaseModel):
+    job_id: str | None = None
+    reason: str = "Web 控制台手动中止"
+    stop_robot: bool = True
+
+
+class SubagentSteerBody(BaseModel):
+    hint: str
+    job_id: str | None = None
 
 
 class McpTokenCreateBody(BaseModel):
@@ -408,8 +425,10 @@ def create_app(
                             "resources": rt.metrics.system_resources(),
                             "locks": rt.executor.resource_locks_snapshot(),
                             "voice_hw": audio_hw.status_snapshot(),
+                            "subagent": rt.agent_gateway.subagents.status_snapshot(),
                             "agent": {
                                 "active_harness": rt.agent_gateway.active_harness_id,
+                                "dual_loop_enabled": rt.agent_gateway.config.dual_loop_enabled,
                                 "lease_epoch": rt.leases.current_epoch,
                             },
                         }
@@ -493,8 +512,10 @@ def create_app(
             "counters": rt.metrics.counters(),
             "locks": rt.executor.resource_locks_snapshot(),
             "voice_hw": audio_hw.status_snapshot(),
+            "subagent": rt.agent_gateway.subagents.status_snapshot(),
             "agent": {
                 "active_harness": rt.agent_gateway.active_harness_id,
+                "dual_loop_enabled": rt.agent_gateway.config.dual_loop_enabled,
                 "available_harnesses": rt.agent_gateway.registry.list_ids(),
                 "lease_epoch": rt.leases.current_epoch,
                 "mcp": rt.mcp_server.status_snapshot(),
@@ -1003,6 +1024,12 @@ def create_app(
     async def update_agent_config(body: AgentConfigUpdateBody) -> dict[str, Any]:
         rt.agent_gateway.update_config(
             updates={
+                "dual_loop_enabled": body.dual_loop_enabled,
+                "foreground_model": body.foreground_model,
+                "foreground_max_steps": body.foreground_max_steps,
+                "foreground_timeout_sec": body.foreground_timeout_sec,
+                "subagent_default_max_steps": body.subagent_default_max_steps,
+                "subagent_default_timeout_sec": body.subagent_default_timeout_sec,
                 "prefer_plan_for_multi_step": body.prefer_plan_for_multi_step,
                 "local_fast_stop_enabled": body.local_fast_stop_enabled,
                 "wakeup_on_replan": body.wakeup_on_replan,
@@ -1013,6 +1040,25 @@ def create_app(
             harness_api_keys=body.harness_api_keys,
         )
         return {"ok": True, **(await rt.agent_gateway.status_snapshot())}
+
+    @app.get("/api/v1/agent/subagent")
+    async def get_subagent_status() -> dict[str, Any]:
+        return rt.agent_gateway.subagents.status_snapshot()
+
+    @app.post("/api/v1/agent/subagent/cancel")
+    async def cancel_subagent_job(body: SubagentCancelBody | None = None) -> dict[str, Any]:
+        req = body or SubagentCancelBody()
+        res = await rt.agent_gateway.subagents.cancel(
+            job_id=req.job_id,
+            reason=req.reason,
+            stop_robot=req.stop_robot,
+        )
+        return {**res, "subagent": rt.agent_gateway.subagents.status_snapshot()}
+
+    @app.post("/api/v1/agent/subagent/steer")
+    async def steer_subagent_job(body: SubagentSteerBody) -> dict[str, Any]:
+        res = await rt.agent_gateway.subagents.steer(body.hint, job_id=body.job_id)
+        return {**res, "subagent": rt.agent_gateway.subagents.status_snapshot()}
 
     @app.post("/api/v1/agent/harnesses/{harness_id}/test")
     async def test_agent_harness(harness_id: str) -> dict[str, Any]:

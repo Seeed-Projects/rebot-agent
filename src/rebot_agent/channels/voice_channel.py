@@ -23,13 +23,12 @@ from rebot_agent.core.config import VoiceConfig
 from rebot_agent.core.event_bus import EventBus
 from rebot_agent.core.metrics import MetricsCollector
 from rebot_agent.core.secrets import SecretStore
+from rebot_agent.core.stop_keywords import classify_stop_intent
 from rebot_agent.voice.audio_io import HardwareAudioController, list_audio_devices
 from rebot_agent.voice.pipeline import VoicePipeline
 from rebot_agent.world.models import UtteranceDoaRecord
 
 logger = logging.getLogger("rebot_agent.channels.voice")
-
-_ESTOP_KEYWORDS = ("紧急停止", "急停", "emergency stop", "e-stop", "estop")
 
 
 class _TargetRuntimeShim:
@@ -77,7 +76,6 @@ class _TargetRuntimeShim:
         wake_word: str | None = None,
     ) -> dict[str, Any]:
         clean = text.strip()
-        low = clean.lower()
 
         # Bind utterance_id <-> DoA to Robot Runtime (local or cross-process!)
         utt_id = utterance_id or f"utt_{uuid.uuid4().hex[:10]}"
@@ -96,7 +94,7 @@ class _TargetRuntimeShim:
                 logger.debug("Failed to report utterance DoA: %s", exc)
 
         # Tier-1 local bypass: explicit emergency stop goes straight to SafetySupervisor
-        if any(k in low for k in _ESTOP_KEYWORDS):
+        if classify_stop_intent(clean) == "estop":
             await self._target.interrupt_session(session_id, reason="voice_estop")
             await self._target.trigger_emergency_stop(
                 source="voice_channel_estop",

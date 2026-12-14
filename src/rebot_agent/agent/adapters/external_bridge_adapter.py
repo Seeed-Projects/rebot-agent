@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 
@@ -89,6 +90,12 @@ class ExternalBridgeAdapter(AgentAdapter):
         mcp_token: str,
         wait_for_completion: bool = False,
         auto_confirm: bool = False,
+        max_steps: int | None = None,
+        timeout_sec: float | None = None,
+        allowed_tools: set[str] | frozenset[str] | None = None,
+        extra_toolsets: list[Any] | None = None,
+        capability_preference: str = "planning",
+        model_override: str = "",
     ) -> AsyncIterator[AgentStreamEvent]:
         t0 = time.monotonic()
         ep = profile.endpoint.strip().rstrip("/")
@@ -119,8 +126,9 @@ class ExternalBridgeAdapter(AgentAdapter):
             "wait_for_completion": wait_for_completion,
         }
         parts: list[str] = []
+        eff_timeout = max(5.0, float(timeout_sec if timeout_sec is not None else profile.timeout_sec))
         try:
-            async with httpx.AsyncClient(timeout=profile.timeout_sec) as client:
+            async with httpx.AsyncClient(timeout=eff_timeout) as client:
                 async with client.stream(
                     "POST",
                     f"{ep}/turn",

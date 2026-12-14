@@ -179,6 +179,12 @@ class ClaudeCodeAdapter(AgentAdapter):
         mcp_token: str,
         wait_for_completion: bool = False,
         auto_confirm: bool = False,
+        max_steps: int | None = None,
+        timeout_sec: float | None = None,
+        allowed_tools: set[str] | frozenset[str] | None = None,
+        extra_toolsets: list[Any] | None = None,
+        capability_preference: str = "planning",
+        model_override: str = "",
     ) -> AsyncIterator[AgentStreamEvent]:
         t0 = time.monotonic()
         binary = self._resolve_binary(profile)
@@ -233,9 +239,10 @@ class ClaudeCodeAdapter(AgentAdapter):
         emitted_parts: list[str] = []
         final_result_text = ""
 
+        eff_timeout = max(10.0, float(timeout_sec if timeout_sec is not None else profile.timeout_sec))
         try:
             assert proc.stdout is not None
-            async with asyncio.timeout(max(10.0, float(profile.timeout_sec))):
+            async with asyncio.timeout(eff_timeout):
                 while True:
                     raw_line = await proc.stdout.readline()
                     if not raw_line:

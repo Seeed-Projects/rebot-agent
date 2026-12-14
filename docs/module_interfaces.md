@@ -357,6 +357,17 @@ class CalibrationService:
 | `skill.installed` / `skill.uninstalled` | `SkillPackageManager` | 50 | `skill_id`, `version`, `origin` |
 | `calibration.capture_progress` / `calibration.activated` | `CalibrationService` | 50 | `session_id`, `progress`, `calibration_version` |
 | `voice.barge_in` / `voice.hardware_state` / `voice.doa_updated` / `voice.wake_word_detected` / `voice.turn_completed` | `VoicePipeline` / `HardwareAudioController` | 55–85 | `state`, `current_rms`, `doa_deg`, `wake_word`, `score`, `transcript`, `reply`, `first_voice_response_ms` |
+| `agent.subagent_started` / `agent.subagent_progress` / `agent.subagent_completed` / `agent.subagent_failed` / `agent.subagent_cancelled` | `SubagentManager` | 60–80 | `job_id`, `parent_session_id`, `harness_id`, `goal`, `state`, `step_count`, `current_phase`, `last_tool`, `final_summary`, `error`, `job` |
+
+### 3.10 三层协同双循环接口契约 (`src/rebot_agent/agent/subagent.py` & `src/rebot_agent/core/stop_keywords.py`)
+- **`classify_stop_intent(text, *, extra_soft_stop_keywords=None, pending_confirm=False) -> Literal["estop", "soft_stop"] | None`**：零 LLM 归一化停机分类器（去标点与语气词、英文词边界、排除“停靠/不要停”等误伤），由 `voice/audio_io.py`、`voice/pipeline.py`、`channels/voice_channel.py`、`agent/gateway.py` 共享。
+- **`SubagentManager`**（归属 `AgentGateway.subagents`）：
+  - `active_job() -> SubagentJob | None`、`status_snapshot() -> dict`、`context_snapshot() -> dict`
+  - `dispatch(*, goal, parent_session_id, channel, ..., replace_active=True) -> dict`（单活执行；`replace_active=True` 时先原子 `cancel + soft_stop_all + wait_until_settled` 再启动新任务）
+  - `steer(hint, *, job_id=None) -> dict`（向运行中的 Subagent 注入实时纠偏提示）
+  - `cancel(*, job_id=None, reason, stop_robot=True) -> dict`（`adapter.interrupt` + 取消协程 + 停稳确认）
+- **`ForegroundSubagentToolset`**（本地注入 Layer 1 `PydanticAIAdapter`，严禁污染 `robot_runtime/`）：暴露 `subagent_control(action="dispatch|status|steer|cancel", goal=..., hint=..., max_steps=..., replace_active=True)`。
+- **`AgentAdapter.stream_turn(...)` 可选扩展参数**：`max_steps`, `timeout_sec`, `allowed_tools`, `extra_toolsets`, `capability_preference` (`"chat"` | `"planning"`), `model_override`。`PydanticAIAdapter.interrupt(session_id)` 通过 `CancellationToken` + 已注册的 `_active_tasks[session_id]` 实现毫秒级真中断。
 
 ---
 

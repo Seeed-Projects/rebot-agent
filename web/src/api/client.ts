@@ -43,8 +43,10 @@ export interface SystemOverview {
   counters: Record<string, number>;
   locks: Record<string, string | null>;
   voice_hw?: VoiceHardwareStatus;
+  subagent?: SubagentStatusPayload;
   agent?: {
     active_harness: string;
+    dual_loop_enabled?: boolean;
     available_harnesses: string[];
     lease_epoch: number;
     mcp?: McpStatusPayload;
@@ -1078,6 +1080,12 @@ export const api = {
       body: JSON.stringify({ harness_id, task_policy }),
     }),
   updateAgentConfig: (payload: {
+    dual_loop_enabled?: boolean;
+    foreground_model?: string;
+    foreground_max_steps?: number;
+    foreground_timeout_sec?: number;
+    subagent_default_max_steps?: number;
+    subagent_default_timeout_sec?: number;
     prefer_plan_for_multi_step?: boolean;
     local_fast_stop_enabled?: boolean;
     wakeup_on_replan?: boolean;
@@ -1089,6 +1097,23 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  getSubagentStatus: () => request<SubagentStatusPayload>("/api/v1/agent/subagent"),
+  cancelSubagent: (reason = "Web 控制台手动中止", job_id?: string) =>
+    request<{ ok: boolean; cancelled: boolean; message: string; subagent: SubagentStatusPayload }>(
+      "/api/v1/agent/subagent/cancel",
+      {
+        method: "POST",
+        body: JSON.stringify({ reason, job_id, stop_robot: true }),
+      }
+    ),
+  steerSubagent: (hint: string, job_id?: string) =>
+    request<{ ok: boolean; status: string; message: string; subagent: SubagentStatusPayload }>(
+      "/api/v1/agent/subagent/steer",
+      {
+        method: "POST",
+        body: JSON.stringify({ hint, job_id }),
+      }
+    ),
   testAgentHarness: (harness_id: string) =>
     request<{ ok: boolean; health: HarnessHealthItem }>(
       `/api/v1/agent/harnesses/${encodeURIComponent(harness_id)}/test`,
@@ -1342,12 +1367,77 @@ export interface ControlLeaseSnapshot {
   } | null;
 }
 
+export interface SubagentStepTrace {
+  seq: number;
+  tool_call_id: string;
+  tool_name: string;
+  args: Record<string, unknown>;
+  result: Record<string, unknown> | null;
+  summary: string;
+  status: "running" | "success" | "failed" | string;
+  started_at: number;
+  finished_at: number | null;
+  duration_ms: number | null;
+}
+
+export interface SubagentJob {
+  job_id: string;
+  parent_session_id: string;
+  worker_session_id: string;
+  harness_id: string;
+  goal: string;
+  channel: string;
+  state:
+    | "IDLE"
+    | "STARTING"
+    | "RUNNING"
+    | "STEERING"
+    | "CANCELLING"
+    | "SUCCEEDED"
+    | "FAILED"
+    | "CANCELLED"
+    | "TIMED_OUT"
+    | string;
+  current_phase: string;
+  step_count: number;
+  max_steps: number;
+  timeout_sec: number;
+  steps: SubagentStepTrace[];
+  pending_hints: string[];
+  active_robot_task_id: string | null;
+  control_mode: string;
+  needs_confirmation: boolean;
+  confirmation_prompt: string;
+  needs_clarification: boolean;
+  final_summary: string;
+  error: string;
+  adapter_meta: Record<string, unknown>;
+  started_at_wall: number;
+  updated_at_wall: number;
+  finished_at_wall: number | null;
+  elapsed_sec: number;
+}
+
+export interface SubagentStatusPayload {
+  has_active: boolean;
+  active_job: SubagentJob | null;
+  recent_jobs: SubagentJob[];
+}
+
 export interface AgentConfigPayload {
   active_harness: string;
+  dual_loop_enabled?: boolean;
+  foreground_model?: string;
   mcp_url: string;
   lease: ControlLeaseSnapshot;
   config: {
     active_harness: string;
+    dual_loop_enabled?: boolean;
+    foreground_model?: string;
+    foreground_max_steps?: number;
+    foreground_timeout_sec?: number;
+    subagent_default_max_steps?: number;
+    subagent_default_timeout_sec?: number;
     prefer_plan_for_multi_step: boolean;
     local_fast_stop_enabled: boolean;
     wakeup_on_replan: boolean;
@@ -1355,6 +1445,7 @@ export interface AgentConfigPayload {
     max_history_turns: number;
   };
   harnesses: HarnessEntryItem[];
+  subagent?: SubagentStatusPayload;
 }
 
 export interface McpTokenRecord {

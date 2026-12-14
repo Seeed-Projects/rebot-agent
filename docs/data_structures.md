@@ -226,6 +226,15 @@ stateDiagram-v2
 | `type` 字段 | 频率/触发条件 | 载荷结构 |
 |---|---|---|
 | `"init"` | 客户端建连时推 1 次 | `{"type": "init", "safety": ..., "world": ..., "tasks": [...]}` |
-| `"telemetry"` | 2Hz 周期广播 | `{"type": "telemetry", "safety": ..., "world": ..., "resources": ..., "locks": ..., "voice_hw": ...}` |
+| `"telemetry"` | 2Hz 周期广播 | `{"type": "telemetry", "safety": ..., "world": ..., "resources": ..., "locks": ..., "voice_hw": ..., "subagent": ...}` |
 | `"event"` | 任意 `EventBus` 事件实时转发 | `{"type": "event", "event": <Event>}` |
 | `"pong"` | 收到文本 `"ping"` 时响应 | `{"type": "pong"}` |
+
+---
+
+## 10. 三层协同双循环数据模型 (`src/rebot_agent/agent/models.py`)
+
+- **`SubagentState` (StrEnum)**：`IDLE | STARTING | RUNNING | STEERING | CANCELLING | SUCCEEDED | FAILED | CANCELLED | TIMED_OUT`
+- **`SubagentStepTrace`**：`seq`, `tool_call_id`, `tool_name`, `args`, `result`, `summary`, `status` (`running | success | failed`), `started_at`, `finished_at`, `duration_ms`
+- **`SubagentJob`**：`job_id`, `parent_session_id`, `worker_session_id`, `harness_id`, `goal`, `channel`, `state: SubagentState`, `current_phase`, `step_count`, `max_steps`, `timeout_sec`, `steps: list[SubagentStepTrace]`, `pending_hints: list[str]`, `active_robot_task_id`, `control_mode`, `needs_confirmation`, `confirmation_prompt`, `needs_clarification`, `final_summary`, `error`, `adapter_meta`, `started_at_wall`, `started_at_mono`, `updated_at_wall`, `finished_at_wall`, `elapsed_sec`
+- **`AgentTurnResult` 增量字段**（向后兼容默认值 `None`）：`subagent_job_id: str | None = None`、`subagent: dict[str, Any] | None = None`、`control_mode` 新增 `"subagent"`。

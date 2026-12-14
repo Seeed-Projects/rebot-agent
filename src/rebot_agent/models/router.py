@@ -73,6 +73,9 @@ class ModelRouter:
                 failure_threshold=self._config.models.circuit_breaker_failures,
                 cooldown_sec=self._config.models.circuit_breaker_cooldown_sec,
             )
+        else:
+            # Updating provider config/key/model should clear any stale circuit-breaker cooldown.
+            self._health[cfg.provider_id].reset()
 
     def promote_provider_in_routing(self, provider_id: str, capabilities: list[str]) -> dict[str, list[str]]:
         """Prepend provider_id to the routing chain of each capability it supports."""
@@ -231,6 +234,8 @@ class ModelRouter:
                         request.capability.value,
                         safe_err,
                     )
+                    if not health.is_available():
+                        break
                     if attempt + 1 < max_tries:
                         await asyncio.sleep(0.05 * (attempt + 1))
 
@@ -318,6 +323,8 @@ class ModelRouter:
                         raise RuntimeError(
                             f"Stream interrupted mid-response from '{provider.provider_id}': {safe_err}"
                         ) from exc
+                    if not health.is_available():
+                        break
                     if attempt + 1 < max_tries:
                         await asyncio.sleep(0.05 * (attempt + 1))
 

@@ -98,6 +98,11 @@ async def test_single_pass_streaming_cloud_llm_eliminates_double_call_and_routes
         http_calls.append(body)
         assert body.get("stream") is True
         msgs = body.get("messages") or []
+        offered_tools = {
+            str((t.get("function") or {}).get("name") or "")
+            for t in (body.get("tools") or [])
+            if isinstance(t, dict)
+        }
         has_tool_return = any(m.get("role") == "tool" for m in msgs)
         last_user = next((str(m.get("content") or "") for m in reversed(msgs) if m.get("role") == "user"), "")
 
@@ -107,7 +112,28 @@ async def test_single_pass_streaming_cloud_llm_eliminates_double_call_and_routes
                 + _sse_chunk({}, finish_reason="stop")
                 + "data: [DONE]\n\n"
             )
-        elif "收回去休息" in last_user:
+        elif "收回去休息" in last_user and "subagent_control" in offered_tools:
+            sse = (
+                _sse_chunk(
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_fg_dispatch_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "subagent_control",
+                                    "arguments": '{"action": "dispatch", "goal": "把手臂收回去休息吧", "replace_active": true}',
+                                },
+                            }
+                        ],
+                    }
+                )
+                + _sse_chunk({}, finish_reason="tool_calls")
+                + "data: [DONE]\n\n"
+            )
+        elif "收回去休息" in last_user and "arm_control" in offered_tools:
             sse = (
                 _sse_chunk(
                     {
@@ -184,7 +210,7 @@ async def test_single_pass_streaming_cloud_llm_eliminates_double_call_and_routes
         assert "".join(deltas) == res_chat["reply"]
         assert "我是桌面机械臂助手" in res_chat["reply"]
         sys_text = " ".join(str(m.get("content") or "") for m in http_calls[0]["messages"] if m.get("role") == "system")
-        assert "1 到 3 句短话" in sys_text
+        assert "TTS" in sys_text and ("1–2 句" in sys_text or "1 到 3 句短话" in sys_text)
 
         # 2. Novel action phrasing -> Pydantic AI issues native MCP tool call `arm_control(action="home")` -> executes arm.control!
         res_act = await rt.handle_user_input(

@@ -132,6 +132,26 @@ def create_gateway_http_app(gateway: AgentGateway) -> Starlette:
         )
         return JSONResponse(res)
 
+    async def _subagent_status(_request: Request) -> JSONResponse:
+        return JSONResponse(gateway.subagents.status_snapshot())
+
+    async def _subagent_cancel(request: Request) -> JSONResponse:
+        body = await request.json() if await request.body() else {}
+        res = await gateway.subagents.cancel(
+            job_id=body.get("job_id"),
+            reason=str(body.get("reason") or "gateway_cancel"),
+            stop_robot=bool(body.get("stop_robot", True)),
+        )
+        return JSONResponse(res)
+
+    async def _subagent_steer(request: Request) -> JSONResponse:
+        body = await request.json() if await request.body() else {}
+        res = await gateway.subagents.steer(
+            str(body.get("hint") or ""),
+            job_id=body.get("job_id"),
+        )
+        return JSONResponse(res)
+
     return Starlette(
         lifespan=_lifespan,
         routes=[
@@ -143,5 +163,8 @@ def create_gateway_http_app(gateway: AgentGateway) -> Starlette:
             Route("/agent/context/preview", _context_preview, methods=["GET"]),
             Route("/agent/soft-stop", _soft_stop, methods=["POST"]),
             Route("/agent/estop", _estop, methods=["POST"]),
+            Route("/agent/subagent", _subagent_status, methods=["GET"]),
+            Route("/agent/subagent/cancel", _subagent_cancel, methods=["POST"]),
+            Route("/agent/subagent/steer", _subagent_steer, methods=["POST"]),
         ],
     )

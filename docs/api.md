@@ -83,9 +83,12 @@
 |---|---|---|
 | `GET` | `/api/v1/agent/config` | 获取当前活跃 Harness、所有可用 Harness 健康状态（`pydantic_ai` / `claude_code` / `codex` / `external_mcp`）、MCP 地址与当前 ControlLease |
 | `PUT` | `/api/v1/agent/harness` | 安全 5 步热切换活跃 Agent Harness（推进 ControlLease Epoch 围栏、中断旧会话并持久化至 `data/agent_custom.yaml`） |
-| `PUT` | `/api/v1/agent/config` | 更新 Agent 网关策略及各 Harness 专属配置（可选写入加密 `harness_api_keys`，绝不落盘明文） |
+| `PUT` | `/api/v1/agent/config` | 更新 Agent 网关策略、三层双循环配置（`dual_loop_enabled`、`foreground_model`、`foreground_max_steps`、`foreground_timeout_sec`、`subagent_default_max_steps`、`subagent_default_timeout_sec`）及各 Harness 专属配置（可选写入加密 `harness_api_keys`，绝不落盘明文） |
 | `POST` | `/api/v1/agent/harnesses/{harness_id}/test` | 检测指定 Harness 连通性、CLI 版本或外部 Bridge 健康状态 |
-| `POST` | `/api/v1/agent/sessions/{session_id}/interrupt` | 立即中断指定会话中正在生成的外部 Agent 轮次 |
+| `POST` | `/api/v1/agent/sessions/{session_id}/interrupt` | 立即中断指定会话的前台主 Agent 与关联后台 Subagent 轮次 |
+| `GET` | `/api/v1/agent/subagent` | 获取 Layer 2 后台执行 Subagent 的当前活跃任务（含实时 MCP 步骤流）与最近历史记录 |
+| `POST` | `/api/v1/agent/subagent/steer` | 向运行中的后台 Subagent 注入实时纠偏提示（`{"hint": "...", "job_id": "..."}`） |
+| `POST` | `/api/v1/agent/subagent/cancel` | 一键原子中止后台 Subagent 并执行机械臂停稳确认（`{"reason": "...", "stop_robot": true}`） |
 | `GET` | `/api/v1/context/preview` | 实时预览 6 段式 Context Builder 上下文（`1_system_prompt`..`6_user_instruction`、`skill_catalog` 与估算 Token 数） |
 | `GET` | `/api/v1/mcp/status` | 查询独立 Robot MCP Server 地址、暴露工具数、ControlLease 快照及接入片段 |
 | `GET` | `/api/v1/mcp/tokens` | 列出已签发的外部 BYOA MCP Token 元数据（绝不返回明文） |

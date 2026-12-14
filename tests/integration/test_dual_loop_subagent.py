@@ -1,0 +1,680 @@
+"""Integration & unit tests for the Three-Layer Collaborative Dual-Loop Architecture:
+- Layer 0: normalized stop-keyword classifier, concurrent voice STT stop bypass, strict openWakeWord gating
+- Layer 1: foreground lightweight Pydantic AI agent with strict read-only MCP + `subagent_control`
+- Layer 2: single-active `SubagentManager` (progress query, steering, auto-replace + settle, real interrupt)
+- OpenAI Responses API model selection (`gpt-6.2-sol`, `gpt-5`, `o3`) & Subagent REST APIs
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+
+from rebot_agent.agent.adapters.pydantic_ai_adapter import (
+    PydanticAIAdapter,
+    _build_openai_model,
+    _should_use_openai_responses_model,
+)
+from rebot_agent.agent.base_adapter import AgentAdapter
+from rebot_agent.agent.models import AgentStreamEvent, HarnessHealth, SubagentState
+from rebot_agent.api.app import create_app
+from rebot_agent.context.models import AgentContextBundle
+from rebot_agent.core.config import HarnessProfileConfig, ModelProviderConfig, VoiceConfig, load_config
+from rebot_agent.core.event_bus import EventBus
+from rebot_agent.core.runtime import AgentRuntime
+from rebot_agent.core.stop_keywords import classify_stop_intent
+from rebot_agent.models.base import BaseModelProvider, ModelRequest, ModelResponse
+from rebot_agent.models.health import ProviderHealthState
+from rebot_agent.voice.audio_io import FRAME_BYTES, HardwareAudioController
+from rebot_agent.voice.base import SttResult, WakeWordMatch, WakeWordProvider
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _make_runtime(tmp_path: Path, *, motion_delay: float = 0.005) -> AgentRuntime:
+    cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "dual_loop_test.db")
+    cfg.skills.installed_dir = str(tmp_path / "data" / "installed_skills")
+    return AgentRuntime(config=cfg, root_dir=REPO_ROOT, motion_step_delay_sec=motion_delay)
+
+
+def test_stop_keywords_normalization_and_false_positive_guards() -> None:
+    """Zero-LLM stop classifier catches punctuated stops while rejecting '停靠位'/'不要停'/'desktop'."""
+    assert classify_stop_intent("停。") == "soft_stop"
+    assert classify_stop_intent("停！") == "soft_stop"
+    assert classify_stop_intent("停一下吧") == "soft_stop"
+    assert classify_stop_intent("Stop.") == "soft_stop"
+    assert classify_stop_intent("别动了！") == "soft_stop"
+    assert classify_stop_intent("停止你现在正在执行的任务") == "soft_stop"
+
+    assert classify_stop_intent("急停！") == "estop"
+    assert classify_stop_intent("紧急停止") == "estop"
+    assert classify_stop_intent("Emergency stop now") == "estop"
+
+    # Non-stop false-positive guards
+    assert classify_stop_intent("回到停靠位") is None
+    assert classify_stop_intent("把手臂折叠到停靠位置") is None
+    assert classify_stop_intent("不要停止跟拍") is None
+    assert classify_stop_intent("别停，继续") is None
+    assert classify_stop_intent("clean the desktop") is None
+    assert classify_stop_intent("取消", pending_confirm=True) is None
+
+
+def test_openai_responses_model_selection_for_reasoning_models() -> None:
+    """Official OpenAI reasoning/GPT-5/6/o-series use OpenAIResponsesModel; third-party keep ChatModel."""
+    assert _should_use_openai_responses_model("gpt-6.2-sol", base_url="https://api.openai.com/v1", vendor="openai")
+    assert _should_use_openai_responses_model("gpt-5-codex", base_url="https://api.openai.com/v1", vendor="openai")
+    assert _should_use_openai_responses_model("o3-mini", base_url="", vendor="openai")
+    assert not _should_use_openai_responses_model("gpt-4o", base_url="https://api.openai.com/v1", vendor="openai")
+    assert not _should_use_openai_responses_model(
+        "gpt-6.2-sol", base_url="https://api.deepseek.com", vendor="deepseek"
+    )
+    assert not _should_use_openai_responses_model(
+        "deepseek-flash", base_url="https://api.deepseek.com", vendor="deepseek"
+    )
+
+    m_resp = _build_openai_model(
+        "gpt-6.2-sol", api_key="sk-test", base_url="https://api.openai.com/v1", vendor="openai"
+    )
+    m_chat = _build_openai_model(
+        "deepseek-flash", api_key="sk-test", base_url="https://api.deepseek.com", vendor="deepseek"
+    )
+    assert isinstance(m_resp, OpenAIResponsesModel)
+    assert isinstance(m_chat, OpenAIChatModel)
+
+
+class _ControllableSlowWorkerAdapter(AgentAdapter):
+    """Fake Layer-2 pluggable harness that pauses mid-task so we can test progress/steer/replace/cancel."""
+
+    harness_id = "slow_worker"
+    display_name = "Slow Worker Stub"
+    description = "Test worker adapter simulating a multi-step long robot execution loop."
+
+    def __init__(self) -> None:
+        self.started_sessions: list[tuple[str, str]] = []
+        self.interrupted_sessions: list[str] = []
+        self.step_entered = asyncio.Event()
+        self.resumed_after_steer = asyncio.Event()
+        self._blockers: dict[str, asyncio.Event] = {}
+
+    async def health_check(self, profile: HarnessProfileConfig) -> HarnessHealth:
+        return HarnessHealth(
+            harness_id=self.harness_id,
+            display_name=self.display_name,
+            available=True,
+            ready=True,
+            model="slow-stub",
+        )
+
+    async def stream_turn(
+        self,
+        *,
+        session_id: str,
+        context: AgentContextBundle,
+        profile: HarnessProfileConfig,
+        mcp_url: str,
+        mcp_token: str,
+        wait_for_completion: bool = False,
+        auto_confirm: bool = False,
+        max_steps: int | None = None,
+        timeout_sec: float | None = None,
+        allowed_tools: set[str] | frozenset[str] | None = None,
+        extra_toolsets: list[Any] | None = None,
+        capability_preference: str = "planning",
+        model_override: str = "",
+    ) -> AsyncIterator[AgentStreamEvent]:
+        user_txt = str(context.user_instruction.get("text") or "")
+        self.started_sessions.append((session_id, user_txt))
+        blocker = asyncio.Event()
+        self._blockers[session_id] = blocker
+
+        is_steered = "实时纠偏提示" in user_txt
+        yield AgentStreamEvent(
+            event_type="tool_call",
+            harness_id=self.harness_id,
+            session_id=session_id,
+            tool_name="camera_capture",
+            tool_call_id="tc_cam_1" if not is_steered else "tc_cam_steer",
+            tool_args={"view": "primary"},
+        )
+        yield AgentStreamEvent(
+            event_type="tool_result",
+            harness_id=self.harness_id,
+            session_id=session_id,
+            tool_name="camera_capture",
+            tool_call_id="tc_cam_1" if not is_steered else "tc_cam_steer",
+            tool_result={"ok": True, "status": "success", "message": "已拍摄桌面画面，定位到目标胶带"},
+        )
+        if is_steered:
+            self.resumed_after_steer.set()
+        self.step_entered.set()
+
+        # Hold open until interrupted or explicitly released
+        await blocker.wait()
+        yield AgentStreamEvent(
+            event_type="turn_complete",
+            harness_id=self.harness_id,
+            session_id=session_id,
+            text="任务执行完成。",
+            metadata={"is_real_llm": True},
+        )
+
+    async def interrupt(self, session_id: str) -> None:
+        self.interrupted_sessions.append(session_id)
+        ev = self._blockers.get(session_id)
+        if ev is not None:
+            ev.set()
+
+
+@pytest.mark.asyncio
+async def test_dual_loop_read_write_separation_progress_steer_replace_and_stop(tmp_path: Path) -> None:
+    """Verify strict Layer-1 read-only boundary + Layer-2 dispatch/status/steer/replace/stop."""
+    rt = _make_runtime(tmp_path)
+    await rt.start()
+    try:
+        # 1. Layer-1 preview context MUST NOT expose physical write tools and enforces oral concise style
+        preview = await rt.agent_gateway.preview_context(session_id="s_rw", channel="voice", user_text="夹起胶带")
+        sys_voice = preview["sections"]["1_system_prompt"]
+        assert "口语化" in sys_voice and "干练简洁" in sys_voice
+        assert "语音通道硬约束" in sys_voice
+        preview_web = await rt.agent_gateway.preview_context(session_id="s_rw", channel="web", user_text="当前状态")
+        sys_web = preview_web["sections"]["1_system_prompt"]
+        assert "口语化" in sys_web and "干练" in sys_web
+        assert "可简明说明 task_id" not in sys_web
+        tool_sec = preview["sections"]["2_tool_definitions"]["usage_guide"]
+        assert "subagent_control" in tool_sec
+        assert "robot_state" in tool_sec
+        assert "`arm_control`" not in tool_sec
+        assert "`gripper_control`" not in tool_sec
+        assert "`camera_capture`" not in tool_sec
+
+        # 2. Activate slow worker as Layer-2 Harness (Layer-1 stays lightweight PydanticAI!)
+        worker = _ControllableSlowWorkerAdapter()
+        rt.agent_gateway.registry.register(worker)
+        rt.agent_gateway._config.harnesses["slow_worker"] = HarnessProfileConfig(enabled=True)
+        await rt.agent_gateway.switch_harness("slow_worker", task_policy="cancel_active")
+
+        # 3. Dispatch long task -> Layer 1 returns immediately without blocking!
+        r1 = await rt.handle_user_input("帮我夹起桌上的胶带", session_id="voice_s1", modality="voice")
+        assert r1["subagent_job_id"] is not None
+        job1_id = r1["subagent_job_id"]
+        await asyncio.wait_for(worker.step_entered.wait(), timeout=2.0)
+
+        snap_active = rt.agent_gateway.subagents.status_snapshot()
+        assert snap_active["has_active"] is True
+        assert snap_active["active_job"]["job_id"] == job1_id
+        assert snap_active["active_job"]["step_count"] >= 1
+
+        # 4. Ask progress mid-execution -> Layer 1 answers immediately WITHOUT cancelling Layer 2!
+        r_prog = await rt.handle_user_input("现在做到哪一步了？", session_id="voice_s1", modality="voice")
+        assert "夹起" in r_prog["reply"] or "步" in r_prog["reply"]
+        assert rt.agent_gateway.subagents.active_job() is not None
+        assert rt.agent_gateway.subagents.active_job().job_id == job1_id  # type: ignore[union-attr]
+
+        # 5. Mid-task steering hint -> injects hint and resumes Layer 2!
+        r_steer = await rt.handle_user_input("往右偏一点", session_id="voice_s1", modality="voice")
+        assert "提示" in r_steer["reply"] or "调整" in r_steer["reply"]
+        await asyncio.wait_for(worker.resumed_after_steer.wait(), timeout=2.0)
+        active_after_steer = rt.agent_gateway.subagents.active_job()
+        assert active_after_steer is not None
+        assert "往右偏一点" in active_after_steer.pending_hints
+
+        # 6. New physical task -> auto-replaces old Subagent & settles arm (A1!)
+        worker.step_entered.clear()
+        r_new = await rt.handle_user_input("回到折叠位置", session_id="voice_s1", modality="voice")
+        job2_id = r_new["subagent_job_id"]
+        assert job2_id is not None and job2_id != job1_id
+        old_job = rt.agent_gateway.subagents.get_job(job1_id)
+        assert old_job is not None and old_job.state == SubagentState.CANCELLED
+
+        # 7. Punctuated stop ("停。") -> zero-LLM local soft-stop cancels job2 immediately!
+        r_stop = await rt.handle_user_input("停。", session_id="voice_s1", modality="voice")
+        assert r_stop["control_mode"] == "local_stop"
+        assert "已中止" in r_stop["reply"] or "已停止" in r_stop["reply"]
+        assert rt.agent_gateway.subagents.active_job() is None
+        job2_final = rt.agent_gateway.subagents.get_job(job2_id)
+        assert job2_final is not None and job2_final.state == SubagentState.CANCELLED
+    finally:
+        await rt.stop()
+
+
+class _HangingProvider(BaseModelProvider):
+    """Test LLM provider that blocks forever until cancelled to verify PydanticAIAdapter.interrupt()."""
+
+    def __init__(self, cfg: ModelProviderConfig, started: asyncio.Event) -> None:
+        super().__init__(cfg)
+        self._started = started
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        self._started.set()
+        await asyncio.sleep(60.0)
+        return ModelResponse(provider_id=self.provider_id, model_name=self.config.model_name, content="never")
+
+    async def stream_complete(self, request: ModelRequest) -> AsyncIterator[str]:
+        self._started.set()
+        await asyncio.sleep(60.0)
+        yield "never"
+
+    async def test_connection(self) -> tuple[bool, str, float]:
+        return True, "ok", 0.0
+
+
+@pytest.mark.asyncio
+async def test_pydantic_ai_adapter_real_interrupt_cancels_in_flight_stream(tmp_path: Path) -> None:
+    """Verify PydanticAIAdapter.interrupt(session_id) truly cancels a blocked LLM stream immediately."""
+    rt = _make_runtime(tmp_path)
+    await rt.start()
+    try:
+        started = asyncio.Event()
+        hang_cfg = ModelProviderConfig(
+            provider_id="hang-prov",
+            name="Hanging Provider",
+            kind="custom",
+            model_name="hang-1",
+            capabilities=["chat", "planning"],
+            enabled=True,
+            priority=1,
+        )
+        rt.models._providers["hang-prov"] = _HangingProvider(hang_cfg, started)
+        rt.models._routing["chat"] = ["hang-prov"]
+        rt.models._routing["planning"] = ["hang-prov"]
+
+        adapter = rt.agent_gateway.registry.get("pydantic_ai")
+        assert isinstance(adapter, PydanticAIAdapter)
+
+        ctx = await rt.agent_gateway._context_builder.build(
+            session_id="hang_sess", user_text="你好", channel="voice"
+        )
+
+        async def _consume() -> list[AgentStreamEvent]:
+            out: list[AgentStreamEvent] = []
+            async for ev in adapter.stream_turn(
+                session_id="hang_sess",
+                context=ctx,
+                profile=HarnessProfileConfig(timeout_sec=30.0),
+                mcp_url=rt.mcp_server.mcp_url,
+                mcp_token=rt.agent_gateway.active_mcp_token,
+            ):
+                out.append(ev)
+            return out
+
+        t = asyncio.create_task(_consume())
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        # Interrupt MUST unblock and finish almost instantly (not wait 30s!)
+        await adapter.interrupt("hang_sess")
+        await asyncio.wait_for(t, timeout=1.5)
+    finally:
+        await rt.stop()
+
+
+class _ScriptedWakeWordProvider(WakeWordProvider):
+    """Deterministic streaming wake-word provider for testing strict openWakeWord gating."""
+
+    def __init__(self) -> None:
+        self.trigger_next = False
+
+    @property
+    def name(self) -> str:
+        return "openwakeword"
+
+    @property
+    def supports_audio_stream(self) -> bool:
+        return True
+
+    def detect(self, transcript: str, wake_words: list[str]) -> tuple[bool, str]:
+        return True, transcript
+
+    def detect_audio_chunk(self, pcm16_bytes: bytes) -> WakeWordMatch:
+        if self.trigger_next:
+            self.trigger_next = False
+            return WakeWordMatch(detected=True, model_name="hey_jarvis", score=0.92, threshold=0.5)
+        return WakeWordMatch(detected=False, model_name="hey_jarvis", score=0.01, threshold=0.5)
+
+
+@pytest.mark.asyncio
+async def test_voice_concurrent_stt_stop_bypass_and_strict_openwakeword_gating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify:
+    1) Concurrent STT lets '停。' cancel a stalled foreground turn without queuing behind it;
+    2) With openWakeWord enabled & awake window expired, '停止' is ignored until wake word fires.
+    """
+    from rebot_agent.voice import audio_io as aio_mod
+
+    monkeypatch.setattr(aio_mod.StreamingAudioPlayer, "write", AsyncMock())
+    monkeypatch.setattr(aio_mod.StreamingAudioPlayer, "finish", AsyncMock())
+
+    # --- Part A: Concurrent STT + Layer-0 stop bypass ---
+    reader_a = asyncio.StreamReader()
+    proc_a = SimpleNamespace(stdout=reader_a, returncode=0)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc_a))
+
+    first_started = asyncio.Event()
+    first_cancelled = asyncio.Event()
+    stop_processed = asyncio.Event()
+    transcribe_seq = iter(["执行长查询", "停。"])
+
+    async def fake_transcribe_a(_audio: bytes, *, hint_text=None, strict=False) -> SttResult:
+        return SttResult(text=next(transcribe_seq), latency_ms=5.0, provider="fake_stt")
+
+    async def fake_turn_a(_runtime: Any, **kwargs: Any) -> dict[str, Any]:
+        stt_r: SttResult = kwargs["stt_result"]
+        if stt_r.text == "执行长查询":
+            first_started.set()
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                first_cancelled.set()
+                raise
+        if stt_r.text == "停。":
+            stop_processed.set()
+        return {
+            "woken": True,
+            "transcript": stt_r.text,
+            "reply": "已停止",
+            "tts_chunks": [],
+            "interaction": {},
+            "first_voice_response_ms": 20.0,
+        }
+
+    bus_a = EventBus()
+    cfg_a = VoiceConfig(
+        vad_rms_threshold=450.0,
+        vad_silence_sec=0.3,
+        wake_word_enabled=False,
+        hardware_playback_enabled=False,
+        doa_enabled=False,
+    )
+    pipe_a = SimpleNamespace(
+        config=cfg_a,
+        supports_live_stt=False,
+        supports_streaming_turn=False,
+        transcribe=fake_transcribe_a,
+        process_voice_turn=fake_turn_a,
+        interrupt_tts=lambda: False,
+    )
+    hw_a = HardwareAudioController(bus_a)
+    hw_a._listening = True
+    loop_a = asyncio.create_task(hw_a._listen_loop(SimpleNamespace(), pipe_a, "", "", "s_bypass"))  # type: ignore[arg-type]
+
+    silence = bytes(FRAME_BYTES)
+    voice = (1800).to_bytes(2, "little") * (FRAME_BYTES // 2)
+    try:
+        reader_a.feed_data(voice * 16 + silence * 14)
+        await asyncio.wait_for(first_started.wait(), timeout=2.0)
+
+        # While turn 1 is stuck sleeping, speak "停。" -> MUST cancel turn 1 & run immediately!
+        reader_a.feed_data(voice * 16 + silence * 14)
+        await asyncio.wait_for(first_cancelled.wait(), timeout=2.0)
+        await asyncio.wait_for(stop_processed.wait(), timeout=2.0)
+    finally:
+        hw_a._listening = False
+        loop_a.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop_a
+
+    # --- Part B: Strict openWakeWord gating (Req #3: must wake with Hey Jarvis before '停止') ---
+    reader_b = asyncio.StreamReader()
+    proc_b = SimpleNamespace(stdout=reader_b, returncode=0)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc_b))
+
+    wake_prov = _ScriptedWakeWordProvider()
+    seen_turns: list[str] = []
+    turn_after_wake = asyncio.Event()
+
+    async def fake_transcribe_b(_audio: bytes, *, hint_text=None, strict=False) -> SttResult:
+        return SttResult(text="停止", latency_ms=5.0, provider="fake_stt")
+
+    async def fake_turn_b(_runtime: Any, **kwargs: Any) -> dict[str, Any]:
+        txt = kwargs["stt_result"].text
+        seen_turns.append(txt)
+        turn_after_wake.set()
+        return {
+            "woken": True,
+            "transcript": txt,
+            "reply": "已停止",
+            "tts_chunks": [],
+            "interaction": {},
+            "first_voice_response_ms": 15.0,
+        }
+
+    cfg_b = VoiceConfig(
+        vad_rms_threshold=450.0,
+        vad_silence_sec=0.3,
+        wake_word_enabled=True,
+        wake_word_provider="openwakeword",
+        wake_word_reply_enabled=False,
+        wake_word_session_timeout_sec=10.0,
+        hardware_playback_enabled=False,
+        doa_enabled=False,
+    )
+    pipe_b = SimpleNamespace(
+        config=cfg_b,
+        wake_provider=wake_prov,
+        supports_live_stt=False,
+        supports_streaming_turn=False,
+        transcribe=fake_transcribe_b,
+        process_voice_turn=fake_turn_b,
+        interrupt_tts=lambda: False,
+    )
+    hw_b = HardwareAudioController(EventBus())
+    hw_b._listening = True
+    loop_b = asyncio.create_task(hw_b._listen_loop(SimpleNamespace(), pipe_b, "", "", "s_oww"))  # type: ignore[arg-type]
+
+    try:
+        # 1. Speak without wake word -> MUST NOT trigger STT or stop!
+        reader_b.feed_data(voice * 16 + silence * 14)
+        await asyncio.sleep(0.25)
+        assert seen_turns == []
+        assert hw_b.status_snapshot()["state"] == "awaiting_wake"
+
+        # 2. Trigger wake word ("Hey Jarvis"), then speak "停止" -> MUST be processed!
+        wake_prov.trigger_next = True
+        reader_b.feed_data(silence * 4)
+        await asyncio.sleep(0.1)
+        reader_b.feed_data(voice * 16 + silence * 14)
+        await asyncio.wait_for(turn_after_wake.wait(), timeout=2.0)
+        assert seen_turns == ["停止"]
+    finally:
+        hw_b._listening = False
+        loop_b.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop_b
+
+
+def test_subagent_rest_api_and_dual_loop_config_persistence(tmp_path: Path) -> None:
+    """Verify /api/v1/agent/subagent*, /api/v1/system/overview subagent field, & config persistence."""
+    rt1 = _make_runtime(tmp_path)
+    app1 = create_app(runtime=rt1, root_dir=REPO_ROOT)
+
+    with TestClient(app1) as client:
+        r_ov = client.get("/api/v1/system/overview")
+        assert r_ov.status_code == 200
+        assert "subagent" in r_ov.json()
+        assert r_ov.json()["agent"]["dual_loop_enabled"] is True
+
+        r_sub = client.get("/api/v1/agent/subagent")
+        assert r_sub.status_code == 200
+        assert r_sub.json()["has_active"] is False
+
+        r_steer = client.post("/api/v1/agent/subagent/steer", json={"hint": "往左偏一点"})
+        assert r_steer.status_code == 200
+        assert r_steer.json()["ok"] is False  # idle
+
+        r_cancel = client.post("/api/v1/agent/subagent/cancel", json={"reason": "test_cancel"})
+        assert r_cancel.status_code == 200
+        assert r_cancel.json()["ok"] is True
+
+        r_upd = client.put(
+            "/api/v1/agent/config",
+            json={
+                "dual_loop_enabled": True,
+                "foreground_model": "deepseek-flash",
+                "foreground_max_steps": 5,
+                "foreground_timeout_sec": 25.0,
+                "subagent_default_max_steps": 18,
+                "subagent_default_timeout_sec": 90.0,
+            },
+        )
+        assert r_upd.status_code == 200
+        cfg = r_upd.json()["config"]
+        assert cfg["foreground_model"] == "deepseek-flash"
+        assert cfg["foreground_max_steps"] == 5
+        assert cfg["subagent_default_max_steps"] == 18
+
+    # Restart -> persisted dual-loop config loads cleanly
+    rt2 = _make_runtime(tmp_path)
+    app2 = create_app(runtime=rt2, root_dir=REPO_ROOT)
+    with TestClient(app2) as client2:
+        cfg2 = client2.get("/api/v1/agent/config").json()["config"]
+        assert cfg2["foreground_model"] == "deepseek-flash"
+        assert cfg2["foreground_max_steps"] == 5
+        assert cfg2["subagent_default_max_steps"] == 18
+        assert cfg2["subagent_default_timeout_sec"] == 90.0
+
+
+@pytest.mark.asyncio
+async def test_fast_failover_disables_hidden_sdk_retries_and_trips_quota_breaker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exhausted/429 primary must NOT retry 3x inside AsyncOpenAI and must trip a 10-min circuit breaker."""
+    import json
+
+    import httpx2
+
+    # 1. Verify OpenAI client is built with max_retries=0
+    m_resp = _build_openai_model(
+        "gpt-6.2-sol", api_key="sk-test", base_url="https://api.openai.com/v1", vendor="openai"
+    )
+    assert m_resp._provider.client.max_retries == 0
+
+    # 2. Verify ProviderHealthState immediately opens long breaker on quota/auth error & 2-strike on conn error
+    h_quota = ProviderHealthState("openai-gpt", failure_threshold=3, cooldown_sec=30.0)
+    h_quota.record_failure("status_code: 429, code: credit_balance_exhausted")
+    assert h_quota.is_available() is False
+    assert h_quota.to_dict()["cooldown_remaining_sec"] >= 590.0
+
+    h_conn = ProviderHealthState("flaky-net", failure_threshold=3, cooldown_sec=30.0)
+    h_conn.record_failure("Connection error.")
+    assert h_conn.is_available() is True
+    h_conn.record_failure("Connection error.")
+    assert h_conn.is_available() is False
+    assert h_conn.to_dict()["cooldown_remaining_sec"] > 0.0
+
+    # 3. End-to-end: Turn 1 hits 429 primary ONCE (zero hidden retries) -> instant failover to deepseek;
+    #    Turn 2 skips primary completely (0 requests to primary)!
+    seen_hosts: list[str] = []
+
+    def fake_handler(request: httpx2.Request) -> httpx2.Response:
+        host = request.url.host
+        seen_hosts.append(host)
+        if host == "api.openai.com":
+            return httpx2.Response(
+                429,
+                json={
+                    "error": {
+                        "message": "You have no credits remaining.",
+                        "type": "insufficient_quota",
+                        "code": "credit_balance_exhausted",
+                    }
+                },
+            )
+        chunk1 = json.dumps(
+            {
+                "id": "chatcmpl-fast",
+                "object": "chat.completion.chunk",
+                "created": 1700000000,
+                "model": "deepseek-flash",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": "在呢，随时吩咐。"}, "finish_reason": None}],
+            },
+            ensure_ascii=False,
+        )
+        chunk2 = json.dumps(
+            {
+                "id": "chatcmpl-fast",
+                "object": "chat.completion.chunk",
+                "created": 1700000000,
+                "model": "deepseek-flash",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            },
+            ensure_ascii=False,
+        )
+        sse = f"data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n"
+        return httpx2.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    orig_async_client = httpx2.AsyncClient
+
+    class _MockAsyncClient(orig_async_client):  # type: ignore[misc,valid-type]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs.pop("transport", None)
+            super().__init__(*args, transport=httpx2.MockTransport(fake_handler), **kwargs)
+
+    monkeypatch.setattr(httpx2, "AsyncClient", _MockAsyncClient)
+
+    rt = _make_runtime(tmp_path)
+    await rt.start()
+    try:
+        oa_cfg = ModelProviderConfig(
+            provider_id="openai-gpt",
+            name="OpenAI",
+            vendor="openai",
+            kind="openai_compat",
+            base_url="https://api.openai.com/v1",
+            api_key_ref="",
+            model_name="gpt-6.2-sol",
+            capabilities=["intent_fast", "chat", "planning"],
+            is_local=False,
+            priority=1,
+            timeout_sec=10.0,
+            enabled=True,
+        )
+        ds_cfg = ModelProviderConfig(
+            provider_id="deepseek-main",
+            name="DeepSeek",
+            vendor="deepseek",
+            kind="openai_compat",
+            base_url="https://api.deepseek.com",
+            api_key_ref="",
+            model_name="deepseek-flash",
+            capabilities=["intent_fast", "chat", "planning"],
+            is_local=False,
+            priority=2,
+            timeout_sec=10.0,
+            enabled=True,
+        )
+        rt.models.load_state(
+            [oa_cfg, ds_cfg],
+            {
+                "intent_fast": ["openai-gpt", "deepseek-main"],
+                "chat": ["openai-gpt", "deepseek-main"],
+                "planning": ["openai-gpt", "deepseek-main"],
+            },
+        )
+
+        # Turn 1: primary hit EXACTLY ONCE (not 3x!), immediate failover to deepseek
+        r1 = await rt.handle_user_input("你好", session_id="s_failover", modality="voice")
+        assert "在呢" in r1["reply"]
+        assert seen_hosts == ["api.openai.com", "api.deepseek.com"]
+        assert rt.models._health["openai-gpt"].is_available() is False
+
+        # Turn 2: primary skipped entirely (circuit open), direct to deepseek!
+        seen_hosts.clear()
+        r2 = await rt.handle_user_input("你好", session_id="s_failover", modality="voice")
+        assert "在呢" in r2["reply"]
+        assert seen_hosts == ["api.deepseek.com"]
+
+        # Updating provider config resets its circuit breaker cleanly
+        rt.models.upsert_provider(oa_cfg)
+        assert rt.models._health["openai-gpt"].is_available() is True
+    finally:
+        await rt.stop()

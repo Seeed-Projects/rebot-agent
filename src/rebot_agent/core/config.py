@@ -348,6 +348,12 @@ class HarnessProfileConfig(BaseModel):
 
 class AgentConfig(BaseModel):
     active_harness: str = "pydantic_ai"  # pydantic_ai | claude_code | codex | external_mcp
+    dual_loop_enabled: bool = True  # Layer 1 foreground chat/orchestrator + Layer 2 execution subagent
+    foreground_model: str = ""  # Empty: auto-select ModelRouter chat/intent_fast primary
+    foreground_max_steps: int = Field(default=4, ge=1, le=20)
+    foreground_timeout_sec: float = Field(default=20.0, ge=5.0, le=120.0)
+    subagent_default_max_steps: int = Field(default=20, ge=1, le=60)
+    subagent_default_timeout_sec: float = Field(default=120.0, ge=10.0, le=600.0)
     prefer_plan_for_multi_step: bool = True
     local_fast_stop_enabled: bool = True
     wakeup_on_replan: bool = True

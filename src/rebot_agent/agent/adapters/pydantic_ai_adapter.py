@@ -23,10 +23,13 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx2
+from anthropic import AsyncAnthropic
+from openai import AsyncOpenAI
 
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, CancellationToken, RunContext
+from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.mcp import MCPToolset, StreamableHttpTransport
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
@@ -44,12 +47,13 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.run import AgentRunResultEvent
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
+from pydantic_ai.usage import UsageLimits
 from pydantic_core import SchemaValidator
 
 from rebot_agent.agent.base_adapter import AgentAdapter
@@ -1283,6 +1287,308 @@ def _build_custom_provider_streaming_model(
     return FunctionModel(_call, stream_function=_stream, model_name=provider.config.model_name)
 
 
+def _should_use_openai_responses_model(
+    model_name: str,
+    *,
+    base_url: str = "",
+    vendor: str = "",
+) -> bool:
+    """Use OpenAIResponsesModel for official OpenAI reasoning/GPT-5/6/o-series models.
+
+    OpenAI rejects Chat Completions with tools when reasoning is enabled on GPT-5/6/o-series
+    models; third-party OpenAI-compatible gateways (DeepSeek, Qwen, Ollama, SiliconFlow) keep
+    OpenAIChatModel.
+    """
+    url_low = (base_url or "").strip().lower()
+    ven_low = (vendor or "").strip().lower()
+    is_openai_endpoint = ven_low == "openai" or not url_low or "api.openai.com" in url_low
+    if not is_openai_endpoint:
+        return False
+    m = (model_name or "").strip().lower()
+    return m.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4", "codex")) or "reasoning" in m
+
+
+def _build_openai_model(
+    model_name: str,
+    *,
+    api_key: str,
+    base_url: str | None = None,
+    vendor: str = "",
+    http_client: httpx2.AsyncClient | None = None,
+) -> Model:
+    # Disable hidden SDK retries (default max_retries=2 in AsyncOpenAI burns 13-17s on 429/ConnectionError
+    # before PydanticAIAdapter's outer multi-provider failover can switch to a healthy fallback!).
+    openai_client = AsyncOpenAI(
+        api_key=api_key or "not-needed",
+        base_url=base_url or None,
+        max_retries=0,
+        http_client=http_client,
+    )
+    provider = OpenAIProvider(openai_client=openai_client)
+    if _should_use_openai_responses_model(model_name, base_url=base_url or "", vendor=vendor):
+        return OpenAIResponsesModel(model_name, provider=provider)
+    return OpenAIChatModel(model_name, provider=provider)
+
+
+def _build_foreground_simulation_model(context: AgentContextBundle) -> FunctionModel:
+    """Deterministic zero-API-key Layer-1 Foreground Agent model (read-only + subagent_control)."""
+    user_text = str(context.user_instruction.get("text") or "").strip()
+    pending = context.user_instruction.get("pending_state") or {}
+    subagent_ctx = (context.task_context or {}).get("subagent") or {}
+    has_active_subagent = bool(subagent_ctx.get("has_active"))
+    active_sub = subagent_ctx.get("active_job") if isinstance(subagent_ctx.get("active_job"), dict) else None
+
+    def _find_tool_return(messages: list[ModelMessage]) -> tuple[str, dict[str, Any]] | None:
+        for msg in reversed(messages):
+            if isinstance(msg, ModelRequest):
+                for part in reversed(msg.parts):
+                    if isinstance(part, ToolReturnPart):
+                        return part.tool_name, _extract_tool_return_dict(part.content)
+        return None
+
+    def _decide(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        available_names = {td.name for td in info.function_tools}
+        low = user_text.lower()
+
+        returned = _find_tool_return(messages)
+        if returned is not None:
+            tname, payload = returned
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            msg_text = str(payload.get("message") or "").strip()
+
+            if tname == "subagent_control":
+                if "active_job" in data or "has_active" in data:
+                    aj = data.get("active_job") if isinstance(data.get("active_job"), dict) else None
+                    if aj:
+                        step_n = aj.get("step_count", 0)
+                        step_hint = f"，跑到第 {step_n} 步了" if step_n else ""
+                        return ModelResponse(
+                            parts=[
+                                TextPart(
+                                    content=f"正在「{aj.get('goal')}」，目前在{aj.get('current_phase')}{step_hint}。"
+                                )
+                            ]
+                        )
+                    last_fin = (
+                        data.get("last_finished_job")
+                        if isinstance(data.get("last_finished_job"), dict)
+                        else None
+                    )
+                    if last_fin:
+                        return ModelResponse(
+                            parts=[
+                                TextPart(
+                                    content=f"现在空闲着呢，上一个任务「{last_fin.get('goal')}」已经结束了。"
+                                )
+                            ]
+                        )
+                    return ModelResponse(parts=[TextPart(content="机械臂现在空闲待机，有需要随时吩咐。")])
+                return ModelResponse(parts=[TextPart(content=msg_text or f"好的，这就去{user_text}。")])
+
+            if tname == "robot_state":
+                safety_st = (data.get("safety") or {}).get("state", "UNKNOWN")
+                pose = (data.get("arm") or {}).get("ee_pose") or {}
+                if pose:
+                    return ModelResponse(
+                        parts=[
+                            TextPart(
+                                content=(
+                                    f"机械臂当前安全状态为 {safety_st}，"
+                                    f"末端位置 ({pose.get('x', 0):.2f}, {pose.get('y', 0):.2f}, {pose.get('z', 0):.2f})m。"
+                                )
+                            )
+                        ]
+                    )
+                return ModelResponse(parts=[TextPart(content=msg_text or f"当前安全状态为 {safety_st}。")])
+
+            if tname == "memory_manage":
+                if "entries" in data:
+                    entries = data.get("entries") or []
+                    if not entries:
+                        return ModelResponse(parts=[TextPart(content="当前 MEMORY.md 中还没有保存长期记忆。")])
+                    lines = [f"- [{e.get('memory_id')}] ({e.get('category')}) {e.get('content')}" for e in entries[:10]]
+                    return ModelResponse(
+                        parts=[TextPart(content="已从 MEMORY.md 读取到持久化记忆：\n" + "\n".join(lines))]
+                    )
+                return ModelResponse(parts=[TextPart(content=msg_text or "已更新持久化记忆 MEMORY.md。")])
+
+            return ModelResponse(parts=[TextPart(content=msg_text or f"已完成 {tname}。")])
+
+        # 1. Active subagent status / steering / soft-cancel inquiries (never disrupt running robot!)
+        if has_active_subagent and "subagent_control" in available_names:
+            if any(k in low for k in ("哪一步", "什么阶段", "进度", "做到哪", "执行状态", "在干嘛", "progress", "status")):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="subagent_control",
+                            args={"action": "status"},
+                            tool_call_id="call_fg_sub_status",
+                        )
+                    ]
+                )
+            if any(k in low for k in ("往左", "往右", "偏左", "偏右", "再低", "再高", "靠左", "靠右", "纠偏", "提示", "steer")):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="subagent_control",
+                            args={"action": "steer", "hint": user_text},
+                            tool_call_id="call_fg_sub_steer",
+                        )
+                    ]
+                )
+            if any(k in low for k in ("算了", "不用夹", "不用抓", "别夹", "别抓", "不用做", "先别弄")):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="subagent_control",
+                            args={"action": "cancel", "reason": user_text},
+                            tool_call_id="call_fg_sub_cancel",
+                        )
+                    ]
+                )
+
+        # 2. Persistent memory operations (read/save/delete MEMORY.md directly on Layer 1)
+        if "memory_manage" in available_names:
+            if any(k in low for k in ("记住", "记一下", "别忘了", "remember")):
+                content = re.sub(r"^(?:请)?(?:帮我)?(?:记住|记一下|别忘了|remember)\s*[:：,，]?\s*", "", user_text, flags=re.IGNORECASE).strip()
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="memory_manage",
+                            args={"action": "save", "content": content or user_text, "category": "preferences"},
+                            tool_call_id="call_fg_mem_save",
+                        )
+                    ]
+                )
+            if any(k in low for k in ("查看记忆", "你记得什么", "长期记忆", "memory", "有什么记忆")):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="memory_manage",
+                            args={"action": "read"},
+                            tool_call_id="call_fg_mem_read",
+                        )
+                    ]
+                )
+            if any(k in low for k in ("忘掉", "忘记", "删除记忆", "清除记忆", "forget")):
+                q = re.sub(r"^(?:请)?(?:帮我)?(?:忘掉|忘记|删除记忆|清除记忆|forget)\s*", "", user_text, flags=re.IGNORECASE).strip()
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="memory_manage",
+                            args={"action": "delete", "query": q or user_text},
+                            tool_call_id="call_fg_mem_del",
+                        )
+                    ]
+                )
+
+        # 3. Pure read-only robot/safety state queries
+        if "robot_state" in available_names and any(
+            k in low for k in ("当前状态", "安全状态", "机械臂状态", "状态如何", "硬件状态", "有哪些硬件")
+        ):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="robot_state",
+                        args={"scope": "robot"},
+                        tool_call_id="call_fg_robot_state",
+                    )
+                ]
+            )
+
+        # 4. Clarification answer -> combine original instruction + clarified slot & dispatch to Subagent!
+        if isinstance(pending, dict) and pending.get("missing_slot") == "target_object":
+            if "subagent_control" in available_names:
+                orig = str(pending.get("original_text") or "").strip()
+                combined_goal = f"{orig}（目标：{user_text}）" if orig else user_text
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="subagent_control",
+                            args={"action": "dispatch", "goal": combined_goal, "replace_active": True},
+                            tool_call_id="call_fg_dispatch_clarify",
+                        )
+                    ]
+                )
+
+        # 5. Pure conversational chat (no physical robot action requested)
+        chat_only = (
+            bool(re.search(r"你好(?!像)", low))
+            or any(
+                k in low
+                for k in (
+                    "在忙吗",
+                    "忙吗",
+                    "谢谢",
+                    "你是谁",
+                    "你能干",
+                    "你能做",
+                    "能做什么",
+                )
+            )
+            or bool(re.search(r"\b(?:hi|hello)\b", low))
+        )
+        has_action_verb = any(
+            k in low
+            for k in (
+                "整理", "拿", "递", "放", "抓", "夹", "移", "找", "扫描", "桌面",
+                "复位", "初始", "折叠", "停靠", "点头", "点个头", "摇头", "挥手", "打招呼",
+                "开心", "难过", "伤心", "心情", "好奇", "惊讶", "吃惊", "惊喜", "生气", "愤怒",
+                "害怕", "紧张", "安慰", "安抚", "平静", "表现", "情绪",
+                "面向", "跟", "拍", "夹爪", "转", "抬", "看", "行礼", "检测", "识别", "追踪",
+            )
+        )
+        if chat_only and not has_action_verb:
+            if active_sub:
+                return ModelResponse(
+                    parts=[
+                        TextPart(
+                            content=f"在呢，正忙着「{active_sub.get('goal')}」，现在在{active_sub.get('current_phase')}。"
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[TextPart(content="在呢！机械臂待机中，有什么需要帮忙的？")]
+            )
+
+        # 6. All robot actions, visual tasks, emotions, tracking, and custom skills -> Layer-2 Subagent!
+        if "subagent_control" in available_names:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="subagent_control",
+                        args={"action": "dispatch", "goal": user_text, "replace_active": True},
+                        tool_call_id="call_fg_dispatch",
+                    )
+                ]
+            )
+
+        return ModelResponse(
+            parts=[TextPart(content=f"收到：{user_text}。我已就绪，可以通过后台机械臂执行器协助您。")]
+        )
+
+    async def _stream_decide(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        resp = _decide(messages, info)
+        for idx, part in enumerate(resp.parts):
+            if isinstance(part, ToolCallPart):
+                args_json = (
+                    part.args if isinstance(part.args, str) else json.dumps(part.args or {}, ensure_ascii=False)
+                )
+                yield {
+                    idx: DeltaToolCall(
+                        name=part.tool_name,
+                        json_args=args_json,
+                        tool_call_id=part.tool_call_id,
+                    )
+                }
+            elif isinstance(part, TextPart) and part.content:
+                yield part.content
+
+    return FunctionModel(_decide, stream_function=_stream_decide, model_name="pydantic-ai-fg-sim")
+
+
 class PydanticAIAdapter(AgentAdapter):
     """Default Pluggable Harness powered by Pydantic AI + Robot MCP Server."""
 
@@ -1301,6 +1607,38 @@ class PydanticAIAdapter(AgentAdapter):
         self._secrets = secrets
         self._in_process_mcp_server = in_process_mcp_server
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._cancel_tokens: dict[str, CancellationToken] = {}
+
+    def is_simulation_mode(
+        self,
+        profile: HarnessProfileConfig | None = None,
+        *,
+        capability_preference: str = "planning",
+    ) -> bool:
+        """Return True when no real LLM provider will be selected (zero-API-key simulation mode)."""
+        if profile is not None:
+            explicit = profile.model.strip()
+            if explicit and self._secrets is not None and profile.api_key_ref:
+                if self._secrets.get_secret(profile.api_key_ref):
+                    return False
+        if self._model_router is None:
+            return True
+        caps = (
+            (ModelCapability.CHAT, ModelCapability.INTENT_FAST, ModelCapability.PLANNING)
+            if capability_preference == "chat"
+            else (ModelCapability.PLANNING, ModelCapability.CHAT)
+        )
+        for cap in caps:
+            for prov in self._model_router._candidate_chain(cap, prefer_local=False):
+                health = self._model_router._health.get(prov.provider_id)
+                if health is not None and not health.is_available():
+                    continue
+                if isinstance(prov, MockModelProvider) or prov.config.kind == "mock":
+                    if not isinstance(prov, MockModelProvider) or not prov.force_error:
+                        break
+                    continue
+                return False
+        return True
 
     def _resolve_model_candidates(
         self,
@@ -1309,19 +1647,26 @@ class PydanticAIAdapter(AgentAdapter):
         *,
         wait_for_completion: bool,
         owned_clients: list[httpx2.AsyncClient],
+        capability_preference: str = "planning",
+        model_override: str = "",
     ) -> list[tuple[Model, str, str, bool, bool]]:
         """Resolve ordered candidate list: (pydantic_model, label, provider_id, is_real_llm, fallback_used)."""
         candidates: list[tuple[Model, str, str, bool, bool]] = []
 
         # 1. Explicit profile API key / model override
-        explicit_model = profile.model.strip()
+        explicit_model = (model_override or profile.model).strip()
         if explicit_model and self._secrets is not None and profile.api_key_ref:
             key = self._secrets.get_secret(profile.api_key_ref)
             if key:
                 if "claude" in explicit_model.lower():
+                    client = httpx2.AsyncClient(
+                        timeout=httpx2.Timeout(connect=5.0, read=profile.timeout_sec, write=10.0, pool=4.0)
+                    )
+                    owned_clients.append(client)
+                    anth_client = AsyncAnthropic(api_key=key, max_retries=0, http_client=client)
                     candidates.append(
                         (
-                            AnthropicModel(explicit_model, provider=AnthropicProvider(api_key=key)),
+                            AnthropicModel(explicit_model, provider=AnthropicProvider(anthropic_client=anth_client)),
                             explicit_model,
                             "profile_override",
                             True,
@@ -1329,9 +1674,18 @@ class PydanticAIAdapter(AgentAdapter):
                         )
                     )
                 else:
+                    client = httpx2.AsyncClient(
+                        timeout=httpx2.Timeout(connect=5.0, read=profile.timeout_sec, write=10.0, pool=4.0)
+                    )
+                    owned_clients.append(client)
                     candidates.append(
                         (
-                            OpenAIChatModel(explicit_model, provider=OpenAIProvider(api_key=key)),
+                            _build_openai_model(
+                                explicit_model,
+                                api_key=key,
+                                vendor="openai",
+                                http_client=client,
+                            ),
                             explicit_model,
                             "profile_override",
                             True,
@@ -1344,7 +1698,12 @@ class PydanticAIAdapter(AgentAdapter):
         if self._model_router is not None:
             seen_pids: set[str] = set()
             mock_candidates: list[MockModelProvider] = []
-            for cap in (ModelCapability.PLANNING, ModelCapability.CHAT):
+            caps = (
+                (ModelCapability.CHAT, ModelCapability.INTENT_FAST, ModelCapability.PLANNING)
+                if capability_preference == "chat"
+                else (ModelCapability.PLANNING, ModelCapability.CHAT)
+            )
+            for cap in caps:
                 chain = self._model_router._candidate_chain(cap, prefer_local=False)
                 # Respect routing priority: stop collecting real providers for this capability
                 # once a healthy mock provider has higher routing priority (avoids hijacking a VLM-only provider).
@@ -1370,14 +1729,21 @@ class PydanticAIAdapter(AgentAdapter):
                         else None
                     )
                     if isinstance(prov, RebotAnthropicProvider) and api_key:
+                        client = httpx2.AsyncClient(
+                            timeout=httpx2.Timeout(connect=3.5, read=pcfg.timeout_sec, write=10.0, pool=4.0)
+                        )
+                        owned_clients.append(client)
+                        anth_client = AsyncAnthropic(
+                            api_key=api_key,
+                            base_url=pcfg.base_url or None,
+                            max_retries=0,
+                            http_client=client,
+                        )
                         candidates.append(
                             (
                                 AnthropicModel(
                                     model_name,
-                                    provider=AnthropicProvider(
-                                        api_key=api_key,
-                                        base_url=pcfg.base_url or None,
-                                    ),
+                                    provider=AnthropicProvider(anthropic_client=anth_client),
                                 ),
                                 f"{pcfg.provider_id}/{model_name}",
                                 pcfg.provider_id,
@@ -1386,17 +1752,20 @@ class PydanticAIAdapter(AgentAdapter):
                             )
                         )
                     elif isinstance(prov, OpenAICompatibleProvider):
-                        client = httpx2.AsyncClient(timeout=pcfg.timeout_sec)
+                        # Short connect timeout (3.5s) ensures dead proxies/endpoints fail fast
+                        # and hand over immediately to healthy fallback providers.
+                        client = httpx2.AsyncClient(
+                            timeout=httpx2.Timeout(connect=3.5, read=pcfg.timeout_sec, write=10.0, pool=4.0)
+                        )
                         owned_clients.append(client)
                         candidates.append(
                             (
-                                OpenAIChatModel(
+                                _build_openai_model(
                                     model_name,
-                                    provider=OpenAIProvider(
-                                        base_url=pcfg.base_url or None,
-                                        api_key=api_key or "not-needed",
-                                        http_client=client,
-                                    ),
+                                    api_key=api_key or "not-needed",
+                                    base_url=pcfg.base_url or None,
+                                    vendor=pcfg.vendor,
+                                    http_client=client,
                                 ),
                                 f"{pcfg.provider_id}/{model_name}",
                                 pcfg.provider_id,
@@ -1432,9 +1801,14 @@ class PydanticAIAdapter(AgentAdapter):
                 sim_pid = mprov.provider_id
                 sim_fallback = sim_fallback or idx > 0
                 break
+            sim_model = (
+                _build_foreground_simulation_model(context)
+                if context.role == "foreground"
+                else _build_simulation_mcp_model(context, wait_for_completion=wait_for_completion)
+            )
             return [
                 (
-                    _build_simulation_mcp_model(context, wait_for_completion=wait_for_completion),
+                    sim_model,
                     f"pydantic-ai-sim-mcp/{sim_pid}",
                     sim_pid,
                     False,
@@ -1443,9 +1817,14 @@ class PydanticAIAdapter(AgentAdapter):
             ]
 
         # 4. Headless / no ModelRouter simulation fallback running INSIDE real pydantic_ai.Agent + real MCP!
+        sim_model = (
+            _build_foreground_simulation_model(context)
+            if context.role == "foreground"
+            else _build_simulation_mcp_model(context, wait_for_completion=wait_for_completion)
+        )
         return [
             (
-                _build_simulation_mcp_model(context, wait_for_completion=wait_for_completion),
+                sim_model,
                 "pydantic-ai-sim-mcp",
                 "simulation",
                 False,
@@ -1488,27 +1867,41 @@ class PydanticAIAdapter(AgentAdapter):
         mcp_token: str,
         wait_for_completion: bool = False,
         auto_confirm: bool = False,
+        max_steps: int | None = None,
+        timeout_sec: float | None = None,
+        allowed_tools: set[str] | frozenset[str] | None = None,
+        extra_toolsets: list[Any] | None = None,
+        capability_preference: str = "planning",
+        model_override: str = "",
     ) -> AsyncIterator[AgentStreamEvent]:
         t0 = time.monotonic()
         owned_clients: list[httpx2.AsyncClient] = []
+        cancel_token = CancellationToken()
+        self._cancel_tokens[session_id] = cancel_token
+        eff_timeout = max(5.0, float(timeout_sec if timeout_sec is not None else profile.timeout_sec))
+        eff_max_steps = max(1, int(max_steps)) if max_steps is not None else 25
+        usage_limits = UsageLimits(request_limit=eff_max_steps)
+
         try:
             candidates = self._resolve_model_candidates(
                 profile,
                 context,
                 wait_for_completion=wait_for_completion,
                 owned_clients=owned_clients,
+                capability_preference=capability_preference,
+                model_override=model_override,
             )
             # Prefer live HTTP MCP when server is bound; fall back to in-memory MCP streams in portless tests
             use_http = bool(mcp_url) and (
                 self._in_process_mcp_server is None or self._in_process_mcp_server.running_http
             )
-            toolset: AbstractToolset[Any]
+            mcp_toolset: AbstractToolset[Any]
             if use_http:
                 transport = StreamableHttpTransport(
                     url=mcp_url,
                     headers={"Authorization": f"Bearer {mcp_token}"} if mcp_token else None,
                 )
-                toolset = MCPToolset(transport, cache_tools=False)
+                mcp_toolset = MCPToolset(transport, cache_tools=False)
             else:
                 assert self._in_process_mcp_server is not None
                 caller = self._in_process_mcp_server.tokens.authenticate_bearer(f"Bearer {mcp_token}")
@@ -1520,7 +1913,17 @@ class PydanticAIAdapter(AgentAdapter):
                         session_id=session_id,
                         trusted_internal=True,
                     )
-                toolset = _InProcessMcpToolset(self._in_process_mcp_server, caller)
+                mcp_toolset = _InProcessMcpToolset(self._in_process_mcp_server, caller)
+
+            if allowed_tools is not None:
+                allow_set = set(allowed_tools)
+                mcp_toolset = mcp_toolset.filtered(
+                    lambda _ctx, td, _allow=allow_set: td.name in _allow
+                )
+
+            all_toolsets: list[AbstractToolset[Any]] = [mcp_toolset]
+            if extra_toolsets:
+                all_toolsets.extend(extra_toolsets)
 
             instructions = context.render_system_instructions(include_full_tool_schemas=False)
             user_prompt = context.render_dynamic_turn_context(include_history=True)
@@ -1528,77 +1931,121 @@ class PydanticAIAdapter(AgentAdapter):
             last_err = ""
             last_model_label = candidates[0][1]
             for idx, (model, model_label, provider_id, is_real_llm, initial_fallback) in enumerate(candidates):
+                if cancel_token.cancelled:
+                    return
+                remaining_turn_timeout = max(2.0, eff_timeout - (time.monotonic() - t0))
+                has_fallback_next = idx + 1 < len(candidates)
+                # Don't let a stalling primary candidate consume the entire turn budget before trying fallback.
+                attempt_timeout = (
+                    min(remaining_turn_timeout, max(6.0, eff_timeout * 0.45))
+                    if has_fallback_next
+                    else remaining_turn_timeout
+                )
                 last_model_label = model_label
                 agent = Agent(
                     model=model,
                     instructions=instructions,
-                    toolsets=[toolset],
+                    toolsets=all_toolsets,
                     name="rebot-pydantic-ai",
                 )
 
                 emitted_text = ""
                 final_text = ""
                 emitted_any = False
+                ev_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+                async def _producer(
+                    _agent: Agent[Any, Any] = agent,
+                    _q: asyncio.Queue[tuple[str, Any]] = ev_queue,
+                    _timeout: float = attempt_timeout,
+                ) -> None:
+                    try:
+                        async with asyncio.timeout(_timeout):
+                            async with _agent.run_stream_events(
+                                user_prompt,
+                                usage_limits=usage_limits,
+                                cancellation_token=cancel_token,
+                                timeout=_timeout,
+                            ) as event_stream:
+                                async for ev in event_stream:
+                                    await _q.put(("ev", ev))
+                        await _q.put(("done", None))
+                    except asyncio.CancelledError:
+                        await _q.put(("cancelled", None))
+                        raise
+                    except BaseException as exc:
+                        await _q.put(("err", exc))
+
+                prod_task = asyncio.create_task(_producer(), name=f"pydantic-ai-{session_id}")
+                self._active_tasks[session_id] = prod_task
                 try:
-                    async with agent.run_stream_events(user_prompt) as event_stream:
-                        async for ev in event_stream:
-                            if isinstance(ev, PartStartEvent) and isinstance(ev.part, TextPart):
-                                first_chunk = ev.part.content
-                                if first_chunk:
-                                    emitted_any = True
-                                    emitted_text += first_chunk
-                                    yield AgentStreamEvent(
-                                        event_type="text_delta",
-                                        harness_id=self.harness_id,
-                                        session_id=session_id,
-                                        text=first_chunk,
-                                    )
-                            elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, TextPartDelta):
-                                delta = ev.delta.content_delta
-                                if delta:
-                                    emitted_any = True
-                                    emitted_text += delta
-                                    yield AgentStreamEvent(
-                                        event_type="text_delta",
-                                        harness_id=self.harness_id,
-                                        session_id=session_id,
-                                        text=delta,
-                                    )
-                            elif isinstance(ev, FunctionToolCallEvent):
+                    while True:
+                        kind, payload = await ev_queue.get()
+                        if kind == "done":
+                            break
+                        if kind == "cancelled":
+                            raise asyncio.CancelledError()
+                        if kind == "err":
+                            raise payload
+
+                        ev = payload
+                        if isinstance(ev, PartStartEvent) and isinstance(ev.part, TextPart):
+                            first_chunk = ev.part.content
+                            if first_chunk:
                                 emitted_any = True
-                                args_dict = ev.part.args_as_dict() if hasattr(ev.part, "args_as_dict") else {}
+                                emitted_text += first_chunk
                                 yield AgentStreamEvent(
-                                    event_type="tool_call",
+                                    event_type="text_delta",
                                     harness_id=self.harness_id,
                                     session_id=session_id,
-                                    tool_name=ev.part.tool_name,
-                                    tool_call_id=ev.part.tool_call_id,
-                                    tool_args=args_dict if isinstance(args_dict, dict) else {},
+                                    text=first_chunk,
                                 )
-                            elif isinstance(ev, FunctionToolResultEvent):
+                        elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, TextPartDelta):
+                            delta = ev.delta.content_delta
+                            if delta:
                                 emitted_any = True
-                                part = ev.part
-                                raw_content = getattr(part, "content", ev.content)
-                                content = _extract_tool_return_dict(raw_content)
+                                emitted_text += delta
                                 yield AgentStreamEvent(
-                                    event_type="tool_result",
+                                    event_type="text_delta",
                                     harness_id=self.harness_id,
                                     session_id=session_id,
-                                    tool_name=getattr(part, "tool_name", None),
-                                    tool_call_id=getattr(part, "tool_call_id", None),
-                                    tool_result=content,
+                                    text=delta,
                                 )
-                            elif isinstance(ev, AgentRunResultEvent):
-                                final_text = str(ev.result.output or "")
-                                if final_text and not emitted_text:
-                                    emitted_any = True
-                                    emitted_text = final_text
-                                    yield AgentStreamEvent(
-                                        event_type="text_delta",
-                                        harness_id=self.harness_id,
-                                        session_id=session_id,
-                                        text=final_text,
-                                    )
+                        elif isinstance(ev, FunctionToolCallEvent):
+                            emitted_any = True
+                            args_dict = ev.part.args_as_dict() if hasattr(ev.part, "args_as_dict") else {}
+                            yield AgentStreamEvent(
+                                event_type="tool_call",
+                                harness_id=self.harness_id,
+                                session_id=session_id,
+                                tool_name=ev.part.tool_name,
+                                tool_call_id=ev.part.tool_call_id,
+                                tool_args=args_dict if isinstance(args_dict, dict) else {},
+                            )
+                        elif isinstance(ev, FunctionToolResultEvent):
+                            emitted_any = True
+                            part = ev.part
+                            raw_content = getattr(part, "content", ev.content)
+                            content = _extract_tool_return_dict(raw_content)
+                            yield AgentStreamEvent(
+                                event_type="tool_result",
+                                harness_id=self.harness_id,
+                                session_id=session_id,
+                                tool_name=getattr(part, "tool_name", None),
+                                tool_call_id=getattr(part, "tool_call_id", None),
+                                tool_result=content,
+                            )
+                        elif isinstance(ev, AgentRunResultEvent):
+                            final_text = str(ev.result.output or "")
+                            if final_text and not emitted_text:
+                                emitted_any = True
+                                emitted_text = final_text
+                                yield AgentStreamEvent(
+                                    event_type="text_delta",
+                                    harness_id=self.harness_id,
+                                    session_id=session_id,
+                                    text=final_text,
+                                )
 
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
                     if self._model_router is not None and provider_id in self._model_router._health:
@@ -1620,8 +2067,27 @@ class PydanticAIAdapter(AgentAdapter):
                     )
                     return
                 except asyncio.CancelledError:
+                    if cancel_token.cancelled:
+                        return
                     raise
+                except TimeoutError:
+                    last_err = f"响应超时（超过 {attempt_timeout:.0f} 秒），已自动停止。"
+                    if self._model_router is not None and provider_id in self._model_router._health:
+                        self._model_router._health[provider_id].record_failure(last_err)
+                    logger.warning(
+                        "PydanticAIAdapter candidate '%s' timed out after %.1fs", model_label, attempt_timeout
+                    )
+                    if emitted_any or idx + 1 >= len(candidates) or (time.monotonic() - t0) >= eff_timeout:
+                        break
+                except UsageLimitExceeded:
+                    last_err = f"执行达到单轮步数上限（{eff_max_steps} 步），已自动停止。"
+                    logger.warning(
+                        "PydanticAIAdapter candidate '%s' hit request_limit=%d", model_label, eff_max_steps
+                    )
+                    break
                 except Exception as exc:
+                    if cancel_token.cancelled:
+                        return
                     safe_err = self._secrets.redact_text(str(exc)) if self._secrets else str(exc)
                     last_err = safe_err
                     if self._model_router is not None and provider_id in self._model_router._health:
@@ -1630,6 +2096,14 @@ class PydanticAIAdapter(AgentAdapter):
                     # Never blindly fail over if physical tool calls or text already started streaming
                     if emitted_any or idx + 1 >= len(candidates):
                         break
+                finally:
+                    if self._active_tasks.get(session_id) is prod_task:
+                        self._active_tasks.pop(session_id, None)
+                    if not prod_task.done():
+                        cancel_token.cancel()
+                        prod_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await prod_task
 
             yield AgentStreamEvent(
                 event_type="error",
@@ -1639,11 +2113,17 @@ class PydanticAIAdapter(AgentAdapter):
                 metadata={"model": last_model_label, "error": last_err},
             )
         finally:
+            if self._cancel_tokens.get(session_id) is cancel_token:
+                self._cancel_tokens.pop(session_id, None)
             for client in owned_clients:
                 with contextlib.suppress(Exception):
                     await client.aclose()
 
     async def interrupt(self, session_id: str) -> None:
+        tok = self._cancel_tokens.pop(session_id, None)
+        if tok is not None:
+            with contextlib.suppress(Exception):
+                tok.cancel()
         task = self._active_tasks.pop(session_id, None)
         if task is not None and not task.done():
             task.cancel()

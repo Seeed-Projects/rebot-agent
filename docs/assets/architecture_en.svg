@@ -44,7 +44,7 @@
 
   <!-- ================= HEADER & LEGEND ================= -->
   <text x="44" y="42" class="title">ReBot Agent — Overall Software Architecture</text>
-  <text x="44" y="66" class="subtitle">Pluggable Agent Harnesses · MCP Protocol Boundary · Device-Side Robot Runtime · Dynamic Hardware Gating · 60Hz Safety Supervisor</text>
+  <text x="44" y="66" class="subtitle">3-Layer Dual-Loop (L0/L1/L2) · Pluggable Agent Harnesses · MCP Protocol Boundary · Robot Runtime · 60Hz Safety Supervisor</text>
 
   <!-- 4-Color Flow Legend (fits comfortably inside x=760..1456) -->
   <g transform="translate(768, 36)">
@@ -68,10 +68,10 @@
   <g class="shadow">
     <rect x="48" y="102" width="306" height="96" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
     <path d="M 48 112 A 10 10 0 0 1 58 102 L 53 102 L 53 198 L 58 198 A 10 10 0 0 1 48 188 Z" fill="#2563eb"/>
-    <text x="64" y="126" class="card-title">Voice Channel</text>
-    <text x="64" y="144" class="card-sub">channels/voice_channel.py · Standalone</text>
-    <text x="64" y="166" class="card-body">ReSpeaker XVF3800 DoA · openWakeWord</text>
-    <text x="64" y="184" class="card-body">VAD · Streaming STT / TTS · Barge-in</text>
+    <text x="64" y="126" class="card-title">Voice Channel (Layer 0)</text>
+    <text x="64" y="144" class="card-sub">channels/voice_channel.py · voice/audio_io.py</text>
+    <text x="64" y="166" class="card-body">Strict openWakeWord Gating · ReSpeaker DoA</text>
+    <text x="64" y="184" class="card-body">Concurrent STT · Zero-LLM Stop Bypass · Barge-in</text>
   </g>
 
   <!-- External Agent (BYOA) -->
@@ -123,30 +123,37 @@
     <path d="M 740 112 A 10 10 0 0 1 750 102 L 745 102 L 745 198 L 750 198 A 10 10 0 0 1 740 188 Z" fill="#0284c7"/>
     <text x="756" y="126" class="card-title">Optional Web Console (:8000)</text>
     <text x="756" y="144" class="card-sub">web/ + api/app.py · 8-Page React UI</text>
-    <text x="756" y="166" class="card-body">Overview + Hardware Profile · Agent/Model Pool/MCP</text>
-    <text x="756" y="184" class="card-body">Voice · Tools/Skills · Calibration · Tasks · Logs</text>
+    <text x="756" y="166" class="card-body">Overview + HW Profile · Agent/Dual-Loop/MCP</text>
+    <text x="756" y="184" class="card-body">Playground (Main+Subagent Live) · Voice · Calib</text>
   </g>
 
-  <!-- Row 2: Agent Gateway -->
+  <!-- Row 2: Agent Gateway (Layer 1 Foreground + SubagentManager) -->
   <g class="shadow">
-    <rect x="414" y="222" width="640" height="66" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.4"/>
-    <path d="M 414 232 A 10 10 0 0 1 424 222 L 419 222 L 419 288 L 424 288 A 10 10 0 0 1 414 278 Z" fill="#1d4ed8"/>
-    <text x="432" y="246" class="card-title">Agent Gateway</text>
-    <rect x="812" y="230" width="226" height="22" rx="11" fill="#e0f2fe"/>
-    <text x="925" y="245" text-anchor="middle" class="badge">Standalone :8002 or In-Process</text>
-    <text x="432" y="272" class="card-body">Session Serialization · 5-Step Hot Harness Switching · Zero-LLM Local Stop/E-Stop Bypass · Event Wake-up</text>
+    <rect x="414" y="216" width="640" height="76" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.4"/>
+    <path d="M 414 226 A 10 10 0 0 1 424 216 L 419 216 L 419 292 L 424 292 A 10 10 0 0 1 414 282 Z" fill="#1d4ed8"/>
+    <text x="432" y="237" class="card-title">Agent Gateway (Dual-Loop Orchestrator)</text>
+    <rect x="812" y="221" width="226" height="20" rx="10" fill="#e0f2fe"/>
+    <text x="925" y="235" text-anchor="middle" class="badge">Strict R/W Split · :8002 or In-Proc</text>
+
+    <rect x="430" y="246" width="302" height="38" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+    <text x="440" y="262" class="sub-title" fill="#1d4ed8">Layer 1 Main Agent (Light Pydantic AI)</text>
+    <text x="440" y="277" class="sub-body">Fast Chat Route · Read-Only + subagent_control</text>
+
+    <rect x="742" y="246" width="298" height="38" rx="6" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2"/>
+    <text x="752" y="262" class="sub-title" fill="#6d28d9">SubagentManager (Single-Active)</text>
+    <text x="752" y="277" class="sub-body">Auto-Replace &amp; Settle · Steering · Budgets</text>
   </g>
 
-  <!-- Row 3: Agent Adapter & Pluggable Harnesses -->
+  <!-- Row 3: Layer 2 Execution Subagent & Pluggable Harnesses -->
   <g class="shadow">
     <rect x="414" y="308" width="640" height="94" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
-    <path d="M 414 318 A 10 10 0 0 1 424 308 L 419 308 L 419 402 L 424 402 A 10 10 0 0 1 414 392 Z" fill="#2563eb"/>
-    <text x="432" y="330" class="sub-title">Agent Adapter / Bridge  →  Pluggable Agent Harnesses (Hot-Switchable)</text>
+    <path d="M 414 318 A 10 10 0 0 1 424 308 L 419 308 L 419 402 L 424 402 A 10 10 0 0 1 414 392 Z" fill="#7c3aed"/>
+    <text x="432" y="330" class="sub-title">Layer 2 Background Execution Subagent  →  Pluggable Harnesses (Exclusive Robot MCP Write)</text>
 
     <!-- 4 Harness Cards -->
     <rect x="430" y="340" width="146" height="50" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
     <text x="503" y="361" text-anchor="middle" class="sub-title" fill="#1d4ed8">Pydantic AI</text>
-    <text x="503" y="379" text-anchor="middle" class="sub-body">Default · Model Pool</text>
+    <text x="503" y="379" text-anchor="middle" class="sub-body">Responses / Pool</text>
 
     <rect x="586" y="340" width="146" height="50" rx="7" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
     <text x="659" y="361" text-anchor="middle" class="sub-title">Claude Code CLI</text>
@@ -235,7 +242,7 @@
     <path d="M 1114 114 A 12 12 0 0 1 1126 102 L 1120 102 L 1120 324 L 1126 324 A 12 12 0 0 1 1114 312 Z" fill="#0f766e"/>
     <text x="1132" y="126" class="card-title" fill="#115e59">6-Section Context Builder</text>
     <text x="1132" y="143" class="card-sub" fill="#0f766e">context/ · Local or MCP State Source</text>
-    <rect x="1130" y="152" width="300" height="23" rx="5" fill="#ffffff" stroke="#ccfbf1" stroke-width="1"/><text x="1138" y="167" class="ctx-key">1. System Prompt</text><text x="1254" y="167" class="ctx-val">Role, Safety &amp; HW Boundary Rules</text><rect x="1130" y="179" width="300" height="23" rx="5" fill="#ffffff" stroke="#ccfbf1" stroke-width="1"/><text x="1138" y="194" class="ctx-key">2. Tool Definitions</text><text x="1254" y="194" class="ctx-val">Visible Tools + Unavailable List</text><rect x="1130" y="206" width="300" height="23" rx="5" fill="#ffffff" stroke="#ccfbf1" stroke-width="1"/><text x="1138" y="221" class="ctx-key">3. Robot State</text><text x="1254" y="221" class="ctx-val">Pose, Safety, Live Hardware Profile</text><rect x="1130" y="233" width="300" height="23" rx="5" fill="#ffffff" stroke="#ccfbf1" stroke-width="1"/><text x="1138" y="248" class="ctx-key">4. World State</text><text x="1254" y="248" class="ctx-val">Objects, Desk Zones, DoA, TTL</text><rect x="1130" y="260" width="300" height="23" rx="5" fill="#ffffff" stroke="#ccfbf1" stroke-width="1"/><text x="1138" y="275" class="ctx-key">5. Task Context</text><text x="1254" y="275" class="ctx-val">Active Steps, History, Skill Catalog</text><rect x="1130" y="287" width="300" height="23" rx="5" fill="#ffffff" stroke="#ccfbf1" stroke-width="1"/><text x="1138" y="302" class="ctx-key">6. User Instruction</text><text x="1254" y="302" class="ctx-val">Channel Style &amp; Dialogue History</text>
+    <rect x="1130" y="152" width="300" height="23" rx="5" fill="#ffffff" stroke="#ccfbf1" stroke-width="1"/><text x="1138" y="167" class="ctx-key">1. System Prompt</text><text x="1254" y="167" class="ctx-val">Role, Safety &amp; HW Boundary Rules</text><rect x="1130" y="179" width="300" height="23" rx="5" fill="#ffffff" stroke="#ccfbf1" stroke-width="1"/><text x="1138" y="194" class="ctx-key">2. Tool Definitions</text><text x="1254" y="194" class="ctx-val">Visible Tools + Unavailable List</text><rect x="1130" y="206" width="300" height="23" rx="5" fill="#ffffff" stroke="#ccfbf1" stroke-width="1"/><text x="1138" y="221" class="ctx-key">3. Robot State</text><text x="1254" y="221" class="ctx-val">Pose, Safety, Live Hardware Profile</text><rect x="1130" y="233" width="300" height="23" rx="5" fill="#ffffff" stroke="#ccfbf1" stroke-width="1"/><text x="1138" y="248" class="ctx-key">4. World State</text><text x="1254" y="248" class="ctx-val">Objects, Desk Zones, DoA, TTL</text><rect x="1130" y="260" width="300" height="23" rx="5" fill="#ffffff" stroke="#ccfbf1" stroke-width="1"/><text x="1138" y="275" class="ctx-key">5. Task Context</text><text x="1254" y="275" class="ctx-val">Subagent Phase, Tasks &amp; Skill Catalog</text><rect x="1130" y="287" width="300" height="23" rx="5" fill="#ffffff" stroke="#ccfbf1" stroke-width="1"/><text x="1138" y="302" class="ctx-key">6. User Instruction</text><text x="1254" y="302" class="ctx-val">Channel Style &amp; Dialogue History</text>
   </g>
 
   <!-- State Store & EventBus -->
@@ -246,7 +253,7 @@
     <text x="1132" y="396" class="card-sub" fill="#0f766e">world/ · core/event_bus.py · memory/</text>
     <text x="1132" y="422" class="card-body">• WorldStateStore: TTL · Calibration · Desk Layout</text>
     <text x="1132" y="446" class="card-body">• MEMORY.md: Persistent Preferences &amp; Lessons</text>
-    <text x="1132" y="470" class="card-body">• EventBus: Progress, Failure &amp; Replan Wake-up</text>
+    <text x="1132" y="470" class="card-body">• EventBus: Subagent Progress, Voice &amp; Wake-up</text>
   </g>
 
   <!-- Local Skill & Plugin Library -->
@@ -275,11 +282,11 @@
   <!-- Voice <-> Agent Gateway -->
   <path d="M 356 150 L 384 150 L 384 254 L 412 254" fill="none" stroke="#1d4ed8" stroke-width="2" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
   <!-- CLI <-> Agent Gateway -->
-  <line x1="569" y1="200" x2="569" y2="220" stroke="#1d4ed8" stroke-width="2" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
+  <line x1="569" y1="200" x2="569" y2="214" stroke="#1d4ed8" stroke-width="2" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
   <!-- Web <-> Agent Gateway -->
-  <line x1="897" y1="200" x2="897" y2="220" stroke="#1d4ed8" stroke-width="2" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
+  <line x1="897" y1="200" x2="897" y2="214" stroke="#1d4ed8" stroke-width="2" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
   <!-- Agent Gateway <-> Harnesses -->
-  <line x1="734" y1="290" x2="734" y2="306" stroke="#1d4ed8" stroke-width="2" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
+  <line x1="734" y1="294" x2="734" y2="306" stroke="#1d4ed8" stroke-width="2" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
   <!-- Harnesses <-> MCP Server -->
   <line x1="734" y1="404" x2="734" y2="418" stroke="#1d4ed8" stroke-width="2" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
   <!-- External Agent <-> MCP Server -->

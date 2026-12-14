@@ -43,6 +43,12 @@ class AgentAdapter(ABC):
         mcp_token: str,
         wait_for_completion: bool = False,
         auto_confirm: bool = False,
+        max_steps: int | None = None,
+        timeout_sec: float | None = None,
+        allowed_tools: set[str] | frozenset[str] | None = None,
+        extra_toolsets: list[Any] | None = None,
+        capability_preference: str = "planning",
+        model_override: str = "",
     ) -> AsyncIterator[AgentStreamEvent]:
         ...
 

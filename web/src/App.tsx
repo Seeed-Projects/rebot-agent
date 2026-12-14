@@ -12,7 +12,14 @@ import {
   ShieldAlert,
   Wrench,
 } from "lucide-react";
-import { api, type SystemOverview, type VoiceHardwareStatus, type WorldPayload } from "./api/client";
+import {
+  api,
+  type SubagentJob,
+  type SubagentStatusPayload,
+  type SystemOverview,
+  type VoiceHardwareStatus,
+  type WorldPayload,
+} from "./api/client";
 import { StatusBadge } from "./components/StatusBadge";
 import { VoiceStateIndicator, getVoiceStateMeta } from "./components/VoiceStateIndicator";
 import { AgentPage } from "./pages/AgentPage";
@@ -44,6 +51,7 @@ export const App: React.FC = () => {
   const [overview, setOverview] = useState<SystemOverview | null>(null);
   const [world, setWorld] = useState<WorldPayload | null>(null);
   const [voiceHw, setVoiceHw] = useState<VoiceHardwareStatus | null>(null);
+  const [subagentStatus, setSubagentStatus] = useState<SubagentStatusPayload | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
 
   const refresh = useCallback(async () => {
@@ -53,6 +61,9 @@ export const App: React.FC = () => {
       setWorld(w);
       if (ov.voice_hw) {
         setVoiceHw(ov.voice_hw);
+      }
+      if (ov.subagent) {
+        setSubagentStatus(ov.subagent);
       }
     } catch {
       // Keep previous state during transient reconnect
@@ -71,8 +82,29 @@ export const App: React.FC = () => {
         if (msg.voice_hw) {
           setVoiceHw(msg.voice_hw as VoiceHardwareStatus);
         }
+        if (msg.subagent) {
+          setSubagentStatus(msg.subagent as SubagentStatusPayload);
+        }
         if (msg.type === "event" && msg.event?.topic === "voice.hardware_state" && msg.event?.payload) {
           setVoiceHw(msg.event.payload as VoiceHardwareStatus);
+          return;
+        }
+        if (
+          msg.type === "event" &&
+          typeof msg.event?.topic === "string" &&
+          msg.event.topic.startsWith("agent.subagent_") &&
+          msg.event?.payload?.job
+        ) {
+          const job = msg.event.payload.job as SubagentJob;
+          const isTerminal = ["SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(job.state);
+          setSubagentStatus((prev) => {
+            const prevRecent = (prev?.recent_jobs || []).filter((j) => j.job_id !== job.job_id);
+            return {
+              has_active: !isTerminal,
+              active_job: isTerminal ? null : job,
+              recent_jobs: isTerminal ? [job, ...prevRecent].slice(0, 8) : prevRecent,
+            };
+          });
           return;
         }
         if (msg.type === "telemetry" || msg.type === "event") {
@@ -210,7 +242,9 @@ export const App: React.FC = () => {
             <CalibrationPage onRefreshGlobal={refresh} onOpenHardware={() => setTab("hardware")} />
           )}
           {tab === "tasks" && <TasksPage />}
-          {tab === "playground" && <PlaygroundPage onRefresh={refresh} />}
+          {tab === "playground" && (
+            <PlaygroundPage onRefresh={refresh} liveSubagent={subagentStatus} />
+          )}
           {tab === "safety" && <SafetyLogsPage onRefresh={refresh} />}
         </main>
       </div>

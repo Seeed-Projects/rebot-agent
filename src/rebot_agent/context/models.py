@@ -18,6 +18,7 @@ class AgentContextBundle(BaseModel):
     built_at_mono: float = Field(default_factory=time.monotonic)
     channel: str = "web"  # voice | web | cli
     session_id: str = "default"
+    role: str = "default"  # default | foreground | subagent
 
     # 1. System Prompt: 你是谁、你的职责、行为规则
     system_prompt: str

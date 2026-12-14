@@ -26,11 +26,13 @@ from rebot_agent.agent.adapters.external_bridge_adapter import ExternalBridgeAda
 from rebot_agent.agent.adapters.pydantic_ai_adapter import PydanticAIAdapter
 from rebot_agent.agent.base_adapter import HarnessRegistry
 from rebot_agent.agent.models import AgentStreamEvent, AgentTurnResult
+from rebot_agent.agent.subagent import ForegroundSubagentToolset, SubagentManager
 from rebot_agent.context.builder import ContextBuilder
 from rebot_agent.context.models import AgentContextBundle
 from rebot_agent.core.config import AgentConfig, HarnessProfileConfig
 from rebot_agent.core.event_bus import Event, EventBus
 from rebot_agent.core.secrets import SecretStore
+from rebot_agent.core.stop_keywords import classify_stop_intent
 from rebot_agent.executor.engine import TaskState
 from rebot_agent.intent.conversation import ConversationManager
 from rebot_agent.intent.schemas import ConversationTurn, PendingClarification
@@ -42,8 +44,11 @@ from rebot_agent.robot_runtime.runtime import RobotRuntime
 
 logger = logging.getLogger("rebot_agent.agent.gateway")
 
-_ESTOP_KEYWORDS = ("紧急停止", "急停", "emergency stop", "e-stop", "estop")
-_SOFT_STOP_KEYWORDS = ("停止", "停下", "别动", "取消任务", "取消当前", "stop", "cancel", "halt")
+# Strict Layer-1 read-only MCP tool whitelist (NO physical motion / vision write tools!)
+FOREGROUND_READONLY_MCP_TOOLS: frozenset[str] = frozenset(
+    {"robot_state", "task_control", "memory_manage"}
+)
+
 _CONFIRM_YES = ("确认", "好的", "可以", "执行", "是的", "行", "ok", "yes", "confirm")
 _CONFIRM_NO = ("不要", "算了", "拒绝", "不执行", "取消", "no", "deny")
 
@@ -97,12 +102,26 @@ class AgentGateway:
         self._session_generations: dict[str, int] = defaultdict(int)
         self._loaded_skills_by_session: dict[str, list[str]] = defaultdict(list)
 
+        # Layer-2 single-active Execution Subagent manager
+        self.subagents = SubagentManager(self)
+
         # Active Harness lease + MCP session token
         self._active_lease_epoch: int | None = None
         self._active_mcp_token: str = ""
         self._wakeup_unsub: Callable[[], None] | None = None
         self._remote_event_task: asyncio.Task[None] | None = None
         self._started = False
+
+    def is_worker_simulation_mode(self) -> bool:
+        """Return True when Layer-2 worker harness uses zero-API-key deterministic simulation."""
+        if self._config.active_harness != "pydantic_ai":
+            return False
+        adapter = self.registry.get("pydantic_ai")
+        if not isinstance(adapter, PydanticAIAdapter):
+            return False
+        return adapter.is_simulation_mode(
+            self._get_profile("pydantic_ai"), capability_preference="planning"
+        )
 
     def _register_default_adapters(self) -> None:
         self.registry.register(
@@ -172,6 +191,7 @@ class AgentGateway:
             self._remote_event_task = None
         for sid in list(self._session_locks.keys()):
             await self.interrupt_session(sid, reason="gateway_stopping")
+        await self.subagents.cancel(reason="gateway_stopping", stop_robot=False)
         self._started = False
 
     def load_persisted_config(self) -> AgentConfig | None:
@@ -260,9 +280,13 @@ class AgentGateway:
                 with contextlib.suppress(Exception):
                     await prev_adapter.interrupt(sid)
 
-        # Step 2: Handle running robot tasks deterministically (never blindly replay!)
+        # Step 2: Handle running Subagent & robot tasks deterministically (never blindly replay!)
         stopped_tasks: list[str] = []
         if task_policy == "cancel_active":
+            await self.subagents.cancel(
+                reason=f"Agent harness switched ({prev_id} -> {harness_id})",
+                stop_robot=False,
+            )
             stop_res = await self.trigger_local_soft_stop(
                 reason=f"Agent harness switched ({prev_id} -> {harness_id})"
             )
@@ -309,6 +333,12 @@ class AgentGateway:
         merged = self._config.model_dump()
         if updates:
             for key in (
+                "dual_loop_enabled",
+                "foreground_model",
+                "foreground_max_steps",
+                "foreground_timeout_sec",
+                "subagent_default_max_steps",
+                "subagent_default_timeout_sec",
                 "prefer_plan_for_multi_step",
                 "local_fast_stop_enabled",
                 "wakeup_on_replan",
@@ -367,10 +397,13 @@ class AgentGateway:
         )
         return {
             "active_harness": self._config.active_harness,
+            "dual_loop_enabled": self._config.dual_loop_enabled,
+            "foreground_model": self._config.foreground_model,
             "config": self._config.model_dump(),
             "mcp_url": self.current_mcp_url(),
             "lease": lease_snap,
             "harnesses": harnesses_info,
+            "subagent": self.subagents.status_snapshot(),
         }
 
     async def preview_context(
@@ -380,23 +413,37 @@ class AgentGateway:
         channel: str = "web",
         user_text: str = "",
     ) -> dict[str, Any]:
+        use_dual = self._config.dual_loop_enabled
         bundle = await self._context_builder.build(
             session_id=session_id,
             user_text=user_text,
             channel=channel,
             loaded_skills=self._loaded_skills_by_session.get(session_id, []),
             exclude_latest_user_turn=False,
+            role="foreground" if use_dual else "default",
+            subagent_snapshot=self.subagents.context_snapshot() if use_dual else None,
+            allowed_tool_names=FOREGROUND_READONLY_MCP_TOOLS if use_dual else None,
         )
         return bundle.to_preview_dict()
 
     # --- Local Fast-Path Stops & Interruption (Zero LLM Latency) ---
 
-    async def interrupt_session(self, session_id: str, *, reason: str = "") -> None:
+    async def interrupt_session(
+        self,
+        session_id: str,
+        *,
+        reason: str = "",
+        include_subagent: bool = True,
+    ) -> None:
         self._session_generations[session_id] += 1
-        adapter = self.registry.get(self._config.active_harness)
-        if adapter is not None:
+        for hid in {self._config.active_harness, "pydantic_ai"}:
+            adapter = self.registry.get(hid)
+            if adapter is not None:
+                with contextlib.suppress(Exception):
+                    await adapter.interrupt(session_id)
+        if include_subagent:
             with contextlib.suppress(Exception):
-                await adapter.interrupt(session_id)
+                await self.subagents.cancel(reason=reason or "session_interrupted", stop_robot=False)
 
     async def trigger_local_soft_stop(self, *, reason: str = "User soft stop") -> dict[str, Any]:
         if self._robot_runtime is not None:
@@ -463,8 +510,12 @@ class AgentGateway:
         # 1. Highest-priority local bypass: Emergency Stop & Soft Stop (NEVER wait for LLM!)
         pending = self._conversations.get_pending(session_id)
         if self._config.local_fast_stop_enabled and system_event is None and clean:
-            if any(k in low for k in _ESTOP_KEYWORDS):
-                await self.interrupt_session(session_id, reason="emergency_stop")
+            stop_kind = classify_stop_intent(
+                clean,
+                pending_confirm=bool(pending and pending.missing_slot == "confirm_task"),
+            )
+            if stop_kind == "estop":
+                await self.interrupt_session(session_id, reason="emergency_stop", include_subagent=True)
                 await self.trigger_emergency_stop(source=f"{channel}_stop", reason=f"用户急停指令: {clean}")
                 self._conversations.set_pending(session_id, None)
                 reply = "已立即触发紧急停止并锁定运动，请现场检查安全后由人工复位。"
@@ -480,24 +531,23 @@ class AgentGateway:
                     started_mono=t0,
                 )
 
-            is_soft_stop = (
-                low == "停"
-                or (
-                    any(k in low for k in _SOFT_STOP_KEYWORDS)
-                    and not (pending and pending.missing_slot == "confirm_task" and low == "取消")
+            if stop_kind == "soft_stop":
+                sub_res = await self.subagents.cancel(
+                    reason=f"用户指令中断: {clean}",
+                    stop_robot=False,
                 )
-            )
-            if is_soft_stop:
-                await self.interrupt_session(session_id, reason="user_soft_stop")
+                await self.interrupt_session(session_id, reason="user_soft_stop", include_subagent=False)
                 self._conversations.set_pending(session_id, None)
                 stop_res = await self.trigger_local_soft_stop(reason=f"用户指令中断: {clean}")
                 stopped_ids = stop_res.get("stopped_task_ids") or []
                 stopped_tasks = stop_res.get("stopped_tasks") or []
-                reply = (
-                    f"已停止当前 {len(stopped_ids)} 个运行中的任务并完成停稳确认。"
-                    if stopped_ids
-                    else "当前没有正在执行的任务，机械臂处于待机状态。"
-                )
+                cancelled_sub = bool(sub_res.get("cancelled"))
+                if stopped_ids:
+                    reply = f"已停止当前 {len(stopped_ids)} 个运行中的任务并完成停稳确认。"
+                elif cancelled_sub:
+                    reply = "已中止当前后台执行任务并完成停稳确认。"
+                else:
+                    reply = "当前没有正在执行的任务，机械臂处于待机状态。"
                 await _emit(AgentStreamEvent(event_type="text_delta", harness_id="local_safety", session_id=session_id, text=reply))
                 return self._finalize_turn(
                     session_id=session_id,
@@ -508,6 +558,8 @@ class AgentGateway:
                     control_mode="local_stop",
                     task_id=stopped_ids[0] if stopped_ids else None,
                     task=stopped_tasks[0] if stopped_tasks else None,
+                    subagent_job_id=sub_res.get("job_id") if cancelled_sub else None,
+                    subagent=sub_res.get("job") if cancelled_sub else None,
                     intent={"intent_type": "STOP_CANCEL", "route_source": "local_soft_stop"},
                     started_mono=t0,
                 )
@@ -548,11 +600,19 @@ class AgentGateway:
                     started_mono=t0,
                 )
 
-        # 3. Serialize per-session Agent turns with generation fencing
+        # 3. Serialize per-session foreground turns with generation fencing & active preemption
         my_gen = self._session_generations[session_id] + 1
         self._session_generations[session_id] = my_gen
+        sess_lock = self._session_locks[session_id]
+        if sess_lock.locked():
+            # Actively interrupt a stalled previous foreground turn (never killing background Subagent!)
+            for hid in {self._config.active_harness, "pydantic_ai"}:
+                adp = self.registry.get(hid)
+                if adp is not None:
+                    with contextlib.suppress(Exception):
+                        await adp.interrupt(session_id)
 
-        async with self._session_locks[session_id]:
+        async with sess_lock:
             if self._session_generations[session_id] != my_gen:
                 return AgentTurnResult(
                     session_id=session_id,
@@ -564,43 +624,102 @@ class AgentGateway:
             if not self._active_mcp_token:
                 await self._acquire_lease_for_active_harness(reason="turn_bootstrap")
 
-            harness_id = self._config.active_harness
-            adapter = self.registry.get(harness_id)
-            if adapter is None:
-                raise RuntimeError(f"Active harness '{harness_id}' is not registered.")
-            profile = self._get_profile(harness_id)
-
-            # Build fresh 6-section AgentContextBundle
-            context: AgentContextBundle = await self._context_builder.build(
-                session_id=session_id,
-                user_text=clean,
-                channel=channel,
-                utterance_id=utterance_id,
-                doa_deg=doa_deg,
-                system_event=system_event,
-                loaded_skills=self._loaded_skills_by_session.get(session_id, []),
-                exclude_latest_user_turn=True,
+            use_dual = bool(
+                self._config.dual_loop_enabled
+                and system_event is None
+                and self.registry.get("pydantic_ai") is not None
             )
+
+            if use_dual:
+                harness_id = "pydantic_ai"
+                adapter = self.registry.get("pydantic_ai")
+                assert adapter is not None
+                profile = self._get_profile("pydantic_ai")
+                fg_tracker: dict[str, Any] = {}
+                fg_toolset = ForegroundSubagentToolset(
+                    self.subagents,
+                    parent_session_id=session_id,
+                    channel=channel,
+                    utterance_id=utterance_id,
+                    doa_deg=doa_deg,
+                    auto_confirm=auto_confirm,
+                    wait_for_completion=wait_for_completion,
+                    tracker=fg_tracker,
+                )
+                context: AgentContextBundle = await self._context_builder.build(
+                    session_id=session_id,
+                    user_text=clean,
+                    channel=channel,
+                    utterance_id=utterance_id,
+                    doa_deg=doa_deg,
+                    system_event=system_event,
+                    loaded_skills=self._loaded_skills_by_session.get(session_id, []),
+                    exclude_latest_user_turn=True,
+                    role="foreground",
+                    subagent_snapshot=self.subagents.context_snapshot(),
+                    allowed_tool_names=FOREGROUND_READONLY_MCP_TOOLS,
+                )
+                stream_iter = adapter.stream_turn(
+                    session_id=session_id,
+                    context=context,
+                    profile=profile,
+                    mcp_url=self.current_mcp_url(),
+                    mcp_token=self._active_mcp_token,
+                    wait_for_completion=wait_for_completion,
+                    auto_confirm=auto_confirm,
+                    max_steps=self._config.foreground_max_steps,
+                    timeout_sec=self._config.foreground_timeout_sec,
+                    allowed_tools=FOREGROUND_READONLY_MCP_TOOLS,
+                    extra_toolsets=[fg_toolset],
+                    capability_preference="chat",
+                    model_override=self._config.foreground_model,
+                )
+            else:
+                fg_tracker = {}
+                harness_id = self._config.active_harness
+                adapter = self.registry.get(harness_id)
+                if adapter is None:
+                    raise RuntimeError(f"Active harness '{harness_id}' is not registered.")
+                profile = self._get_profile(harness_id)
+
+                # Build fresh 6-section AgentContextBundle
+                context = await self._context_builder.build(
+                    session_id=session_id,
+                    user_text=clean,
+                    channel=channel,
+                    utterance_id=utterance_id,
+                    doa_deg=doa_deg,
+                    system_event=system_event,
+                    loaded_skills=self._loaded_skills_by_session.get(session_id, []),
+                    exclude_latest_user_turn=True,
+                )
+                stream_iter = adapter.stream_turn(
+                    session_id=session_id,
+                    context=context,
+                    profile=profile,
+                    mcp_url=self.current_mcp_url(),
+                    mcp_token=self._active_mcp_token,
+                    wait_for_completion=wait_for_completion,
+                    auto_confirm=auto_confirm,
+                    max_steps=self._config.subagent_default_max_steps,
+                    timeout_sec=profile.timeout_sec,
+                    capability_preference="planning",
+                )
 
             reply_parts: list[str] = []
             reply_streamed = False
             tool_calls: list[dict[str, Any]] = []
             last_task_id: str | None = None
+            subagent_job_id: str | None = None
+            subagent_dump: dict[str, Any] | None = None
             needs_confirmation = False
             confirmation_prompt = ""
+            needs_clarification = False
             control_mode = "chat"
             adapter_meta: dict[str, Any] = {}
             first_token_ms: float | None = None
 
-            async for ev in adapter.stream_turn(
-                session_id=session_id,
-                context=context,
-                profile=profile,
-                mcp_url=self.current_mcp_url(),
-                mcp_token=self._active_mcp_token,
-                wait_for_completion=wait_for_completion,
-                auto_confirm=auto_confirm,
-            ):
+            async for ev in stream_iter:
                 if self._session_generations[session_id] != my_gen:
                     break
 
@@ -618,7 +737,9 @@ class AgentGateway:
                             "result": None,
                         }
                     )
-                    if ev.tool_name == "plan_execute" or (
+                    if ev.tool_name == "subagent_control":
+                        control_mode = "subagent"
+                    elif ev.tool_name == "plan_execute" or (
                         ev.tool_name == "skill_manage"
                         and str((ev.tool_args or {}).get("action") or "") == "run_workflow"
                     ):
@@ -659,6 +780,42 @@ class AgentGateway:
 
                 await _emit(ev)
 
+            # Merge Layer-2 Subagent job status (awaiting completion ONLY when wait_for_completion=True)
+            dispatched_job_id = fg_tracker.get("dispatched_job_id")
+            if dispatched_job_id:
+                subagent_job_id = str(dispatched_job_id)
+                job = (
+                    await self.subagents.wait_for_job(subagent_job_id)
+                    if wait_for_completion
+                    else self.subagents.get_job(subagent_job_id)
+                )
+                if job is not None:
+                    subagent_dump = job.model_dump()
+                    if job.active_robot_task_id:
+                        last_task_id = job.active_robot_task_id
+                    if wait_for_completion or (job.is_terminal() and self.is_worker_simulation_mode()):
+                        if job.steps:
+                            for st in job.steps:
+                                tool_calls.append(
+                                    {
+                                        "tool_call_id": st.tool_call_id,
+                                        "tool_name": st.tool_name,
+                                        "args": st.args,
+                                        "result": st.result,
+                                    }
+                                )
+                        if job.control_mode:
+                            control_mode = job.control_mode
+                        if job.adapter_meta:
+                            adapter_meta = dict(job.adapter_meta)
+                        if job.needs_confirmation and not auto_confirm:
+                            needs_confirmation = True
+                            confirmation_prompt = job.confirmation_prompt or confirmation_prompt
+                        if job.needs_clarification:
+                            needs_clarification = True
+                        if job.final_summary and (wait_for_completion or job.needs_confirmation or job.needs_clarification):
+                            reply_parts = [job.final_summary]
+
             # Auto-confirm handling (for automated tests / --auto-confirm)
             if needs_confirmation and auto_confirm and last_task_id:
                 needs_confirmation = False
@@ -677,7 +834,6 @@ class AgentGateway:
                     confirmation_prompt = str(task_dump.get("confirmation_prompt") or confirmation_prompt)
 
             # Manage pending confirmation / clarification session state
-            needs_clarification = False
             reply = "".join(reply_parts).strip()
             if needs_confirmation and last_task_id:
                 self._conversations.set_pending(
@@ -719,6 +875,8 @@ class AgentGateway:
                 tool_calls=tool_calls,
                 task_id=last_task_id,
                 task=task_dump,
+                subagent_job_id=subagent_job_id,
+                subagent=subagent_dump,
                 needs_confirmation=needs_confirmation,
                 needs_clarification=needs_clarification,
                 context_snapshot_id=context.snapshot_id,
@@ -794,6 +952,8 @@ class AgentGateway:
         tool_calls: list[dict[str, Any]] | None = None,
         task_id: str | None = None,
         task: dict[str, Any] | None = None,
+        subagent_job_id: str | None = None,
+        subagent: dict[str, Any] | None = None,
         needs_confirmation: bool = False,
         needs_clarification: bool = False,
         context_snapshot_id: str = "",
@@ -815,6 +975,7 @@ class AgentGateway:
             "context_snapshot_id": context_snapshot_id,
             "tool_calls": tool_calls or [],
             "task_id": task_id,
+            "subagent_job_id": subagent_job_id,
             "reply": reply,
             "adapter_meta": meta,
             "latencies_ms": latencies,
@@ -846,6 +1007,8 @@ class AgentGateway:
             tool_calls=tool_calls or [],
             task_id=task_id,
             task=task,
+            subagent_job_id=subagent_job_id,
+            subagent=subagent,
             needs_confirmation=needs_confirmation,
             needs_clarification=needs_clarification,
             context_snapshot_id=context_snapshot_id,
