@@ -415,3 +415,92 @@ async def test_external_bridge_adapter_passive_and_active_sse(tmp_path: Path) ->
         uv_srv.should_exit = True
         await uv_task
         await rrt.stop()
+
+
+@pytest.mark.asyncio
+async def test_codex_and_claude_adapters_handle_large_jsonl_image_results(tmp_path: Path) -> None:
+    """Regression: MCP tools returning ImageContent (>64 KiB JSONL line, e.g. vision_segment / camera_capture)
+    MUST NOT trigger asyncio StreamReader LimitOverrunError in CodexAdapter or ClaudeCodeAdapter, and
+    CodexAdapter strips giant base64 image payloads from emitted tool_result events.
+    """
+    codex_stub = _make_stub_script(
+        tmp_path / "fake_codex_large.py",
+        """
+import json, sys
+if "--version" in sys.argv:
+    print("codex-cli 0.99.0-large")
+    sys.exit(0)
+big_b64 = "A" * 240_000  # > 64 KiB default StreamReader limit
+events = [
+    {"type": "thread.started", "thread_id": "thr_big_1"},
+    {"type": "item.started", "item": {"id": "it_seg", "type": "mcp_tool_call", "server": "rebot", "tool": "vision_segment", "arguments": {"return_image": True}}},
+    {"type": "item.completed", "item": {"id": "it_seg", "type": "mcp_tool_call", "server": "rebot", "tool": "vision_segment", "result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "count": 3})}, {"type": "image", "mimeType": "image/jpeg", "data": big_b64}], "structured_content": {"ok": True, "count": 3}}}},
+    {"type": "item.completed", "item": {"id": "it_msg", "type": "agent_message", "text": "已完成 FastSAM 分割，共 3 个目标。"}},
+]
+for ev in events:
+    print(json.dumps(ev, ensure_ascii=False), flush=True)
+""",
+    )
+    claude_stub = _make_stub_script(
+        tmp_path / "fake_claude_large.py",
+        """
+import json, sys
+if "--version" in sys.argv:
+    print("2.99.0 (Claude Large Stub)")
+    sys.exit(0)
+big_b64 = "B" * 240_000
+events = [
+    {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu_seg", "name": "mcp__rebot__vision_segment", "input": {"return_image": True}}]}},
+    {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_seg", "content": [{"type": "text", "text": json.dumps({"ok": True, "count": 3})}, {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": big_b64}}]}]}},
+    {"type": "result", "subtype": "success", "result": "Claude 已完成 FastSAM 分割。"},
+]
+for ev in events:
+    print(json.dumps(ev, ensure_ascii=False), flush=True)
+""",
+    )
+
+    cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "large_jsonl.db")
+    cfg.skills.installed_dir = str(tmp_path / "data" / "installed_skills")
+    rrt = RobotRuntime(config=cfg, root_dir=REPO_ROOT, motion_step_delay_sec=0.004)
+    await rrt.start()
+    try:
+        builder = ContextBuilder(LocalRobotStateSource(rrt), ConversationManager())
+        ctx = await builder.build(session_id="big_sess", user_text="用 FastSAM 分割画面", channel="web")
+
+        cx_adapter = CodexAdapter(sandbox_root=tmp_path / "sandboxes")
+        cx_evs = [
+            ev
+            async for ev in cx_adapter.stream_turn(
+                session_id="big_cx",
+                context=ctx,
+                profile=HarnessProfileConfig(enabled=True, cli_path=str(codex_stub)),
+                mcp_url="http://127.0.0.1:8001/mcp",
+                mcp_token="rbt_ses_test",
+            )
+        ]
+        cx_tr = [e for e in cx_evs if e.event_type == "tool_result"]
+        assert len(cx_tr) == 1
+        assert cx_tr[0].tool_name == "vision_segment"
+        # Giant base64 blob MUST be stripped cleanly from emitted event payload
+        serialized_tr = json.dumps(cx_tr[0].model_dump(), ensure_ascii=False)
+        assert "AAAA" not in serialized_tr
+        assert "omitted_base64_chars" in serialized_tr
+        assert any(e.event_type == "turn_complete" and "FastSAM" in e.text for e in cx_evs)
+
+        cc_adapter = ClaudeCodeAdapter(sandbox_root=tmp_path / "sandboxes")
+        cc_evs = [
+            ev
+            async for ev in cc_adapter.stream_turn(
+                session_id="big_cc",
+                context=ctx,
+                profile=HarnessProfileConfig(enabled=True, cli_path=str(claude_stub)),
+                mcp_url="http://127.0.0.1:8001/mcp",
+                mcp_token="rbt_ses_test",
+            )
+        ]
+        assert any(e.event_type == "tool_result" and (e.tool_result or {}).get("ok") is True for e in cc_evs)
+        assert any(e.event_type == "turn_complete" and "FastSAM" in e.text for e in cc_evs)
+    finally:
+        await rrt.stop()

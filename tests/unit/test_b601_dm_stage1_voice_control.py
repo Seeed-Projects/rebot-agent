@@ -322,7 +322,7 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
     assert rt.robot.is_peripheral_installed("gripper") is True
     assert rt.robot.is_peripheral_installed("obstacle_sensor") is False
 
-    # Hardware mode MUST expose ONLY the 14 real consolidated tools and ZERO simulation/fake tools!
+    # Hardware mode MUST expose ONLY the 15 real consolidated tools and ZERO simulation/fake tools!
     hw_tools = {s.name for s in rt.tool_registry.list_specs(enabled_only=True, mcp_only=True)}
     assert hw_tools == {
         "arm_control",
@@ -331,6 +331,7 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
         "interaction_control",
         "vision_inspect",
         "vision_detect",
+        "vision_segment",
         "track_visual_target",
         "tracking_control",
         "robot_state",

@@ -34,6 +34,54 @@ from rebot_agent.core.secrets import SecretStore
 
 logger = logging.getLogger("rebot_agent.agent.codex")
 
+_SUBPROCESS_STREAM_LIMIT = 16 * 1024 * 1024
+
+
+async def _iter_stdout_lines(
+    stream: asyncio.StreamReader, *, chunk_size: int = 65536
+) -> AsyncIterator[bytes]:
+    """Read newline-delimited lines of arbitrary length without 64 KiB StreamReader LimitOverrunError."""
+    buf = bytearray()
+    while True:
+        chunk = await stream.read(chunk_size)
+        if not chunk:
+            if buf:
+                yield bytes(buf)
+            break
+        buf.extend(chunk)
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                break
+            yield bytes(buf[: nl + 1])
+            del buf[: nl + 1]
+
+
+def _sanitize_codex_tool_result(res: Any) -> dict[str, Any]:
+    """Strip oversized base64 image payloads from Codex MCP tool_result events while preserving metadata."""
+    if not isinstance(res, dict):
+        return {"value": res}
+    cleaned: dict[str, Any] = {}
+    for k, v in res.items():
+        if k == "content" and isinstance(v, list):
+            new_blocks: list[Any] = []
+            for blk in v:
+                if isinstance(blk, dict) and blk.get("type") == "image" and isinstance(blk.get("data"), str):
+                    mime = str(blk.get("mimeType") or blk.get("mime_type") or "image/jpeg")
+                    new_blocks.append(
+                        {
+                            "type": "image",
+                            "mimeType": mime,
+                            "omitted_base64_chars": len(blk["data"]),
+                        }
+                    )
+                else:
+                    new_blocks.append(blk)
+            cleaned[k] = new_blocks
+        else:
+            cleaned[k] = v
+    return cleaned
+
 
 class CodexAdapter(AgentAdapter):
     """Managed subprocess adapter for local Codex CLI over Robot MCP Server."""
@@ -211,6 +259,7 @@ class CodexAdapter(AgentAdapter):
             env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=_SUBPROCESS_STREAM_LIMIT,
         )
         self._active_procs[session_id] = proc
         emitted_parts: list[str] = []
@@ -219,10 +268,7 @@ class CodexAdapter(AgentAdapter):
         try:
             assert proc.stdout is not None
             async with asyncio.timeout(eff_timeout):
-                while True:
-                    raw_line = await proc.stdout.readline()
-                    if not raw_line:
-                        break
+                async for raw_line in _iter_stdout_lines(proc.stdout):
                     line = raw_line.decode(errors="replace").strip()
                     if not line:
                         continue
@@ -307,7 +353,7 @@ class CodexAdapter(AgentAdapter):
 
         if etype == "item.completed":
             if itype == "mcp_tool_call":
-                res = item.get("result") or {}
+                res = _sanitize_codex_tool_result(item.get("result") or {})
                 out.append(
                     AgentStreamEvent(
                         event_type="tool_result",
@@ -315,7 +361,7 @@ class CodexAdapter(AgentAdapter):
                         session_id=session_id,
                         tool_name=str(item.get("tool") or item.get("name") or ""),
                         tool_call_id=str(item.get("id") or ""),
-                        tool_result=res if isinstance(res, dict) else {"value": res},
+                        tool_result=res,
                     )
                 )
             elif itype in ("agent_message", "message"):

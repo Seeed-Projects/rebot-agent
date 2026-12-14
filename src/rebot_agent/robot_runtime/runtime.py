@@ -44,6 +44,7 @@ from rebot_agent.skills.package_manager import SkillPackageManager
 from rebot_agent.skills.registry import SkillRegistry
 from rebot_agent.skills.remote_registry import RemoteSkillRegistryClient
 from rebot_agent.vision.detectors import UnifiedObjectDetector, VlmGrounder
+from rebot_agent.vision.fastsam import FastSamSegmenter
 from rebot_agent.vision.models import resolve_vision_models_dir
 from rebot_agent.vision.tracking_session import TrackingSessionController
 from rebot_agent.world.state_store import WorldStateStore
@@ -115,6 +116,17 @@ class RobotRuntime:
             yolo_iou_thresh=self.config.vision.yolo_iou_thresh,
             face_conf_thresh=self.config.vision.face_conf_thresh,
             vlm_grounder=vision_grounder,
+        )
+        self.segmenter = FastSamSegmenter(
+            self.vision_models_dir,
+            model_path=self.config.vision.fastsam_model_path,
+            root_dir=self._root_dir,
+            auto_download=self.config.vision.fastsam_auto_download,
+            imgsz=self.config.vision.fastsam_imgsz,
+            conf_thresh=self.config.vision.fastsam_conf_thresh,
+            iou_thresh=self.config.vision.fastsam_iou_thresh,
+            max_masks=self.config.vision.fastsam_max_masks,
+            min_area_ratio=self.config.vision.fastsam_min_area_ratio,
         )
         self.tracking_session = TrackingSessionController(self.event_bus)
 
@@ -310,6 +322,7 @@ class RobotRuntime:
             pass
         self.calibration.close()
         self.object_detector.close()
+        self.segmenter.close()
         self.safety.stop()
         try:
             self.robot.disconnect()

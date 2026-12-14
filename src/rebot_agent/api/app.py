@@ -1441,16 +1441,17 @@ def create_app(
             or "/" in filename
             or "\\" in filename
             or ".." in filename
-            or not filename.endswith(".jpg")
+            or not filename.endswith((".jpg", ".png"))
         ):
             raise HTTPException(status_code=400, detail="Invalid capture filename.")
         captures_dir = resolve_captures_dir(rt).resolve()
         target = (captures_dir / filename).resolve()
         if target.parent != captures_dir or not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail="Capture file not found.")
+        media_type = "image/png" if filename.endswith(".png") else "image/jpeg"
         return Response(
             content=target.read_bytes(),
-            media_type="image/jpeg",
+            media_type=media_type,
             headers={"Cache-Control": "no-cache"},
         )
 

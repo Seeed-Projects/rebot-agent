@@ -33,6 +33,28 @@ from rebot_agent.core.secrets import SecretStore
 
 logger = logging.getLogger("rebot_agent.agent.claude_code")
 
+_SUBPROCESS_STREAM_LIMIT = 16 * 1024 * 1024
+
+
+async def _iter_stdout_lines(
+    stream: asyncio.StreamReader, *, chunk_size: int = 65536
+) -> AsyncIterator[bytes]:
+    """Read newline-delimited lines of arbitrary length without 64 KiB StreamReader LimitOverrunError."""
+    buf = bytearray()
+    while True:
+        chunk = await stream.read(chunk_size)
+        if not chunk:
+            if buf:
+                yield bytes(buf)
+            break
+        buf.extend(chunk)
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                break
+            yield bytes(buf[: nl + 1])
+            del buf[: nl + 1]
+
 
 class ClaudeCodeAdapter(AgentAdapter):
     """Managed subprocess adapter for local Claude Code CLI over Robot MCP Server."""
@@ -234,6 +256,7 @@ class ClaudeCodeAdapter(AgentAdapter):
             env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=_SUBPROCESS_STREAM_LIMIT,
         )
         self._active_procs[session_id] = proc
         emitted_parts: list[str] = []
@@ -243,10 +266,7 @@ class ClaudeCodeAdapter(AgentAdapter):
         try:
             assert proc.stdout is not None
             async with asyncio.timeout(eff_timeout):
-                while True:
-                    raw_line = await proc.stdout.readline()
-                    if not raw_line:
-                        break
+                async for raw_line in _iter_stdout_lines(proc.stdout):
                     line = raw_line.decode(errors="replace").strip()
                     if not line:
                         continue

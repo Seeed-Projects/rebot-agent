@@ -56,6 +56,8 @@ src/rebot_agent/
 │   │   ├── runtime.py         # ToolRuntime（硬件硬门控 HARDWARE_UNAVAILABLE + Direct Tool Calling/DAG 共享安全流水线）
 │   │   ├── state_tools.py     # robot_state（robot / world / safety / hardware / capabilities / all）
 │   │   ├── camera_tools.py    # camera_capture（实时抓拍 JPEG + MCP 原生 ImageContent + 本地快照保存）
+│   │   ├── vision_tools.py    # vision_detect（YuNet/YOLO/VLM 三级检测）& vision_segment（FastSAM 实例分割）
+│   │   ├── tracking_tools.py  # tracking_control（无锁实时跟拍构图/距离/换目标/暂停/停止）
 │   │   ├── task_tools.py      # task_control（status / list / pause / resume / cancel / confirm / soft_stop）
 │   │   ├── plan_tools.py      # plan_execute（submit / replace_remaining）
 │   │   ├── skill_tools.py     # skill_manage（list / load / read_resource / run_workflow）

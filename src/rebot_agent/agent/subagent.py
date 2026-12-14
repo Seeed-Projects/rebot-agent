@@ -43,6 +43,7 @@ _TOOL_LABELS: dict[str, str] = {
     "interaction_control": "交互与声源转向",
     "camera_capture": "抓取实时摄像头画面",
     "vision_detect": "视觉目标/人脸检测",
+    "vision_segment": "FastSAM 图像实例分割",
     "vision_inspect": "扫描并分析桌面环境",
     "track_visual_target": "启动实时视觉跟拍",
     "tracking_control": "调节实时视觉跟拍",
@@ -55,7 +56,7 @@ _TOOL_LABELS: dict[str, str] = {
 
 
 _NON_MOTION_SUBAGENT_TOOLS: frozenset[str] = frozenset(
-    {"robot_state", "memory_manage", "camera_capture", "vision_detect"}
+    {"robot_state", "memory_manage", "camera_capture", "vision_detect", "vision_segment"}
 )
 
 
@@ -96,6 +97,9 @@ def _summarize_tool_call(tool_name: str, args: dict[str, Any]) -> str:
         detail = f"{base} ({args['emotion']})"
     elif tool_name == "vision_detect" and args.get("query"):
         detail = f"{base} ({args['query']})"
+    elif tool_name == "vision_segment":
+        seg_hint = args.get("query") or args.get("mode")
+        detail = f"{base} ({seg_hint})" if seg_hint else base
     elif tool_name == "track_visual_target" and args.get("target_query"):
         detail = f"{base} ({args['target_query']})"
     elif tool_name == "plan_execute" and args.get("goal"):

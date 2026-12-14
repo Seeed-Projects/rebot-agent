@@ -103,6 +103,7 @@ class AgentRuntime:
         self.safety = self.robot_runtime.safety
         self.calibration = self.robot_runtime.calibration
         self.object_detector = self.robot_runtime.object_detector
+        self.segmenter = self.robot_runtime.segmenter
         self.tracking_session = self.robot_runtime.tracking_session
         self.skills = self.robot_runtime.skills
         self.skill_packages = self.robot_runtime.skill_packages

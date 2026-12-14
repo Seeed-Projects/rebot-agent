@@ -69,6 +69,60 @@ class DetectionResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class RotatedBoxInfo(BaseModel):
+    """Minimum-area oriented bounding box derived from a segmentation mask contour."""
+
+    center_norm: tuple[float, float]
+    size_px: tuple[float, float] = (0.0, 0.0)
+    size_norm: tuple[float, float]
+    angle_deg: float = Field(ge=-90.0, le=90.0)
+    major_axis_norm: float = 0.0
+    minor_axis_norm: float = 0.0
+
+
+class SegmentationItem(BaseModel):
+    """Single FastSAM instance segmentation mask summary in normalized and pixel coordinates."""
+
+    index: int = 0
+    label: str = "object"
+    label_zh: str = ""
+    confidence: float = Field(ge=0.0, le=1.0)
+    bbox_norm: tuple[float, float, float, float]
+    bbox_px: tuple[int, int, int, int]
+    center_norm: tuple[float, float]
+    centroid_norm: tuple[float, float]
+    centroid_px: tuple[int, int]
+    size_norm: tuple[float, float]
+    area_px: int = 0
+    area_ratio: float = 0.0
+    prompt_iou: float | None = None
+    rotated_box: RotatedBoxInfo | None = None
+    polygon_norm: list[tuple[float, float]] = Field(default_factory=list)
+    mask_path: str | None = None
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class SegmentationResponse(BaseModel):
+    """Structured output returned by `FastSamSegmenter` and `vision_segment`."""
+
+    ok: bool = True
+    prompt_mode: str = "everything"
+    query: str = ""
+    backend_active: str = ""
+    detector_used: str = ""
+    fallback_used: bool = False
+    image_width: int = 0
+    image_height: int = 0
+    input_size: int = 0
+    inference_ms: float = 0.0
+    postprocess_ms: float = 0.0
+    total_candidates: int = 0
+    segments: list[SegmentationItem] = Field(default_factory=list)
+    best_match: SegmentationItem | None = None
+    message: str = ""
+    warnings: list[str] = Field(default_factory=list)
+
+
 class CameraGeometryInfo(BaseModel):
     """Metadata describing how camera intrinsics and wrist extrinsics were resolved."""
 

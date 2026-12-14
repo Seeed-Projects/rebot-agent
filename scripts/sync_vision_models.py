@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Sync vision & tracking model weights (NanoTrack, YOLOv8n-320, YuNet) into data/models/.
+"""Sync vision & tracking model weights (NanoTrack, YOLOv8n-320, YuNet, FastSAM-s) into data/models/.
 
 Usage examples:
-    uv run python scripts/sync_vision_models.py --from-camera-holder /data/rebot_ws/camera_holder/models --download-yunet --check
+    uv run python scripts/sync_vision_models.py --from-camera-holder /data/rebot_ws/camera_holder/models --download-yunet --download-fastsam --check
+    uv run python scripts/sync_vision_models.py --download-fastsam
     uv run python scripts/sync_vision_models.py --check
 """
 
@@ -20,6 +21,12 @@ YUNET_FILENAME = "face_detection_yunet_2023mar.onnx"
 YUNET_URLS = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
     "https://raw.githubusercontent.com/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+)
+
+FASTSAM_FILENAME = "fastsam_s.onnx"
+FASTSAM_URLS = (
+    "https://huggingface.co/anakhiu/fastsam-onnx/resolve/main/fastsam_s.onnx",
+    "https://hf-mirror.com/anakhiu/fastsam-onnx/resolve/main/fastsam_s.onnx",
 )
 
 EXPECTED_GROUPS: dict[str, list[str]] = {
@@ -40,6 +47,10 @@ EXPECTED_GROUPS: dict[str, list[str]] = {
     "face": [
         YUNET_FILENAME,
     ],
+    "fastsam": [
+        FASTSAM_FILENAME,
+        "fastsam_s.rknn",
+    ],
 }
 
 
@@ -55,7 +66,7 @@ def copy_from_camera_holder(src_root: Path, dst_root: Path, *, overwrite: bool =
     copied: list[str] = []
     if not src_root.is_dir():
         raise FileNotFoundError(f"Source models directory not found: {src_root}")
-    for subdir in ("nanotrack", "yolo", "face"):
+    for subdir in ("nanotrack", "yolo", "face", "fastsam"):
         src_sub = src_root / subdir
         if not src_sub.is_dir():
             continue
@@ -95,6 +106,32 @@ def download_yunet(dst_root: Path, *, overwrite: bool = False, timeout_sec: floa
             last_err = exc
             tmp_path.unlink(missing_ok=True)
     raise RuntimeError(f"Failed to download {YUNET_FILENAME}: {last_err}")
+
+
+def download_fastsam(dst_root: Path, *, overwrite: bool = False, timeout_sec: float = 120.0) -> Path:
+    fs_dir = dst_root / "fastsam"
+    fs_dir.mkdir(parents=True, exist_ok=True)
+    out_path = fs_dir / FASTSAM_FILENAME
+    if out_path.exists() and not overwrite and out_path.stat().st_size > 1_000_000:
+        return out_path
+
+    last_err: Exception | None = None
+    tmp_path = out_path.with_suffix(".onnx.tmp")
+    for url in FASTSAM_URLS:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "rebot-agent-model-sync/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp, tmp_path.open("wb") as fh:
+                shutil.copyfileobj(resp, fh, length=1024 * 256)
+            if tmp_path.stat().st_size < 1_000_000:
+                raise RuntimeError(
+                    f"Downloaded FastSAM payload too small ({tmp_path.stat().st_size} bytes) from {url}"
+                )
+            tmp_path.replace(out_path)
+            return out_path
+        except Exception as exc:
+            last_err = exc
+            tmp_path.unlink(missing_ok=True)
+    raise RuntimeError(f"Failed to download {FASTSAM_FILENAME}: {last_err}")
 
 
 def print_status(dst_root: Path) -> int:
@@ -138,6 +175,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Download OpenCV Zoo face_detection_yunet_2023mar.onnx (~230KB)",
     )
+    parser.add_argument(
+        "--download-fastsam",
+        action="store_true",
+        help="Download FastSAM-s ONNX model fastsam_s.onnx (~46MB)",
+    )
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing model files")
     parser.add_argument("--check", action="store_true", help="Read-only check and print model readiness summary")
     args = parser.parse_args(argv)
@@ -147,7 +189,12 @@ def main(argv: list[str] | None = None) -> int:
     dst.mkdir(parents=True, exist_ok=True)
 
     # Zero-arg default: auto-sync from sibling ../camera_holder/models (if present) + bundled NanoTrack + download YuNet.
-    auto_default = (args.from_camera_holder is None) and (not args.download_yunet) and (not args.check)
+    auto_default = (
+        (args.from_camera_holder is None)
+        and (not args.download_yunet)
+        and (not args.download_fastsam)
+        and (not args.check)
+    )
     src_camera_holder = args.from_camera_holder
     if auto_default and src_camera_holder is None:
         sibling = (repo_root.parent / "camera_holder" / "models").resolve()
@@ -179,11 +226,20 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"WARNING: {exc}", file=sys.stderr)
 
+    if args.download_fastsam:
+        try:
+            fpath = download_fastsam(dst, overwrite=args.overwrite)
+            print(f"FastSAM ready: {fpath} ({fpath.stat().st_size / (1024.0 * 1024.0):.1f} MB)")
+        except Exception as exc:
+            print(f"WARNING: {exc}", file=sys.stderr)
+
     missing_groups = print_status(dst)
-    if missing_groups > 0 and args.check and not (args.from_camera_holder or args.download_yunet):
+    if missing_groups > 0 and args.check and not (
+        args.from_camera_holder or args.download_yunet or args.download_fastsam
+    ):
         print(
-            "Hint: run `uv run python scripts/sync_vision_models.py` (or pass "
-            "`--from-camera-holder /path/to/camera_holder/models --download-yunet`) to sync weights."
+            "Hint: run `uv run python scripts/sync_vision_models.py --download-fastsam` (or pass "
+            "`--from-camera-holder /path/to/camera_holder/models --download-yunet --download-fastsam`) to sync weights."
         )
     return 0
 

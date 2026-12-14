@@ -419,13 +419,20 @@ class MemoryConfig(BaseModel):
 
 
 class VisionConfig(BaseModel):
-    """Configuration for offline/edge object & face detection, NanoTrack, and IBVS visual servoing."""
+    """Configuration for offline/edge object & face detection, FastSAM segmentation, NanoTrack, and IBVS visual servoing."""
 
     models_dir: str = "data/models"
     default_hfov_deg: float = Field(default=78.0, ge=30.0, le=140.0)
     yolo_conf_thresh: float = Field(default=0.30, ge=0.05, le=0.95)
     yolo_iou_thresh: float = Field(default=0.45, ge=0.10, le=0.90)
     face_conf_thresh: float = Field(default=0.65, ge=0.10, le=0.99)
+    fastsam_model_path: str = ""
+    fastsam_auto_download: bool = True
+    fastsam_imgsz: int = Field(default=1024, ge=320, le=1536)
+    fastsam_conf_thresh: float = Field(default=0.40, ge=0.05, le=0.95)
+    fastsam_iou_thresh: float = Field(default=0.70, ge=0.10, le=0.95)
+    fastsam_max_masks: int = Field(default=20, ge=1, le=50)
+    fastsam_min_area_ratio: float = Field(default=0.002, ge=0.0, le=0.50)
     nanotrack_score_thresh: float = Field(default=0.60, ge=0.10, le=0.95)
     nanotrack_appearance_thresh: float = Field(default=0.55, ge=0.0, le=0.90)
     default_tracking_speed_scale: float = Field(default=0.30, ge=0.05, le=1.0)

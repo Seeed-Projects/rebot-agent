@@ -3,7 +3,7 @@
 Each category lives in its own focused module:
 - `state_tools.py`    -> `robot_state`      (robot / world / safety / hardware / capabilities / all)
 - `camera_tools.py`   -> `camera_capture`   (live USB/sim camera JPEG frame + MCP ImageContent)
-- `vision_tools.py`   -> `vision_detect`    (3-tier YuNet face + YOLOv8n COCO + VLM open-vocab detection)
+- `vision_tools.py`   -> `vision_detect` & `vision_segment` (YuNet/YOLOv8n/VLM detection + FastSAM segmentation)
 - `tracking_tools.py` -> `tracking_control` (lock-free live framing/distance/retarget/pause/stop control)
 - `task_tools.py`     -> `task_control`     (status / list / pause / resume / cancel / confirm / soft_stop)
 - `plan_tools.py`     -> `plan_execute`     (submit / replace_remaining)

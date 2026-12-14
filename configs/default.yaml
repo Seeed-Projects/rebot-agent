@@ -274,6 +274,14 @@ vision:
   yolo_conf_thresh: 0.30
   yolo_iou_thresh: 0.45
   face_conf_thresh: 0.65
+  # FastSAM-s 实例分割（ONNX Runtime CPU/GPU 或 RKNN NPU；缺省路径 data/models/fastsam/fastsam_s.onnx）
+  fastsam_model_path: ""
+  fastsam_auto_download: true
+  fastsam_imgsz: 1024
+  fastsam_conf_thresh: 0.40
+  fastsam_iou_thresh: 0.70
+  fastsam_max_masks: 20
+  fastsam_min_area_ratio: 0.002
   nanotrack_score_thresh: 0.60
   nanotrack_appearance_thresh: 0.55
   default_tracking_speed_scale: 0.30
