@@ -120,6 +120,7 @@ class MockRobotAdapter(RobotAdapter):
         self._injected_torque_nm: float | None = None
         self._torque_enabled: bool = True
         self._zero_mode: bool = False
+        self._gravity_comp_active: bool = False
         self._gripper_closed_rad: float = 0.0
         self._gripper_open_rad: float = 1.0
         self._peripherals = [p.model_copy(deep=True) for p in config.hardware.peripherals]
@@ -185,6 +186,9 @@ class MockRobotAdapter(RobotAdapter):
             self._injected_torque_nm = None
             self._calibration_override_set = False
             self._forced_calibration_version = None
+            self._torque_enabled = True
+            self._zero_mode = False
+            self._gravity_comp_active = False
             self._objects = {
                 "block_1": _SimObject(
                     "block_1", "block", "蓝色积木", 0.31, 0.08, 0.04, [0.04, 0.04, 0.04], mass_kg=0.08
@@ -754,6 +758,8 @@ class MockRobotAdapter(RobotAdapter):
                         obj.z = max(0.03, min(self._ee_pos[2], 0.08))
                 self._gripper_force_n = 0.0
 
+            if self._gravity_comp_active:
+                self._gripper_compliant = clamped >= 0.85
             return MotionResult(
                 ok=True,
                 message=f"Gripper set to {clamped:.2f}",
@@ -851,6 +857,7 @@ class MockRobotAdapter(RobotAdapter):
             vel_mag = math.sqrt(sum(v * v for v in self._joint_vels))
             stopping_distance_mm = round(vel_mag * 12.0, 2) if self._is_moving else 0.0
             self._estop_latched = True
+            self._gravity_comp_active = False
             self._soft_stop_requested = True
             self._decel_until_monotonic = 0.0
             self._is_moving = False
@@ -949,6 +956,7 @@ class MockRobotAdapter(RobotAdapter):
             "connected": online,
             "torque_enabled": torque_en,
             "zero_mode": zero_mode,
+            "gravity_comp_active": self.is_gravity_comp_active,
             "connect_error": None,
             "serial_port": "mock://desktop-sim",
             "available_ports": [],
@@ -1111,3 +1119,131 @@ class MockRobotAdapter(RobotAdapter):
             "message": f"仿真夹爪已标定 {endpoint} = {cur_rad:+.4f} rad。",
             "diagnostics": self.read_motor_diagnostics(),
         }
+
+    @property
+    def is_gravity_comp_active(self) -> bool:
+        with self._lock:
+            return self._gravity_comp_active
+
+    @property
+    def is_gripper_compliant(self) -> bool:
+        with self._lock:
+            return bool(getattr(self, "_gripper_compliant", False))
+
+    def enter_gravity_compensation(
+        self,
+        *,
+        kp: float | None = None,
+        kd: float | None = None,
+        tau_scale: list[float] | None = None,
+        transition_duration: float | None = None,
+    ) -> dict[str, Any]:
+        _ = (kp, kd, tau_scale, transition_duration)
+        with self._lock:
+            if not self._online:
+                return {"ok": False, "gravity_comp_active": False, "message": "仿真机械臂未连接。"}
+            if self._estop_latched or self._hw_estop_active:
+                return {"ok": False, "gravity_comp_active": False, "message": "急停已锁死，无法进入示教模式。"}
+            self._is_moving = False
+            self._controller_stopped = True
+            self._joint_vels = [0.0] * 6
+            self._gravity_comp_active = True
+            self._gripper_compliant = True
+            self._last_state_sampled_at = time.monotonic()
+        return {
+            "ok": True,
+            "gravity_comp_active": True,
+            "gripper_compliant": self.is_gripper_compliant,
+            "mode": "simulation_gravity_comp",
+            "message": "仿真机械臂已进入重力补偿示教模式，可通过拖动接口或滑块示范动作。",
+        }
+
+    def pause_gravity_compensation(self) -> dict[str, Any]:
+        with self._lock:
+            self._gravity_comp_active = False
+            self._is_moving = False
+            self._controller_stopped = True
+            self._joint_vels = [0.0] * 6
+            self._last_state_sampled_at = time.monotonic()
+        return {
+            "ok": True,
+            "gravity_comp_active": False,
+            "paused_lock": True,
+            "message": "仿真机械臂已原地锁稳当前姿态。",
+        }
+
+    def resume_gravity_compensation(self) -> dict[str, Any]:
+        with self._lock:
+            self._gravity_comp_active = True
+            self._last_state_sampled_at = time.monotonic()
+        return {
+            "ok": True,
+            "gravity_comp_active": True,
+            "paused_lock": False,
+            "message": "仿真机械臂已恢复重力补偿拖动。",
+        }
+
+    def release_gripper_compliant(self) -> dict[str, Any]:
+        with self._lock:
+            self._gripper_compliant = True
+            self._last_state_sampled_at = time.monotonic()
+        return {
+            "ok": True,
+            "gripper_compliant": True,
+            "message": "仿真夹爪已释放为手掰柔顺状态。",
+        }
+
+    def exit_gravity_compensation(self) -> dict[str, Any]:
+        with self._lock:
+            self._gravity_comp_active = False
+            self._gripper_compliant = False
+            self._is_moving = False
+            self._controller_stopped = True
+            self._joint_vels = [0.0] * 6
+            self._last_state_sampled_at = time.monotonic()
+        return {
+            "ok": True,
+            "gravity_comp_active": False,
+            "gripper_compliant": False,
+            "message": "仿真机械臂已退出重力补偿并锁定当前姿态。",
+        }
+
+    def simulate_manual_drag(
+        self,
+        *,
+        joints_rad: list[float] | None = None,
+        pose_xyz: list[float] | None = None,
+        gripper_open_ratio: float | None = None,
+    ) -> ArmState:
+        """Simulate a human physically dragging the arm while gravity compensation is active."""
+        with self._lock:
+            if not self._gravity_comp_active:
+                raise RuntimeError("Simulation arm is not in gravity-compensation teaching mode.")
+            limits = self._config.hardware.arm_limits
+            if joints_rad is not None:
+                if len(joints_rad) != len(self._joints):
+                    raise ValueError(f"Expected {len(self._joints)} joint values, got {len(joints_rad)}.")
+                clamped = [
+                    max(float(limits.joint_min_rad[i]), min(float(limits.joint_max_rad[i]), float(v)))
+                    for i, v in enumerate(joints_rad)
+                ]
+                prev = list(self._joints)
+                self._joints = clamped
+                self._joint_vels = [round((c - p) * 2.0, 4) for p, c in zip(prev, clamped, strict=True)]
+                # Approximate EE pose smoothly from joints when pose_xyz not explicitly provided
+                if pose_xyz is None:
+                    j1, j2, j3 = clamped[0], clamped[1], clamped[2]
+                    r = max(0.14, min(0.55, 0.28 + 0.14 * math.sin(-j2) + 0.08 * math.cos(j3)))
+                    z = max(0.04, min(0.52, 0.28 + 0.12 * math.cos(j2) - 0.06 * math.sin(j3)))
+                    self._ee_pos = [round(r * math.cos(j1), 4), round(r * math.sin(j1), 4), round(z, 4)]
+            if pose_xyz is not None and len(pose_xyz) >= 3:
+                self._ee_pos = [float(pose_xyz[0]), float(pose_xyz[1]), float(pose_xyz[2])]
+                if joints_rad is None:
+                    x, y, z = self._ee_pos
+                    self._joints[0] = round(math.atan2(y, max(0.05, x)), 4)
+                    self._joints[1] = round(max(-1.6, min(0.2, -0.35 - (z - 0.28) * 2.2)), 4)
+                    self._joints[2] = round(max(-1.6, min(1.2, 0.70 + (x - 0.28) * 1.8)), 4)
+            if gripper_open_ratio is not None:
+                self._gripper_open_ratio = max(0.0, min(1.0, float(gripper_open_ratio)))
+            self._last_state_sampled_at = time.monotonic()
+        return self.read_arm_state()

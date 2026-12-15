@@ -27,6 +27,7 @@ CLI_HELP = """可用终端控制命令：
   /state           查询机械臂与安全状态
   /tools           列出已注册原子工具
   /skills          列出 SKILL.md 技能目录
+  /teach [cmd]     控制拖动示教 (/teach | /teach start <目标> | /teach gripper open|close | /teach mark <标注> | /teach wait <秒> | /teach drag <j1..j6> | /teach finish | /teach cancel)
   /tasks           查看近期任务
   /stop            本地软停（零 LLM 延迟停稳确认）
   /estop           触发紧急停止（需人工复位）
@@ -260,6 +261,63 @@ class CliChannel:
                         res = await mcp_cli.delete_memory(clear_all=True)
                         return False, json.dumps(res, ensure_ascii=False, indent=2)
             return False, "在远程网关模式下请直接向 Agent 说“查看记忆/记住...”来管理 MEMORY.md。"
+
+        if cmd == "/teach":
+            if isinstance(self._target, LocalGatewayChannelTarget):
+                gw = self._target.gateway
+                rt = getattr(gw, "_robot_runtime", None)
+                subparts = arg.split(maxsplit=1) if arg else []
+                if not subparts or subparts[0].lower() == "status":
+                    snap = await gw.get_teaching_status()
+                    return False, json.dumps(snap, ensure_ascii=False, indent=2)
+                action = subparts[0].lower()
+                rest = subparts[1].strip() if len(subparts) > 1 else ""
+                if action == "start":
+                    res = await gw.invoke_teaching_action(
+                        {"action": "start", "goal": rest or "自定义示教动作"},
+                        session_id=self._session_id,
+                    )
+                    return False, str(res.get("message") or json.dumps(res, ensure_ascii=False))
+                if action == "gripper":
+                    g_act = rest.lower() if rest.lower() in ("open", "close", "half") else "close"
+                    res = await gw.invoke_teaching_action(
+                        {"action": "gripper", "gripper_action": g_act},
+                        session_id=self._session_id,
+                    )
+                    return False, str(res.get("message") or json.dumps(res, ensure_ascii=False))
+                if action == "mark" and rest:
+                    res = await gw.invoke_teaching_action(
+                        {"action": "mark_step", "step_label": rest},
+                        session_id=self._session_id,
+                    )
+                    return False, str(res.get("message") or json.dumps(res, ensure_ascii=False))
+                if action == "wait":
+                    try:
+                        sec = float(rest or "3.0")
+                    except ValueError:
+                        return False, "用法：/teach wait <秒数>，例如 /teach wait 5"
+                    res = await gw.invoke_teaching_action(
+                        {"action": "add_wait", "wait_sec": sec},
+                        session_id=self._session_id,
+                    )
+                    return False, str(res.get("message") or json.dumps(res, ensure_ascii=False))
+                if action in ("pause", "resume", "finish", "cancel"):
+                    payload: dict[str, Any] = {"action": action}
+                    if action == "finish" and rest:
+                        payload["skill_name"] = rest
+                    res = await gw.invoke_teaching_action(payload, session_id=self._session_id)
+                    return False, str(res.get("message") or json.dumps(res, ensure_ascii=False))
+                if action == "drag" and rt is not None:
+                    try:
+                        vals = [float(x) for x in rest.replace(",", " ").split()]
+                        if len(vals) != 6:
+                            raise ValueError("need 6 joint values")
+                    except ValueError:
+                        return False, "用法（仅仿真）：/teach drag <j1> <j2> <j3> <j4> <j5> <j6>"
+                    res = await rt.teaching.record_mock_drag(joints_rad=vals)
+                    return False, json.dumps(res, ensure_ascii=False, indent=2)
+                return False, "用法：/teach [status | start <目标> | gripper open|close|half | mark <标注> | wait <秒> | pause | resume | finish [slug] | cancel | drag <j1..j6>]"
+            return False, "远程网关模式下请直接输入自然语言（如「打开示教功能」「夹紧」「好了教完了」）。"
 
         if cmd in ("/state", "/tools", "/skills", "/tasks"):
             if isinstance(self._target, LocalGatewayChannelTarget):

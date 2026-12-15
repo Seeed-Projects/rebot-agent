@@ -107,6 +107,7 @@ class LocalRobotStateSource:
                 "state": safety["state"],
                 "reason": safety["reason"],
                 "motion_blocked": safety["motion_blocked"],
+                "teach_mode": safety.get("teach_mode", False),
                 "estop_latched": safety["estop_latched"],
                 "hardware_estop_active": safety["hardware_estop_active"],
             },
@@ -121,6 +122,7 @@ class LocalRobotStateSource:
             "locks": self._rt.executor.resource_locks_snapshot(),
             "control_lease": self._rt.leases.snapshot().get("active_lease"),
             "tracking": self._rt.tracking_session.snapshot(),
+            "teaching": self._rt.teaching.status_snapshot(),
         }
 
         objects_fresh = world.is_fresh("objects", self._rt.config.world.object_ttl_sec, now_m)

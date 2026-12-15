@@ -183,7 +183,7 @@ stateDiagram-v2
 ```
 
 ### 7.2 硬件运动模型 (`src/rebot_agent/hardware/base.py`)
-- **`MotionCommandType`**：`move_pose` | `move_joints` | `set_gripper` | `home` | `emotion` | `track_step`
+- **`MotionCommandType`**：`move_pose` | `move_joints` | `set_gripper` | `home` | `park` | `emotion` | `track_step` | `replay_trajectory`
 - **`MotionCommand`**：`command_type`, `target_pose: Pose3D | None`, `target_joints_rad: list[float] | None`, `gripper_open_ratio: float | None`, `speed_scale=1.0`, `estimated_payload_kg=0.0`, `requires_calibration_check=False`, `metadata`
 - **`MotionResult`**：`ok: bool`, `message`, `sdk_returned_at`, `first_motion_at`, `stopping_distance_mm`, `details`
 
@@ -237,4 +237,16 @@ stateDiagram-v2
 - **`SubagentState` (StrEnum)**：`IDLE | STARTING | RUNNING | STEERING | CANCELLING | SUCCEEDED | FAILED | CANCELLED | TIMED_OUT`
 - **`SubagentStepTrace`**：`seq`, `tool_call_id`, `tool_name`, `args`, `result`, `summary`, `status` (`running | success | failed`), `started_at`, `finished_at`, `duration_ms`
 - **`SubagentJob`**：`job_id`, `parent_session_id`, `worker_session_id`, `harness_id`, `goal`, `channel`, `state: SubagentState`, `current_phase`, `step_count`, `max_steps`, `timeout_sec`, `steps: list[SubagentStepTrace]`, `pending_hints: list[str]`, `active_robot_task_id`, `control_mode`, `needs_confirmation`, `confirmation_prompt`, `needs_clarification`, `final_summary`, `error`, `adapter_meta`, `started_at_wall`, `started_at_mono`, `updated_at_wall`, `finished_at_wall`, `elapsed_sec`
-- **`AgentTurnResult` 增量字段**（向后兼容默认值 `None`）：`subagent_job_id: str | None = None`、`subagent: dict[str, Any] | None = None`、`control_mode` 新增 `"subagent"`。
+- **`AgentTurnResult` 增量字段**（向后兼容默认值 `None`）：`subagent_job_id: str | None = None`、`subagent: dict[str, Any] | None = None`、`control_mode` 新增 `"subagent"` 与 `"teaching"`。
+
+---
+
+## 11. 拖动示教与习得技能数据模型 (`src/rebot_agent/robot_runtime/teaching/models.py`)
+
+- **`TeachSessionState` (StrEnum)**：`IDLE | RECORDING | PAUSED | COMPILING | FAILED`
+- **`TeachSampleFrame`**：`t_sec`（单调相对秒）、`joints_rad[6]`、`ee_pose_xyz[3]`、`ee_pose_rpy[3]`、`gripper_open_ratio`、`gripper_holding`、`joint_torques_nm[6]`
+- **`TeachEvent`**：`t_sec`、`kind`（`gripper | annotation | explicit_wait | keyframe | pause | resume`）、`label`、`payload`
+- **`KeyframeAnchor`**：`keyframe_id`、`t_sec`、`trigger`、`image_rel_path`（`keyframes/*.jpg`）、`joints_rad`、`ee_pose_base_link`、`gripper_open_ratio`、`calibration_version`、`visual_anchor`（预留 L2 视觉偏移锚点）
+- **`LearnedSegment`**：`segment_id`、`kind`（`motion | gripper | wait`）、`title`、`frame_start`/`frame_end`、`gripper_action`/`target_open_ratio`、`duration_sec`/`param_name`（如 `wait_1_sec`）、`annotation`、`keyframe_ids`
+- **`LearnedTrajectoryV1`**：落盘至 `data/skills/learned/<slug>/trajectory.json`，含 `recorded_mode`（`hardware | simulation`）、`arm_build`（`dm | rs | sim`）、`fps`、`start_joints_rad`、`end_joints_rad`、`wait_parameters`、`segments`、`frames_encoded`（Format-3 int32 二阶差分 + zlib + base64）、`keyframes`、`safety_check`
+- **`TeachSessionSnapshot`**：`active`、`session_id`、`state`、`goal`、`suggested_name`、`elapsed_sec`、`sample_count`、`events_count`、`keyframes_count`、`gripper_open_ratio`、`gravity_comp_active`、`last_event`、`recent_annotations`、`last_saved_skill`、`error`

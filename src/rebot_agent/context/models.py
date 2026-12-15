@@ -62,8 +62,11 @@ class AgentContextBundle(BaseModel):
                 avail_tag = ""
                 if s.get("available") is False:
                     avail_tag = f" [当前硬件不可用: {s.get('unavailable_reason') or '缺少必需硬件'}]"
+                origin_tag = f"/{s['origin']}" if s.get("origin") == "learned" else ""
+                triggers = [str(p) for p in (s.get("trigger_phrases") or []) if p]
+                trig_tag = f" [触发语: {', '.join(triggers[:4])}]" if triggers else ""
                 skill_lines.append(
-                    f"- `{s['name']}` ({s.get('execution_type', 'knowledge')}){avail_tag}: {s.get('description', '')}"
+                    f"- `{s['name']}` ({s.get('execution_type', 'knowledge')}{origin_tag}){avail_tag}{trig_tag}: {s.get('description', '')}"
                 )
             sections.extend(
                 [

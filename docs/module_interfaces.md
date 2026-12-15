@@ -365,6 +365,8 @@ class CalibrationService:
 | `calibration.capture_progress` / `calibration.activated` | `CalibrationService` | 50 | `session_id`, `progress`, `calibration_version` |
 | `voice.barge_in` / `voice.hardware_state` / `voice.doa_updated` / `voice.wake_word_detected` / `voice.turn_completed` | `VoicePipeline` / `HardwareAudioController` | 55–85 | `state`, `current_rms`, `doa_deg`, `wake_word`, `score`, `transcript`, `reply`, `first_voice_response_ms` |
 | `agent.subagent_started` / `agent.subagent_progress` / `agent.subagent_completed` / `agent.subagent_failed` / `agent.subagent_cancelled` | `SubagentManager` | 60–80 | `job_id`, `parent_session_id`, `harness_id`, `goal`, `state`, `step_count`, `current_phase`, `last_tool`, `final_summary`, `error`, `job` |
+| `safety.teach_mode_changed` | `SafetySupervisor` | 85 | `active`, `reason`, `state` |
+| `teaching.started` / `teaching.progress` / `teaching.skill_saved` / `teaching.cancelled` | `TeachSessionManager` | 40–95 | `session_id`, `goal`, `keep_voice_awake`, `skill`, `teaching` |
 
 ### 3.10 三层协同双循环接口契约 (`src/rebot_agent/agent/subagent.py` & `src/rebot_agent/core/stop_keywords.py`)
 - **`classify_stop_intent(text, *, extra_soft_stop_keywords=None, pending_confirm=False) -> Literal["estop", "soft_stop"] | None`**：零 LLM 归一化停机分类器（去标点与语气词、英文词边界、排除“停靠/不要停”等误伤），由 `voice/audio_io.py`、`voice/pipeline.py`、`channels/voice_channel.py`、`agent/gateway.py` 共享。
@@ -375,6 +377,15 @@ class CalibrationService:
   - `cancel(*, job_id=None, reason, stop_robot=True) -> dict`（`adapter.interrupt` + 取消协程 + 停稳确认）
 - **`ForegroundSubagentToolset`**（本地注入 Layer 1 `PydanticAIAdapter`，严禁污染 `robot_runtime/`）：暴露 `subagent_control(action="dispatch|status|steer|cancel", goal=..., hint=..., max_steps=..., replace_active=True)`。
 - **`AgentAdapter.stream_turn(...)` 可选扩展参数**：`max_steps`, `timeout_sec`, `allowed_tools`, `extra_toolsets`, `capability_preference` (`"chat"` | `"planning"`), `model_override`。`PydanticAIAdapter.interrupt(session_id)` 通过 `CancellationToken` + 已注册的 `_active_tasks[session_id]` 实现毫秒级真中断。
+
+### 3.11 拖动示教与习得技能回放契约 (`robot_runtime/teaching/` & `skills/builtin/learned_replay.py`)
+- **`RobotAdapter` 重力补偿扩展钩子**：`is_gravity_comp_active`、`enter_gravity_compensation(kp, kd, tau_scale, transition_duration)`、`exit_gravity_compensation()`（仅允许通过 `SafetySupervisor.enter_teach_mode()` / `exit_teach_mode()` 调用）。
+- **`SafetySupervisor` 示教安全门禁**：`is_teach_mode`、`enter_teach_mode(...)`、`exit_teach_mode(...)`；示教期间 `MotionGuard` 硬阻断一切自动臂体运动，仅放行 `metadata.allow_in_teach_mode == True` 的 `SET_GRIPPER`，急停与关节硬限位保持 60Hz 最高优监控。
+- **`TeachSessionManager`（归属 `RobotRuntime.teaching`）**：`start_session`、`control_gripper`、`mark_step`、`add_wait`、`pause_session`、`resume_session`、`finish_session`、`cancel_session`、`record_mock_drag`（仅仿真）、`status_snapshot`。
+- **MCP 与内置工具契约**：
+  - 原生工具 `teach_skill(action="start|status|gripper|mark_step|add_wait|pause|resume|finish|cancel", ...)` 与跨进程 `/runtime/teaching`、`/runtime/teaching/action`；
+  - 内置技能 `learned.replay`（MCP `replay_learned_skill`），声明 `SideEffectLevel.PHYSICAL_STATE_CHANGE`，支持 `speed_scale`、`wait_scale`、`wait_overrides`、`return_posture`，并强制执行仿真/真机隔离与 DM/RS 构型核验；
+  - Layer 1 前台通过 `ForegroundTeachToolset`（`teach_control`）同步启停示教，示教期语音唤醒窗口由 `teaching.*` 事件自动保活。
 
 ---
 

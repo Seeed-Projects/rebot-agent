@@ -25,6 +25,11 @@ hardware:
     gripper_motor_id: 7
     voltage_v: 24.0
     control_rate_hz: 200.0
+    # 臂部统一控制模式：
+    # - "mit"（推荐默认）：全程 MIT + Pinocchio 重力前馈 + 200Hz 软件限速闭环，
+    #   进/暂停/恢复/退出示教零重力模式 0ms 无缝衔接，绝不触发达妙 POS_VEL↔MIT 切换失力下坠；
+    # - "posvel"：保守电机内部 POS_VEL 闭环；进/退示教前自动先安全折叠回 park([0,0,0,0,0,0]) 再切换。
+    arm_control_mode: "mit"
     # 实机安全限速：默认 <= 0.45 rad/s，安全硬上限 <= 0.90 rad/s
     default_joint_velocity_rad_s: 0.45
     max_safe_joint_velocity_rad_s: 0.90

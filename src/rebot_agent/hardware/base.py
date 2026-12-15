@@ -34,6 +34,7 @@ class MotionCommandType(StrEnum):
     PARK = "park"
     EMOTION = "emotion"
     TRACK_STEP = "track_step"
+    REPLAY_TRAJECTORY = "replay_trajectory"
 
 
 class MotionCommand(BaseModel):
@@ -267,6 +268,7 @@ class RobotAdapter(ABC):
             "connected": self.is_online(),
             "torque_enabled": self.is_online(),
             "zero_mode": False,
+            "gravity_comp_active": self.is_gravity_comp_active,
             "connect_error": None,
             "serial_port": None,
             "available_ports": [],
@@ -328,3 +330,63 @@ class RobotAdapter(ABC):
     ) -> dict[str, Any]:
         """Record current (or provided) gripper motor angle as 'closed' or 'open' endpoint."""
         return {"ok": False, "message": f"Adapter '{self.adapter_name}' does not support gripper calibration."}
+
+    # --- Optional Kinesthetic Teaching (Gravity Compensation) Hooks ---
+
+    @property
+    def is_gravity_comp_active(self) -> bool:
+        """Whether the arm is currently in compliant gravity-compensation teaching mode."""
+        return False
+
+    @property
+    def arm_control_mode(self) -> str:
+        """Active arm control mode ('mit' | 'posvel' | 'simulation')."""
+        return "simulation" if self.is_simulation else "posvel"
+
+    @property
+    def is_gripper_compliant(self) -> bool:
+        """Whether the gripper is currently in compliant hand-draggable state during teaching."""
+        return False
+
+    def enter_gravity_compensation(
+        self,
+        *,
+        kp: float | None = None,
+        kd: float | None = None,
+        tau_scale: list[float] | None = None,
+        transition_duration: float | None = None,
+    ) -> dict[str, Any]:
+        """Enter compliant gravity-compensation mode for human kinesthetic drag-teaching.
+
+        Must ONLY be called through `SafetySupervisor.enter_teach_mode()`.
+        """
+        _ = (kp, kd, tau_scale, transition_duration)
+        return {
+            "ok": False,
+            "gravity_comp_active": False,
+            "message": f"Adapter '{self.adapter_name}' does not support gravity-compensation teaching.",
+        }
+
+    def pause_gravity_compensation(self) -> dict[str, Any]:
+        """Stiffly lock current posture in place without switching out of MIT teaching mode."""
+        return self.exit_gravity_compensation()
+
+    def resume_gravity_compensation(self) -> dict[str, Any]:
+        """Smoothly fade back from paused stiff hold into compliant gravity-compensation drag."""
+        return self.enter_gravity_compensation()
+
+    def release_gripper_compliant(self) -> dict[str, Any]:
+        """Release active gripper holding torque into compliant hand-draggable mode during teaching."""
+        return {
+            "ok": True,
+            "gripper_compliant": True,
+            "message": "夹爪已释放为可手掰柔顺状态。",
+        }
+
+    def exit_gravity_compensation(self) -> dict[str, Any]:
+        """Lock current posture cleanly and return from gravity compensation to standard position hold."""
+        return {
+            "ok": True,
+            "gravity_comp_active": False,
+            "message": "Gravity compensation is not active.",
+        }

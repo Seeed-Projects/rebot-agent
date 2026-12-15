@@ -39,7 +39,7 @@ logger = logging.getLogger("rebot_agent.robot_runtime.skills")
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
 _SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
-_INTERNAL_RESOURCE_DIRS = frozenset({"__pycache__", "motions", "assets", "scripts", "models"})
+_INTERNAL_RESOURCE_DIRS = frozenset({"__pycache__", "motions", "assets", "scripts", "models", "keyframes"})
 _BLOCKED_RESOURCE_SUFFIXES = frozenset({".py", ".pyc", ".pyo", ".so", ".onnx", ".pt", ".bin", ".zip"})
 _PACKAGE_BUILTIN_SKILLS_DIR = Path(__file__).resolve().parents[4] / "skills" / "builtin"
 
@@ -220,6 +220,9 @@ class SkillManager:
         description = str(meta.get("description") or f"Skill '{name}'").strip()
         version = str(meta.get("version") or "0.1.0")
         tags = [str(t) for t in (meta.get("tags") or [])]
+        trigger_phrases = [str(p).strip() for p in (meta.get("trigger_phrases") or []) if str(p).strip()]
+        parameters = dict(meta.get("parameters") or {}) if isinstance(meta.get("parameters"), dict) else {}
+        recorded_mode = str(meta.get("recorded_mode") or "").strip()
         required_tools = [str(t) for t in (meta.get("required_tools") or [])]
         required_hardware = [str(h) for h in (meta.get("required_hardware") or [])]
 
@@ -329,6 +332,9 @@ class SkillManager:
                 execution_type=execution_type,
                 status=status,
                 tags=tags,
+                trigger_phrases=trigger_phrases,
+                parameters=parameters,
+                recorded_mode=recorded_mode,
                 required_tools=required_tools,
                 required_hardware=required_hardware,
                 has_workflow=workflow is not None,
@@ -477,6 +483,52 @@ class SkillManager:
                 "and cannot be read via read_resource."
             )
         return candidate.read_text(encoding="utf-8")
+
+    def load_learned_trajectory(self, skill_name: str) -> tuple[SkillEntry, dict[str, Any]]:
+        """Load the `trajectory.json` asset for a learned trajectory skill."""
+        entry = self.load_skill(skill_name)
+        if entry is None or not entry.path:
+            raise KeyError(f"Learned skill '{skill_name}' not found.")
+        traj_path = Path(entry.path) / "trajectory.json"
+        if not traj_path.is_file():
+            raise FileNotFoundError(f"Skill '{skill_name}' does not contain a trajectory.json file.")
+        raw = json.loads(traj_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Invalid trajectory.json format in skill '{skill_name}'.")
+        return entry, raw
+
+    def resolve_keyframe_path(self, skill_name: str, filename: str) -> Path:
+        """Safely resolve a JPEG keyframe inside `<skill_dir>/keyframes/` (blocks traversal)."""
+        entry = self.load_skill(skill_name)
+        if entry is None or not entry.path:
+            raise KeyError(f"Skill '{skill_name}' not found.")
+        kf_base = (Path(entry.path) / "keyframes").resolve()
+        candidate = (kf_base / filename).resolve()
+        if kf_base not in candidate.parents or not candidate.is_file():
+            raise FileNotFoundError(f"Keyframe '{filename}' not found in skill '{skill_name}'.")
+        if candidate.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+            raise ValueError(f"Unsupported keyframe image type: '{filename}'.")
+        return candidate
+
+    def match_learned_skill_by_text(self, utterance: str) -> SkillCatalogItem | None:
+        """Match an active learned/custom skill against natural language via trigger phrases or name."""
+        text = (utterance or "").strip().lower()
+        if not text:
+            return None
+        best: tuple[int, SkillCatalogItem] | None = None
+        for item in self.get_catalog(enabled_only=True):
+            if item.origin not in ("learned", "custom") and item.execution_type != "learned_trajectory":
+                continue
+            score = 0
+            if item.name.lower() in text:
+                score = max(score, len(item.name) + 10)
+            for phrase in item.trigger_phrases:
+                p = phrase.strip().lower()
+                if p and len(p) >= 2 and p in text:
+                    score = max(score, len(p) + 6)
+            if score > 0 and (best is None or score > best[0]):
+                best = (score, item)
+        return best[1] if best is not None else None
 
     def save_doc_skill(
         self,

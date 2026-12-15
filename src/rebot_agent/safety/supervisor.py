@@ -62,6 +62,8 @@ class SafetySupervisor:
         self._fault_reason: str = ""
         self._motion_blocked: bool = False
         self._motion_block_reason: str = ""
+        self._teach_mode: bool = False
+        self._teach_mode_reason: str = ""
         self._active_motion_count: int = 0
 
         self._guard = MotionGuard(config)
@@ -102,6 +104,129 @@ class SafetySupervisor:
                 SafetyState.ESTOP_LATCHED,
                 SafetyState.RECOVERY_REQUIRED,
             )
+
+    @property
+    def is_teach_mode(self) -> bool:
+        with self._lock:
+            return self._teach_mode
+
+    def enter_teach_mode(
+        self,
+        *,
+        reason: str = "kinesthetic_teaching",
+        kp: float | None = None,
+        kd: float | None = None,
+        tau_scale: list[float] | None = None,
+        transition_duration: float | None = None,
+    ) -> tuple[bool, str]:
+        """Guarded transition into kinesthetic gravity-compensation teaching mode.
+
+        Enforces SAFE_IDLE, online robot bus, Layer-1 verification on real hardware,
+        and blocks all autonomous arm motion commands until `exit_teach_mode()` completes.
+        """
+        with self._motion_exec_lock:
+            with self._lock:
+                if self._teach_mode:
+                    return True, "Already in kinesthetic teaching mode."
+                if self._state != SafetyState.SAFE_IDLE:
+                    return (
+                        False,
+                        f"Cannot enter teaching mode while safety state is '{self._state.value}' "
+                        "(must be SAFE_IDLE).",
+                    )
+                if self._motion_blocked or self._estop_latched:
+                    return (
+                        False,
+                        self._motion_block_reason or "Motion is blocked; cannot enter teaching mode.",
+                    )
+                if self._active_motion_count > 0:
+                    return False, "Cannot enter teaching mode while another motion is executing."
+
+            hw = self._config.hardware
+            if (
+                not self._robot.is_simulation
+                and hw.simulation_only_unless_layer1_verified
+                and not hw.layer1_safety_record.verified
+            ):
+                return (
+                    False,
+                    f"Layer-1 safety record for {hw.model_name} is unverified; "
+                    "physical gravity-compensation teaching is blocked.",
+                )
+
+            if not self._robot.is_online():
+                return False, "Robot adapter is offline; cannot enter teaching mode."
+            if self._robot.is_hardware_estop_active():
+                return False, "Hardware E-Stop is active; cannot enter teaching mode."
+
+            # Engage safety teach latch BEFORE making motors compliant so no autonomous move can slip in
+            with self._lock:
+                self._teach_mode = True
+                self._teach_mode_reason = reason
+
+            try:
+                res = self._robot.enter_gravity_compensation(
+                    kp=kp,
+                    kd=kd,
+                    tau_scale=tau_scale,
+                    transition_duration=transition_duration,
+                )
+            except Exception as exc:
+                with self._lock:
+                    self._teach_mode = False
+                    self._teach_mode_reason = ""
+                return False, f"Failed to enter gravity compensation: {exc}"
+
+            if not bool(res.get("ok")):
+                with self._lock:
+                    self._teach_mode = False
+                    self._teach_mode_reason = ""
+                return False, str(res.get("message") or "Gravity compensation rejected by robot adapter.")
+
+            self._world.update_arm_state(self._robot.read_arm_state())
+            self._world.update_gripper_feedback(self._robot.read_gripper_feedback())
+            self._event_bus.publish_threadsafe(
+                "safety.teach_mode_changed",
+                {"active": True, "reason": reason, "state": self.state.value},
+                source="safety_supervisor",
+                priority=85,
+            )
+            return True, str(res.get("message") or "Entered kinesthetic teaching mode.")
+
+    def exit_teach_mode(self, *, reason: str = "teaching_finished") -> tuple[bool, str]:
+        """Safely lock arm posture and exit kinesthetic teaching mode."""
+        with self._motion_exec_lock:
+            with self._lock:
+                was_active = self._teach_mode
+            if not was_active and not self._robot.is_gravity_comp_active:
+                return True, "Teaching mode is not active."
+
+            res_msg = "Exited kinesthetic teaching mode."
+            try:
+                res = self._robot.exit_gravity_compensation()
+                if isinstance(res, dict) and res.get("message"):
+                    res_msg = str(res["message"])
+            except Exception as exc:
+                logger.warning("Robot exit_gravity_compensation raised error: %s", exc)
+                res_msg = f"Exited teaching mode with warning: {exc}"
+
+            with self._lock:
+                self._teach_mode = False
+                self._teach_mode_reason = ""
+
+            try:
+                self._world.update_arm_state(self._robot.read_arm_state())
+                self._world.update_gripper_feedback(self._robot.read_gripper_feedback())
+            except Exception:
+                pass
+
+            self._event_bus.publish_threadsafe(
+                "safety.teach_mode_changed",
+                {"active": False, "reason": reason, "state": self.state.value},
+                source="safety_supervisor",
+                priority=85,
+            )
+            return True, res_msg
 
     def register_preemption_callback(self, cb: PreemptionCallback) -> None:
         with self._lock:
@@ -283,7 +408,10 @@ class SafetySupervisor:
             return
 
         # 4. Collision torque (per-joint configurable thresholds + short debounce) & joint limit check
-        violation = self._find_collision_torque_violation(arm.joint_torques_nm)
+        with self._lock:
+            in_teach = self._teach_mode
+        torque_scale = 1.35 if in_teach else 1.0
+        violation = self._find_collision_torque_violation(arm.joint_torques_nm, scale=torque_scale)
         if violation is not None:
             j_idx, abs_t, thresh = violation
             self._collision_over_ticks += 1
@@ -311,25 +439,26 @@ class SafetySupervisor:
                 )
                 return
 
-        # 5. Obstacle distance zone evaluation
-        min_obs = min((o.distance_m for o in obstacles), default=None)
-        if min_obs is not None:
-            if min_obs <= self._config.safety.obstacle_stop_distance_m:
-                self.trigger_fault_stop(
-                    "obstacle_sensor",
-                    f"Obstacle intruded STOP zone ({min_obs:.2f}m <= {self._config.safety.obstacle_stop_distance_m:.2f}m)",
-                    trigger_ts=now,
-                )
-                return
-            if min_obs <= self._config.safety.obstacle_warning_distance_m:
-                with self._lock:
-                    if self._state in (SafetyState.SAFE_IDLE, SafetyState.SAFE_ACTIVE):
-                        self._transition_locked(
-                            SafetyState.WARNING,
-                            "obstacle_sensor",
-                            f"Obstacle in WARNING zone ({min_obs:.2f}m); speed scaled to {self._config.safety.warning_speed_scale:.2f}x",
-                        )
-                return
+        # 5. Obstacle distance zone evaluation (skipped during intentional close-contact kinesthetic teaching)
+        if not in_teach:
+            min_obs = min((o.distance_m for o in obstacles), default=None)
+            if min_obs is not None:
+                if min_obs <= self._config.safety.obstacle_stop_distance_m:
+                    self.trigger_fault_stop(
+                        "obstacle_sensor",
+                        f"Obstacle intruded STOP zone ({min_obs:.2f}m <= {self._config.safety.obstacle_stop_distance_m:.2f}m)",
+                        trigger_ts=now,
+                    )
+                    return
+                if min_obs <= self._config.safety.obstacle_warning_distance_m:
+                    with self._lock:
+                        if self._state in (SafetyState.SAFE_IDLE, SafetyState.SAFE_ACTIVE):
+                            self._transition_locked(
+                                SafetyState.WARNING,
+                                "obstacle_sensor",
+                                f"Obstacle in WARNING zone ({min_obs:.2f}m); speed scaled to {self._config.safety.warning_speed_scale:.2f}x",
+                            )
+                    return
 
         # 6. Return WARNING -> SAFE_ACTIVE/SAFE_IDLE when cleared
         with self._lock:
@@ -349,12 +478,14 @@ class SafetySupervisor:
         dof = max(1, int(self._config.hardware.arm_limits.dof))
         return [round(self._joint_collision_threshold(i), 3) for i in range(dof)]
 
-    def _find_collision_torque_violation(self, torques_nm: list[float]) -> tuple[int, float, float] | None:
+    def _find_collision_torque_violation(
+        self, torques_nm: list[float], *, scale: float = 1.0
+    ) -> tuple[int, float, float] | None:
         worst: tuple[int, float, float] | None = None
         worst_excess = 0.0
         for idx, raw_t in enumerate(torques_nm):
             abs_t = abs(float(raw_t))
-            thresh = self._joint_collision_threshold(idx)
+            thresh = self._joint_collision_threshold(idx) * max(1.0, float(scale))
             if abs_t >= thresh:
                 excess = abs_t - thresh
                 if worst is None or excess > worst_excess:
@@ -409,6 +540,8 @@ class SafetySupervisor:
 
         prev = self._state
         self._estop_latched = True
+        self._teach_mode = False
+        self._teach_mode_reason = ""
         self._fault_reason = reason
         self._motion_blocked = True
         self._motion_block_reason = f"E-STOP latched: {reason}"
@@ -454,6 +587,8 @@ class SafetySupervisor:
 
         prev = self._state
         self._fault_reason = reason
+        self._teach_mode = False
+        self._teach_mode_reason = ""
         self._motion_blocked = True
         self._motion_block_reason = f"FAULT_STOP: {reason}"
         self._state = SafetyState.FAULT_STOP
@@ -656,6 +791,7 @@ class SafetySupervisor:
             state = self._state
             blocked = self._motion_blocked
             block_reason = self._motion_block_reason
+            in_teach = self._teach_mode
             hb_age = time.monotonic() - self._last_monitor_tick
         world = self._world.snapshot()
         return self._guard.validate(
@@ -666,6 +802,7 @@ class SafetySupervisor:
             motion_blocked=blocked,
             motion_block_reason=block_reason,
             is_simulation=self._robot.is_simulation,
+            teach_mode=in_teach,
         )
 
     def execute_guarded_motion(
@@ -710,6 +847,8 @@ class SafetySupervisor:
                 "estop_latched": self._estop_latched,
                 "motion_blocked": self.is_motion_blocked,
                 "motion_block_reason": self._motion_block_reason,
+                "teach_mode": self._teach_mode,
+                "teach_mode_reason": self._teach_mode_reason,
                 "hardware_estop_active": self._robot.is_hardware_estop_active(),
                 "monitor_hz_target": self._config.safety.monitor_hz,
                 "last_monitor_interval_ms": round(self._last_monitor_interval_ms, 3),

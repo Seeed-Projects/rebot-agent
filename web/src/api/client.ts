@@ -1386,6 +1386,59 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ params, wait }),
     }),
+  // Kinesthetic Teaching & Demo-to-Skill
+  getTeachingStatus: () => request<TeachingStatusPayload>("/api/v1/teaching/status"),
+  startTeaching: (payload: { goal: string; skill_name?: string }) =>
+    request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  teachingGripper: (action: "open" | "close" | "half" | "set" | "release", label = "", open_ratio?: number) =>
+    request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/gripper", {
+      method: "POST",
+      body: JSON.stringify({ action, label, open_ratio }),
+    }),
+  teachingMarkStep: (label: string) =>
+    request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/mark", {
+      method: "POST",
+      body: JSON.stringify({ label }),
+    }),
+  teachingAddWait: (duration_sec: number, label = "") =>
+    request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/wait", {
+      method: "POST",
+      body: JSON.stringify({ duration_sec, label }),
+    }),
+  teachingPause: () =>
+    request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/pause", {
+      method: "POST",
+    }),
+  teachingResume: () =>
+    request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/resume", {
+      method: "POST",
+    }),
+  finishTeaching: (payload: { skill_name?: string; description?: string; overwrite?: boolean } = {}) =>
+    request<{ ok: boolean; message: string; skill?: Record<string, unknown>; teaching: TeachingStatusPayload }>(
+      "/api/v1/teaching/finish",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  cancelTeaching: (reason = "web_cancelled") =>
+    request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/cancel", {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+  teachingMockDrag: (payload: {
+    joints_rad?: number[];
+    pose_xyz?: number[];
+    gripper_open_ratio?: number;
+    step_label?: string;
+  }) =>
+    request<{ ok: boolean; teaching: TeachingStatusPayload }>("/api/v1/teaching/mock-drag", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };
 
 export interface HarnessHealthItem {
@@ -1616,6 +1669,9 @@ export interface SkillCatalogDocItem {
   execution_type: string;
   status: string;
   tags: string[];
+  trigger_phrases?: string[];
+  parameters?: Record<string, unknown>;
+  recorded_mode?: string;
   required_tools: string[];
   required_hardware?: string[];
   available?: boolean;
@@ -1627,11 +1683,55 @@ export interface SkillCatalogDocItem {
   editable: boolean;
 }
 
+export interface LearnedTrajectorySummary {
+  recorded_mode?: string;
+  recorded_adapter?: string;
+  arm_build?: string;
+  total_duration_sec?: number;
+  wait_parameters?: Record<string, number>;
+  segments?: Array<{
+    segment_id: string;
+    kind: string;
+    title: string;
+    duration_sec?: number;
+    param_name?: string | null;
+    gripper_action?: string | null;
+  }>;
+  keyframes?: Array<{
+    keyframe_id: string;
+    t_sec: number;
+    trigger: string;
+    label?: string;
+    image_url?: string | null;
+  }>;
+}
+
 export interface SkillDocDetail extends SkillCatalogDocItem {
   body: string;
   path: string;
   workflow: Record<string, unknown> | null;
   resources: string[];
+  trajectory_summary?: LearnedTrajectorySummary;
+}
+
+export interface TeachingStatusPayload {
+  active: boolean;
+  session_id: string | null;
+  state: string;
+  goal: string;
+  suggested_name: string;
+  elapsed_sec: number;
+  sample_count: number;
+  events_count: number;
+  keyframes_count: number;
+  gripper_open_ratio: number;
+  gripper_compliant?: boolean;
+  arm_control_mode?: string;
+  gravity_comp_active: boolean;
+  last_event: string;
+  recent_annotations: string[];
+  last_saved_skill: Record<string, unknown> | null;
+  error: string;
 }
 
 export interface MemoryEntryItem {

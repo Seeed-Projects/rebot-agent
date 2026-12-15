@@ -249,9 +249,10 @@ def test_b601_dm_stream_joint_target_respects_layer1_limits_and_soft_stop(tmp_pa
     import threading
 
     class _FakeGroup:
-        def __init__(self, sdk: Any) -> None:
+        def __init__(self, sdk: Any, *, is_gripper: bool = False) -> None:
             self.enabled = False
             self._sdk = sdk
+            self._is_gripper = is_gripper
 
         def mode_pos_vel(self, vlim: Any = None) -> bool:
             return True
@@ -270,9 +271,15 @@ def test_b601_dm_stream_joint_target_respects_layer1_limits_and_soft_stop(tmp_pa
                 self._sdk.q[:6] = pos[:6].copy()
                 self._sdk.qd[:6] = np.zeros(6)
 
-        def send_mit(self, pos: np.ndarray, **_kw: Any) -> None:
+        def send_mit(self, pos: np.ndarray, **kw: Any) -> None:
             if self.enabled and not self._sdk.estopped:
-                self._sdk.q[6] = float(pos[0])
+                if self._is_gripper:
+                    self._sdk.q[6] = float(pos[0])
+                else:
+                    kp = kw.get("kp")
+                    if kp is None or float(np.max(np.asarray(kp, dtype=np.float64))) > 10.0:
+                        self._sdk.q[:6] = pos[:6].copy()
+                        self._sdk.qd[:6] = np.zeros(6)
 
     class _FakeSdk:
         def __init__(self, initial_joints: list[float]) -> None:
@@ -280,8 +287,8 @@ def test_b601_dm_stream_joint_target_respects_layer1_limits_and_soft_stop(tmp_pa
             self.qd = np.zeros(7, dtype=np.float64)
             self.tau = np.zeros(7, dtype=np.float64)
             self.has_gripper = True
-            self.arm = _FakeGroup(self)
-            self.gripper = _FakeGroup(self)
+            self.arm = _FakeGroup(self, is_gripper=False)
+            self.gripper = _FakeGroup(self, is_gripper=True)
             self.estopped = False
             self._running = False
             self._thread: threading.Thread | None = None
@@ -343,7 +350,11 @@ def test_b601_dm_stream_joint_target_respects_layer1_limits_and_soft_stop(tmp_pa
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         assert res.ok is True
         assert elapsed_ms < 50.0
+        # Unified MIT 200Hz software velocity limiter smoothly ramps toward 0.12 rad at <= 0.225 rad/s (~0.53s)
         time.sleep(0.05)
+        st_early = adapter.read_arm_state()
+        assert 0.0 < st_early.joint_positions_rad[0] < 0.05
+        time.sleep(0.65)
         st = adapter.read_arm_state()
         assert st.joint_positions_rad[0] == pytest.approx(0.12, abs=0.02)
 

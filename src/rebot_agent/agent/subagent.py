@@ -49,6 +49,8 @@ _TOOL_LABELS: dict[str, str] = {
     "tracking_control": "调节实时视觉跟拍",
     "plan_execute": "提交多步骤任务计划",
     "skill_manage": "加载/运行技能工作流",
+    "teach_skill": "控制机械臂拖动示教",
+    "replay_learned_skill": "回放已学习的本地技能",
     "robot_state": "查询机械臂与环境状态",
     "task_control": "查询/控制设备任务",
     "memory_manage": "读写长期记忆",
@@ -76,6 +78,8 @@ def _step_invokes_robot_motion(step: SubagentStepTrace) -> bool:
         return action == "run_workflow"
     if tname == "interaction_control":
         return action != "get_sound_direction"
+    if tname == "teach_skill":
+        return action != "status"
     return True
 
 
@@ -1002,3 +1006,89 @@ class ForegroundSubagentToolset(AbstractToolset[Any]):
         # action == "status"
         snap = self._manager.context_snapshot()
         return {"ok": True, "status": "success", "data": snap}
+
+
+class ForegroundTeachToolset(AbstractToolset[Any]):
+    """Scoped teaching toolset injected ONLY into Layer-1 Foreground Agent (`PydanticAIAdapter`).
+
+    Permits synchronous start/control/finish of kinesthetic gravity-compensation teaching
+    (which locks out autonomous motion via `SafetySupervisor.enter_teach_mode`), without
+    ever exposing arbitrary arm motion write tools to Layer 1.
+    """
+
+    def __init__(self, gateway: AgentGateway, *, session_id: str, tracker: dict[str, Any] | None = None) -> None:
+        self._gateway = gateway
+        self._session_id = session_id
+        self._tracker = tracker if tracker is not None else {}
+
+    @property
+    def id(self) -> str:
+        return "rebot-foreground-teach"
+
+    async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "start",
+                        "status",
+                        "gripper",
+                        "mark_step",
+                        "add_wait",
+                        "pause",
+                        "resume",
+                        "finish",
+                        "cancel",
+                    ],
+                    "description": (
+                        "start: 进入重力补偿示教模式；status: 查询示教进度；"
+                        "gripper: 示教期间开合夹爪（保压防掉落）；mark_step: 标记当前步骤；"
+                        "add_wait: 插入参数化等待段；pause/resume: 暂停锁稳或继续拖动；"
+                        "finish: 结束示教并编译热加载为本地 learned skill；cancel: 放弃并锁稳。"
+                    ),
+                },
+                "goal": {"type": "string", "description": "[start] 要学习的动作目标名，如「泡咖啡」。"},
+                "skill_name": {"type": "string", "description": "[start/finish] 可选技能英文 slug。"},
+                "gripper_action": {
+                    "type": "string",
+                    "enum": ["open", "close", "half", "set", "release"],
+                    "description": "[gripper] 夹爪动作：open/close/half/set/release（释放手掰柔顺态）。",
+                },
+                "open_ratio": {"type": "number", "description": "[gripper] action='set' 时的开合比例 0..1。"},
+                "step_label": {"type": "string", "description": "[mark_step/add_wait/gripper] 步骤语义标注。"},
+                "wait_sec": {"type": "number", "description": "[add_wait] 等待秒数。"},
+                "overwrite": {"type": "boolean", "default": True, "description": "[finish] 同名技能是否覆盖更新。"},
+            },
+            "required": ["action"],
+        }
+        tool_def = ToolDefinition(
+            name="teach_control",
+            description=(
+                "控制机械臂重力补偿拖动示教流程（进入示教、控夹爪、步骤标注、加等待、保存为本地 skill 或取消）。"
+                "当用户要求打开示教功能或正在示教过程中时调用。"
+            ),
+            parameters_json_schema=schema,
+        )
+        return {
+            "teach_control": ToolsetTool(
+                toolset=self,
+                tool_def=tool_def,
+                max_retries=0,
+                args_validator=_PASSTHROUGH_VALIDATOR,
+            )
+        }
+
+    async def call_tool(
+        self,
+        name: str,
+        tool_args: dict[str, Any],
+        ctx: RunContext[Any],
+        tool: ToolsetTool[Any],
+    ) -> Any:
+        payload = dict(tool_args or {})
+        res = await self._gateway.invoke_teaching_action(payload, session_id=self._session_id)
+        self._tracker["teaching_action"] = str(payload.get("action") or "status")
+        self._tracker["teaching_result"] = res
+        return res

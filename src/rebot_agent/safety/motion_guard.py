@@ -29,6 +29,7 @@ class MotionGuard:
         motion_blocked: bool,
         motion_block_reason: str = "",
         is_simulation: bool = True,
+        teach_mode: bool = False,
     ) -> SafetyVerdict:
         # 1. Fail-closed on unknown/fault/estop/booting state
         if safety_state not in (SafetyState.SAFE_IDLE, SafetyState.SAFE_ACTIVE, SafetyState.WARNING):
@@ -45,6 +46,22 @@ class MotionGuard:
                 state=safety_state,
                 reason=motion_block_reason or "Motion resource is blocked pending settling/recovery.",
             )
+
+        # 2.5 Kinesthetic teaching mode gate: block ALL autonomous arm motion; allow explicit teach gripper toggle
+        if teach_mode:
+            allow_teach_gripper = (
+                cmd.command_type == MotionCommandType.SET_GRIPPER
+                and bool((cmd.metadata or {}).get("allow_in_teach_mode", False))
+            )
+            if not allow_teach_gripper:
+                return SafetyVerdict(
+                    allowed=False,
+                    state=safety_state,
+                    reason=(
+                        "Robot is in kinesthetic teaching mode; autonomous arm motion is blocked "
+                        "until teaching finishes or is cancelled."
+                    ),
+                )
 
         # 3. Safety monitor liveness check
         if monitor_heartbeat_age_sec > self._config.safety.watchdog_timeout_sec:

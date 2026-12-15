@@ -169,8 +169,23 @@
 | `POST` | `/api/v1/hardware/arm/zero` | 电机零力矩安全校零（需 `confirm_zero=true`；支持全 6 轴、单轴或夹爪写入硬件零点） |
 | `POST` | `/api/v1/hardware/arm/gripper-calibration` | 将当前实测（或指定）夹爪弧度标定为 `closed` (0%) 或 `open` (100%) 端点并持久化（原生支持正/负开合方向） |
 
+## 7.5 拖动示教与本地习得技能接口
+
+| Method | Path | 说明 |
+|---|---|---|
+| `GET` | `/api/v1/teaching/status` | 获取当前拖动示教状态快照（录制态、帧数、时长、步骤标注、夹爪状态、最近保存技能） |
+| `POST` | `/api/v1/teaching/start` | 停稳已有任务并经 `SafetySupervisor` 切入重力补偿示教模式（`goal`, 可选 `skill_name`/`kp`/`kd`） |
+| `POST` | `/api/v1/teaching/gripper` | 示教期间安全控制夹爪开合（`open`/`close`/`half`/`set`，保持力矩防掉落并记录关键帧） |
+| `POST` | `/api/v1/teaching/mark` | 记录当前时间点的语义步骤标注并抓拍可选关键帧 |
+| `POST` | `/api/v1/teaching/wait` | 插入显式参数化等待段（`duration_sec`） |
+| `POST` | `/api/v1/teaching/pause` / `/resume` | 原地锁稳暂停示教 / 恢复重力补偿继续录制 |
+| `POST` | `/api/v1/teaching/finish` | 锁稳机械臂、分段编译并保存至 `data/skills/learned/<slug>/`，立即热加载入 `SkillCatalog` |
+| `POST` | `/api/v1/teaching/cancel` | 安全退出重力补偿并丢弃未保存缓冲 |
+| `POST` | `/api/v1/teaching/mock-drag` | 仅仿真模式：模拟人工拖动关节/位姿以验证端到端示教流程 |
+| `GET` | `/api/v1/skills/catalog/{skill_name}/keyframes/{filename}` | 安全读取习得技能的关键帧 JPEG/PNG 缩略图 |
+
 ## 8. WebSocket 实时通道
 
-- **`WS /ws/events`**：连接后推送 `init` 初始快照；随后实时广播全部 `EventBus` 事件（`task.*`、`safety.*`、`model.*`、`voice.*`、`agent.*`）及 2Hz 遥测快照（`type: "telemetry"`）。
+- **`WS /ws/events`**：连接后推送 `init` 初始快照；随后实时广播全部 `EventBus` 事件（`task.*`、`safety.*`、`model.*`、`voice.*`、`agent.*`、`teaching.*`）及 2Hz 遥测快照（`type: "telemetry"`，含 `teaching` 字段）。
 - **`WS /ws/audio`**：支持发送 `{"type": "voice_turn", "transcript_hint": "...", "audio_b64": "..."}` 或 `{"type": "barge_in"}`，经 `VoiceChannel` 实时返回 `voice_result`（含 TTS 分块音频）。
 - **`WS /ws/agent`**：交互式 Agent 流式通道，发送 `{"type": "turn", "text": "...", "session_id": "..."}` 或 `{"type": "interrupt", "session_id": "..."}`，实时推送 `stream_event`（`text_delta` / `tool_call` / `tool_result` / `turn_complete`）与最终 `turn_result`。

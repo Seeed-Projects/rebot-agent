@@ -19,6 +19,7 @@ import {
   type SkillCatalogDocItem,
   type SkillDocDetail,
   type SkillItem,
+  type TeachingStatusPayload,
   type ToolItem,
 } from "../api/client";
 import { StatusBadge } from "../components/StatusBadge";
@@ -49,6 +50,11 @@ export const SkillsPage: React.FC = () => {
   const [newDocName, setNewDocName] = useState("");
   const [newDocDesc, setNewDocDesc] = useState("");
   const [newDocBody, setNewDocBody] = useState("# 新技能说明\n\n描述触发条件与步骤...");
+  const [teachStatus, setTeachStatus] = useState<TeachingStatusPayload | null>(null);
+  const [teachGoal, setTeachGoal] = useState("泡咖啡");
+  const [teachStepLabel, setTeachStepLabel] = useState("");
+  const [teachWaitSec, setTeachWaitSec] = useState("5");
+  const [teachBusy, setTeachBusy] = useState(false);
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [selected, setSelected] = useState<SkillItem | null>(null);
   const [paramsText, setParamsText] = useState("{}");
@@ -107,9 +113,14 @@ export const SkillsPage: React.FC = () => {
 
   const loadToolsAndDocs = async () => {
     try {
-      const [tRes, dRes] = await Promise.all([api.getTools(), api.getSkillCatalog()]);
+      const [tRes, dRes, teachRes] = await Promise.all([
+        api.getTools(),
+        api.getSkillCatalog(),
+        api.getTeachingStatus(),
+      ]);
       setTools(tRes.tools);
       setDocCatalog(dRes.skills);
+      setTeachStatus(teachRes);
       setSelectedTool((prev) => {
         if (!prev && tRes.tools.length > 0) return tRes.tools[0];
         if (prev) return tRes.tools.find((x) => x.name === prev.name) || tRes.tools[0] || null;
@@ -117,6 +128,65 @@ export const SkillsPage: React.FC = () => {
       });
     } catch {
       // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (!teachStatus?.active) return;
+    const timer = window.setInterval(() => {
+      void api.getTeachingStatus().then(setTeachStatus).catch(() => {});
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [teachStatus?.active]);
+
+  const handleTeachStart = async () => {
+    setTeachBusy(true);
+    try {
+      const res = await api.startTeaching({ goal: teachGoal.trim() || "自定义示教动作" });
+      setTeachStatus(res.teaching);
+      setBanner({ kind: "ok", text: res.message || "已开启重力补偿示教，请开始拖动机械臂。" });
+    } catch (err) {
+      setBanner({ kind: "err", text: `开启示教失败：${String(err)}` });
+    } finally {
+      setTeachBusy(false);
+    }
+  };
+
+  const runTeachOp = async (
+    op: () => Promise<{ message?: string; teaching: TeachingStatusPayload }>,
+    errPrefix: string,
+    onSuccess?: () => void
+  ) => {
+    setTeachBusy(true);
+    try {
+      const r = await op();
+      setTeachStatus(r.teaching);
+      if (r.message) {
+        setBanner({ kind: "ok", text: r.message });
+      }
+      onSuccess?.();
+    } catch (err) {
+      setBanner({ kind: "err", text: `${errPrefix}：${String(err)}` });
+    } finally {
+      setTeachBusy(false);
+    }
+  };
+
+  const handleTeachFinish = async () => {
+    setTeachBusy(true);
+    try {
+      const res = await api.finishTeaching({});
+      setTeachStatus(res.teaching);
+      setBanner({ kind: "ok", text: res.message || "示教技能已保存并热加载。" });
+      await loadToolsAndDocs();
+      const savedName = res.skill && typeof res.skill.skill_name === "string" ? res.skill.skill_name : "";
+      if (savedName) {
+        await handleOpenDoc(savedName);
+      }
+    } catch (err) {
+      setBanner({ kind: "err", text: `保存示教技能失败：${String(err)}` });
+    } finally {
+      setTeachBusy(false);
     }
   };
 
@@ -503,7 +573,175 @@ export const SkillsPage: React.FC = () => {
 
       {/* TAB 0.5: SKILL.md Knowledge & Workflow Library */}
       {subTab === "docs" && (
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-5">
+        <div className="space-y-4">
+          {/* Kinesthetic Teaching Console (Voice-first + Web fallback controls) */}
+          <div className="rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-sm font-semibold text-indigo-200">
+                  拖动示教录制控制台（重力补偿 · 语音常开 + 界面兜底）
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  可全程语音对话（“打开示教功能 → 夹紧/松开/这里等5秒 → 好了教完了”），也可用下方按钮即时控制并热加载至本地 learned 技能库。
+                </div>
+              </div>
+              <span
+                className={`rounded-full px-2.5 py-0.5 font-mono text-[10px] border ${
+                  teachStatus?.active
+                    ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                    : "bg-slate-800 text-slate-400 border-slate-700"
+                }`}
+              >
+                {teachStatus?.active
+                  ? `${teachStatus.state} · ${teachStatus.elapsed_sec.toFixed(1)}s · ${teachStatus.sample_count}帧`
+                  : "IDLE · 待机"}
+              </span>
+            </div>
+
+            {!teachStatus?.active ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={teachGoal}
+                  onChange={(e) => setTeachGoal(e.target.value)}
+                  placeholder="要教的动作目标，如：泡咖啡 / 按开关 / 递纸巾"
+                  className="min-w-[240px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-100"
+                />
+                <button
+                  disabled={teachBusy}
+                  onClick={() => void handleTeachStart()}
+                  className="rounded-lg bg-indigo-600 px-3.5 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  开启重力补偿示教
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-300">
+                  <span>目标：<strong className="text-white">{teachStatus.goal}</strong></span>
+                  {teachStatus.arm_control_mode && (
+                    <>
+                      <span>·</span>
+                      <span className="text-emerald-300">
+                        {teachStatus.arm_control_mode === "mit" ? "MIT 无缝" : teachStatus.arm_control_mode}
+                      </span>
+                    </>
+                  )}
+                  <span>·</span>
+                  <span>
+                    夹爪：{Math.round((teachStatus.gripper_open_ratio || 0) * 100)}%
+                    （{teachStatus.gripper_compliant ? "可手掰柔顺" : "力矩夹持"}）
+                  </span>
+                  <span>·</span>
+                  <span>事件：{teachStatus.events_count}</span>
+                  <span>·</span>
+                  <span>关键帧：{teachStatus.keyframes_count}</span>
+                  {teachStatus.last_event && (
+                    <span className="text-indigo-300">· {teachStatus.last_event}</span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    disabled={teachBusy}
+                    onClick={() =>
+                      void runTeachOp(() => api.teachingGripper("close"), "闭合夹爪失败")
+                    }
+                    className="rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] text-slate-100 hover:bg-slate-700 disabled:opacity-50"
+                  >
+                    夹紧/关闭夹爪
+                  </button>
+                  <button
+                    disabled={teachBusy}
+                    onClick={() =>
+                      void runTeachOp(() => api.teachingGripper("open"), "打开夹爪失败")
+                    }
+                    className="rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] text-slate-100 hover:bg-slate-700 disabled:opacity-50"
+                  >
+                    松开/打开夹爪
+                  </button>
+                  <button
+                    disabled={teachBusy || Boolean(teachStatus.gripper_compliant)}
+                    onClick={() =>
+                      void runTeachOp(() => api.teachingGripper("release"), "释放夹爪失败")
+                    }
+                    className="rounded-lg bg-slate-800/80 px-2.5 py-1 text-[11px] text-indigo-200 hover:bg-slate-700 disabled:opacity-40"
+                    title="释放夹爪夹持力矩，切换为可直接用手掰动开合的柔顺态"
+                  >
+                    释放手掰
+                  </button>
+                  <input
+                    value={teachStepLabel}
+                    onChange={(e) => setTeachStepLabel(e.target.value)}
+                    placeholder="步骤标注（如：按按钮）"
+                    className="w-36 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100"
+                  />
+                  <button
+                    disabled={teachBusy || !teachStepLabel.trim()}
+                    onClick={() =>
+                      void runTeachOp(
+                        () => api.teachingMarkStep(teachStepLabel.trim()),
+                        "步骤标注失败",
+                        () => setTeachStepLabel("")
+                      )
+                    }
+                    className="rounded-lg bg-sky-600/80 px-2.5 py-1 text-[11px] text-white hover:bg-sky-500 disabled:opacity-40"
+                  >
+                    打步骤标
+                  </button>
+                  <input
+                    value={teachWaitSec}
+                    onChange={(e) => setTeachWaitSec(e.target.value)}
+                    className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100"
+                    type="number"
+                    min="0.5"
+                    step="0.5"
+                  />
+                  <button
+                    disabled={teachBusy}
+                    onClick={() => {
+                      const sec = Number(teachWaitSec) || 3;
+                      void runTeachOp(() => api.teachingAddWait(sec), "添加等待段失败");
+                    }}
+                    className="rounded-lg bg-amber-600/80 px-2.5 py-1 text-[11px] text-white hover:bg-amber-500 disabled:opacity-50"
+                  >
+                    加等待(秒)
+                  </button>
+                  {teachStatus.state === "RECORDING" ? (
+                    <button
+                      disabled={teachBusy}
+                      onClick={() => void runTeachOp(() => api.teachingPause(), "暂停示教失败")}
+                      className="rounded-lg bg-slate-700 px-2.5 py-1 text-[11px] text-slate-100 hover:bg-slate-600 disabled:opacity-50"
+                    >
+                      暂停锁稳
+                    </button>
+                  ) : (
+                    <button
+                      disabled={teachBusy}
+                      onClick={() => void runTeachOp(() => api.teachingResume(), "恢复示教失败")}
+                      className="rounded-lg bg-slate-700 px-2.5 py-1 text-[11px] text-slate-100 hover:bg-slate-600 disabled:opacity-50"
+                    >
+                      继续拖动
+                    </button>
+                  )}
+                  <button
+                    disabled={teachBusy}
+                    onClick={() => void handleTeachFinish()}
+                    className="rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                  >
+                    教完了 · 编译保存 Skill
+                  </button>
+                  <button
+                    disabled={teachBusy}
+                    onClick={() => void runTeachOp(() => api.cancelTeaching(), "取消示教失败")}
+                    className="rounded-lg bg-rose-600/20 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-600/40 disabled:opacity-50"
+                  >
+                    取消示教
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-5">
           <div className="lg:col-span-2 space-y-3">
             <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 space-y-2">
               <div className="text-sm font-semibold text-slate-200">本地技能库 (builtin / custom / learned)</div>
@@ -630,6 +868,52 @@ export const SkillsPage: React.FC = () => {
                 <pre className="max-h-72 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-slate-200 whitespace-pre-wrap">
                   {selectedDoc.body}
                 </pre>
+                {selectedDoc.trajectory_summary && (
+                  <div className="rounded-lg border border-indigo-500/30 bg-indigo-950/15 p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="font-semibold text-indigo-200">
+                        习得轨迹分段结构（{selectedDoc.trajectory_summary.segments?.length || 0} 段 ·{" "}
+                        {selectedDoc.trajectory_summary.total_duration_sec ?? 0}s）
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-400">
+                        mode={selectedDoc.trajectory_summary.recorded_mode || "unknown"} · build=
+                        {selectedDoc.trajectory_summary.arm_build || "sim"}
+                      </span>
+                    </div>
+                    {selectedDoc.trajectory_summary.segments && selectedDoc.trajectory_summary.segments.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {selectedDoc.trajectory_summary.segments.map((seg, idx) => (
+                          <span
+                            key={seg.segment_id || idx}
+                            className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-200"
+                          >
+                            {idx + 1}. [{seg.kind}] {seg.title}
+                            {seg.param_name ? ` (${seg.param_name})` : ""}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {selectedDoc.trajectory_summary.keyframes &&
+                      selectedDoc.trajectory_summary.keyframes.some((k) => Boolean(k.image_url)) && (
+                        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 pt-1">
+                          {selectedDoc.trajectory_summary.keyframes
+                            .filter((k) => Boolean(k.image_url))
+                            .map((kf) => (
+                              <div key={kf.keyframe_id} className="rounded border border-slate-800 bg-slate-950 p-1">
+                                <img
+                                  src={kf.image_url || ""}
+                                  alt={kf.label || kf.trigger}
+                                  className="h-20 w-full rounded object-cover"
+                                />
+                                <div className="mt-1 truncate text-[10px] text-slate-400">
+                                  {kf.label || kf.trigger} ({kf.t_sec}s)
+                                </div>
+                              </div>
+                            ))}
+                        </div>
+                      )}
+                  </div>
+                )}
                 {selectedDoc.workflow && (
                   <details className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
                     <summary className="cursor-pointer text-[11px] text-sky-300">查看 workflow.json</summary>
@@ -641,6 +925,7 @@ export const SkillsPage: React.FC = () => {
               </>
             )}
           </div>
+        </div>
         </div>
       )}
 

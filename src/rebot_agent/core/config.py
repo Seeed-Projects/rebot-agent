@@ -440,6 +440,24 @@ class VisionConfig(BaseModel):
     allow_nominal_urdf_fallback: bool = True
 
 
+class TeachingConfig(BaseModel):
+    """Configuration for kinesthetic drag-teaching, demo segmentation, and learned skill compilation."""
+
+    enabled: bool = True
+    sample_hz: float = Field(default=25.0, ge=5.0, le=50.0)
+    replay_fps: float = Field(default=30.0, ge=10.0, le=50.0)
+    max_duration_sec: float = Field(default=180.0, ge=10.0, le=600.0)
+    dwell_min_sec: float = Field(default=1.5, ge=0.4, le=30.0)
+    dwell_vel_threshold_rad_s: float = Field(default=0.04, ge=0.005, le=0.25)
+    min_motion_delta_rad: float = Field(default=0.025, ge=0.005, le=0.2)
+    capture_keyframes: bool = True
+    max_keyframes: int = Field(default=16, ge=2, le=64)
+    default_replay_speed_scale: float = Field(default=0.65, ge=0.1, le=1.0)
+    park_before_teach: bool = True
+    keep_voice_awake_during_teach: bool = True
+    archive_raw_episode: bool = False  # Reserved for L3 LeRobot/RLDS imitation-learning episode export
+
+
 class AppConfig(BaseModel):
     system: SystemConfig = Field(default_factory=SystemConfig)
     workspace_config: str = "configs/workspace_desk.yaml"
@@ -456,6 +474,7 @@ class AppConfig(BaseModel):
     context: ContextConfig = Field(default_factory=ContextConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     vision: VisionConfig = Field(default_factory=VisionConfig)
+    teaching: TeachingConfig = Field(default_factory=TeachingConfig)
 
 
 def _load_yaml_with_extends(path: Path, root_dir: Path) -> dict[str, Any]:

@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import re
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
@@ -26,7 +27,7 @@ from rebot_agent.agent.adapters.external_bridge_adapter import ExternalBridgeAda
 from rebot_agent.agent.adapters.pydantic_ai_adapter import PydanticAIAdapter
 from rebot_agent.agent.base_adapter import HarnessRegistry
 from rebot_agent.agent.models import AgentStreamEvent, AgentTurnResult
-from rebot_agent.agent.subagent import ForegroundSubagentToolset, SubagentManager
+from rebot_agent.agent.subagent import ForegroundSubagentToolset, ForegroundTeachToolset, SubagentManager
 from rebot_agent.context.builder import ContextBuilder
 from rebot_agent.context.models import AgentContextBundle
 from rebot_agent.core.config import AgentConfig, HarnessProfileConfig
@@ -51,6 +52,160 @@ FOREGROUND_READONLY_MCP_TOOLS: frozenset[str] = frozenset(
 
 _CONFIRM_YES = ("确认", "好的", "可以", "执行", "是的", "行", "ok", "yes", "confirm")
 _CONFIRM_NO = ("不要", "算了", "拒绝", "不执行", "取消", "no", "deny")
+
+_TEACH_FINISH_PHRASES = (
+    "教完了",
+    "学完了",
+    "录完了",
+    "结束示教",
+    "停止示教",
+    "结束录制",
+    "停止录制",
+    "停止教学",
+    "结束教学",
+    "保存技能",
+    "保存下来",
+    "学会了吗",
+    "教好了",
+    "录好了",
+    "finish teaching",
+    "done teaching",
+    "save skill",
+    "stop teaching",
+)
+_TEACH_FINISH_EXACT = frozenset({"好了", "好啦", "可以了", "完成", "完成了", "搞定", "搞定了", "保存", "done", "finish"})
+_TEACH_CANCEL_PHRASES = ("取消示教", "放弃示教", "不教了", "别教了", "退出示教", "取消录制", "cancel teaching")
+_TEACH_RESUME_EXACT = frozenset({"继续", "继续吧", "继续示教", "继续拖动", "恢复示教", "恢复拖动", "resume"})
+_TEACH_GRIPPER_HALF = ("半开", "夹爪半开", "开一半", "半合", "half gripper", "half open")
+_TEACH_GRIPPER_RELEASE = ("释放夹爪", "手掰夹爪", "夹爪手掰", "夹爪零重力", "夹爪松力", "free gripper", "release torque")
+_TEACH_GRIPPER_CLOSE_DIRECT = (
+    "夹紧",
+    "抓紧",
+    "闭合",
+    "合拢",
+    "夹住",
+    "抓住",
+    "捏紧",
+    "捏住",
+    "收紧",
+    "闭爪",
+    "关爪",
+    "合爪",
+    "close gripper",
+    "close claw",
+    "close hand",
+    "grip",
+    "grasp",
+)
+_TEACH_GRIPPER_OPEN_DIRECT = (
+    "松开",
+    "张开",
+    "放开",
+    "松手",
+    "放下",
+    "放手",
+    "开爪",
+    "张爪",
+    "open gripper",
+    "open claw",
+    "open hand",
+    "release",
+    "let go",
+)
+_TEACH_GRIPPER_CLOSE_EXACT = frozenset({"关闭", "关上", "关", "闭上", "闭合", "合上", "合", "夹", "抓", "close", "grip", "grasp"})
+_TEACH_GRIPPER_OPEN_EXACT = frozenset({"打开", "开", "张开", "松开", "放开", "open", "release"})
+_TEACH_GRIPPER_NOUN_RE = re.compile(r"(?:夹爪|爪子|机械爪|手爪|夹子|gripper|claw)", flags=re.IGNORECASE)
+_TEACH_GRIPPER_CLOSE_PAIR_RE = re.compile(
+    r"(?:(?:夹爪|爪子|机械爪|手爪|夹子).{0,5}(?:关|闭|合|夹|抓|收|捏)"
+    r"|(?:关闭|关上|关掉|关一下|关一点|关|闭合|闭上|合上|合拢|合一下|夹紧|夹住|夹一下|抓紧|抓住|收紧|收起|捏紧).{0,5}(?:夹爪|爪子|机械爪|手爪|夹子))",
+    flags=re.IGNORECASE,
+)
+_TEACH_GRIPPER_OPEN_PAIR_RE = re.compile(
+    r"(?:(?:夹爪|爪子|机械爪|手爪|夹子).{0,5}(?:开|松|放|张)"
+    r"|(?:打开|张开|放开|松开|开启|开一下|开一点|张大|松一点|开).{0,5}(?:夹爪|爪子|机械爪|手爪|夹子))",
+    flags=re.IGNORECASE,
+)
+_TEACH_NON_GRIPPER_TARGET_RE = re.compile(
+    r"(?:示教|教学|录制|抽屉|咖啡机|开关|按钮|按键|灯光|台灯|电灯|灯|门|盖子|瓶盖|盒盖|电源|水龙头|冰箱|箱子|盒子)",
+    flags=re.IGNORECASE,
+)
+
+
+def _match_teach_kw(kw: str, low: str, compact: str) -> bool:
+    if kw.isascii():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", low))
+    return kw in low or kw in compact
+
+
+def _classify_teach_gripper_intent(
+    clean: str,
+    compact: str,
+    compact_trimmed: str,
+) -> str | None:
+    """Classify natural Chinese/English gripper commands during kinesthetic teaching without false triggers."""
+    low = clean.lower()
+    if any(_match_teach_kw(p, low, compact) for p in _TEACH_GRIPPER_RELEASE):
+        return "release"
+    if any(_match_teach_kw(p, low, compact) for p in _TEACH_GRIPPER_HALF):
+        return "half"
+
+    has_gripper_noun = bool(_TEACH_GRIPPER_NOUN_RE.search(compact))
+    has_other_target = bool(_TEACH_NON_GRIPPER_TARGET_RE.search(compact))
+
+    # 1. Explicit noun + verb pairing in either word order ("关闭夹爪", "夹爪关闭", "把夹爪打开", "打开一下夹爪")
+    if has_gripper_noun:
+        if _TEACH_GRIPPER_CLOSE_PAIR_RE.search(compact):
+            return "close"
+        if _TEACH_GRIPPER_OPEN_PAIR_RE.search(compact):
+            return "open"
+
+    # 2. Unambiguous direct gripper/grasp verbs ("夹紧", "夹住抽屉把手", "闭合", "松开", "张开", "close gripper")
+    if any(_match_teach_kw(p, low, compact) for p in _TEACH_GRIPPER_CLOSE_DIRECT):
+        return "close"
+    if any(_match_teach_kw(p, low, compact) for p in _TEACH_GRIPPER_OPEN_DIRECT):
+        return "open"
+
+    # 3. Short standalone open/close commands ("关闭", "打开", "合上", "关上") when no other target is mentioned
+    if not has_other_target:
+        short_cmd = re.sub(r"^(?:请|帮我|给我|把|现在|先|再|去)?(?:一下)?", "", compact_trimmed)
+        short_cmd = re.sub(r"(?:一下|一点|吧|了|呀|啊|哦)+$", "", short_cmd)
+        if compact_trimmed in _TEACH_GRIPPER_CLOSE_EXACT or short_cmd in _TEACH_GRIPPER_CLOSE_EXACT:
+            return "close"
+        if compact_trimmed in _TEACH_GRIPPER_OPEN_EXACT or short_cmd in _TEACH_GRIPPER_OPEN_EXACT:
+            return "open"
+
+    return None
+_TEACH_WAIT_RE = re.compile(
+    r"(?:等|等待|停顿|停一下?|稍等)\s*([0-9]+(?:\.[0-9]+)?|[一二两三四五六七八九十]+)\s*秒",
+    flags=re.IGNORECASE,
+)
+_ZH_DIGIT_MAP = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _parse_zh_or_num_seconds(raw: str) -> float | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    if s in _ZH_DIGIT_MAP:
+        return float(_ZH_DIGIT_MAP[s])
+    if len(s) == 2 and s[0] == "十" and s[1] in _ZH_DIGIT_MAP:
+        return float(10 + _ZH_DIGIT_MAP[s[1]])
+    if len(s) == 2 and s[1] == "十" and s[0] in _ZH_DIGIT_MAP:
+        return float(_ZH_DIGIT_MAP[s[0]] * 10)
+    if len(s) == 3 and s[1] == "十" and s[0] in _ZH_DIGIT_MAP and s[2] in _ZH_DIGIT_MAP:
+        return float(_ZH_DIGIT_MAP[s[0]] * 10 + _ZH_DIGIT_MAP[s[2]])
+    return None
+
+
+def _infer_teach_goal_from_utterance(text: str) -> str:
+    clean = re.sub(r"^(?:请|麻烦|你能|你可以|帮我|给我|我想让你|能不能|可以|现在|再去|去)+", "", (text or "").strip())
+    clean = re.sub(r"[。！？!?.,，\s]+$", "", clean).strip()
+    clean = re.sub(r"^(?:一下|个|一个)", "", clean).strip()
+    return clean or (text or "").strip() or "自定义示教动作"
 
 StreamEventCallback = Callable[[AgentStreamEvent], Awaitable[None] | None]
 
@@ -470,6 +625,140 @@ class AgentGateway:
             return await self._mcp_client.trigger_estop(source=source, reason=reason)
         return {"ok": False, "error": "No robot runtime connected."}
 
+    async def get_teaching_status(self) -> dict[str, Any]:
+        if self._robot_runtime is not None:
+            return self._robot_runtime.teaching.status_snapshot()
+        if self._mcp_client is not None:
+            try:
+                return await self._mcp_client.get_teaching_status()
+            except Exception as exc:
+                logger.debug("Failed to fetch remote teaching status: %s", exc)
+        return {"active": False, "state": "IDLE"}
+
+    async def invoke_teaching_action(
+        self,
+        payload: dict[str, Any],
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute a kinesthetic teaching control action locally or via cross-process MCP control plane."""
+        action = str(payload.get("action") or "status").strip().lower()
+        if action == "start":
+            # Ensure no autonomous background Subagent competes with human drag-teaching
+            await self.subagents.cancel(reason="entering_teach_mode", stop_robot=True)
+            if session_id:
+                self._conversations.set_pending(session_id, None)
+        if self._robot_runtime is not None:
+            res = await self._robot_runtime.call_tool("teach_skill", dict(payload))
+            data = dict(res.data) if isinstance(res.data, dict) else {}
+            data.setdefault("ok", res.ok)
+            data.setdefault("message", res.message)
+            return data
+        if self._mcp_client is not None:
+            return await self._mcp_client.invoke_teaching_action(dict(payload))
+        return {"ok": False, "message": "未连接机械臂运行时，无法控制示教模式。"}
+
+    async def _try_handle_active_teaching_turn(
+        self,
+        clean: str,
+        *,
+        session_id: str,
+        channel: str,
+        teaching_snap: dict[str, Any],
+        started_mono: float,
+        emit_fn: Callable[[AgentStreamEvent], Awaitable[None]],
+    ) -> AgentTurnResult | None:
+        """Zero-LLM fast-path router for natural voice/text commands during active kinesthetic teaching."""
+        low = clean.lower()
+        compact = re.sub(r"[\s。，、！？!?,.;:：；'\"“”‘’]+", "", low)
+        compact_trimmed = re.sub(r"(?:啊|呀|吧|啦|呢|嘛|哦|哈|咯)+$", "", compact)
+        t_state = str(teaching_snap.get("state") or "RECORDING").upper()
+
+        async def _finish_fast(
+            action_payload: dict[str, Any],
+            *,
+            reply_override: str | None = None,
+        ) -> AgentTurnResult:
+            res = await self.invoke_teaching_action(action_payload, session_id=session_id)
+            reply_text = reply_override if (reply_override and res.get("ok")) else str(res.get("message") or "")
+            if not reply_text:
+                reply_text = "操作完成。" if res.get("ok") else "示教操作未成功。"
+            await emit_fn(
+                AgentStreamEvent(
+                    event_type="text_delta",
+                    harness_id="teaching_fast_path",
+                    session_id=session_id,
+                    text=reply_text,
+                )
+            )
+            return self._finalize_turn(
+                session_id=session_id,
+                channel=channel,
+                user_text=clean,
+                harness_id="teaching_fast_path",
+                reply=reply_text,
+                reply_streamed=True,
+                control_mode="teaching",
+                tool_calls=[
+                    {
+                        "tool_call_id": f"teach_fast_{action_payload.get('action', 'op')}",
+                        "tool_name": "teach_skill",
+                        "args": action_payload,
+                        "result": res,
+                    }
+                ],
+                intent={"intent_type": "TEACHING", "route_source": "teaching_fast_path"},
+                started_mono=started_mono,
+            )
+
+        # 1. Cancel teaching
+        if any(p in low or p in compact for p in _TEACH_CANCEL_PHRASES):
+            return await _finish_fast({"action": "cancel"})
+
+        # 2. Finish & compile into local learned skill
+        if any(p in low or p in compact for p in _TEACH_FINISH_PHRASES) or compact_trimmed in _TEACH_FINISH_EXACT:
+            return await _finish_fast({"action": "finish"})
+
+        # 3. Resume from paused posture lock
+        if t_state == "PAUSED" and (compact_trimmed in _TEACH_RESUME_EXACT or "继续" in compact):
+            return await _finish_fast({"action": "resume"})
+
+        # 4. Live guarded gripper control during drag-teaching (handles "关闭夹爪/打开夹爪/夹爪打开/释放夹爪" etc.)
+        grip_intent = _classify_teach_gripper_intent(clean, compact, compact_trimmed)
+        if grip_intent is not None:
+            reply_map = {
+                "half": "半开了。",
+                "close": "夹紧了。",
+                "open": "松开了。",
+                "release": "夹爪已释放，可以直接用手掰动开合。",
+            }
+            return await _finish_fast(
+                {"action": "gripper", "gripper_action": grip_intent, "step_label": clean},
+                reply_override=reply_map[grip_intent],
+            )
+
+        # 5. Explicit parameterized wait marker ("这里等5秒" / "等待十秒")
+        m_wait = _TEACH_WAIT_RE.search(clean)
+        if m_wait:
+            secs = _parse_zh_or_num_seconds(m_wait.group(1))
+            if secs is not None and secs >= 0.3:
+                return await _finish_fast(
+                    {"action": "add_wait", "wait_sec": secs, "step_label": clean},
+                    reply_override=f"记下了，这里等待 {secs:g} 秒。",
+                )
+
+        # 6. Status question falls through to foreground read-only handling
+        if any(k in low for k in ("状态", "几帧", "进度", "多久", "status")):
+            return None
+
+        # 7. Concise step narration ("现在拿杯子", "这一步按按钮", "端出来") -> attach semantic annotation + keyframe
+        if 2 <= len(clean) <= 28 and not clean.endswith(("?", "？", "吗")):
+            return await _finish_fast(
+                {"action": "mark_step", "step_label": clean},
+                reply_override=f"记下了：{clean}。",
+            )
+        return None
+
     # --- Main Unified Turn Processing (AgentChannelTarget compatible) ---
 
     async def handle_turn(
@@ -509,10 +798,13 @@ class AgentGateway:
 
         # 1. Highest-priority local bypass: Emergency Stop & Soft Stop (NEVER wait for LLM!)
         pending = self._conversations.get_pending(session_id)
+        teaching_snap = await self.get_teaching_status() if system_event is None else {"active": False}
+        teach_active = bool(teaching_snap.get("active"))
         if self._config.local_fast_stop_enabled and system_event is None and clean:
             stop_kind = classify_stop_intent(
                 clean,
                 pending_confirm=bool(pending and pending.missing_slot == "confirm_task"),
+                teach_mode=teach_active,
             )
             if stop_kind == "estop":
                 await self.interrupt_session(session_id, reason="emergency_stop", include_subagent=True)
@@ -532,6 +824,24 @@ class AgentGateway:
                 )
 
             if stop_kind == "soft_stop":
+                if teach_active:
+                    # During kinesthetic teaching, standalone "停/别动" safely locks current pose instead of discarding
+                    pause_res = await self.invoke_teaching_action({"action": "pause"}, session_id=session_id)
+                    reply = str(
+                        pause_res.get("message")
+                        or "已帮你先锁住当前位置，说「继续」可恢复拖动，或说「教完了」保存技能。"
+                    )
+                    await _emit(AgentStreamEvent(event_type="text_delta", harness_id="local_safety", session_id=session_id, text=reply))
+                    return self._finalize_turn(
+                        session_id=session_id,
+                        channel=channel,
+                        user_text=clean,
+                        harness_id="local_safety",
+                        reply=reply,
+                        control_mode="teaching",
+                        intent={"intent_type": "TEACHING_PAUSE", "route_source": "local_teach_pause"},
+                        started_mono=t0,
+                    )
                 sub_res = await self.subagents.cancel(
                     reason=f"用户指令中断: {clean}",
                     stop_robot=False,
@@ -563,6 +873,19 @@ class AgentGateway:
                     intent={"intent_type": "STOP_CANCEL", "route_source": "local_soft_stop"},
                     started_mono=t0,
                 )
+
+        # 1.5 Active kinesthetic teaching fast-path (gripper / wait / annotation / finish / cancel)
+        if teach_active and system_event is None and clean:
+            fast_teach = await self._try_handle_active_teaching_turn(
+                clean,
+                session_id=session_id,
+                channel=channel,
+                teaching_snap=teaching_snap,
+                started_mono=t0,
+                emit_fn=_emit,
+            )
+            if fast_teach is not None:
+                return fast_teach
 
         # 2. Fast confirmation resolution for pending high-risk task
         if pending is not None and pending.missing_slot == "confirm_task" and pending.task_id and system_event is None:
@@ -646,6 +969,11 @@ class AgentGateway:
                     wait_for_completion=wait_for_completion,
                     tracker=fg_tracker,
                 )
+                fg_teach_toolset = ForegroundTeachToolset(
+                    self,
+                    session_id=session_id,
+                    tracker=fg_tracker,
+                )
                 context: AgentContextBundle = await self._context_builder.build(
                     session_id=session_id,
                     user_text=clean,
@@ -670,7 +998,7 @@ class AgentGateway:
                     max_steps=self._config.foreground_max_steps,
                     timeout_sec=self._config.foreground_timeout_sec,
                     allowed_tools=FOREGROUND_READONLY_MCP_TOOLS,
-                    extra_toolsets=[fg_toolset],
+                    extra_toolsets=[fg_toolset, fg_teach_toolset],
                     capability_preference="chat",
                     model_override=self._config.foreground_model,
                 )
@@ -739,6 +1067,8 @@ class AgentGateway:
                     )
                     if ev.tool_name == "subagent_control":
                         control_mode = "subagent"
+                    elif ev.tool_name in ("teach_control", "teach_skill"):
+                        control_mode = "teaching"
                     elif ev.tool_name == "plan_execute" or (
                         ev.tool_name == "skill_manage"
                         and str((ev.tool_args or {}).get("action") or "") == "run_workflow"
@@ -854,6 +1184,21 @@ class AgentGateway:
                         original_text=clean,
                         missing_slot="target_object",
                         partial_intent={},
+                    ),
+                )
+            elif (
+                not last_task_id
+                and not subagent_job_id
+                and control_mode != "teaching"
+                and ("教我" in reply or "示教" in reply)
+                and any(k in reply for k in ("不会", "还没学", "没有学", "暂不支持"))
+            ):
+                self._conversations.set_pending(
+                    session_id,
+                    PendingClarification(
+                        original_text=clean,
+                        missing_slot="teach_offer",
+                        partial_intent={"goal": _infer_teach_goal_from_utterance(clean)},
                     ),
                 )
             else:

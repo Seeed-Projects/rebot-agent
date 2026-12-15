@@ -26,6 +26,7 @@ from rebot_agent.robot_runtime.tools.registry import ToolRegistry
 from rebot_agent.robot_runtime.tools.skill_tools import register_skill_tools
 from rebot_agent.robot_runtime.tools.state_tools import register_state_tools
 from rebot_agent.robot_runtime.tools.task_tools import register_task_tools
+from rebot_agent.robot_runtime.tools.teach_tools import register_teach_tools
 from rebot_agent.robot_runtime.tools.tracking_tools import register_tracking_tools
 from rebot_agent.robot_runtime.tools.vision_tools import register_vision_tools
 
@@ -42,4 +43,5 @@ def register_builtin_runtime_tools(rt: RobotRuntime, registry: ToolRegistry) -> 
     register_task_tools(rt, registry)
     register_plan_tools(rt, registry)
     register_skill_tools(rt, registry)
+    register_teach_tools(rt, registry)
     register_memory_tools(rt, registry)

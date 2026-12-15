@@ -29,6 +29,7 @@ _READ_ONLY_ACTIONS: dict[str, set[str]] = {
     "memory_manage": {"read"},
     "interaction_control": {"get_sound_direction"},
     "tracking_control": {"status"},
+    "teach_skill": {"status"},
 }
 
 

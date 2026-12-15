@@ -314,6 +314,47 @@ class ToolUpdateBody(BaseModel):
     mcp_exposed: bool | None = None
 
 
+class TeachStartBody(BaseModel):
+    goal: str = "自定义示教动作"
+    skill_name: str | None = None
+    kp: float | None = None
+    kd: float | None = None
+    capture_keyframes: bool | None = None
+
+
+class TeachGripperBody(BaseModel):
+    action: str = "close"  # open | close | half | set | release
+    open_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    label: str = ""
+
+
+class TeachMarkBody(BaseModel):
+    label: str
+
+
+class TeachWaitBody(BaseModel):
+    duration_sec: float = Field(default=3.0, ge=0.3, le=300.0)
+    label: str = ""
+
+
+class TeachFinishBody(BaseModel):
+    skill_name: str | None = None
+    description: str | None = None
+    trigger_phrases: list[str] | None = None
+    overwrite: bool = True
+
+
+class TeachCancelBody(BaseModel):
+    reason: str = "web_cancelled"
+
+
+class TeachMockDragBody(BaseModel):
+    joints_rad: list[float] | None = None
+    pose_xyz: list[float] | None = None
+    gripper_open_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    step_label: str = ""
+
+
 class ToolTestBody(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
     wait: bool = True
@@ -436,6 +477,7 @@ def create_app(
                             "locks": rt.executor.resource_locks_snapshot(),
                             "voice_hw": audio_hw.status_snapshot(),
                             "subagent": rt.agent_gateway.subagents.status_snapshot(),
+                            "teaching": rt.teaching.status_snapshot(),
                             "agent": {
                                 "active_harness": rt.agent_gateway.active_harness_id,
                                 "dual_loop_enabled": rt.agent_gateway.config.dual_loop_enabled,
@@ -1568,7 +1610,139 @@ def create_app(
         entry = rt.skill_manager.load_skill(skill_name)
         if entry is None:
             raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found.")
-        return {"skill": entry.model_dump()}
+        payload = entry.model_dump()
+        if entry.execution_type == "learned_trajectory" or entry.origin == "learned":
+            try:
+                _e, raw_traj = rt.skill_manager.load_learned_trajectory(skill_name)
+                payload["trajectory_summary"] = {
+                    "recorded_mode": raw_traj.get("recorded_mode"),
+                    "recorded_adapter": raw_traj.get("recorded_adapter"),
+                    "arm_build": raw_traj.get("arm_build"),
+                    "total_duration_sec": raw_traj.get("total_duration_sec"),
+                    "wait_parameters": raw_traj.get("wait_parameters") or {},
+                    "segments": raw_traj.get("segments") or [],
+                    "keyframes": [
+                        {
+                            "keyframe_id": kf.get("keyframe_id"),
+                            "t_sec": kf.get("t_sec"),
+                            "trigger": kf.get("trigger"),
+                            "label": kf.get("label"),
+                            "image_url": (
+                                f"/api/v1/skills/catalog/{skill_name}/keyframes/{Path(str(kf['image_rel_path'])).name}"
+                                if kf.get("image_rel_path")
+                                else None
+                            ),
+                        }
+                        for kf in (raw_traj.get("keyframes") or [])
+                        if isinstance(kf, dict)
+                    ],
+                }
+            except Exception:
+                pass
+        return {"skill": payload}
+
+    @app.get("/api/v1/skills/catalog/{skill_name}/keyframes/{filename}")
+    async def get_skill_keyframe_image(skill_name: str, filename: str) -> Response:
+        try:
+            kf_path = rt.skill_manager.resolve_keyframe_path(skill_name, filename)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        media = "image/png" if kf_path.suffix.lower() == ".png" else "image/jpeg"
+        return Response(content=kf_path.read_bytes(), media_type=media)
+
+    # --- 4.5 Kinesthetic Teaching & Demo-to-Skill APIs ---
+
+    @app.get("/api/v1/teaching/status")
+    async def get_teaching_status() -> dict[str, Any]:
+        return rt.teaching.status_snapshot()
+
+    @app.post("/api/v1/teaching/start")
+    async def start_teaching_session(body: TeachStartBody) -> dict[str, Any]:
+        await rt.agent_gateway.subagents.cancel(reason="web_teaching_start", stop_robot=True)
+        res = await rt.teaching.start_session(
+            goal=body.goal,
+            skill_name=body.skill_name,
+            kp=body.kp,
+            kd=body.kd,
+            capture_keyframes=body.capture_keyframes,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "无法开启示教模式。"))
+        return res
+
+    @app.post("/api/v1/teaching/gripper")
+    async def teaching_control_gripper(body: TeachGripperBody) -> dict[str, Any]:
+        act = body.action if body.action in ("open", "close", "half", "set", "release") else "close"
+        res = await rt.teaching.control_gripper(
+            act,  # type: ignore[arg-type]
+            open_ratio=body.open_ratio,
+            label=body.label,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "示教夹爪控制失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/mark")
+    async def teaching_mark_step(body: TeachMarkBody) -> dict[str, Any]:
+        res = await rt.teaching.mark_step(body.label)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "步骤标注失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/wait")
+    async def teaching_add_wait(body: TeachWaitBody) -> dict[str, Any]:
+        res = await rt.teaching.add_wait(body.duration_sec, label=body.label)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "添加等待段失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/pause")
+    async def teaching_pause() -> dict[str, Any]:
+        res = await rt.teaching.pause_session()
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "暂停示教失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/resume")
+    async def teaching_resume() -> dict[str, Any]:
+        res = await rt.teaching.resume_session()
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "恢复示教失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/finish")
+    async def teaching_finish(body: TeachFinishBody | None = None) -> dict[str, Any]:
+        req = body or TeachFinishBody()
+        res = await rt.teaching.finish_session(
+            skill_name=req.skill_name,
+            description=req.description,
+            trigger_phrases=req.trigger_phrases,
+            overwrite=req.overwrite,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "编译保存示教技能失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/cancel")
+    async def teaching_cancel(body: TeachCancelBody | None = None) -> dict[str, Any]:
+        req = body or TeachCancelBody()
+        return await rt.teaching.cancel_session(reason=req.reason)
+
+    @app.post("/api/v1/teaching/mock-drag")
+    async def teaching_mock_drag(body: TeachMockDragBody) -> dict[str, Any]:
+        res = await rt.teaching.record_mock_drag(
+            joints_rad=body.joints_rad,
+            pose_xyz=body.pose_xyz,
+            gripper_open_ratio=body.gripper_open_ratio,
+            step_label=body.step_label,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "仿真虚拟拖动失败。"))
+        return res
 
     @app.post("/api/v1/skills/docs")
     async def upsert_skill_doc(body: SkillDocUpsertBody) -> dict[str, Any]:

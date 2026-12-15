@@ -541,6 +541,8 @@ class _PinocchioKinematics:
             raise FileNotFoundError(f"B601 URDF not found: {urdf_path}")
         self._model = pin.buildModelFromUrdf(str(urdf_path))
         self._data = self._model.createData()
+        # Separate Pinocchio Data for 200Hz gravity-compensation callback (thread-safe vs FK/IK)
+        self._gc_data = self._model.createData()
         self._ee_frame = ee_frame
         self._ee_frame_id = self._model.getFrameId(ee_frame)
         if self._ee_frame_id >= self._model.nframes:
@@ -602,6 +604,13 @@ class _PinocchioKinematics:
             float(res_pos.error),
         )
 
+    def gravity_torque(self, q_arm: list[float] | np.ndarray) -> np.ndarray:
+        """Compute generalized gravity torque g(q) (N·m) on dedicated Pinocchio Data."""
+        q_arr = np.asarray(q_arm, dtype=np.float64).reshape(-1)
+        q_pad = self._pad_q(self._model, q_arr, self._dof)
+        self._pin.computeGeneralizedGravity(self._model, self._gc_data, q_pad)
+        return np.asarray(self._gc_data.g[: self._dof], dtype=np.float64).copy()
+
 
 def _minimum_jerk_points(
     q_start: np.ndarray,
@@ -656,6 +665,44 @@ class ReBotB601Adapter(RobotAdapter):
         self._online = False
         self._torque_enabled = False
         self._zero_mode = False
+        self._gravity_comp_active = False
+        self._gc_transitioning = False
+        self._gc_started_at: float = 0.0
+        self._gc_paused_lock: bool = False
+        self._gc_pause_started_at: float = 0.0
+        self._gc_pause_duration: float = 0.25
+        self._gc_pause_q_lock = np.zeros(int(self._config.hardware.arm_limits.dof), dtype=np.float64)
+        self._gc_exit_started_at: float = 0.0
+        self._gc_exit_duration: float = 0.30
+        self._gc_gripper_hold_locked: bool = True
+        self._gc_q_hold = np.zeros(int(self._config.hardware.arm_limits.dof), dtype=np.float64)
+        self._gc_compliant_kp = np.full(int(self._config.hardware.arm_limits.dof), 1.5, dtype=np.float64)
+        self._gc_compliant_kd = np.full(int(self._config.hardware.arm_limits.dof), 1.0, dtype=np.float64)
+        self._gc_exit_from_kp = self._gc_compliant_kp.copy()
+        self._gc_exit_from_kd = self._gc_compliant_kd.copy()
+        self._gc_hold_kp = np.array([120.0, 120.0, 120.0, 18.0, 18.0, 18.0], dtype=np.float64)[
+            : int(self._config.hardware.arm_limits.dof)
+        ]
+        self._gc_hold_kd = np.array([8.0, 8.0, 8.0, 2.0, 2.0, 2.0], dtype=np.float64)[
+            : int(self._config.hardware.arm_limits.dof)
+        ]
+        self._gc_tau_scale = np.ones(int(self._config.hardware.arm_limits.dof), dtype=np.float64)
+        self._gc_joint_direction = np.ones(int(self._config.hardware.arm_limits.dof), dtype=np.float64)
+        self._gc_transition_duration: float = 0.5
+        self._gc_tau_cap = np.array([9.0, 9.0, 9.0, 3.5, 3.5, 3.5], dtype=np.float64)[
+            : int(self._config.hardware.arm_limits.dof)
+        ]
+        self._gc_last_tau_g = np.zeros(int(self._config.hardware.arm_limits.dof), dtype=np.float64)
+        self._active_arm_mode: str = self._configured_arm_control_mode()
+        self._q_cmd = np.zeros(int(self._config.hardware.arm_limits.dof), dtype=np.float64)
+        self._mit_integral = np.zeros(int(self._config.hardware.arm_limits.dof), dtype=np.float64)
+        self._mit_ki = np.array([6.0, 6.0, 6.0, 2.0, 2.0, 2.0], dtype=np.float64)[
+            : int(self._config.hardware.arm_limits.dof)
+        ]
+        self._mit_i_cap = np.array([1.5, 1.5, 1.5, 0.5, 0.5, 0.5], dtype=np.float64)[
+            : int(self._config.hardware.arm_limits.dof)
+        ]
+        self._last_ctrl_tick_at: float = 0.0
         self._resolved_serial_port: str | None = None
         self._last_connect_error: str | None = None
         self._motor_meta: dict[str, dict[str, Any]] = {}
@@ -720,6 +767,24 @@ class ReBotB601Adapter(RobotAdapter):
 
     def _transport(self) -> dict[str, Any]:
         return dict(self._config.hardware.transport or {})
+
+    def _configured_arm_control_mode(self) -> str:
+        raw = str(self._transport().get("arm_control_mode") or "").strip().lower()
+        if raw in ("mit",):
+            return "mit"
+        if raw in ("posvel", "pos_vel"):
+            return "posvel"
+        return "mit" if self._config.hardware.adapter == "rebot_b601_dm" else "posvel"
+
+    @property
+    def arm_control_mode(self) -> str:
+        with self._lock:
+            return self._active_arm_mode
+
+    @property
+    def is_gripper_compliant(self) -> bool:
+        with self._lock:
+            return bool(self._gravity_comp_active and not self._gc_gripper_hold_locked)
 
     def _default_safe_joint_vel(self) -> float:
         t = self._transport()
@@ -1137,22 +1202,29 @@ class ReBotB601Adapter(RobotAdapter):
                     self._qd_meas = qd_arm
                     self._tau_meas = tau_arm
                     self._q_target = q_arm.copy()  # Zero-jump startup lock!
+                    self._q_cmd = q_arm.copy()
+                    self._mit_integral = np.zeros(self._dof, dtype=np.float64)
                     self._vlim_target = init_vlim
                     self._gripper_pos_rad = g_pos
                     self._gripper_vel_rad_s = g_vel
                     self._gripper_torq_nm = g_tau
                     self._gripper_target_rad = g_pos
+                    self._gc_gripper_hold_locked = True
+                    self._gc_paused_lock = False
+                    self._gc_exit_started_at = 0.0
+                    self._last_ctrl_tick_at = 0.0
                     self._last_telemetry_at = time.monotonic()
                     self._estop_latched = False
                     self._soft_stop_event.clear()
 
-                # 4. Configure conservative POS_VEL control on arm & MIT on gripper BEFORE enabling motors!
-                arm_sdk.arm.mode_pos_vel(vlim=init_vlim)
-                if has_gripper:
-                    arm_sdk.gripper.mode_mit()
-                arm_sdk.arm.enable()
-                if has_gripper:
-                    arm_sdk.gripper.enable()
+                # 4. Configure arm mode (MIT+g(q) for zero-drop DM, or POS_VEL) & MIT gripper BEFORE enabling!
+                self._configure_arm_startup_mode(
+                    arm_sdk,
+                    q_arm=q_arm,
+                    qd_arm=qd_arm,
+                    init_vlim=init_vlim,
+                    has_gripper=has_gripper,
+                )
 
                 # 5. Start dedicated background motor heartbeat & control loop
                 ctrl_rate = float(self._transport().get("control_rate_hz", 200.0))
@@ -1204,13 +1276,18 @@ class ReBotB601Adapter(RobotAdapter):
             online = self._online
             torque_en = self._torque_enabled
             zero_mode = self._zero_mode
+            gc_active = self._gravity_comp_active
+            gc_paused_lock = self._gc_paused_lock
+            gc_transitioning = self._gc_transitioning
+            active_mode = self._active_arm_mode
             q_tgt = self._q_target.copy()
             vlim = self._vlim_target.copy()
             g_tgt = self._gripper_target_rad
+            g_hold_locked = self._gc_gripper_hold_locked
             g_age = time.monotonic() - self._gripper_last_cmd_at if self._gripper_last_cmd_at > 0 else 999.0
             has_gripper = bool(getattr(arm_sdk, "has_gripper", False)) and self.is_peripheral_installed("gripper")
 
-        if not online or zero_mode:
+        if not online or zero_mode or gc_transitioning:
             return
 
         if estop or not torque_en:
@@ -1230,6 +1307,8 @@ class ReBotB601Adapter(RobotAdapter):
                             self._q_meas = q_arm
                             self._qd_meas = qd_arm
                             self._tau_meas = tau_arm
+                            self._q_cmd = q_arm.copy()
+                            self._mit_integral = np.zeros(self._dof, dtype=np.float64)
                             if has_gripper and len(q_all) > self._dof:
                                 self._gripper_pos_rad = float(q_all[self._dof])
                                 self._gripper_vel_rad_s = float(qd_all[self._dof])
@@ -1242,24 +1321,159 @@ class ReBotB601Adapter(RobotAdapter):
                         self._bus_lock.release()
             return
 
-        arm_sdk.arm.send_pos_vel(q_tgt, vlim=vlim)
-        if has_gripper:
-            # Thermal protection: keep compliant hold stiffness & relax target if stalled idle >3s
+        now_tick = time.monotonic()
+        if gc_active and gc_paused_lock:
+            # Paused stiff hold inside MIT teaching (zero mode-switch, zero drop!)
             with self._lock:
-                g_pos_cur = self._gripper_pos_rad
-                g_tau_cur = self._gripper_torq_nm
-                if g_age > 3.0 and abs(g_tau_cur) > 0.90:
-                    err = self._gripper_target_rad - g_pos_cur
-                    if abs(err) > 0.04:
-                        self._gripper_target_rad = g_pos_cur + math.copysign(0.04, err)
-                        g_tgt = self._gripper_target_rad
-            kp_val = 6.0 if g_age < 25.0 else 2.5
-            kd_val = 1.0
-            arm_sdk.gripper.send_mit(
-                np.array([g_tgt], dtype=np.float64),
-                kp=np.array([kp_val], dtype=np.float64),
-                kd=np.array([kd_val], dtype=np.float64),
+                q_live = self._q_meas.copy()
+                qd_live = self._qd_meas.copy()
+                q_lock = self._gc_pause_q_lock.copy()
+                t0_p = self._gc_pause_started_at
+                dur_p = max(1e-3, self._gc_pause_duration)
+                hold_kp = self._gc_hold_kp.copy()
+                hold_kd = self._gc_hold_kd.copy()
+                comp_kp = self._gc_compliant_kp.copy()
+                comp_kd = self._gc_compliant_kd.copy()
+                self._q_cmd = q_lock.copy()
+                self._mit_integral = np.zeros(self._dof, dtype=np.float64)
+                self._last_ctrl_tick_at = now_tick
+            ratio = max(0.0, min(1.0, (now_tick - t0_p) / dur_p))
+            blend = ratio * ratio * (3.0 - 2.0 * ratio)
+            kp_cmd = comp_kp + blend * (hold_kp - comp_kp)
+            kd_cmd = comp_kd + blend * (hold_kd - comp_kd)
+            tau_cmd = self._compute_gravity_comp_tau(q_live, qd_live, include_soft_wall=False)
+            arm_sdk.arm.send_mit(
+                pos=q_lock,
+                vel=np.zeros(self._dof, dtype=np.float64),
+                kp=kp_cmd,
+                kd=kd_cmd,
+                tau=tau_cmd,
             )
+        elif gc_active:
+            # Compliant MIT gravity compensation + smoothstep fade + soft joint-limit wall
+            with self._lock:
+                q_live = self._q_meas.copy()
+                qd_live = self._qd_meas.copy()
+                gc_t0 = self._gc_started_at
+                gc_dur = max(1e-3, self._gc_transition_duration)
+                q_hold = self._gc_q_hold.copy()
+                hold_kp = self._gc_hold_kp.copy()
+                hold_kd = self._gc_hold_kd.copy()
+                comp_kp = self._gc_compliant_kp.copy()
+                comp_kd = self._gc_compliant_kd.copy()
+                self._q_cmd = q_live.copy()
+                self._mit_integral = np.zeros(self._dof, dtype=np.float64)
+                self._last_ctrl_tick_at = now_tick
+            ratio = max(0.0, min(1.0, (now_tick - gc_t0) / gc_dur))
+            blend = ratio * ratio * (3.0 - 2.0 * ratio)
+            kp_cmd = hold_kp + blend * (comp_kp - hold_kp)
+            kd_cmd = hold_kd + blend * (comp_kd - hold_kd)
+            q_mit_target = q_live if blend >= 1.0 else (q_hold + blend * (q_live - q_hold))
+            tau_cmd = self._compute_gravity_comp_tau(q_live, qd_live, include_soft_wall=True)
+            arm_sdk.arm.send_mit(
+                pos=q_mit_target,
+                vel=np.zeros(self._dof, dtype=np.float64),
+                kp=kp_cmd,
+                kd=kd_cmd,
+                tau=tau_cmd,
+            )
+        elif active_mode == "mit":
+            # Unified MIT + Pinocchio g(q) + 200Hz software velocity limiter & anti-windup clamp
+            limits = self._config.hardware.arm_limits
+            jmin = np.asarray(limits.joint_min_rad[: self._dof], dtype=np.float64)
+            jmax = np.asarray(limits.joint_max_rad[: self._dof], dtype=np.float64)
+            with self._lock:
+                q_live = self._q_meas.copy()
+                qd_live = self._qd_meas.copy()
+                prev_tick = self._last_ctrl_tick_at
+                self._last_ctrl_tick_at = now_tick
+                dt_tick = max(0.0005, min(0.02, now_tick - prev_tick)) if prev_tick > 0 else max(0.0005, min(0.02, float(_dt or 0.005)))
+                q_cmd_prev = self._q_cmd.copy()
+                max_step = np.maximum(0.05, vlim) * dt_tick
+                step = np.clip(q_tgt - q_cmd_prev, -max_step, max_step)
+                q_cmd_next = q_cmd_prev + step
+                # Anti-windup tracking lead clamp + joint-limit hard clamp
+                max_lead = 0.25
+                q_cmd_next = np.clip(q_cmd_next, q_live - max_lead, q_live + max_lead)
+                q_cmd_next = np.clip(q_cmd_next, jmin, jmax)
+                self._q_cmd = q_cmd_next.copy()
+                qd_ff = np.clip((q_cmd_next - q_cmd_prev) / dt_tick, -vlim, vlim)
+                if float(np.max(np.abs(q_tgt - q_cmd_next))) < 1e-4:
+                    qd_ff = np.zeros(self._dof, dtype=np.float64)
+
+                hold_kp = self._gc_hold_kp.copy()
+                hold_kd = self._gc_hold_kd.copy()
+                exit_t0 = self._gc_exit_started_at
+                exit_dur = max(1e-3, self._gc_exit_duration)
+                exit_from_kp = self._gc_exit_from_kp.copy()
+                exit_from_kd = self._gc_exit_from_kd.copy()
+                tau_cap = self._gc_tau_cap.copy()
+                if exit_t0 > 0.0:
+                    r_ex = max(0.0, min(1.0, (now_tick - exit_t0) / exit_dur))
+                    b_ex = r_ex * r_ex * (3.0 - 2.0 * r_ex)
+                    kp_cmd = exit_from_kp + b_ex * (hold_kp - exit_from_kp)
+                    kd_cmd = exit_from_kd + b_ex * (hold_kd - exit_from_kd)
+                    if r_ex >= 1.0:
+                        self._gc_exit_started_at = 0.0
+                    tau_i = np.zeros(self._dof, dtype=np.float64)
+                    self._mit_integral = tau_i.copy()
+                else:
+                    kp_cmd = hold_kp
+                    kd_cmd = hold_kd
+                    # Bounded anti-friction integral to remove residual steady-state droop
+                    self._mit_integral = np.clip(
+                        self._mit_integral + self._mit_ki * (q_cmd_next - q_live) * dt_tick,
+                        -self._mit_i_cap,
+                        self._mit_i_cap,
+                    )
+                    tau_i = self._mit_integral.copy()
+
+            tau_g = self._compute_gravity_comp_tau(q_live, qd_live, include_soft_wall=False)
+            tau_total = np.clip(tau_g + tau_i, -(tau_cap + self._mit_i_cap), tau_cap + self._mit_i_cap)
+            arm_sdk.arm.send_mit(
+                pos=q_cmd_next,
+                vel=qd_ff,
+                kp=kp_cmd,
+                kd=kd_cmd,
+                tau=tau_total,
+            )
+        else:
+            arm_sdk.arm.send_pos_vel(q_tgt, vlim=vlim)
+
+        if has_gripper:
+            if gc_active and not g_hold_locked:
+                # Zero-resistance hand-draggable MIT mode during zero-gravity teaching:
+                # motor stays enabled & reporting 200Hz telemetry with kp=0, kd=0, tau=0
+                # so the user can freely open/close the jaws by hand (matching disabled backdrive feel).
+                with self._lock:
+                    g_pos_cur = self._gripper_pos_rad
+                    self._gripper_target_rad = g_pos_cur
+                arm_sdk.gripper.send_mit(
+                    np.array([g_pos_cur], dtype=np.float64),
+                    vel=np.array([0.0], dtype=np.float64),
+                    kp=np.array([0.0], dtype=np.float64),
+                    kd=np.array([0.0], dtype=np.float64),
+                    tau=np.array([0.0], dtype=np.float64),
+                )
+            else:
+                # Thermal protection: keep compliant hold stiffness & relax target if stalled idle >3s
+                with self._lock:
+                    g_pos_cur = self._gripper_pos_rad
+                    g_tau_cur = self._gripper_torq_nm
+                    if g_age > 3.0 and abs(g_tau_cur) > 0.90:
+                        err = self._gripper_target_rad - g_pos_cur
+                        if abs(err) > 0.06:
+                            self._gripper_target_rad = g_pos_cur + math.copysign(0.06, err)
+                            g_tgt = self._gripper_target_rad
+                g_ratio = self._compute_gripper_open_ratio(g_pos_cur)
+                actively_holding = (0.06 < g_ratio < 0.90) and (abs(g_tau_cur) > 0.15)
+                kp_val = 6.0 if (g_age < 25.0 or gc_active or actively_holding) else 2.5
+                kd_val = 1.0
+                arm_sdk.gripper.send_mit(
+                    np.array([g_tgt], dtype=np.float64),
+                    kp=np.array([kp_val], dtype=np.float64),
+                    kd=np.array([kd_val], dtype=np.float64),
+                )
 
         # Refresh cached telemetry at ~50Hz without triggering slow explicit bus stalls
         now = time.monotonic()
@@ -1339,6 +1553,11 @@ class ReBotB601Adapter(RobotAdapter):
                 return
 
             if online and torque_en and park_first and not estopped:
+                if self.is_gravity_comp_active:
+                    try:
+                        self.exit_gravity_compensation()
+                    except Exception as exc:
+                        logger.warning("Pre-disconnect exit_gravity_compensation failed: %s", exc)
                 try:
                     logger.info("Parking B601 arm smoothly before disabling motor torque...")
                     self.park(speed_scale=0.6)
@@ -1349,6 +1568,8 @@ class ReBotB601Adapter(RobotAdapter):
                 self._online = False
                 self._torque_enabled = False
                 self._zero_mode = False
+                self._gravity_comp_active = False
+                self._gc_transitioning = False
                 self._is_moving = False
                 self._controller_stopped = True
             try:
@@ -1531,6 +1752,11 @@ class ReBotB601Adapter(RobotAdapter):
                 )
             if self._estop_latched:
                 return MotionResult(ok=False, message="B601 E-Stop is latched; motion rejected.")
+            if self._gravity_comp_active:
+                return MotionResult(
+                    ok=False,
+                    message="B601 is in gravity-compensation teaching mode; autonomous motion rejected.",
+                )
 
         with self._motion_lock:
             self._soft_stop_event.clear()
@@ -1576,6 +1802,8 @@ class ReBotB601Adapter(RobotAdapter):
                             with self._lock:
                                 # Hold current measured position (prevent sagging/overshoot)
                                 self._q_target = self._q_meas.copy()
+                                self._q_cmd = self._q_meas.copy()
+                                self._mit_integral = np.zeros(self._dof, dtype=np.float64)
                             break
                         with self._lock:
                             self._q_target = pt.copy()
@@ -1597,6 +1825,8 @@ class ReBotB601Adapter(RobotAdapter):
                                 cancelled = True
                                 with self._lock:
                                     self._q_target = self._q_meas.copy()
+                                    self._q_cmd = self._q_meas.copy()
+                                    self._mit_integral = np.zeros(self._dof, dtype=np.float64)
                                 break
                             with self._lock:
                                 j3_err = abs(float(self._q_meas[2] - wp[2]))
@@ -1700,6 +1930,11 @@ class ReBotB601Adapter(RobotAdapter):
                 )
             if self._estop_latched:
                 return MotionResult(ok=False, message="B601 E-Stop is latched; motion rejected.")
+            if self._gravity_comp_active:
+                return MotionResult(
+                    ok=False,
+                    message="B601 is in gravity-compensation teaching mode; autonomous motion rejected.",
+                )
             self._soft_stop_event.clear()
             self._dispatch_count += 1
             self._q_target = q_end.copy()
@@ -1805,6 +2040,7 @@ class ReBotB601Adapter(RobotAdapter):
         first_motion_at = time.monotonic()
         with self._lock:
             self._dispatch_count += 1
+            self._gc_gripper_hold_locked = True
             self._gripper_target_rad = target_rad
             self._gripper_last_cmd_at = first_motion_at
 
@@ -1839,11 +2075,14 @@ class ReBotB601Adapter(RobotAdapter):
             if stalled or final_diff > 0.12:
                 # Pull target back near measured position to prevent continuous high-torque thermal stall!
                 if clamped < 0.5 and final_diff > 0.04:
-                    # Gentle inward holding bias when closing onto an object (~0.25 Nm)
-                    bias = math.copysign(min(0.04, final_diff), target_rad - final_pos)
+                    # Thermal-safe inward holding bias (~0.60 Nm < 0.90 Nm stall ceiling) when grasping objects
+                    bias = math.copysign(min(0.10, final_diff), target_rad - final_pos)
                     self._gripper_target_rad = final_pos + bias
                 else:
                     self._gripper_target_rad = final_pos
+            if self._gravity_comp_active and clamped >= 0.85 and final_diff <= 0.15:
+                # After explicitly opening during teaching, return to hand-draggable compliant mode
+                self._gc_gripper_hold_locked = False
 
         if final_diff > 0.15 and clamped >= 0.5:
             return MotionResult(
@@ -1945,9 +2184,11 @@ class ReBotB601Adapter(RobotAdapter):
         ts = time.monotonic()
         self._soft_stop_event.set()
         with self._lock:
-            # Freeze target at current measured pose so arm holds safely without dropping,
+            # Freeze target & MIT slew command at current measured pose so arm holds safely without dropping,
             # and clear streaming motion latch so read_arm_state() reflects real motor velocity settling.
             self._q_target = self._q_meas.copy()
+            self._q_cmd = self._q_meas.copy()
+            self._mit_integral = np.zeros(self._dof, dtype=np.float64)
             self._is_moving = False
             self._controller_stopped = True
         return ts
@@ -1958,6 +2199,8 @@ class ReBotB601Adapter(RobotAdapter):
         with self._lock:
             self._estop_latched = True
             self._torque_enabled = False
+            self._gravity_comp_active = False
+            self._gc_transitioning = False
             self._is_moving = False
             self._controller_stopped = True
             arm_sdk = self._arm_sdk
@@ -2031,18 +2274,27 @@ class ReBotB601Adapter(RobotAdapter):
                     self._qd_meas = np.asarray(telemetry.qd_all[: self._dof], dtype=np.float64)
                     self._tau_meas = np.asarray(telemetry.tau_all[: self._dof], dtype=np.float64)
                     self._q_target = self._q_meas.copy()
+                    self._q_cmd = self._q_meas.copy()
+                    self._mit_integral = np.zeros(self._dof, dtype=np.float64)
                     self._vlim_target = init_vlim
                     if has_gripper and len(telemetry.q_all) > self._dof:
                         self._gripper_pos_rad = float(telemetry.q_all[self._dof])
                         self._gripper_target_rad = self._gripper_pos_rad
+                    self._gc_gripper_hold_locked = True
+                    self._gc_paused_lock = False
+                    self._gc_exit_started_at = 0.0
+                    self._last_ctrl_tick_at = 0.0
                     self._last_telemetry_at = time.monotonic()
                 try:
-                    arm_sdk.arm.mode_pos_vel(vlim=init_vlim)
-                    if has_gripper:
-                        arm_sdk.gripper.mode_mit()
-                    arm_sdk.enable_all()
+                    self._configure_arm_startup_mode(
+                        arm_sdk,
+                        q_arm=self._q_meas.copy(),
+                        qd_arm=self._qd_meas.copy(),
+                        init_vlim=init_vlim,
+                        has_gripper=has_gripper,
+                    )
                 except Exception as exc:
-                    logger.warning("B601 enable_all() after estop clear failed: %s", exc)
+                    logger.warning("B601 mode/enable after estop clear failed: %s", exc)
                 with self._lock:
                     self._estop_latched = False
                     self._torque_enabled = True
@@ -2190,6 +2442,9 @@ class ReBotB601Adapter(RobotAdapter):
             "connected": online,
             "torque_enabled": torque_en,
             "zero_mode": zero_mode,
+            "arm_control_mode": self.arm_control_mode,
+            "gravity_comp_active": self.is_gravity_comp_active,
+            "gripper_compliant": self.is_gripper_compliant,
             "layer1_verified": bool(self._config.hardware.layer1_safety_record.verified),
             "connect_error": connect_err,
             "serial_port": resolved_port,
@@ -2294,6 +2549,8 @@ class ReBotB601Adapter(RobotAdapter):
                     with self._lock:
                         self._torque_enabled = False
                         self._zero_mode = True
+                        self._gravity_comp_active = False
+                        self._gc_transitioning = False
                         self._is_moving = False
                         self._controller_stopped = True
                     self._start_zero_mode_poller(arm_sdk)
@@ -2384,19 +2641,26 @@ class ReBotB601Adapter(RobotAdapter):
                 self._qd_meas = np.asarray(tel.qd_all[: self._dof], dtype=np.float64).copy()
                 self._tau_meas = np.asarray(tel.tau_all[: self._dof], dtype=np.float64).copy()
                 self._q_target = self._q_meas.copy()  # Zero-jump lock!
+                self._q_cmd = self._q_meas.copy()
+                self._mit_integral = np.zeros(self._dof, dtype=np.float64)
                 self._vlim_target = init_vlim
                 if has_gripper and len(tel.q_all) > self._dof:
                     self._gripper_pos_rad = float(tel.q_all[self._dof])
                     self._gripper_target_rad = self._gripper_pos_rad
+                self._gc_gripper_hold_locked = True
+                self._gc_paused_lock = False
+                self._gc_exit_started_at = 0.0
+                self._last_ctrl_tick_at = 0.0
                 self._last_telemetry_at = time.monotonic()
                 self._last_connect_error = None
 
-            arm_sdk.arm.mode_pos_vel(vlim=init_vlim)
-            if has_gripper:
-                arm_sdk.gripper.mode_mit()
-            arm_sdk.arm.enable()
-            if has_gripper:
-                arm_sdk.gripper.enable()
+            self._configure_arm_startup_mode(
+                arm_sdk,
+                q_arm=self._q_meas.copy(),
+                qd_arm=self._qd_meas.copy(),
+                init_vlim=init_vlim,
+                has_gripper=has_gripper,
+            )
             ctrl_rate = float(self._transport().get("control_rate_hz", 200.0))
             with self._lock:
                 self._online = True
@@ -2571,4 +2835,557 @@ class ReBotB601Adapter(RobotAdapter):
                 f"（当前闭合={self._gripper_closed_rad():+.4f} rad，张开={self._gripper_open_rad():+.4f} rad）。"
             ),
             "diagnostics": self.read_motor_diagnostics(),
+        }
+
+    # --- Kinesthetic Teaching: MIT Gravity Compensation ---
+
+    @property
+    def is_gravity_comp_active(self) -> bool:
+        with self._lock:
+            return bool(self._gravity_comp_active and not self._gc_paused_lock)
+
+    def _resolve_gc_vector(self, value: float | list[float] | np.ndarray, default: float) -> np.ndarray:
+        if isinstance(value, (int, float)):
+            return np.full(self._dof, float(value), dtype=np.float64)
+        arr = np.asarray(value, dtype=np.float64).reshape(-1)
+        if arr.size == 1:
+            return np.full(self._dof, float(arr[0]), dtype=np.float64)
+        if arr.size >= self._dof:
+            return arr[: self._dof].copy()
+        out = np.full(self._dof, default, dtype=np.float64)
+        out[: arr.size] = arr
+        return out
+
+    def _load_gravity_comp_profile(
+        self,
+        *,
+        kp: float | None = None,
+        kd: float | None = None,
+        tau_scale: list[float] | None = None,
+        transition_duration: float | None = None,
+    ) -> dict[str, Any]:
+        """Resolve gravity compensation gains from SDK hw_yaml + transport overrides + call args."""
+        profile: dict[str, Any] = {
+            "kp": 1.5,
+            "kd": 1.0,
+            "tau_scale": [1.0] * self._dof,
+            "joint_direction": [1.0] * self._dof,
+            "transition_duration": 0.5,
+            "tau_cap_nm": [9.0, 9.0, 9.0, 3.5, 3.5, 3.5][: self._dof],
+        }
+        sdk_root = _ensure_sdk_on_path(
+            Path(str(self._transport()["sdk_dir"])) if self._transport().get("sdk_dir") else None
+        )
+        if sdk_root is not None:
+            hw_yaml_path = sdk_root / "config" / self._resolve_sdk_hw_yaml()
+            if hw_yaml_path.is_file():
+                try:
+                    import yaml
+
+                    raw = yaml.safe_load(hw_yaml_path.read_text(encoding="utf-8")) or {}
+                    gc = raw.get("gravity_compensation") if isinstance(raw, dict) else None
+                    if isinstance(gc, dict):
+                        for k in ("kp", "kd", "tau_scale", "joint_direction", "transition_duration"):
+                            if k in gc and gc[k] is not None:
+                                profile[k] = gc[k]
+                except Exception as exc:
+                    logger.debug("Failed to parse gravity_compensation from %s: %s", hw_yaml_path, exc)
+
+        transport_gc = self._transport().get("gravity_compensation")
+        if isinstance(transport_gc, dict):
+            for k in ("kp", "kd", "tau_scale", "joint_direction", "transition_duration", "tau_cap_nm"):
+                if k in transport_gc and transport_gc[k] is not None:
+                    profile[k] = transport_gc[k]
+
+        if kp is not None:
+            profile["kp"] = float(kp)
+        if kd is not None:
+            profile["kd"] = float(kd)
+        if tau_scale is not None:
+            profile["tau_scale"] = list(tau_scale)
+        if transition_duration is not None:
+            profile["transition_duration"] = float(transition_duration)
+        return profile
+
+    def _resolve_mit_hold_gains(self, arm_sdk: Any) -> tuple[np.ndarray, np.ndarray]:
+        t = self._transport()
+        default_hold_kp = np.array([120.0, 120.0, 120.0, 18.0, 18.0, 18.0], dtype=np.float64)[: self._dof]
+        default_hold_kd = np.array([8.0, 8.0, 8.0, 2.0, 2.0, 2.0], dtype=np.float64)[: self._dof]
+        if t.get("mit_hold_kp") is not None:
+            resolved_kp = self._resolve_gc_vector(t["mit_hold_kp"], 120.0)
+        else:
+            sdk_kp = getattr(arm_sdk.arm, "_mit_kp", None)
+            resolved_kp = (
+                np.asarray(sdk_kp, dtype=np.float64)[: self._dof].copy()
+                if sdk_kp is not None and len(sdk_kp) >= self._dof
+                else default_hold_kp
+            )
+        if t.get("mit_hold_kd") is not None:
+            resolved_kd = self._resolve_gc_vector(t["mit_hold_kd"], 8.0)
+        else:
+            sdk_kd = getattr(arm_sdk.arm, "_mit_kd", None)
+            resolved_kd = (
+                np.asarray(sdk_kd, dtype=np.float64)[: self._dof].copy()
+                if sdk_kd is not None and len(sdk_kd) >= self._dof
+                else default_hold_kd
+            )
+        return resolved_kp, resolved_kd
+
+    def _configure_arm_startup_mode(
+        self,
+        arm_sdk: Any,
+        *,
+        q_arm: np.ndarray,
+        qd_arm: np.ndarray,
+        init_vlim: np.ndarray,
+        has_gripper: bool,
+    ) -> None:
+        """Configure arm mode (MIT+g(q) default on DM for 0ms seamless teaching, or POS_VEL) before enable."""
+        target_mode = self._configured_arm_control_mode()
+        prof = self._load_gravity_comp_profile()
+        hold_kp, hold_kd = self._resolve_mit_hold_gains(arm_sdk)
+        with self._lock:
+            self._gc_hold_kp = hold_kp
+            self._gc_hold_kd = hold_kd
+            self._gc_compliant_kp = self._resolve_gc_vector(prof["kp"], 1.5)
+            self._gc_compliant_kd = self._resolve_gc_vector(prof["kd"], 1.0)
+            self._gc_tau_scale = self._resolve_gc_vector(prof["tau_scale"], 1.0)
+            self._gc_joint_direction = self._resolve_gc_vector(prof["joint_direction"], 1.0)
+            self._gc_tau_cap = self._resolve_gc_vector(prof["tau_cap_nm"], 9.0)
+            self._gc_transition_duration = max(0.05, min(3.0, float(prof["transition_duration"])))
+
+        if target_mode == "mit":
+            arm_sdk.arm.mode_mit()
+            if has_gripper:
+                arm_sdk.gripper.mode_mit()
+            arm_sdk.arm.enable()
+            if has_gripper:
+                arm_sdk.gripper.enable()
+            # Immediately seed stiff MIT hold + gravity feedforward so motors never idle after enable
+            tau_hold = self._compute_gravity_comp_tau(q_arm, qd_arm, include_soft_wall=False)
+            arm_sdk.arm.send_mit(
+                pos=q_arm,
+                vel=np.zeros(self._dof, dtype=np.float64),
+                kp=hold_kp,
+                kd=hold_kd,
+                tau=tau_hold,
+            )
+            with self._lock:
+                self._active_arm_mode = "mit"
+        else:
+            arm_sdk.arm.mode_pos_vel(vlim=init_vlim)
+            if has_gripper:
+                arm_sdk.gripper.mode_mit()
+            arm_sdk.arm.enable()
+            if has_gripper:
+                arm_sdk.gripper.enable()
+            with self._lock:
+                self._active_arm_mode = "posvel"
+
+    def _is_near_park_pose(self, tol_rad: float = 0.15) -> bool:
+        park_q = np.asarray(self._park_joints(), dtype=np.float64)
+        with self._lock:
+            q_cur = self._q_meas.copy()
+        return bool(float(np.max(np.abs(q_cur - park_q))) <= tol_rad)
+
+    def _compute_gravity_comp_tau(
+        self,
+        q_arm: np.ndarray,
+        qd_arm: np.ndarray,
+        *,
+        include_soft_wall: bool = True,
+    ) -> np.ndarray:
+        """Compute scaled gravity feedforward torque + optional soft joint-limit restoring wall."""
+        with self._lock:
+            kin = self._kin
+            tau_scale = self._gc_tau_scale.copy()
+            jdir = self._gc_joint_direction.copy()
+            tau_cap = self._gc_tau_cap.copy()
+
+        tau_g = np.zeros(self._dof, dtype=np.float64)
+        if kin is not None and callable(getattr(kin, "gravity_torque", None)):
+            try:
+                raw_g = np.asarray(kin.gravity_torque(q_arm * jdir), dtype=np.float64).reshape(-1)
+                if raw_g.size >= self._dof and np.all(np.isfinite(raw_g[: self._dof])):
+                    tau_g = raw_g[: self._dof] * jdir * tau_scale
+            except Exception as exc:
+                logger.debug("Pinocchio gravity_torque failed: %s", exc)
+
+        tau_wall = np.zeros(self._dof, dtype=np.float64)
+        if include_soft_wall:
+            # Soft haptic boundary wall within 0.08 rad of joint limits during human drag teaching
+            limits = self._config.hardware.arm_limits
+            soft_margin = 0.08
+            wall_kp = 18.0
+            wall_kd = 1.5
+            for i in range(self._dof):
+                lo = float(limits.joint_min_rad[i])
+                hi = float(limits.joint_max_rad[i])
+                qi = float(q_arm[i])
+                qdi = float(qd_arm[i]) if i < qd_arm.size else 0.0
+                if qi < lo + soft_margin:
+                    penetration = (lo + soft_margin) - qi
+                    tau_wall[i] = wall_kp * penetration - wall_kd * min(0.0, qdi)
+                elif qi > hi - soft_margin:
+                    penetration = qi - (hi - soft_margin)
+                    tau_wall[i] = -wall_kp * penetration - wall_kd * max(0.0, qdi)
+
+        tau_total = np.clip(tau_g + tau_wall, -tau_cap, tau_cap)
+        with self._lock:
+            self._gc_last_tau_g = tau_g.copy()
+        return tau_total
+
+    def enter_gravity_compensation(
+        self,
+        *,
+        kp: float | None = None,
+        kd: float | None = None,
+        tau_scale: list[float] | None = None,
+        transition_duration: float | None = None,
+        park_first: bool = True,
+    ) -> dict[str, Any]:
+        """Enter compliant MIT gravity-compensation drag mode starting cleanly from `park` ([0,0,0,0,0,0]).
+
+        - Always folds smoothly to `park` first when `park_first=True` (or when switching from `posvel`),
+          guaranteeing a consistent, safe starting posture across every taught demonstration.
+        - In unified MIT mode (`arm_control_mode="mit"`): 0ms seamless gain fade with ZERO mode switches.
+        - Always releases the gripper to pure zero-resistance hand-draggable MIT (`kp=0, kd=0, tau=0`)
+          on entry so the operator can open/close it freely by hand or lock it via voice/UI commands.
+        """
+        self._assert_layer1_verified()
+        with self._lock:
+            arm_sdk = self._arm_sdk
+            online = self._online
+            torque_en = self._torque_enabled
+            zero_mode = self._zero_mode
+            estop = self._estop_latched
+            already_gc = self._gravity_comp_active
+            was_paused = self._gc_paused_lock
+            active_mode = self._active_arm_mode
+
+        if already_gc:
+            if was_paused:
+                return self.resume_gravity_compensation()
+            return {
+                "ok": True,
+                "gravity_comp_active": True,
+                "gripper_compliant": self.is_gripper_compliant,
+                "message": "机械臂已处于重力补偿示教模式。",
+            }
+        if not online or arm_sdk is None:
+            return {"ok": False, "gravity_comp_active": False, "message": "B601 硬件未连接，无法进入示教模式。"}
+        if estop:
+            return {"ok": False, "gravity_comp_active": False, "message": "急停已锁死，无法进入示教模式。"}
+        if not torque_en or zero_mode:
+            return {
+                "ok": False,
+                "gravity_comp_active": False,
+                "message": "电机处于失能校零态，请先重新使能电机再进入重力补偿示教。",
+            }
+
+        # Always fold smoothly to park ([0,0,0,0,0,0]) first when away from park (unified start + drop-proof)
+        parked_before_switch = False
+        if (park_first or active_mode != "mit") and not self._is_near_park_pose(tol_rad=0.12):
+            logger.info("B601 folding safely to park ([0,0,0,0,0,0]) before entering gravity-comp teaching...")
+            park_res = self.park(speed_scale=0.6)
+            if not park_res.ok:
+                return {
+                    "ok": False,
+                    "gravity_comp_active": False,
+                    "message": (
+                        "切入示教前安全折叠回停靠位（park）失败，已取消进入示教："
+                        f"{park_res.message}"
+                    ),
+                }
+            parked_before_switch = True
+
+        # Always release gripper into pure zero-resistance hand-draggable mode on teach entry
+        # (avoids false hold-lock when gripper was left partially closed with static gearbox torque).
+        initial_gripper_locked = False
+
+        with self._bus_lock:
+            with self._lock:
+                arm_sdk = self._arm_sdk
+                if not self._online or arm_sdk is None or self._estop_latched:
+                    return {"ok": False, "gravity_comp_active": False, "message": "硬件状态变化，无法进入示教模式。"}
+                active_mode = self._active_arm_mode
+
+            prof = self._load_gravity_comp_profile(
+                kp=kp,
+                kd=kd,
+                tau_scale=tau_scale,
+                transition_duration=transition_duration,
+            )
+            resolved_hold_kp, resolved_hold_kd = self._resolve_mit_hold_gains(arm_sdk)
+            comp_kp = self._resolve_gc_vector(prof["kp"], 1.5)
+            comp_kd = self._resolve_gc_vector(prof["kd"], 1.0)
+            tau_scale_vec = self._resolve_gc_vector(prof["tau_scale"], 1.0)
+            jdir_vec = self._resolve_gc_vector(prof["joint_direction"], 1.0)
+            tau_cap_vec = self._resolve_gc_vector(prof["tau_cap_nm"], 9.0)
+            trans_dur = max(0.05, min(3.0, float(prof["transition_duration"])))
+
+            if active_mode == "mit":
+                # 0ms seamless zero-drop path: NO ensure_mode(), NO _gc_transitioning pause!
+                with self._lock:
+                    q_hold = self._q_meas.copy()
+                    self._is_moving = False
+                    self._controller_stopped = True
+                    self._gc_compliant_kp = comp_kp
+                    self._gc_compliant_kd = comp_kd
+                    self._gc_hold_kp = resolved_hold_kp
+                    self._gc_hold_kd = resolved_hold_kd
+                    self._gc_tau_scale = tau_scale_vec
+                    self._gc_joint_direction = jdir_vec
+                    self._gc_tau_cap = tau_cap_vec
+                    self._gc_transition_duration = trans_dur
+                    self._gc_q_hold = q_hold.copy()
+                    self._q_cmd = q_hold.copy()
+                    self._mit_integral = np.zeros(self._dof, dtype=np.float64)
+                    self._gc_exit_started_at = 0.0
+                    self._gc_paused_lock = False
+                    self._gc_gripper_hold_locked = initial_gripper_locked
+                    self._gc_started_at = time.monotonic()
+                    self._gravity_comp_active = True
+            else:
+                # POS_VEL -> MIT mode switch (only reached while safely folded at park)
+                with self._lock:
+                    self._gc_transitioning = True
+                    self._is_moving = False
+                    self._controller_stopped = True
+                    self._gc_compliant_kp = comp_kp
+                    self._gc_compliant_kd = comp_kd
+                    self._gc_hold_kp = resolved_hold_kp
+                    self._gc_hold_kd = resolved_hold_kd
+                    self._gc_tau_scale = tau_scale_vec
+                    self._gc_joint_direction = jdir_vec
+                    self._gc_tau_cap = tau_cap_vec
+                    self._gc_transition_duration = trans_dur
+                    q_hold = self._q_meas.copy()
+                    qd_hold = self._qd_meas.copy()
+
+                try:
+                    tau_hold = self._compute_gravity_comp_tau(q_hold, qd_hold, include_soft_wall=False)
+                    arm_sdk.arm.mode_mit()
+                    arm_sdk.arm.send_mit(
+                        pos=q_hold,
+                        vel=np.zeros(self._dof, dtype=np.float64),
+                        kp=resolved_hold_kp,
+                        kd=resolved_hold_kd,
+                        tau=tau_hold,
+                    )
+                    with self._lock:
+                        self._active_arm_mode = "mit"
+                        self._gc_q_hold = q_hold.copy()
+                        self._q_cmd = q_hold.copy()
+                        self._mit_integral = np.zeros(self._dof, dtype=np.float64)
+                        self._gc_exit_started_at = 0.0
+                        self._gc_paused_lock = False
+                        self._gc_gripper_hold_locked = initial_gripper_locked
+                        self._gc_started_at = time.monotonic()
+                        self._gravity_comp_active = True
+                        self._gc_transitioning = False
+                except Exception as exc:
+                    with self._lock:
+                        self._gravity_comp_active = False
+                        self._gc_transitioning = False
+                    logger.error("Failed to enter B601 gravity compensation mode: %s", exc)
+                    return {
+                        "ok": False,
+                        "gravity_comp_active": False,
+                        "message": f"切换 MIT 重力补偿模式失败：{exc}",
+                    }
+
+        # Wait for smoothstep fade-in (capped safely so callers know the arm is compliant when returning)
+        fade_wait = min(0.6, float(self._gc_transition_duration))
+        if fade_wait > 0.01:
+            time.sleep(fade_wait)
+
+        seamless = active_mode == "mit"
+        gripper_note = "夹爪已释放为零阻尼手掰态（可直接手捏/掰开，也可语音说「关闭/打开夹爪」）"
+        prefix = (
+            (
+                "已先回到折叠停靠位（park），B601 已 0ms 无缝进入 MIT 零重力示教模式"
+                if parked_before_switch
+                else "B601 已在停靠位（park）0ms 无缝进入 MIT 零重力示教模式"
+            )
+            if seamless
+            else (
+                "已先安全折叠回停靠位（park），B601 已切换进入 MIT 零重力示教模式"
+                if parked_before_switch
+                else "B601 已在停靠位（park）切换进入 MIT 零重力示教模式"
+            )
+        )
+        logger.info(
+            "B601 entered gravity compensation teaching mode (seamless=%s, parked_first=%s, kp=%s, kd=%s, fade=%.2fs, gripper_compliant=%s)",
+            seamless,
+            parked_before_switch,
+            [round(float(x), 2) for x in self._gc_compliant_kp],
+            [round(float(x), 2) for x in self._gc_compliant_kd],
+            self._gc_transition_duration,
+            not initial_gripper_locked,
+        )
+        return {
+            "ok": True,
+            "gravity_comp_active": True,
+            "seamless_transition": seamless,
+            "parked_before_switch": parked_before_switch,
+            "gripper_compliant": not initial_gripper_locked,
+            "mode": "b601_mit_gravity_comp",
+            "transition_duration": self._gc_transition_duration,
+            "message": f"{prefix}（{gripper_note}）。",
+        }
+
+    def pause_gravity_compensation(self) -> dict[str, Any]:
+        """Stiffly lock current pose in mid-air inside MIT mode (0ms drop, zero mode switch)."""
+        with self._lock:
+            if not self._gravity_comp_active:
+                return {
+                    "ok": True,
+                    "gravity_comp_active": False,
+                    "paused_lock": False,
+                    "message": "机械臂当前未处于示教模式。",
+                }
+            if self._gc_paused_lock:
+                return {
+                    "ok": True,
+                    "gravity_comp_active": True,
+                    "paused_lock": True,
+                    "message": "机械臂已处于原地锁稳暂停状态。",
+                }
+            self._gc_pause_q_lock = self._q_meas.copy()
+            self._gc_pause_started_at = time.monotonic()
+            self._gc_paused_lock = True
+            self._is_moving = False
+            self._controller_stopped = True
+        time.sleep(min(0.25, self._gc_pause_duration))
+        return {
+            "ok": True,
+            "gravity_comp_active": True,
+            "paused_lock": True,
+            "message": "已原地锁稳当前姿态（零掉落），说「继续」可平滑恢复拖动。",
+        }
+
+    def resume_gravity_compensation(self) -> dict[str, Any]:
+        """Smoothly fade from paused stiff hold back into compliant MIT gravity compensation."""
+        with self._lock:
+            if not self._gravity_comp_active:
+                return self.enter_gravity_compensation()
+            self._gc_q_hold = self._q_meas.copy()
+            self._gc_started_at = time.monotonic()
+            self._gc_paused_lock = False
+            self._is_moving = False
+            self._controller_stopped = True
+            fade = min(0.45, float(self._gc_transition_duration))
+        if fade > 0.01:
+            time.sleep(fade)
+        return {
+            "ok": True,
+            "gravity_comp_active": True,
+            "paused_lock": False,
+            "gripper_compliant": self.is_gripper_compliant,
+            "message": "已平滑恢复零重力补偿，请继续拖动示范。",
+        }
+
+    def release_gripper_compliant(self) -> dict[str, Any]:
+        """Release active gripper holding torque into free hand-draggable compliant mode during teaching."""
+        with self._lock:
+            if not self._online or self._arm_sdk is None:
+                return {"ok": False, "gripper_compliant": False, "message": "B601 硬件未连接。"}
+            if not self._gravity_comp_active:
+                return {
+                    "ok": False,
+                    "gripper_compliant": False,
+                    "message": "仅在示教零重力模式下支持释放夹爪为手掰柔顺态。",
+                }
+            self._gc_gripper_hold_locked = False
+            self._gripper_target_rad = self._gripper_pos_rad
+        return {
+            "ok": True,
+            "gripper_compliant": True,
+            "message": "夹爪已释放为柔顺手掰态，可直接用手开合，或语音说「夹紧/关闭夹爪」重新锁紧。",
+        }
+
+    def exit_gravity_compensation(self) -> dict[str, Any]:
+        """Seamlessly lock current pose in MIT (0ms drop), or safely park before returning to POS_VEL."""
+        with self._lock:
+            arm_sdk = self._arm_sdk
+            online = self._online
+            gc_active = self._gravity_comp_active
+            estop = self._estop_latched
+            if not gc_active:
+                return {
+                    "ok": True,
+                    "gravity_comp_active": False,
+                    "gripper_compliant": False,
+                    "message": "机械臂当前未处于重力补偿模式。",
+                }
+            q_lock = self._q_meas.copy()
+            was_paused = self._gc_paused_lock
+            from_kp = self._gc_hold_kp.copy() if was_paused else self._gc_compliant_kp.copy()
+            from_kd = self._gc_hold_kd.copy() if was_paused else self._gc_compliant_kd.copy()
+            init_vlim = np.full(self._dof, self._default_safe_joint_vel(), dtype=np.float64)
+            # Atomically transition 200Hz MIT loop from compliant drag -> smooth stiff hold at q_lock (0ms drop!)
+            self._q_target = q_lock.copy()
+            self._q_cmd = q_lock.copy()
+            self._vlim_target = init_vlim
+            self._mit_integral = np.zeros(self._dof, dtype=np.float64)
+            self._gc_exit_from_kp = from_kp
+            self._gc_exit_from_kd = from_kd
+            self._gc_exit_started_at = time.monotonic()
+            self._gravity_comp_active = False
+            self._gc_paused_lock = False
+            self._is_moving = False
+            self._controller_stopped = True
+            # Lock gripper cleanly at measured position on exit (zero snap!)
+            self._gripper_target_rad = self._gripper_pos_rad
+            self._gc_gripper_hold_locked = True
+            self._gripper_last_cmd_at = time.monotonic()
+            target_mode = self._configured_arm_control_mode()
+
+        if online and arm_sdk is not None and not estop:
+            # Allow smoothstep ramp-up to complete so arm is firmly held in MIT
+            time.sleep(min(0.32, float(self._gc_exit_duration)))
+
+            if target_mode != "mit":
+                # Conservative POS_VEL target: NEVER switch MIT -> POS_VEL while elevated!
+                parked_ok = self._is_near_park_pose()
+                if not parked_ok:
+                    logger.info("B601 exiting gravity comp in POS_VEL config; folding safely to park in stiff MIT first...")
+                    park_res = self.park(speed_scale=0.6)
+                    parked_ok = bool(park_res.ok) and self._is_near_park_pose(tol_rad=0.20)
+                if parked_ok:
+                    with self._bus_lock:
+                        with self._lock:
+                            self._gc_transitioning = True
+                            q_final = self._q_meas.copy()
+                            self._q_target = q_final
+                            self._q_cmd = q_final
+                            self._vlim_target = init_vlim
+                        try:
+                            arm_sdk.arm.mode_pos_vel(vlim=init_vlim)
+                            arm_sdk.arm.send_pos_vel(q_final, vlim=init_vlim)
+                            with self._lock:
+                                self._active_arm_mode = "posvel"
+                        except Exception as exc:
+                            logger.warning("Error while switching B601 MIT -> POS_VEL at park: %s", exc)
+                        finally:
+                            with self._lock:
+                                self._gc_transitioning = False
+                else:
+                    logger.warning(
+                        "B601 could not fold to park before POS_VEL switch; keeping arm safely locked in stiff MIT mode."
+                    )
+
+        mode_now = self.arm_control_mode
+        logger.info("B601 exited gravity compensation and locked posture seamlessly (active_mode=%s).", mode_now)
+        return {
+            "ok": True,
+            "gravity_comp_active": False,
+            "gripper_compliant": False,
+            "arm_control_mode": mode_now,
+            "message": (
+                "B601 已 0ms 无缝退出重力补偿并原地锁稳当前姿态。"
+                if mode_now == "mit"
+                else "B601 已安全折叠回停靠位并切回 POS_VEL 锁定姿态。"
+            ),
         }

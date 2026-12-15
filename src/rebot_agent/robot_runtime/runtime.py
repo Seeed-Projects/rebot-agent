@@ -27,6 +27,7 @@ from rebot_agent.memory.store import MemoryStore
 from rebot_agent.robot_runtime.hardware_profile import HardwareProfileManager
 from rebot_agent.robot_runtime.lease import CallerContext, ControlLeaseManager
 from rebot_agent.robot_runtime.skills.manager import SkillManager
+from rebot_agent.robot_runtime.teaching.manager import TeachSessionManager
 from rebot_agent.robot_runtime.tools.builtin_tools import register_builtin_runtime_tools
 from rebot_agent.robot_runtime.tools.models import ToolCallResult
 from rebot_agent.robot_runtime.tools.registry import ToolRegistry
@@ -36,6 +37,7 @@ from rebot_agent.skills.builtin import (
     ArmControlSkill,
     GripperControlSkill,
     InteractionControlSkill,
+    LearnedTrajectoryReplaySkill,
     NanoTrackSkill,
     VisionInspectSkill,
 )
@@ -174,6 +176,9 @@ class RobotRuntime:
             data_dir=self._data_dir,
             hardware_profile=self.hardware_profile,
         )
+        # Register guarded learned-trajectory replay skill (`learned.replay` -> `replay_learned_skill`)
+        self.skills.register(LearnedTrajectoryReplaySkill(self.skill_manager), overwrite=True)
+        self.tool_registry.sync_from_skill_registry(notify=False)
 
         # Deterministic DAG Executor (Plan-and-Execute)
         self.executor = TaskExecutor(
@@ -190,6 +195,19 @@ class RobotRuntime:
         )
         self.executor.set_skill_alias_resolver(self.tool_registry.resolve_canonical_skill_id)
         self.executor.set_hardware_profile_refresher(self.hardware_profile.refresh_world_snapshot)
+
+        # Kinesthetic Teaching & Demo-to-Skill Session Controller (headless, zero Web/Agent dependency)
+        self.teaching = TeachSessionManager(
+            config=self.config,
+            robot=self.robot,
+            safety=self.safety,
+            world=self.world,
+            skill_manager=self.skill_manager,
+            event_bus=self.event_bus,
+            data_dir=self._data_dir,
+            calibration=self.calibration,
+            executor=self.executor,
+        )
 
         # Shared ToolRuntime (Direct Tool Calling + Plan-and-Execute unified safety & verification kernel)
         self.tool_runtime = ToolRuntime(self, self.tool_registry, self.leases)
@@ -316,6 +334,11 @@ class RobotRuntime:
     async def stop(self) -> None:
         if not self._started:
             return
+        try:
+            if self.teaching.is_active:
+                await self.teaching.cancel_session(reason="RobotRuntime shutting down")
+        except Exception:
+            pass
         try:
             await self.executor.soft_stop_all(reason="RobotRuntime shutting down")
         except Exception:

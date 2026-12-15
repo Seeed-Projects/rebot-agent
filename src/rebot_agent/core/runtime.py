@@ -113,8 +113,10 @@ class AgentRuntime:
         self.skill_manager = self.robot_runtime.skill_manager
         self.hardware_profile = self.robot_runtime.hardware_profile
         self.memory = self.robot_runtime.memory
+        self.teaching = self.robot_runtime.teaching
         self.leases = self.robot_runtime.leases
         self.executor = self.robot_runtime.executor
+        self.teaching.set_semantic_enricher(self._enrich_taught_skill_with_llm)
 
         # Retained deterministic planner & intent utilities (replan callback / benchmarks / tests)
         self.planner = TaskPlanner(self.config, self.models, self.skills, self.metrics)
@@ -539,3 +541,34 @@ class AgentRuntime:
         if z is not None and hasattr(z, "label"):
             return str(z.label)
         return zone_id
+
+    async def _enrich_taught_skill_with_llm(self, summary: dict[str, Any]) -> dict[str, Any] | None:
+        """Optional fast LLM semantic enrichment for newly taught skills (fails soft to deterministic)."""
+        has_real_provider = any(
+            p.enabled and p.kind != "mock" for p in self.config.models.providers
+        )
+        if not has_real_provider:
+            return None
+        try:
+            prompt = (
+                "根据机械臂示教摘要生成简洁 JSON（严禁输出 Markdown 围栏）：\n"
+                '{"slug":"简短英文kebab-case技能名","description":"1句清晰的中文能力描述，说明何时调用",'
+                '"trigger_phrases":["2到5个常见中文口语触发短语"]}\n'
+                f"示教信息：{summary}"
+            )
+            req = ModelRequest(
+                capability=ModelCapability.CHAT,
+                messages=[
+                    ChatMessage(role="system", content="你是机械臂技能元数据整理助手，只输出严格 JSON。"),
+                    ChatMessage(role="user", content=prompt),
+                ],
+                temperature=0.1,
+                max_tokens=220,
+                json_mode=True,
+            )
+            resp = await asyncio.wait_for(self.models.complete(req), timeout=4.0)
+            if isinstance(resp.parsed_json, dict):
+                return resp.parsed_json
+        except Exception as exc:
+            logger.debug("LLM taught-skill enrichment skipped: %s", exc)
+        return None

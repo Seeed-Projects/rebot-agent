@@ -79,6 +79,7 @@ class GripperControlSkill(BaseSkill[GripperControlInput, GripperControlOutput]):
             command_type=MotionCommandType.SET_GRIPPER,
             gripper_open_ratio=ratio,
             speed_scale=0.6,
+            metadata={"allow_in_teach_mode": True, "source": "gripper_control"},
         )
         verdict, motion_res = await asyncio.to_thread(
             ctx.safety.execute_guarded_motion,
