@@ -244,17 +244,19 @@ async def test_hardware_audio_controller_openwakeword_gating_and_doa(
         ambient_speech = _pcm_frame(1500, FRAME_BYTES // 2)  # above VAD, NOT a wake word
         wake_audio = _pcm_frame(4500, OWW_CHUNK_SAMPLES)  # triggers openWakeWord!
 
-        # 1. Ambient speech WITHOUT wake word must NOT trigger STT/process_voice_turn
+        # 1. Ambient speech WITHOUT wake word must NOT trigger STT/process_voice_turn or poll DoA
         reader.feed_data(ambient_speech * 16 + silence * 14)
         await asyncio.sleep(0.15)
         assert turns_received == []
         assert hw.status_snapshot()["state"] == "awaiting_wake"
-        assert hw.status_snapshot()["doa"]["adjusted_doa_deg"] == 135
+        assert doa_reader.read.call_count == 0
+        assert hw.status_snapshot()["doa"]["available"] is False
 
-        # 2. Say wake word -> wakes up -> say command -> processed with wake_verified & doa_deg
+        # 2. Say wake word -> wakes up -> say command -> DoA is read once after listening finishes
         reader.feed_data(wake_audio + silence * 2 + ambient_speech * 16 + silence * 14)
         await asyncio.wait_for(turn_done.wait(), timeout=3.0)
 
+        assert doa_reader.read.call_count == 1
         assert len(turns_received) == 1
         assert turns_received[0]["wake_verified"] is True
         assert turns_received[0]["wake_word"] == "hey_jarvis"
@@ -263,14 +265,19 @@ async def test_hardware_audio_controller_openwakeword_gating_and_doa(
         wake_events = [p for topic, p in events if topic == "voice.wake_word_detected"]
         assert len(wake_events) == 1
         assert wake_events[0]["wake_word"] == "hey_jarvis"
-        assert wake_events[0]["doa_deg"] == 135
+        assert wake_events[0]["doa_deg"] is None
+
+        doa_events = [p for topic, p in events if topic == "voice.doa_updated"]
+        assert len(doa_events) == 1
+        assert doa_events[0]["adjusted_doa_deg"] == 135
 
         snap = hw.status_snapshot()
+        assert snap["doa"]["adjusted_doa_deg"] == 135
         assert snap["turns_count"] == 1
         assert snap["turn_history"][0]["doa_deg"] == 135
         assert snap["turn_history"][0]["wake_word"] == "hey_jarvis"
         assert snap["wake_word"]["last_wake_word"] == "hey_jarvis"
-        assert snap["wake_word"]["last_wake_doa_deg"] == 135
+        assert snap["wake_word"]["last_wake_doa_deg"] is None
         assert snap["wake_word"]["wake_count"] == 1
     finally:
         loop_task.cancel()
@@ -496,6 +503,115 @@ async def test_wake_session_window_resets_after_reply_playback_and_expires_on_id
                 break
         assert hw.status_snapshot()["state"] == "awaiting_wake"
         assert hw.status_snapshot()["wake_word"]["awake"] is False
+    finally:
+        loop_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop_task
+
+
+async def test_hardware_audio_controller_doa_updates_only_after_listening_completes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = asyncio.StreamReader()
+    proc = SimpleNamespace(stdout=reader, returncode=0)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+
+    # Simulate XVF3800 returning latched DoA angle after end-of-utterance silence (speech_detected=False)
+    readings = [
+        ReSpeakerDoaReading(
+            available=True,
+            doa_deg=80,
+            adjusted_doa_deg=90,
+            speech_detected=False,
+            firmware_version="1.0.5",
+            vendor_id="0x2886",
+            product_id="0x0024",
+        ),
+        ReSpeakerDoaReading(
+            available=True,
+            doa_deg=235,
+            adjusted_doa_deg=245,
+            speech_detected=False,
+            firmware_version="1.0.5",
+            vendor_id="0x2886",
+            product_id="0x0024",
+        ),
+    ]
+    doa_reader = Mock()
+    doa_reader.read.side_effect = readings
+
+    events: list[tuple[str, dict]] = []
+    event_bus = Mock()
+    event_bus.publish_threadsafe.side_effect = lambda topic, payload, **kw: events.append((topic, payload))
+
+    turns_received: list[dict] = []
+    turn_events = [asyncio.Event(), asyncio.Event(), asyncio.Event()]
+
+    async def fake_turn(_runtime, *, audio_bytes, **kwargs):
+        idx = len(turns_received)
+        turns_received.append({"idx": idx + 1, "audio_bytes": audio_bytes, **kwargs})
+        kwargs["on_reply"](f"指令{idx + 1}", f"收到{idx + 1}")
+        if idx < len(turn_events):
+            turn_events[idx].set()
+        return {"woken": True, "transcript": f"指令{idx + 1}", "reply": f"收到{idx + 1}", "tts_chunks": []}
+
+    cfg = VoiceConfig(
+        vad_provider="energy_vad",
+        vad_rms_threshold=450.0,
+        vad_silence_sec=0.3,
+        wake_word_enabled=False,
+        doa_enabled=True,
+        doa_poll_interval_sec=0.05,
+    )
+    pipeline = SimpleNamespace(config=cfg, wake_provider=None, process_voice_turn=fake_turn)
+    hw = HardwareAudioController(event_bus, doa_reader=doa_reader)
+    hw._listening = True
+    loop_task = asyncio.create_task(hw._listen_loop(Mock(), pipeline, "", "", "live_doa_post_listen"))
+
+    try:
+        silence = bytes(FRAME_BYTES)
+        speech = _pcm_frame(1500, FRAME_BYTES // 2)
+
+        # 1. Idle silence must NOT poll or update DoA
+        reader.feed_data(silence * 15)
+        await asyncio.sleep(0.15)
+        assert doa_reader.read.call_count == 0
+        assert hw.status_snapshot()["doa"]["available"] is False
+
+        # 2. Mid-speech (before listening ends) must NOT poll or update DoA yet
+        reader.feed_data(speech * 16)
+        await asyncio.sleep(0.12)
+        assert hw.status_snapshot()["state"] == "speech_detected"
+        assert doa_reader.read.call_count == 0
+
+        # 3. Trailing silence ends Turn 1 listening -> DoA updates once to 90 deg
+        reader.feed_data(silence * 14)
+        await asyncio.wait_for(turn_events[0].wait(), timeout=2.5)
+        assert doa_reader.read.call_count == 1
+        assert turns_received[0]["doa_deg"] == 90
+        assert hw.status_snapshot()["doa"]["adjusted_doa_deg"] == 90
+
+        # 4. Subsequent idle silence must NOT trigger extra DoA reads
+        reader.feed_data(silence * 15)
+        await asyncio.sleep(0.15)
+        assert doa_reader.read.call_count == 1
+
+        # 5. Turn 2 completes listening -> DoA updates once more to 245 deg
+        reader.feed_data(speech * 16 + silence * 14)
+        await asyncio.wait_for(turn_events[1].wait(), timeout=2.5)
+        assert doa_reader.read.call_count == 2
+        assert turns_received[1]["doa_deg"] == 245
+        assert hw.status_snapshot()["doa"]["adjusted_doa_deg"] == 245
+
+        doa_events = [p for topic, p in events if topic == "voice.doa_updated"]
+        assert [e["adjusted_doa_deg"] for e in doa_events] == [90, 245]
+
+        # 6. Disabling doa_enabled skips reading on Turn 3 and passes doa_deg=None
+        pipeline.config = cfg.model_copy(update={"doa_enabled": False})
+        reader.feed_data(speech * 16 + silence * 14)
+        await asyncio.wait_for(turn_events[2].wait(), timeout=2.5)
+        assert doa_reader.read.call_count == 2
+        assert turns_received[2]["doa_deg"] is None
     finally:
         loop_task.cancel()
         with pytest.raises(asyncio.CancelledError):

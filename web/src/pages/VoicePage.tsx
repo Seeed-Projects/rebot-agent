@@ -1196,7 +1196,7 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
               <Compass className="h-3.5 w-3.5 text-sky-400" />
               启用 ReSpeaker XVF3800 USB 声源方位角读取 (DoA)
             </label>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+            <div className="grid grid-cols-2 gap-3">
               <label className="space-y-1">
                 <span className="text-slate-400">安装角度偏移校准 (°)</span>
                 <input
@@ -1206,18 +1206,6 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
                   step={5}
                   value={Number(cfg.doa_angle_offset_deg ?? 0)}
                   onChange={(e) => setCfg({ ...cfg, doa_angle_offset_deg: Number(e.target.value) })}
-                  className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-slate-400">DoA 轮询周期 (秒)</span>
-                <input
-                  type="number"
-                  min={0.05}
-                  max={5}
-                  step={0.05}
-                  value={Number(cfg.doa_poll_interval_sec ?? 0.25)}
-                  onChange={(e) => setCfg({ ...cfg, doa_poll_interval_sec: Number(e.target.value) })}
                   className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono"
                 />
               </label>
@@ -1233,6 +1221,9 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
                 />
               </label>
             </div>
+            <p className="text-[11px] text-slate-400">
+              仅在每次语音聆听结束后自动经 USB 更新一次声源方位角，空闲、待唤醒与播报时段不再持续轮询。
+            </p>
           </div>
         </div>
 

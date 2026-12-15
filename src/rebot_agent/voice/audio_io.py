@@ -749,7 +749,6 @@ class HardwareAudioController:
         active_fg_task: asyncio.Task[None] | None = None
         active_stop_task: asyncio.Task[None] | None = None
         announce_worker: asyncio.Task[None] | None = None
-        doa_task: asyncio.Task[None] | None = None
         wake_reply_task: asyncio.Task[None] | None = None
         prewarm_task: asyncio.Task[None] | None = None
         task_event_unsubs: list[Any] = []
@@ -800,35 +799,6 @@ class HardwareAudioController:
                 self._awake_until_mono = time.monotonic() + float(
                     voice_pipeline.config.wake_word_session_timeout_sec
                 )
-
-        async def poll_doa_loop() -> None:
-            last_published: tuple[int | None, bool] = (None, False)
-            while self._listening:
-                c = voice_pipeline.config
-                if not c.doa_enabled:
-                    await asyncio.sleep(0.5)
-                    continue
-                reading = await asyncio.to_thread(
-                    self._doa_reader.read,
-                    include_azimuth=False,
-                    vid=c.doa_usb_vid,
-                    pid=c.doa_usb_pid,
-                    angle_offset_deg=c.doa_angle_offset_deg,
-                )
-                self._last_doa = reading
-                if reading.available:
-                    cur_key = (reading.adjusted_doa_deg, reading.speech_detected)
-                    if cur_key != last_published:
-                        last_published = cur_key
-                        await self._event_bus.publish(
-                            "voice.doa_updated",
-                            reading.model_dump(),
-                            source="respeaker_doa",
-                            priority=55,
-                        )
-                    await asyncio.sleep(max(0.05, float(c.doa_poll_interval_sec)))
-                else:
-                    await asyncio.sleep(5.0)
 
         async def _speak_proactive_text(text: str) -> bool:
             nonlocal playing, echo_guard_until_mono
@@ -1257,90 +1227,118 @@ class HardwareAudioController:
             pcm: bytes,
             wake_verified: bool,
             wake_word: str | None,
-            turn_doa: int | None,
+            doa_read_task: asyncio.Task[ReSpeakerDoaReading] | None,
             active_live_stt: LiveSttSession | None,
         ) -> None:
-            """Layer-0 concurrent STT completion + zero-LLM stop bypass + Layer-1 foreground dispatch."""
+            """Layer-0 concurrent STT + post-listening DoA update + zero-LLM stop bypass + Layer-1 dispatch."""
             nonlocal active_fg_task, active_stop_task
+
+            def _extract_doa(reading: ReSpeakerDoaReading | None) -> int | None:
+                if reading is not None and reading.available and reading.adjusted_doa_deg is not None:
+                    return int(reading.adjusted_doa_deg)
+                return None
+
             wav_bytes = pcm_to_wav_bytes(pcm)
             stt_res = None
-            if active_live_stt is not None:
-                try:
-                    stt_res = await active_live_stt.finish()
-                except asyncio.CancelledError:
-                    await active_live_stt.abort()
-                    raise
-                except Exception as exc:
-                    logger.warning(
-                        "Live streaming ASR failed (%s); falling back to batch WAV transcription.",
-                        exc,
-                    )
-                    await active_live_stt.abort()
-                    stt_res = None
+            try:
+                if active_live_stt is not None:
+                    try:
+                        stt_res = await active_live_stt.finish()
+                    except asyncio.CancelledError:
+                        await active_live_stt.abort()
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Live streaming ASR failed (%s); falling back to batch WAV transcription.",
+                            exc,
+                        )
+                        await active_live_stt.abort()
+                        stt_res = None
 
-            if stt_res is None and hasattr(voice_pipeline, "transcribe"):
-                try:
-                    stt_res = await voice_pipeline.transcribe(wav_bytes)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    self._set_state(idle_listen_state(), error=str(exc) or type(exc).__name__)
+                if stt_res is None and hasattr(voice_pipeline, "transcribe"):
+                    try:
+                        stt_res = await voice_pipeline.transcribe(wav_bytes)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        self._set_state(idle_listen_state(), error=str(exc) or type(exc).__name__)
+                        return
+
+                text = (stt_res.text or "").strip() if stt_res is not None else ""
+                if stt_res is not None and not text:
+                    if doa_read_task is not None and not doa_read_task.done():
+                        with contextlib.suppress(TimeoutError, Exception):
+                            await asyncio.wait_for(asyncio.shield(doa_read_task), timeout=0.5)
+                    if not has_active_turn() or len(stt_tasks) <= 1:
+                        self._set_state(idle_listen_state(), error="未识别到语音，请再说一次。")
                     return
 
-            text = (stt_res.text or "").strip() if stt_res is not None else ""
-            if stt_res is not None and not text:
-                if not has_active_turn() or len(stt_tasks) <= 1:
-                    self._set_state(idle_listen_state(), error="未识别到语音，请再说一次。")
-                return
-
-            cfg = voice_pipeline.config
-            stop_kind = (
-                classify_stop_intent(
-                    text,
-                    extra_soft_stop_keywords=cfg.soft_stop_keywords,
-                )
-                if text
-                else None
-            )
-
-            # Layer-0 high-priority stop bypass: NEVER wait behind any foreground turn!
-            if stop_kind is not None:
-                if hasattr(voice_pipeline, "interrupt_tts"):
-                    voice_pipeline.interrupt_tts()
-                self.stop_playback()
-                if active_fg_task is not None and not active_fg_task.done():
-                    active_fg_task.cancel()
-                if active_stop_task is not None and not active_stop_task.done():
-                    active_stop_task.cancel()
-                active_stop_task = asyncio.create_task(
-                    _execute_voice_turn(
-                        wav_bytes=wav_bytes,
-                        stt_res=stt_res,
-                        wake_verified=True,
-                        wake_word=wake_word,
-                        turn_doa=turn_doa,
-                    ),
-                    name="respeaker-stop-turn",
-                )
-                return
-
-            # Normal utterance -> serialize fast Layer-1 foreground turns without dropping back-to-back speech,
-            # while Layer-0 stop commands always cancel & bypass fg_turn_lock immediately.
-            async def _run_serialized_fg() -> None:
-                async with fg_turn_lock:
-                    await _execute_voice_turn(
-                        wav_bytes=wav_bytes,
-                        stt_res=stt_res,
-                        wake_verified=wake_verified,
-                        wake_word=wake_word,
-                        turn_doa=turn_doa,
+                cfg = voice_pipeline.config
+                stop_kind = (
+                    classify_stop_intent(
+                        text,
+                        extra_soft_stop_keywords=cfg.soft_stop_keywords,
                     )
+                    if text
+                    else None
+                )
 
-            prev_fg = active_fg_task
-            active_fg_task = asyncio.create_task(_run_serialized_fg(), name="respeaker-fg-turn")
-            if prev_fg is not None and not prev_fg.done():
-                stt_tasks.add(prev_fg)
-                prev_fg.add_done_callback(stt_tasks.discard)
+                # Layer-0 high-priority stop bypass: NEVER wait behind any foreground turn or USB DoA read!
+                if stop_kind is not None:
+                    if hasattr(voice_pipeline, "interrupt_tts"):
+                        voice_pipeline.interrupt_tts()
+                    self.stop_playback()
+                    if active_fg_task is not None and not active_fg_task.done():
+                        active_fg_task.cancel()
+                    if active_stop_task is not None and not active_stop_task.done():
+                        active_stop_task.cancel()
+                    stop_doa: int | None = None
+                    if doa_read_task is not None and doa_read_task.done() and not doa_read_task.cancelled():
+                        with contextlib.suppress(Exception):
+                            stop_doa = _extract_doa(doa_read_task.result())
+                    active_stop_task = asyncio.create_task(
+                        _execute_voice_turn(
+                            wav_bytes=wav_bytes,
+                            stt_res=stt_res,
+                            wake_verified=True,
+                            wake_word=wake_word,
+                            turn_doa=stop_doa,
+                        ),
+                        name="respeaker-stop-turn",
+                    )
+                    return
+
+                turn_doa: int | None = None
+                if doa_read_task is not None:
+                    try:
+                        turn_doa = _extract_doa(await asyncio.wait_for(doa_read_task, timeout=0.5))
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.debug("Post-listening DoA read failed or timed out: %s", exc)
+
+                # Normal utterance -> serialize fast Layer-1 foreground turns without dropping back-to-back speech,
+                # while Layer-0 stop commands always cancel & bypass fg_turn_lock immediately.
+                async def _run_serialized_fg() -> None:
+                    async with fg_turn_lock:
+                        await _execute_voice_turn(
+                            wav_bytes=wav_bytes,
+                            stt_res=stt_res,
+                            wake_verified=wake_verified,
+                            wake_word=wake_word,
+                            turn_doa=turn_doa,
+                        )
+
+                prev_fg = active_fg_task
+                active_fg_task = asyncio.create_task(_run_serialized_fg(), name="respeaker-fg-turn")
+                if prev_fg is not None and not prev_fg.done():
+                    stt_tasks.add(prev_fg)
+                    prev_fg.add_done_callback(stt_tasks.discard)
+            finally:
+                if doa_read_task is not None and not doa_read_task.done():
+                    doa_read_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await doa_read_task
 
         async def play_wake_ack() -> None:
             nonlocal wake_replying, echo_guard_until_mono
@@ -1399,7 +1397,6 @@ class HardwareAudioController:
             onset_hits = 0
             active_speech_frames = 0
             silence_frames = 0
-            utterance_speech_doa: int | None = None
             live_stt_sent_bytes = 0
             live_stt_failed = False
             tail_keep_frames = 8  # ~240ms tail so soft Chinese final syllables aren't clipped
@@ -1431,7 +1428,6 @@ class HardwareAudioController:
                     return None
 
             announce_worker = asyncio.create_task(announce_task_events(), name="respeaker-task-announce")
-            doa_task = asyncio.create_task(poll_doa_loop(), name="respeaker-doa-poll")
             if hasattr(self._event_bus, "subscribe"):
                 for topic in (
                     "task.step_started",
@@ -1508,7 +1504,6 @@ class HardwareAudioController:
                     onset_hits = 0
                     active_speech_frames = 0
                     silence_frames = 0
-                    utterance_speech_doa = None
                     live_stt_sent_bytes = 0
                     live_stt_failed = False
                     continue
@@ -1553,8 +1548,8 @@ class HardwareAudioController:
                                 self._last_wake_score = match.score
                                 self._peak_wake_score = max(self._peak_wake_score, match.score)
                                 self._last_wake_at = time.time()
-                                wake_doa = self._last_doa.adjusted_doa_deg if self._last_doa.available else None
-                                self._last_wake_doa_deg = wake_doa
+                                wake_doa: int | None = None
+                                self._last_wake_doa_deg = None
                                 if playing and cfg.barge_in_enabled:
                                     if hasattr(voice_pipeline, "interrupt_tts"):
                                         voice_pipeline.interrupt_tts()
@@ -1570,7 +1565,6 @@ class HardwareAudioController:
                                 onset_hits = 0
                                 active_speech_frames = 0
                                 silence_frames = 0
-                                utterance_speech_doa = None
                                 live_stt_sent_bytes = 0
                                 live_stt_failed = False
                                 reply_text = str(cfg.wake_word_reply_text or "").strip()
@@ -1680,11 +1674,6 @@ class HardwareAudioController:
                             in_speech = True
                             active_speech_frames = onset_hits
                             silence_frames = 0
-                            utterance_speech_doa = (
-                                self._last_doa.adjusted_doa_deg
-                                if self._last_doa.available and self._last_doa.speech_detected
-                                else None
-                            )
                             live_stt_sent_bytes = 0
                             live_stt_failed = False
                             speech_buf = bytearray(b"".join(pre_roll))
@@ -1703,12 +1692,6 @@ class HardwareAudioController:
                     else:
                         silence_frames = 0
                         active_speech_frames += 1
-                        if (
-                            self._last_doa.available
-                            and self._last_doa.speech_detected
-                            and self._last_doa.adjusted_doa_deg is not None
-                        ):
-                            utterance_speech_doa = self._last_doa.adjusted_doa_deg
 
                     # Start live streaming ASR once speech is sustained (~120ms) so WS handshake & upload
                     # overlap with the user's speech instead of waiting for end-of-utterance silence.
@@ -1745,16 +1728,13 @@ class HardwareAudioController:
                         live_stt_sent_bytes = 0
                         live_stt_failed = False
                         if len(utterance_pcm) >= min_speech_bytes:
-                            turn_doa = (
-                                utterance_speech_doa
-                                if utterance_speech_doa is not None
-                                else (
-                                    self._last_doa.adjusted_doa_deg
-                                    if self._last_doa.available
-                                    else (self._last_wake_doa_deg if use_oww else None)
+                            # Update DoA strictly once right after each listening utterance finishes.
+                            doa_read_task: asyncio.Task[ReSpeakerDoaReading] | None = None
+                            if cfg.doa_enabled:
+                                doa_read_task = asyncio.create_task(
+                                    self.read_doa(cfg=cfg),
+                                    name="respeaker-utterance-doa",
                                 )
-                            )
-                            utterance_speech_doa = None
                             item_wake_word = self._last_wake_word if use_oww else None
                             turn_live_stt = live_stt
                             live_stt = None
@@ -1763,7 +1743,7 @@ class HardwareAudioController:
                                     utterance_pcm,
                                     use_oww,
                                     item_wake_word,
-                                    turn_doa,
+                                    doa_read_task,
                                     turn_live_stt,
                                 ),
                                 name="respeaker-utterance-stt",
@@ -1771,7 +1751,6 @@ class HardwareAudioController:
                             stt_tasks.add(stt_t)
                             stt_t.add_done_callback(stt_tasks.discard)
                         else:
-                            utterance_speech_doa = None
                             await abort_live_stt()
                             if not has_active_turn():
                                 self._set_state(idle_listen_state())
@@ -1794,7 +1773,6 @@ class HardwareAudioController:
             bg_all: list[asyncio.Task[Any] | None] = [
                 prewarm_task,
                 wake_reply_task,
-                doa_task,
                 announce_worker,
                 active_fg_task,
                 active_stop_task,

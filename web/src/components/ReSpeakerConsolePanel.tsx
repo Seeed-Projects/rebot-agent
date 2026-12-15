@@ -400,7 +400,7 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
                 </div>
               ) : (
                 <p className="text-[10px] leading-4 text-slate-400 break-words">
-                  {activeDoa?.error || "点击「立即读取」或开启监听即可经 USB 实时获取 XVF3800 声源方位角。"}
+                  {activeDoa?.error || "点击「立即读取」或在每次语音聆听结束后自动经 USB 更新 XVF3800 声源方位角。"}
                 </p>
               )}
             </div>
