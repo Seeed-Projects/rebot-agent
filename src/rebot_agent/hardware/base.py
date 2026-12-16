@@ -6,7 +6,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -25,6 +25,49 @@ DEFAULT_PARK_JOINTS_RAD: list[float] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 DEFAULT_LOOK_DESK_JOINTS_RAD: list[float] = [0.0, -1.55, -1.45, 1.47, 0.0, 0.0]
 DEFAULT_LOOK_FORWARD_JOINTS_RAD: list[float] = [0.0, -0.70, -1.00, 0.30, 0.0, 0.0]
 
+GripperForceLevel = Literal["soft", "normal", "firm"]
+DEFAULT_GRIPPER_FORCE_PRESETS_NM: dict[str, float] = {
+    "soft": 0.40,
+    "normal": 0.90,
+    "firm": 1.80,
+}
+DEFAULT_GRIPPER_MIN_TORQUE_NM: float = 0.15
+DEFAULT_GRIPPER_DEFAULT_TORQUE_NM: float = 0.90
+DEFAULT_GRIPPER_MAX_SAFE_TORQUE_NM: float = 2.20
+
+
+def resolve_gripper_torque_limit_nm(
+    transport: dict[str, Any] | None = None,
+    *,
+    grip_force: str | None = None,
+    max_torque_nm: float | None = None,
+    clamp_to_safe: bool = True,
+) -> tuple[float, float]:
+    """Resolve effective gripper torque limit (Nm) and configured hard ceiling from transport config."""
+    t = transport if isinstance(transport, dict) else {}
+    raw_ceiling = t.get("gripper_max_safe_torque_nm", DEFAULT_GRIPPER_MAX_SAFE_TORQUE_NM)
+    max_safe = max(DEFAULT_GRIPPER_MIN_TORQUE_NM, float(raw_ceiling))
+
+    presets = dict(DEFAULT_GRIPPER_FORCE_PRESETS_NM)
+    raw_presets = t.get("gripper_force_presets_nm")
+    if isinstance(raw_presets, dict):
+        for k, v in raw_presets.items():
+            try:
+                presets[str(k).strip().lower()] = float(v)
+            except (TypeError, ValueError):
+                continue
+
+    if max_torque_nm is not None:
+        target = float(max_torque_nm)
+    elif grip_force is not None and str(grip_force).strip().lower() in presets:
+        target = float(presets[str(grip_force).strip().lower()])
+    else:
+        target = float(t.get("gripper_default_torque_nm", presets.get("normal", DEFAULT_GRIPPER_DEFAULT_TORQUE_NM)))
+
+    if clamp_to_safe:
+        target = max(DEFAULT_GRIPPER_MIN_TORQUE_NM, min(max_safe, target))
+    return round(target, 3), round(max_safe, 3)
+
 
 class MotionCommandType(StrEnum):
     MOVE_POSE = "move_pose"
@@ -42,6 +85,7 @@ class MotionCommand(BaseModel):
     target_pose: Pose3D | None = None
     target_joints_rad: list[float] | None = None
     gripper_open_ratio: float | None = None
+    gripper_max_torque_nm: float | None = None
     speed_scale: float = 1.0
     estimated_payload_kg: float = 0.0
     requires_calibration_check: bool = False
@@ -74,6 +118,10 @@ class RobotAdapter(ABC):
     @abstractmethod
     def motion_dispatch_count(self) -> int:
         ...
+
+    def transport_config(self) -> dict[str, Any]:
+        """Read-only hardware transport configuration mapping (e.g. gripper torque presets/limits)."""
+        return {}
 
     @abstractmethod
     def connect(self) -> None:
@@ -153,6 +201,7 @@ class RobotAdapter(ABC):
         open_ratio: float,
         *,
         target_object_id: str | None = None,
+        max_torque_nm: float | None = None,
     ) -> MotionResult:
         ...
 
@@ -348,6 +397,11 @@ class RobotAdapter(ABC):
         """Whether the gripper is currently in compliant hand-draggable state during teaching."""
         return False
 
+    @property
+    def gravity_comp_payload_kg(self) -> float:
+        """Current effective end-effector payload mass (kg) compensated during gravity-comp drag."""
+        return 0.0
+
     def enter_gravity_compensation(
         self,
         *,
@@ -356,16 +410,49 @@ class RobotAdapter(ABC):
         tau_scale: list[float] | None = None,
         transition_duration: float | None = None,
         park_first: bool = True,
+        payload_kg: float = 0.0,
+        keep_gripper_locked: bool = False,
     ) -> dict[str, Any]:
         """Enter compliant gravity-compensation mode for human kinesthetic drag-teaching.
 
         Must ONLY be called through `SafetySupervisor.enter_teach_mode()`.
         """
-        _ = (kp, kd, tau_scale, transition_duration, park_first)
+        _ = (kp, kd, tau_scale, transition_duration, park_first, payload_kg, keep_gripper_locked)
         return {
             "ok": False,
             "gravity_comp_active": False,
             "message": f"Adapter '{self.adapter_name}' does not support gravity-compensation teaching.",
+        }
+
+    def set_gravity_comp_payload(
+        self,
+        payload_kg: float,
+        *,
+        ramp_duration: float = 0.40,
+        apply_safety_scale: bool = True,
+    ) -> dict[str, Any]:
+        """Set or clear end-effector payload gravity compensation (kg) with smooth ramping."""
+        _ = (payload_kg, ramp_duration, apply_safety_scale)
+        return {
+            "ok": False,
+            "payload_kg": 0.0,
+            "message": f"Adapter '{self.adapter_name}' does not support payload gravity compensation.",
+        }
+
+    def estimate_payload_kg(
+        self,
+        *,
+        sample_duration_sec: float = 0.45,
+        apply_compensation: bool = True,
+        resume_after: bool = True,
+    ) -> dict[str, Any]:
+        """Estimate held end-effector payload mass (kg) from stationary joint torque telemetry."""
+        _ = (sample_duration_sec, apply_compensation, resume_after)
+        return {
+            "ok": False,
+            "estimated_payload_kg": 0.0,
+            "applied_payload_kg": 0.0,
+            "message": f"Adapter '{self.adapter_name}' does not support stationary payload weighing.",
         }
 
     def pause_gravity_compensation(self) -> dict[str, Any]:

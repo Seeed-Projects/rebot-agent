@@ -12,6 +12,7 @@ Implements:
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections import deque
@@ -119,6 +120,8 @@ class SafetySupervisor:
         tau_scale: list[float] | None = None,
         transition_duration: float | None = None,
         park_first: bool = True,
+        payload_kg: float = 0.0,
+        keep_gripper_locked: bool = False,
     ) -> tuple[bool, str]:
         """Guarded transition into kinesthetic gravity-compensation teaching mode.
 
@@ -159,6 +162,18 @@ class SafetySupervisor:
                 return False, "Robot adapter is offline; cannot enter teaching mode."
             if self._robot.is_hardware_estop_active():
                 return False, "Hardware E-Stop is active; cannot enter teaching mode."
+            max_gc_payload = max(
+                0.2,
+                min(
+                    float(hw.arm_limits.rated_payload_kg),
+                    float((hw.transport or {}).get("gravity_comp_max_payload_kg", 1.20)),
+                ),
+            )
+            if not math.isfinite(float(payload_kg)) or float(payload_kg) < 0.0 or float(payload_kg) > max_gc_payload + 1e-6:
+                return (
+                    False,
+                    f"Payload compensation {payload_kg:.2f}kg outside safe range [0.00, {max_gc_payload:.2f}]kg.",
+                )
 
             # Engage safety teach latch BEFORE making motors compliant so no autonomous move can slip in
             with self._lock:
@@ -172,6 +187,8 @@ class SafetySupervisor:
                     tau_scale=tau_scale,
                     transition_duration=transition_duration,
                     park_first=park_first,
+                    payload_kg=float(payload_kg),
+                    keep_gripper_locked=keep_gripper_locked,
                 )
             except Exception as exc:
                 with self._lock:

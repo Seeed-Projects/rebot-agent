@@ -438,6 +438,10 @@ class TeachSessionManager:
         if self._executor is not None:
             await self._executor.soft_stop_all(reason=f"Entering kinesthetic teaching for '{clean_goal}'")
 
+        # If standalone unlimited free-drag mode is active, cleanly hand off (exiting back to SAFE_IDLE/park first)
+        if self._safety.is_teach_mode and not self.is_active:
+            await asyncio.to_thread(self._safety.exit_teach_mode, reason="handoff_to_teaching")
+
         # Unified starting posture: always park smoothly via SafetySupervisor before entering teaching mode
         parked_before_teach = False
         if self._config.teaching.park_before_teach:

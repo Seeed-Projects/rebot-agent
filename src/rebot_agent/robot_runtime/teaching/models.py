@@ -196,6 +196,8 @@ class LearnedSegment(BaseModel):
     # Gripper segment fields
     gripper_action: Literal["open", "close", "half", "set"] | None = None
     target_open_ratio: float | None = None
+    grip_force: Literal["soft", "normal", "firm"] | None = None
+    max_torque_nm: float | None = Field(default=None, ge=0.15, le=2.20)
     expect_holding: bool = False
     # Wait / dwell segment fields
     duration_sec: float = 0.0

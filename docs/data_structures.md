@@ -78,7 +78,7 @@
 | `CalibrationTransform` | `version`, `camera_frame`, `base_frame`, `translation_m[3]`, `rotation_rpy_rad[3]`, `valid: bool` | `transform_to_base(pose)` 强制校验 `valid` 与 `calibration_version` |
 | `PerceivedObject` | `object_id`, `category`, `label`, `pose: Pose3D`, `dimensions_m[3]`, `mass_kg`, `confidence`, `graspable`, `fragile`, `zone: str \| None`, `sampled_at`, `ttl_sec=8.0` | 提供 `is_fresh(now_monotonic, max_age_sec)` |
 | `ArmState` | `joint_positions_rad[6]`, `joint_velocities_rad_s[6]`, `joint_torques_nm[6]`, `ee_pose: Pose3D`, `gripper_open_ratio`, `is_moving`, `controller_stopped`, `mode`, `sampled_at` | `SafetySupervisor` 停稳确认和碰撞力矩检测的直接依据 |
-| `GripperFeedback` | `open_ratio`, `contact_force_n`, `is_holding_detected`, `held_object_hint`, `sampled_at`, `source` | 独立于抓取技能回执的夹爪物理传感状态 |
+| `GripperFeedback` | `open_ratio`, `contact_force_n`, `is_holding_detected`, `held_object_hint`, `torque_nm`, `max_torque_nm`, `temperature_c`, `thermal_derated`, `sampled_at`, `source` | 独立于抓取技能回执的夹爪物理传感状态（含实时力矩、限幅上限与温控降额状态） |
 | `ObstacleInfo` | `obstacle_id`, `source`, `distance_m`, `direction_vec[3]`, `severity: "info"\|"warning"\|"critical"`, `sampled_at`, `ttl_sec=1.0` | 障碍物距离（≤0.30m 预警减速，≤0.15m 触发急停/故障停机） |
 | `HumanState` | `detected`, `hand_pose: Pose3D \| None`, `min_distance_m: float \| None`, `sampled_at` | 人手追踪目标与人机最小安全距离输入 |
 | `SensorHealth` | `sensor_id`, `status: "online"\|"degraded"\|"offline"`, `fps`, `last_heartbeat`, `error_message` | 传感器健康态（`offline` 触发安全保护） |

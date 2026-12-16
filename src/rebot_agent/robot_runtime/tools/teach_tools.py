@@ -95,6 +95,16 @@ class TeachSkillInput(BaseModel):
         description="[refine] 切换该技能的动作后闭环验收模式。",
     )
     delete_segment_id: str | None = Field(default=None, description="[refine] 删除冗余步骤段（如误录等待段）。")
+    grip_force: Literal["soft", "normal", "firm"] | None = Field(
+        default=None,
+        description="[refine] 持久化调整习得技能抓取力度档位：soft（轻柔~0.40Nm）| normal（标准~0.90Nm）| firm（牢固~1.80Nm抓重物）。",
+    )
+    max_torque_nm: float | None = Field(
+        default=None,
+        ge=0.15,
+        le=2.20,
+        description="[refine] 可选自定义夹爪最大力矩上限（Nm，安全上限 2.20 Nm）。",
+    )
     revision_id: str | None = Field(default=None, description="[rollback_refine] 可选指定回滚的版本号，留空则撤销最近一次。")
 
 
@@ -254,6 +264,8 @@ def register_teach_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
                     target_query=args.get("target_query"),
                     add_trigger_phrases=args.get("trigger_phrases"),
                     delete_segment_id=args.get("delete_segment_id"),
+                    grip_force=args.get("grip_force"),
+                    max_torque_nm=args.get("max_torque_nm"),
                 )
                 return ToolCallResult(
                     ok=bool(res.get("ok")),

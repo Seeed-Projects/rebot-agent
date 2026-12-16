@@ -976,11 +976,17 @@ def _build_simulation_mcp_model(
                     g_act = "close"
                 else:
                     g_act = "open"
+                g_args: dict[str, Any] = {"action": g_act, "wait": wait_for_completion}
+                if g_act == "close":
+                    if any(k in low for k in ("轻柔", "轻一点", "轻轻", "纸杯", "易碎", "soft", "gentle")):
+                        g_args["grip_force"] = "soft"
+                    elif any(k in low for k in ("用力", "大力", "牢固", "重物", "抓紧点", "夹紧点", "firm", "strong")):
+                        g_args["grip_force"] = "firm"
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
                             tool_name="gripper_control",
-                            args={"action": g_act, "wait": wait_for_completion},
+                            args=g_args,
                             tool_call_id="call_grip_1",
                         )
                     ]

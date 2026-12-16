@@ -322,6 +322,27 @@ class TeachStartBody(BaseModel):
     capture_keyframes: bool | None = None
 
 
+class DragModeActionBody(BaseModel):
+    action: Literal[
+        "enter",
+        "exit",
+        "pause",
+        "resume",
+        "set_payload",
+        "weigh_payload",
+        "clear_payload",
+        "release_gripper",
+        "status",
+    ] = "status"
+    park_first: bool = True
+    payload_kg: float | None = Field(default=None, ge=0.0, le=1.20)
+    auto_weigh: bool = False
+    keep_gripper_locked: bool | None = None
+    keep_paused: bool = False
+    kp: float | None = Field(default=None, ge=0.0, le=10.0)
+    kd: float | None = Field(default=None, ge=0.0, le=5.0)
+
+
 class TeachGripperBody(BaseModel):
     action: str = "close"  # open | close | half | set | release
     open_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -364,6 +385,8 @@ class LearnedSkillRefineBody(BaseModel):
     target_query: str | None = None
     add_trigger_phrases: list[str] | None = None
     delete_segment_id: str | None = None
+    grip_force: Literal["soft", "normal", "firm"] | None = None
+    max_torque_nm: float | None = Field(default=None, ge=0.15, le=2.20)
 
 
 class LearnedSkillRollbackBody(BaseModel):
@@ -1697,7 +1720,24 @@ def create_app(
         media = "image/png" if kf_path.suffix.lower() == ".png" else "image/jpeg"
         return Response(content=kf_path.read_bytes(), media_type=media)
 
-    # --- 4.5 Kinesthetic Teaching & Demo-to-Skill APIs ---
+    # --- 4.5 Kinesthetic Teaching & Unlimited Free-Drag / Zero-Gravity APIs ---
+
+    @app.get("/api/v1/arm/drag-mode")
+    async def get_drag_mode_status() -> dict[str, Any]:
+        res = await rt.robot_runtime.call_tool("drag_mode", {"action": "status"})
+        return {
+            "ok": res.ok,
+            "message": res.message,
+            "drag_mode": res.data if isinstance(res.data, dict) else {},
+        }
+
+    @app.post("/api/v1/arm/drag-mode")
+    async def control_drag_mode(body: DragModeActionBody) -> dict[str, Any]:
+        payload = body.model_dump(exclude_none=True)
+        res = await rt.agent_gateway.invoke_drag_mode_action(payload)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "拖拽模式操作失败。"))
+        return res
 
     @app.get("/api/v1/teaching/status")
     async def get_teaching_status() -> dict[str, Any]:
@@ -1788,6 +1828,8 @@ def create_app(
                 target_query=body.target_query,
                 add_trigger_phrases=body.add_trigger_phrases,
                 delete_segment_id=body.delete_segment_id,
+                grip_force=body.grip_force,
+                max_torque_nm=body.max_torque_nm,
             )
             if not res.get("ok"):
                 raise HTTPException(status_code=400, detail=str(res.get("message") or "微调未生效。"))

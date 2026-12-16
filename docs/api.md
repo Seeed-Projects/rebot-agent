@@ -173,6 +173,8 @@
 
 | Method | Path | 说明 |
 |---|---|---|
+| `GET` | `/api/v1/arm/drag-mode` | 查询独立自由拖拽/零重力模式状态（`active`, `paused`, `payload_kg`, `is_holding_object`, `elapsed_sec`, `timeout_sec=null`） |
+| `POST` | `/api/v1/arm/drag-mode` | 控制独立自由拖拽/零重力模式（`action`: `enter`/`exit`/`pause`/`resume`/`weigh_payload`/`set_payload`/`clear_payload`/`release_gripper`/`status`；支持 `payload_kg`/`auto_weigh`/`keep_gripper_locked`，无超时限制） |
 | `GET` | `/api/v1/teaching/status` | 获取当前拖动示教状态快照（录制态、帧数、时长、步骤标注、夹爪状态、最近保存技能） |
 | `POST` | `/api/v1/teaching/start` | 停稳已有任务并经 `SafetySupervisor` 切入重力补偿示教模式（`goal`, 可选 `skill_name`/`kp`/`kd`） |
 | `POST` | `/api/v1/teaching/gripper` | 示教期间安全控制夹爪开合（`open`/`close`/`half`/`set`，保持力矩防掉落并记录关键帧） |

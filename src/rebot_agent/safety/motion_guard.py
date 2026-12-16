@@ -187,6 +187,21 @@ class MotionGuard:
                         ),
                     )
 
+        # 9.5 Gripper torque safety ceiling check
+        if cmd.command_type == MotionCommandType.SET_GRIPPER and cmd.gripper_max_torque_nm is not None:
+            raw_ceil = (self._config.hardware.transport or {}).get("gripper_max_safe_torque_nm", 2.20)
+            max_safe_grip = max(0.15, float(raw_ceil))
+            req_torque = float(cmd.gripper_max_torque_nm)
+            if not math.isfinite(req_torque) or req_torque < 0.10 or req_torque > max_safe_grip + 1e-6:
+                return SafetyVerdict(
+                    allowed=False,
+                    state=safety_state,
+                    reason=(
+                        f"Gripper max torque {req_torque:.2f}Nm outside safe range "
+                        f"[0.10, {max_safe_grip:.2f}]Nm."
+                    ),
+                )
+
         # 10. Human minimum safety clearance check (skip for pure gripper open)
         if (
             cmd.command_type != MotionCommandType.SET_GRIPPER

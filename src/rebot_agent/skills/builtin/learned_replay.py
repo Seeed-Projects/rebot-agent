@@ -24,7 +24,11 @@ import cv2
 import numpy as np
 from pydantic import BaseModel, Field
 
-from rebot_agent.hardware.base import MotionCommand, MotionCommandType
+from rebot_agent.hardware.base import (
+    MotionCommand,
+    MotionCommandType,
+    resolve_gripper_torque_limit_nm,
+)
 from rebot_agent.robot_runtime.teaching.codec import compute_replay_frame_dt, decode_trajectory_frames
 from rebot_agent.robot_runtime.teaching.models import (
     AnchorAlignmentReport,
@@ -113,6 +117,10 @@ class LearnedReplayInput(BaseModel):
     segment_offsets: dict[str, list[float]] = Field(
         default_factory=dict,
         description="可选单次运行段级微调偏置 {segment_id: [dx_m, dy_m, dz_m]}（米制，限幅 ±0.08m）。",
+    )
+    grip_force: Literal["soft", "normal", "firm"] | None = Field(
+        default=None,
+        description="可选覆盖本轮回放夹取力度档位（soft 轻柔 / normal 标准 / firm 牢固抓重物）。",
     )
 
 
@@ -705,19 +713,30 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
                             pre_action_frames[seg.segment_id] = pre_img
 
                     ratio = 0.5 if seg.target_open_ratio is None else max(0.0, min(1.0, float(seg.target_open_ratio)))
+                    seg_force = params.grip_force or seg.grip_force or "normal"
+                    seg_torque_override = None if params.grip_force is not None else seg.max_torque_nm
+                    transport_cfg = ctx.robot.transport_config()
+                    eff_grip_torque, _ = resolve_gripper_torque_limit_nm(
+                        transport_cfg,
+                        grip_force=seg_force,
+                        max_torque_nm=seg_torque_override,
+                        clamp_to_safe=True,
+                    )
                     cmd_g = MotionCommand(
                         command_type=MotionCommandType.SET_GRIPPER,
                         gripper_open_ratio=ratio,
+                        gripper_max_torque_nm=eff_grip_torque,
                         speed_scale=0.6,
                         metadata={
                             "phase": "learned_gripper",
                             "skill_name": traj.skill_name,
                             "segment_id": seg.segment_id,
+                            "grip_force": seg_force,
                         },
                     )
                     verdict, g_res = ctx.safety.execute_guarded_motion(
                         cmd_g,
-                        lambda _spd, r=ratio: ctx.robot.set_gripper(r),
+                        lambda _spd, r=ratio, t=eff_grip_torque: ctx.robot.set_gripper(r, max_torque_nm=t),
                     )
                     if not verdict.allowed:
                         return fail(SkillErrorCode.SAFETY_BLOCKED, verdict.reason)

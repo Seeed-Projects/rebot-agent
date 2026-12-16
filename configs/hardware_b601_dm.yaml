@@ -47,9 +47,22 @@ hardware:
     # - 从折叠态起身时，先单独抬起 J3 至此角度（-0.35 rad ≈ -20°，留出 ~90 mm 净空），再联动其他关节；
     # - 回到折叠态时反向操作：先保持 J3 抬起将 J2/J4 归零，最后单独轻放 J3。设为 null 可关闭。
     unfold_j3_clearance_rad: -0.35
-    # 夹爪电机（0x07）标定行程（弧度）：请按实际夹爪实测微调
+    # 夹爪电机（0x07, DM-J4310）标定行程与实时力控参数：
     gripper_closed_rad: 0.0
-    gripper_open_rad: -2.0
+    gripper_open_rad: -4.5
+    gripper_kp: 6.0
+    gripper_kd: 0.35
+    gripper_max_speed_rad_s: 3.0            # 平滑闭/开爪限速（消除一步跳目标冲击）
+    gripper_default_torque_nm: 0.90         # 默认（normal）实时力矩上限（Nm）
+    gripper_max_safe_torque_nm: 2.20        # 夹爪电机软件安全力矩硬顶（Nm）
+    gripper_force_presets_nm:
+      soft: 0.40                            # 轻柔档：纸杯、零食、易碎物
+      normal: 0.90                          # 标准档：常规日用品、空/半满杯
+      firm: 1.80                            # 牢固档：满水杯、瓶装水、较重物体
+    gripper_thermal_warn_c: 58.0            # 绕组/MOS 温度达此值开始线性降额
+    gripper_thermal_limit_c: 68.0           # 超过此温度压回低温保压力矩防过热掉总线
+    gripper_thermal_derated_torque_nm: 0.50 # 过温降额保压力矩（Nm）
+    gripper_idle_relax_sec: 45.0            # 无新指令连续高力矩夹持兜底降额时间（秒）
   simulation_only_unless_layer1_verified: true
   layer1_safety_record:
     verified: true

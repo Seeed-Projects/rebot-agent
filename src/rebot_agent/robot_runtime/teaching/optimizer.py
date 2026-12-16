@@ -531,6 +531,8 @@ class SkillOptimizer:
         target_query: str | None = None,
         add_trigger_phrases: list[str] | None = None,
         delete_segment_id: str | None = None,
+        grip_force: Literal["soft", "normal", "firm"] | None = None,
+        max_torque_nm: float | None = None,
     ) -> dict[str, Any]:
         """Apply bounded persistent refinements to an existing learned skill with full rollback backup."""
         skill_dir, description, triggers, traj = self._load(skill_name)
@@ -650,6 +652,35 @@ class SkillOptimizer:
                     kf.visual_anchor["target_query"] = tq
             changes.append(f"视觉锚点目标更新为「{tq}」")
 
+        # Gripper force preset / torque limit overrides on gripper segments
+        if grip_force is not None or max_torque_nm is not None:
+            g_matches = _match_segments(segments, segment_target, kind_filter="gripper")
+            if not g_matches:
+                # Default to closing gripper segments (or all gripper segments if none explicitly close)
+                g_matches = [
+                    s for s in segments
+                    if s.kind == "gripper" and (s.gripper_action == "close" or (s.target_open_ratio is not None and s.target_open_ratio < 0.5))
+                ] or [s for s in segments if s.kind == "gripper"]
+            if not g_matches:
+                raise ValueError(f"未找到可调整力度的夹爪步骤段（target={segment_target!r}）。")
+            clamped_tq = (
+                round(max(0.15, min(2.20, float(max_torque_nm))), 3)
+                if max_torque_nm is not None
+                else None
+            )
+            for seg in g_matches:
+                if grip_force is not None:
+                    seg.grip_force = grip_force
+                    if clamped_tq is None:
+                        seg.max_torque_nm = None
+                if clamped_tq is not None:
+                    seg.max_torque_nm = clamped_tq
+            ids_str = ", ".join(s.segment_id for s in g_matches)
+            if clamped_tq is not None:
+                changes.append(f"设置 {ids_str} 夹爪力矩上限为 {clamped_tq:.2f} Nm")
+            elif grip_force is not None:
+                changes.append(f"设置 {ids_str} 夹取力度档位为 {grip_force}")
+
         new_triggers = list(triggers)
         if add_trigger_phrases:
             new_triggers = build_trigger_phrases(traj.goal, extra=[*new_triggers, *add_trigger_phrases])
@@ -678,6 +709,8 @@ class SkillOptimizer:
                 "default_speed_scale": default_speed_scale,
                 "wait_overrides": wait_overrides,
                 "visual_alignment_mode": visual_alignment_mode,
+                "grip_force": grip_force,
+                "max_torque_nm": max_torque_nm,
                 "verify_mode": verify_mode,
                 "target_query": target_query,
                 "add_trigger_phrases": add_trigger_phrases,

@@ -603,3 +603,263 @@ def test_stop_keywords_teach_mode_semantics() -> None:
     # Standalone "停" / "别动" in teach mode still returns soft_stop (Gateway converts to safe pose-lock pause!)
     assert classify_stop_intent("停", teach_mode=True) == "soft_stop"
     assert classify_stop_intent("别动", teach_mode=True) == "soft_stop"
+
+
+class _RealisticDamiaoMotor:
+    """Mimics real Damiao motor status_code (0=DISABLED, 1=ENABLED) across mode switches."""
+
+    def __init__(self, parent: _RealisticDamiaoTeachSDK, idx: int, name: str, motor_id: int) -> None:
+        self._parent = parent
+        self._idx = idx
+        self.name = name
+        self.motor_id = motor_id
+        self.status_code = 0
+        self.fault_code = 0
+        self.t_mos = 32.0
+        self.t_rotor = 34.0
+        self.disable_calls = 0
+        self.enable_calls = 0
+
+    def disable(self) -> None:
+        self.status_code = 0
+        self.disable_calls += 1
+
+    def enable(self) -> None:
+        self.status_code = 1
+        self.enable_calls += 1
+
+    def request_feedback(self) -> None:
+        return None
+
+    def ensure_mode(self, _mode: Any, _timeout_ms: int = 1000) -> None:
+        # Damiao ensure_mode leaves motor DISABLED until explicit enable()!
+        self.status_code = 0
+
+    def get_state(self) -> Any:
+        with self._parent._lock:
+            p = float(self._parent.q[self._idx])
+            v = float(self._parent.qd[self._idx])
+            t = float(self._parent.tau[self._idx])
+        return type(
+            "_St",
+            (),
+            {
+                "pos": p,
+                "vel": v,
+                "torq": t,
+                "status_code": self.status_code,
+                "fault_code": self.fault_code,
+                "t_mos": self.t_mos,
+                "t_rotor": self.t_rotor,
+            },
+        )()
+
+
+class _RealisticDamiaoTeachSDK(_FakeB601TeachSDK):
+    """Fake SDK where mode_mit() and mode_pos_vel() realistically disable arm motors until enable()."""
+
+    def __init__(self, initial_joints: list[float], initial_gripper: float = -2.0) -> None:
+        super().__init__(initial_joints, initial_gripper=initial_gripper)
+        self._motor_map: dict[str, _RealisticDamiaoMotor] = {
+            f"joint{i + 1}": _RealisticDamiaoMotor(self, i, f"joint{i + 1}", i + 1) for i in range(6)
+        }
+        self._motor_map["gripper"] = _RealisticDamiaoMotor(self, 6, "gripper", 7)
+        self._all_joints = [
+            type("_JC", (), {"name": name, "motor_id": mot.motor_id, "model": "4340P" if idx < 3 else "4310"})()
+            for idx, (name, mot) in enumerate(self._motor_map.items())
+        ]
+        self.active_mit_frames_while_enabled = 0
+        self.mit_frames_while_disabled = 0
+        self.freeze_arm_motion = False
+
+        orig_mode_mit = self.arm.mode_mit
+        orig_mode_pv = self.arm.mode_pos_vel
+        orig_arm_enable = self.arm.enable
+        orig_arm_disable = self.arm.disable
+        orig_grip_enable = self.gripper.enable
+        orig_send_mit = self.arm.send_mit
+        orig_send_pv = self.arm.send_pos_vel
+
+        def _dm_mode_mit() -> bool:
+            ok = orig_mode_mit()
+            # Real Damiao firmware requires re-enable after CTRL_MODE change
+            self.arm.enabled = False
+            for i in range(6):
+                self._motor_map[f"joint{i + 1}"].status_code = 0
+            return ok
+
+        def _dm_mode_pv(vlim: np.ndarray | None = None) -> bool:
+            ok = orig_mode_pv(vlim)
+            self.arm.enabled = False
+            for i in range(6):
+                self._motor_map[f"joint{i + 1}"].status_code = 0
+            return ok
+
+        def _dm_arm_enable() -> None:
+            orig_arm_enable()
+            for mot in self._motor_map.values():
+                mot.enable()
+
+        def _dm_arm_disable() -> None:
+            orig_arm_disable()
+            for mot in self._motor_map.values():
+                mot.disable()
+
+        def _dm_grip_enable() -> None:
+            orig_grip_enable()
+            self._motor_map["gripper"].enable()
+
+        def _dm_send_mit(
+            pos: np.ndarray,
+            vel: np.ndarray | None = None,
+            kp: np.ndarray | None = None,
+            kd: np.ndarray | None = None,
+            tau: np.ndarray | None = None,
+        ) -> None:
+            all_en = self.arm.enabled and all(self._motor_map[f"joint{i + 1}"].status_code == 1 for i in range(6))
+            if not all_en:
+                self.mit_frames_while_disabled += 1
+                return
+            self.active_mit_frames_while_enabled += 1
+            if self.freeze_arm_motion:
+                return
+            orig_send_mit(pos, vel=vel, kp=kp, kd=kd, tau=tau)
+
+        def _dm_send_pv(pos: np.ndarray, vlim: np.ndarray | None = None) -> None:
+            all_en = self.arm.enabled and all(self._motor_map[f"joint{i + 1}"].status_code == 1 for i in range(6))
+            if not all_en or self.freeze_arm_motion:
+                return
+            orig_send_pv(pos, vlim=vlim)
+
+        self.arm.mode_mit = _dm_mode_mit  # type: ignore[method-assign]
+        self.arm.mode_pos_vel = _dm_mode_pv  # type: ignore[method-assign]
+        self.arm.enable = _dm_arm_enable  # type: ignore[method-assign]
+        self.arm.disable = _dm_arm_disable  # type: ignore[method-assign]
+        self.gripper.enable = _dm_grip_enable  # type: ignore[method-assign]
+        self.arm.send_mit = _dm_send_mit  # type: ignore[method-assign]
+        self.arm.send_pos_vel = _dm_send_pv  # type: ignore[method-assign]
+
+
+def test_b601_damiao_mode_switch_reenables_motors_and_keeps_gripper_locked(tmp_path: Path) -> None:
+    """Regression test for B601-DM arm dropping in teach/drag mode:
+    Damiao mode_mit()/mode_pos_vel() leave motors DISABLED until re-enabled.
+    All 4 dynamic mode switches MUST disable ONLY arm joints, switch mode, re-enable all
+    arm motors (status_code=1), keep gripper 0x07 locked (never disabled), and reliably park
+    on repeated cycles!"""
+    cfg = _make_b601_config(tmp_path, verified=True)
+    cfg.hardware.transport["default_joint_velocity_rad_s"] = 0.90
+    cfg.hardware.transport["max_safe_joint_velocity_rad_s"] = 0.90
+    elevated_q = [0.0, -0.45, -0.55, 0.20, 0.0, 0.0]
+    sdk = _RealisticDamiaoTeachSDK(elevated_q, initial_gripper=-1.2)
+
+    adapter = ReBotB601Adapter(
+        cfg,
+        root_dir=REPO_ROOT,
+        sdk_arm_factory=lambda _yaml: sdk,
+        kinematics_backend=_FakeKinematics(),
+        stream_hz=80.0,
+    )
+    adapter.connect()
+    try:
+        assert adapter.arm_control_mode == "posvel"
+        assert sdk.arm.enabled is True
+        assert all(sdk._motor_map[f"joint{i + 1}"].status_code == 1 for i in range(6))
+
+        # Cycle 1: Enter drag mode from elevated pose with locked gripper
+        res_enter1 = adapter.enter_gravity_compensation(transition_duration=0.05, keep_gripper_locked=True)
+        assert res_enter1["ok"] is True
+        assert res_enter1["parked_before_switch"] is True
+        assert sdk.arm.mode == "mit"
+        assert sdk.arm.enabled is True
+        assert all(sdk._motor_map[f"joint{i + 1}"].status_code == 1 for i in range(6))
+        # Gripper 0x07 was NEVER disabled during arm mode switch (no dropped payload!)
+        assert sdk._motor_map["gripper"].disable_calls == 0
+        assert sdk._motor_map["gripper"].status_code == 1
+        assert sdk.mit_frames_while_disabled == 0
+        assert sdk.active_mit_frames_while_enabled > 0
+
+        # Human lifts arm during drag -> non-zero gravity-comp MIT frames sent to ENABLED motors
+        with sdk._lock:
+            sdk.q[:6] = np.array([0.15, -0.55, -0.65, 0.25, 0.0, 0.0], dtype=np.float64)
+        time.sleep(0.08)
+        assert sdk.arm.mit_calls[-1]["tau"][1] != 0.0
+        assert sdk.mit_frames_while_disabled == 0
+
+        # Exit drag mode -> folds back to park in enabled MIT -> switches to POS_VEL -> re-enables all 6 motors!
+        res_exit1 = adapter.exit_gravity_compensation()
+        assert res_exit1["ok"] is True
+        assert adapter.arm_control_mode == "posvel"
+        assert sdk.arm.mode == "pos_vel"
+        assert sdk.arm.enabled is True
+        assert all(sdk._motor_map[f"joint{i + 1}"].status_code == 1 for i in range(6))
+        assert sdk._motor_map["gripper"].disable_calls == 0
+        assert float(np.max(np.abs(sdk.q[:6]))) <= 0.18
+
+        # Cycle 2: Autonomous home() works cleanly in restored POS_VEL, then a SECOND teach entry parks first again!
+        home_res = adapter.home(speed_scale=0.9)
+        assert home_res.ok is True
+        assert float(np.max(np.abs(sdk.q[:6] - np.array(elevated_q)))) <= 0.05
+
+        res_enter2 = adapter.enter_gravity_compensation(transition_duration=0.05)
+        assert res_enter2["ok"] is True
+        assert res_enter2["parked_before_switch"] is True
+        assert sdk.arm.enabled is True
+        assert all(sdk._motor_map[f"joint{i + 1}"].status_code == 1 for i in range(6))
+        assert sdk.mit_frames_while_disabled == 0
+
+        assert adapter.exit_gravity_compensation()["ok"] is True
+        assert adapter.arm_control_mode == "posvel"
+        assert sdk.arm.enabled is True
+
+        # Also verify prepare_mit_mode_at_park() & restore_configured_arm_mode_at_park() re-enable all motors
+        prep = adapter.prepare_mit_mode_at_park()
+        assert prep["ok"] is True
+        assert sdk.arm.enabled is True
+        assert all(sdk._motor_map[f"joint{i + 1}"].status_code == 1 for i in range(6))
+        rest = adapter.restore_configured_arm_mode_at_park()
+        assert rest["ok"] is True
+        assert sdk.arm.enabled is True
+        assert all(sdk._motor_map[f"joint{i + 1}"].status_code == 1 for i in range(6))
+    finally:
+        adapter.disconnect(park_first=False)
+
+
+def test_b601_stream_trajectory_self_heals_disabled_motor_and_rejects_unreached_park(tmp_path: Path) -> None:
+    """Verify _stream_joint_trajectory self-heals a disabled arm joint before moving, and fails closed
+    (refusing mid-air POS_VEL -> MIT switch) if the arm physically fails to reach park."""
+    cfg = _make_b601_config(tmp_path, verified=True)
+    cfg.hardware.transport["default_joint_velocity_rad_s"] = 0.90
+    cfg.hardware.transport["max_safe_joint_velocity_rad_s"] = 0.90
+    cfg.hardware.settling.confirm_timeout_sec = 0.25
+    elevated_q = [0.0, -0.45, -0.55, 0.20, 0.0, 0.0]
+    sdk = _RealisticDamiaoTeachSDK(elevated_q, initial_gripper=-2.0)
+
+    adapter = ReBotB601Adapter(
+        cfg,
+        root_dir=REPO_ROOT,
+        sdk_arm_factory=lambda _yaml: sdk,
+        kinematics_backend=_FakeKinematics(),
+        stream_hz=80.0,
+    )
+    adapter.connect()
+    try:
+        # Case A: joint2 unexpectedly fell to DISABLED (status_code=0) -> park() self-heals and reaches park!
+        sdk._motor_map["joint2"].status_code = 0
+        res_park = adapter.park(speed_scale=0.8)
+        assert res_park.ok is True
+        assert sdk._motor_map["joint2"].status_code == 1
+        assert float(np.max(np.abs(sdk.q[:6]))) <= 0.05
+
+        # Case B: Move back to elevated home, then simulate jammed/unresponsive arm ->
+        # enter_gravity_compensation() MUST abort and NEVER call mode_mit() in mid-air!
+        assert adapter.home(speed_scale=0.9).ok is True
+        sdk.freeze_arm_motion = True
+        mode_mit_before = sdk.arm.mode_mit_calls
+        res_fail = adapter.enter_gravity_compensation(transition_duration=0.05)
+        assert res_fail["ok"] is False
+        assert res_fail["gravity_comp_active"] is False
+        assert sdk.arm.mode_mit_calls == mode_mit_before
+        assert adapter.arm_control_mode == "posvel"
+    finally:
+        sdk.freeze_arm_motion = False
+        adapter.disconnect(park_first=False)
