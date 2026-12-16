@@ -1388,11 +1388,79 @@ export const api = {
     }),
   // Kinesthetic Teaching & Demo-to-Skill
   getTeachingStatus: () => request<TeachingStatusPayload>("/api/v1/teaching/status"),
-  startTeaching: (payload: { goal: string; skill_name?: string }) =>
+  startTeaching: (payload: {
+    goal: string;
+    skill_name?: string;
+    teach_mode?: "auto" | "trajectory" | "waypoint";
+  }) =>
     request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/start", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  teachingLandmark: (payload: {
+    action: "mark" | "stage_approach" | "set_approach";
+    name?: string;
+    kind?: "pose" | "place_zone" | "recess_target" | "press_target" | "grasp_point" | "waypoint";
+    landmark_phase?: "approach_then_target" | "target" | "approach" | "retract";
+    notes?: string;
+  }) =>
+    request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/landmark", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  teachingToolStep: (payload: {
+    action: "begin" | "end" | "insert";
+    tool_name?: string;
+    tool_params?: Record<string, unknown>;
+    param_bindings?: Record<string, string>;
+    label?: string;
+  }) =>
+    request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/tool-step", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getSkillLandmarks: (skill_name: string) =>
+    request<{ skill_name: string; landmarks: SkillLandmarkSummary[]; has_staged_approach?: boolean }>(
+      `/api/v1/skills/${encodeURIComponent(skill_name)}/landmarks`
+    ),
+  markSkillLandmark: (
+    skill_name: string,
+    payload: {
+      name: string;
+      kind?: "pose" | "place_zone" | "recess_target" | "press_target" | "grasp_point" | "waypoint";
+      notes?: string;
+      overwrite?: boolean;
+    }
+  ) =>
+    request<{ ok: boolean; skill_name: string; landmark: SkillLandmarkSummary }>(
+      `/api/v1/skills/${encodeURIComponent(skill_name)}/landmarks/mark`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  setSkillLandmarkApproach: (skill_name: string, landmark_id: string) =>
+    request<{ ok: boolean; skill_name: string; landmark: SkillLandmarkSummary }>(
+      `/api/v1/skills/${encodeURIComponent(skill_name)}/landmarks/${encodeURIComponent(landmark_id)}/set-approach`,
+      { method: "POST" }
+    ),
+  deleteSkillLandmark: (skill_name: string, landmark_id: string) =>
+    request<{ ok: boolean; skill_name: string; deleted: string }>(
+      `/api/v1/skills/${encodeURIComponent(skill_name)}/landmarks/${encodeURIComponent(landmark_id)}`,
+      { method: "DELETE" }
+    ),
+  gotoSkillLandmark: (
+    skill_name: string,
+    landmark_id: string,
+    payload: {
+      landmark_phase?: "approach_then_target" | "target" | "approach" | "retract";
+      speed_scale?: number;
+      apply_gripper?: boolean;
+      allow_cross_mode?: boolean;
+      wait?: boolean;
+    } = {}
+  ) =>
+    request<{ ok: boolean; status?: string; message?: string }>(
+      `/api/v1/skills/${encodeURIComponent(skill_name)}/landmarks/${encodeURIComponent(landmark_id)}/goto`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
   teachingGripper: (action: "open" | "close" | "half" | "set" | "release", label = "", open_ratio?: number) =>
     request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/gripper", {
       method: "POST",
@@ -1465,7 +1533,14 @@ export const api = {
     request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/resume", {
       method: "POST",
     }),
-  finishTeaching: (payload: { skill_name?: string; description?: string; overwrite?: boolean } = {}) =>
+  finishTeaching: (
+    payload: {
+      skill_name?: string;
+      description?: string;
+      overwrite?: boolean;
+      compile_mode?: "auto" | "trajectory" | "waypoint";
+    } = {}
+  ) =>
     request<{ ok: boolean; message: string; skill?: Record<string, unknown>; teaching: TeachingStatusPayload }>(
       "/api/v1/teaching/finish",
       {
@@ -1727,9 +1802,26 @@ export interface SkillCatalogDocItem {
   missing_hardware?: string[];
   unavailable_reason?: string;
   has_workflow: boolean;
+  landmarks_count?: number;
   backed_tool_name?: string | null;
   backed_skill_id?: string | null;
   editable: boolean;
+}
+
+export interface SkillLandmarkSummary {
+  landmark_id: string;
+  name: string;
+  aliases?: string[];
+  kind: string;
+  recorded_mode?: string;
+  arm_build?: string;
+  has_approach_joints?: boolean;
+  approach_joints_rad?: number[] | null;
+  approach_offset_m?: number[];
+  ee_xyz_m?: number[];
+  ee_pose_base_link?: { x?: number; y?: number; z?: number };
+  gripper_open_ratio?: number;
+  notes?: string;
 }
 
 export interface LearnedTrajectorySummary {
@@ -1782,6 +1874,8 @@ export interface SkillDocDetail extends SkillCatalogDocItem {
   body: string;
   path: string;
   workflow: Record<string, unknown> | null;
+  landmarks?: SkillLandmarkSummary[];
+  pending_tools?: string[];
   resources: string[];
   trajectory_summary?: LearnedTrajectorySummary;
 }
@@ -1791,6 +1885,7 @@ export interface TeachingStatusPayload {
   session_id: string | null;
   state: string;
   mode?: "new_skill" | "re_teach_segment";
+  teach_mode?: "auto" | "trajectory" | "waypoint";
   target_skill_name?: string | null;
   target_segment_id?: string | null;
   goal: string;
@@ -1800,6 +1895,15 @@ export interface TeachingStatusPayload {
   events_count: number;
   keyframes_count: number;
   anchors_count?: number;
+  landmarks_count?: number;
+  tool_steps_count?: number;
+  active_tool_block?: {
+    tool_name: string;
+    label?: string;
+    started_t_sec?: number;
+    tool_params?: Record<string, unknown>;
+  } | null;
+  has_staged_approach?: boolean;
   gripper_open_ratio: number;
   gripper_compliant?: boolean;
   arm_control_mode?: string;

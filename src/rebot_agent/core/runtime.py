@@ -114,6 +114,7 @@ class AgentRuntime:
         self.skill_manager = self.robot_runtime.skill_manager
         self.hardware_profile = self.robot_runtime.hardware_profile
         self.memory = self.robot_runtime.memory
+        self.landmarks = self.robot_runtime.landmarks
         self.teaching = self.robot_runtime.teaching
         self.leases = self.robot_runtime.leases
         self.executor = self.robot_runtime.executor

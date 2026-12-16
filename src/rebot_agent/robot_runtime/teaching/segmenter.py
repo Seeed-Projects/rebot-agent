@@ -10,8 +10,8 @@ Automatically extracts:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 import numpy as np
 
@@ -34,12 +34,18 @@ from rebot_agent.robot_runtime.teaching.models import (
 class _TimelineBreak:
     t_start: float
     t_end: float
-    kind: Literal["gripper", "wait"]
+    kind: Literal["gripper", "wait", "tool_call", "landmark_move"]
     title: str
     gripper_action: Literal["open", "close", "half", "set"] | None = None
     target_open_ratio: float | None = None
     expect_holding: bool = False
     duration_sec: float = 0.0
+    tool_name: str | None = None
+    tool_params: dict[str, Any] = field(default_factory=dict)
+    param_bindings: dict[str, str] = field(default_factory=dict)
+    landmark_id: str | None = None
+    landmark_name: str | None = None
+    landmark_phase: Literal["approach_then_target", "target", "approach", "retract"] = "approach_then_target"
     annotation: str = ""
 
 
@@ -73,6 +79,7 @@ class DemoSegmenter:
         recorded_adapter: str,
         arm_build: Literal["dm", "rs", "sim"],
         calibration_version: str | None = None,
+        teach_mode: Literal["auto", "trajectory", "waypoint"] = "auto",
     ) -> tuple[LearnedTrajectoryV1, list[str]]:
         """Segment raw demonstration frames + events into a validated `LearnedTrajectoryV1`."""
         warnings: list[str] = []
@@ -104,8 +111,15 @@ class DemoSegmenter:
         # 3. Collect explicit annotations for enriching segment titles
         annotations = [e for e in ordered_events if e.kind == "annotation" and e.label.strip()]
 
-        # 4. Collect discrete breakpoints: explicit gripper/wait + implicit gripper transitions + implicit dwells
-        breaks = self._extract_breakpoints(t_arr, q_arr, g_arr, ordered_events)
+        # 4. Collect discrete breakpoints: tool blocks/steps, landmarks, explicit/implicit gripper & waits
+        breaks, tool_block_warnings = self._extract_breakpoints(
+            t_arr,
+            q_arr,
+            g_arr,
+            ordered_events,
+            teach_mode=teach_mode,
+        )
+        warnings.extend(tool_block_warnings)
 
         # 5. Build chronological segments & master frame buffer (N x (dof + 1))
         master_frames: list[np.ndarray] = []
@@ -115,6 +129,8 @@ class DemoSegmenter:
         motion_idx = 0
         gripper_idx = 0
         wait_idx = 0
+        tool_idx = 0
+        landmark_idx = 0
         total_duration = 0.0
 
         def _nearest_annotation(t_a: float, t_b: float) -> str:
@@ -183,8 +199,9 @@ class DemoSegmenter:
             )
 
         cursor_t = t_min
+        emit_raw_motion = teach_mode != "waypoint"
         for brk in breaks:
-            if brk.t_start > cursor_t:
+            if emit_raw_motion and brk.t_start > cursor_t:
                 _emit_motion_span(cursor_t, brk.t_start)
             ann = brk.annotation or _nearest_annotation(brk.t_start, brk.t_end)
             if brk.kind == "gripper":
@@ -229,14 +246,52 @@ class DemoSegmenter:
                     )
                 )
                 total_duration += dur
+            elif brk.kind == "tool_call":
+                tool_idx += 1
+                t_name = str(brk.tool_name or "").strip()
+                title = brk.title or ann or f"调用工具 {t_name}"
+                segments.append(
+                    LearnedSegment(
+                        segment_id=f"tool_{tool_idx}",
+                        kind="tool_call",
+                        title=title,
+                        segment_role="tool_call",
+                        tool_name=t_name,
+                        tool_params=dict(brk.tool_params),
+                        param_bindings=dict(brk.param_bindings),
+                        preserve_gripper_state=True,
+                        duration_sec=1.5,
+                        annotation=ann,
+                        keyframe_ids=_attached_keyframes(brk.t_start, brk.t_end),
+                    )
+                )
+                total_duration += 1.5
+            elif brk.kind == "landmark_move":
+                landmark_idx += 1
+                lm_name = brk.landmark_name or brk.landmark_id or f"地标 {landmark_idx}"
+                segments.append(
+                    LearnedSegment(
+                        segment_id=f"landmark_{landmark_idx}",
+                        kind="landmark_move",
+                        title=brk.title or f"前往地标「{lm_name}」",
+                        segment_role="landmark",
+                        landmark_id=brk.landmark_id,
+                        landmark_name=lm_name,
+                        landmark_phase=brk.landmark_phase,
+                        duration_sec=2.0,
+                        annotation=ann,
+                        keyframe_ids=_attached_keyframes(brk.t_start, brk.t_end),
+                    )
+                )
+                total_duration += 2.0
             cursor_t = max(cursor_t, brk.t_end)
 
-        if cursor_t < t_max:
+        if emit_raw_motion and cursor_t < t_max:
             _emit_motion_span(cursor_t, t_max)
 
         if not segments:
             raise ValueError(
-                "示教期间未检测到有效机械臂位移、夹爪开合或等待步骤，请拖动机械臂示范动作后再保存。"
+                "示教期间未检测到有效机械臂位移、地标打点、Tool 步骤、夹爪开合或等待步骤，请示范后再保存。"
             )
 
         # 6. Concatenate master frames and run strict static joint-limit pre-check
@@ -272,6 +327,7 @@ class DemoSegmenter:
             segments=segments,
             frames_encoded=encoded,
             keyframes=keyframes,
+            teach_mode=teach_mode,
             safety_check={
                 "within_joint_limits": within_limits,
                 "frame_count": int(all_frames.shape[0]),
@@ -309,8 +365,22 @@ class DemoSegmenter:
                 i_end = min(n - 1, i + 1)
                 break
 
-        # Never trim past explicit gripper / wait / annotation / visual_anchor events
-        action_events = [e for e in events if e.kind in ("gripper", "explicit_wait", "annotation", "visual_anchor")]
+        # Never trim past explicit gripper / wait / annotation / visual_anchor / tool / landmark events
+        action_events = [
+            e
+            for e in events
+            if e.kind
+            in (
+                "gripper",
+                "explicit_wait",
+                "annotation",
+                "visual_anchor",
+                "landmark_mark",
+                "tool_block_start",
+                "tool_block_end",
+                "tool_step",
+            )
+        ]
         if action_events:
             ev_min = min(e.t_sec for e in action_events)
             ev_max = max(e.t_sec for e in action_events)
@@ -333,14 +403,77 @@ class DemoSegmenter:
         q_arr: np.ndarray,
         g_arr: np.ndarray,
         events: list[TeachEvent],
-    ) -> list[_TimelineBreak]:
+        *,
+        teach_mode: Literal["auto", "trajectory", "waypoint"] = "auto",
+    ) -> tuple[list[_TimelineBreak], list[str]]:
         breaks: list[_TimelineBreak] = []
+        warnings: list[str] = []
         explicit_gripper_times: list[float] = []
         explicit_wait_times: list[float] = []
 
-        # 1. Explicit user/tool events
+        # 0. Pair Mode-2 hand-drag placeholder blocks (`tool_block_start` .. `tool_block_end`)
+        #    so ALL raw motion / gripper / dwell frames inside a placeholder span are cleanly cropped!
+        crop_spans: list[tuple[float, float]] = []
+        open_block: TeachEvent | None = None
+        t_end_max = float(t_arr[-1]) if len(t_arr) > 0 else 0.0
         for ev in events:
-            if ev.kind == "gripper":
+            if ev.kind == "tool_block_start":
+                if open_block is not None:
+                    # Auto-close previous block right before starting a new one
+                    span_end = max(open_block.t_sec, ev.t_sec)
+                    crop_spans.append((open_block.t_sec, span_end))
+                    breaks.append(self._make_tool_break(open_block, open_block.t_sec, span_end))
+                    warnings.append(
+                        f"Tool 占位段「{open_block.label or open_block.payload.get('tool_name', '')}」未显式结束，已自动收口。"
+                    )
+                open_block = ev
+            elif ev.kind == "tool_block_end":
+                if open_block is not None:
+                    span_end = max(open_block.t_sec, ev.t_sec)
+                    crop_spans.append((open_block.t_sec, span_end))
+                    breaks.append(self._make_tool_break(open_block, open_block.t_sec, span_end))
+                    open_block = None
+        if open_block is not None:
+            span_end = max(open_block.t_sec, t_end_max)
+            crop_spans.append((open_block.t_sec, span_end))
+            breaks.append(self._make_tool_break(open_block, open_block.t_sec, span_end))
+            warnings.append(
+                f"Tool 占位段「{open_block.label or open_block.payload.get('tool_name', '')}」在示教结束时未显式收口，已自动裁剪至末尾。"
+            )
+
+        def _in_crop_span(t_val: float) -> bool:
+            return any((a - 1e-4) <= t_val <= (b + 1e-4) for a, b in crop_spans)
+
+        # 1. Explicit user/tool events outside cropped placeholder blocks
+        for ev in events:
+            if ev.kind in ("tool_block_start", "tool_block_end"):
+                continue
+            if _in_crop_span(ev.t_sec):
+                continue
+            if ev.kind == "tool_step":
+                breaks.append(self._make_tool_break(ev, ev.t_sec, ev.t_sec))
+            elif ev.kind == "landmark_mark" and teach_mode == "waypoint":
+                phase_raw = str(ev.payload.get("landmark_phase") or "approach_then_target")
+                lm_phase: Literal["approach_then_target", "target", "approach", "retract"] = (
+                    phase_raw  # type: ignore[assignment]
+                    if phase_raw in ("approach_then_target", "target", "approach", "retract")
+                    else "approach_then_target"
+                )
+                lm_name = str(ev.payload.get("name") or ev.label or "").strip()
+                lm_id = str(ev.payload.get("landmark_id") or "").strip() or None
+                breaks.append(
+                    _TimelineBreak(
+                        t_start=ev.t_sec,
+                        t_end=ev.t_sec,
+                        kind="landmark_move",
+                        title=f"前往地标「{lm_name}」" if lm_name else "前往空间地标",
+                        landmark_id=lm_id,
+                        landmark_name=lm_name,
+                        landmark_phase=lm_phase,
+                        annotation=ev.label,
+                    )
+                )
+            elif ev.kind == "gripper":
                 ratio = ev.payload.get("open_ratio")
                 act = ev.payload.get("action")
                 r_val = float(ratio) if ratio is not None else (0.0 if act == "close" else (0.5 if act == "half" else 1.0))
@@ -374,7 +507,12 @@ class DemoSegmenter:
                 )
                 explicit_wait_times.append(ev.t_sec)
 
-        # 2. Implicit gripper transitions observed directly in telemetry (both instant steps & smooth manual hand-pinches)
+        # In pure `waypoint` mode, ONLY explicit discrete events (landmarks, tools, gripper, waits) matter!
+        if teach_mode == "waypoint":
+            breaks.sort(key=lambda b: (b.t_start, b.t_end))
+            return breaks, warnings
+
+        # 2. Implicit gripper transitions observed directly in telemetry (skipping cropped tool blocks!)
         n = len(t_arr)
         if n >= 2:
             committed_g = float(g_arr[0])
@@ -383,6 +521,11 @@ class DemoSegmenter:
             i = 1
             while i < n:
                 ti = float(t_arr[i])
+                if _in_crop_span(ti):
+                    # Keep gripper baseline synced to post-placeholder state without emitting bogus strokes
+                    committed_g = float(g_arr[i])
+                    i += 1
+                    continue
                 # Sync baseline whenever timeline passes an explicit voice/UI gripper event
                 while exp_idx < len(explicit_sorted) and ti > explicit_sorted[exp_idx] + 0.45:
                     committed_g = float(g_arr[i])
@@ -397,6 +540,8 @@ class DemoSegmenter:
                     quiet_since: float | None = None
                     j = i + 1
                     while j < n:
+                        if _in_crop_span(float(t_arr[j])):
+                            break
                         gj = float(g_arr[j])
                         dg_step = gj - float(g_arr[j - 1])
                         # Track furthest excursion in this pinch/release direction
@@ -421,7 +566,7 @@ class DemoSegmenter:
                         (et - 1.30) <= t_emit <= (et + 0.60) or abs(t_stroke_start - et) <= 0.80
                         for et in explicit_gripper_times
                     )
-                    if not overlaps_explicit and abs(r_val - committed_g) >= 0.18:
+                    if not _in_crop_span(t_emit) and not overlaps_explicit and abs(r_val - committed_g) >= 0.18:
                         act_lit = _ratio_to_gripper_action(r_val)
                         breaks.append(
                             _TimelineBreak(
@@ -446,10 +591,15 @@ class DemoSegmenter:
         vel_thresh = float(self._cfg.dwell_vel_threshold_rad_s)
         idx = 0
         while idx < n - 1:
+            if _in_crop_span(float(t_arr[idx])):
+                idx += 1
+                continue
             anchor_q = q_arr[idx]
             anchor_g = g_arr[idx]
             j = idx + 1
             while j < n:
+                if _in_crop_span(float(t_arr[j])):
+                    break
                 dt_step = max(1e-4, float(t_arr[j] - t_arr[j - 1]))
                 inst_vel = float(np.max(np.abs(q_arr[j] - q_arr[j - 1]))) / dt_step
                 drift = float(np.max(np.abs(q_arr[j] - anchor_q)))
@@ -460,12 +610,13 @@ class DemoSegmenter:
                     break
             end_idx = j - 1
             dur = float(t_arr[end_idx] - t_arr[idx])
-            # Only treat interior dwells (not leading/trailing edge) that don't duplicate an explicit wait
+            # Only treat interior dwells (not leading/trailing edge) that don't duplicate an explicit wait/crop
             if dur >= dwell_min and idx > 0 and end_idx < n - 1:
                 t_a, t_b = float(t_arr[idx]), float(t_arr[end_idx])
                 overlaps_explicit = any((t_a - 0.5) <= wt <= (t_b + 0.5) for wt in explicit_wait_times)
                 overlaps_gripper = any((t_a + 0.15) < gt < (t_b - 0.15) for gt in explicit_gripper_times)
-                if not overlaps_explicit and not overlaps_gripper:
+                overlaps_crop = any(not (t_b < a - 1e-4 or t_a > b + 1e-4) for a, b in crop_spans)
+                if not overlaps_explicit and not overlaps_gripper and not overlaps_crop:
                     breaks.append(
                         _TimelineBreak(
                             t_start=t_a,
@@ -477,8 +628,32 @@ class DemoSegmenter:
                     )
             idx = max(idx + 1, j)
 
-        breaks.sort(key=lambda b: (b.t_start, 0 if b.kind == "gripper" else 1))
-        return breaks
+        breaks.sort(key=lambda b: (b.t_start, 0 if b.kind == "gripper" else (1 if b.kind == "tool_call" else 2)))
+        return breaks, warnings
+
+    @staticmethod
+    def _make_tool_break(ev: TeachEvent, t_start: float, t_end: float) -> _TimelineBreak:
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        tool_name = str(payload.get("tool_name") or "").strip()
+        raw_params = payload.get("tool_params")
+        tool_params = dict(raw_params) if isinstance(raw_params, dict) else {}
+        raw_bindings = payload.get("param_bindings")
+        param_bindings = (
+            {str(k): str(v) for k, v in raw_bindings.items() if str(k).strip() and str(v).strip()}
+            if isinstance(raw_bindings, dict)
+            else {}
+        )
+        title = ev.label.strip() or (f"调用工具 {tool_name}" if tool_name else "调用工具步骤")
+        return _TimelineBreak(
+            t_start=t_start,
+            t_end=t_end,
+            kind="tool_call",
+            title=title,
+            tool_name=tool_name,
+            tool_params=tool_params,
+            param_bindings=param_bindings,
+            annotation=ev.label,
+        )
 
     def _validate_and_clamp_limits(
         self,

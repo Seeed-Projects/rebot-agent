@@ -392,9 +392,11 @@ class CalibrationService:
   - 录制与局部重教：`start_session`、`control_gripper`、`mark_step`、`mark_visual_anchor`、`add_wait`、`pause_session`、`resume_session`、`start_segment_reteach`、`finish_session`、`cancel_session`、`record_mock_drag`（仅仿真）、`status_snapshot`；
   - 优化微调与回滚：`TrajectoryOptimizer.optimize_skill(...)`（RDP 保形抽稀 + Minimum-Jerk 转移段重规划）、`refine_skill(...)`（段级 XYZ/Yaw 偏置、调速、等待、L2 开关、`grip_force` 力控档位、删冗余段、追加触发语）、`rollback_skill(...)`（基于 `revisions/` 版本快照一键回滚）。
 - **MCP、Layer 1 直通与内置技能契约**：
-  - 原生工具 `teach_skill(action="start|status|gripper|mark_step|mark_anchor|add_wait|pause|resume|re_teach_segment|finish|cancel|optimize|refine|rollback", ...)` 与 `drag_mode(action="enter|exit|pause|resume|set_payload|weigh_payload|clear_payload|release_gripper|status", ...)`（无超时时间限制，不录制技能）；
-  - 内置技能 `gripper.control`（支持 `grip_force: "soft"|"normal"|"firm"` 与 `max_torque_nm`）与 `learned.replay`（MCP `replay_learned_skill`，声明 `SideEffectLevel.PHYSICAL_STATE_CHANGE`，按需执行免标定眼在手上 L2 前景视觉锚点对准、目标缺失显式失败、非抓取任务直接走 L1 纯轨迹，并强制仿真/真机与 DM/RS 构型隔离）；
-  - Layer 1 前台通过 `ForegroundTeachToolset`（`teach_control`）、`ForegroundDragToolset`（`drag_control`）及语音直通快路径同步操作示教/拖拽/夹爪，示教期语音唤醒窗口由 `teaching.*` 事件自动保活。
+  - 原生工具 `teach_skill(action="start|status|gripper|mark_step|mark_anchor|mark_landmark|stage_approach|begin_tool_step|end_tool_step|insert_tool_step|add_wait|pause|resume|re_teach_segment|finish|cancel|optimize|refine|rollback_refine", ...)`、`drag_mode(...)`（无超时限制）、`landmark_manage(action="mark|stage_approach|set_approach|list|get|delete", ...)`（零运动副作用，Layer 1 前台白名单直通）与 `skill_manage(action="list|load|read_resource|run_workflow|save_workflow|delete", ...)`；
+  - 内置技能 `arm.control(action="goto_landmark", skill_name=..., landmark=..., landmark_phase=...)`、`timing.wait`（MCP `wait_for`，50ms 级可取消等待）、`gripper.control`（`soft|normal|firm` 力控）与 `learned.replay`（支持 `segment_ids` 分片回放、`preserve_gripper_state`、`handover_clearance_z_m` 与仿真/真机隔离）；
+  - `SkillLandmarkManager`（归属 `RobotRuntime.landmarks`）：管理 `<skill_dir>/landmarks.json` 与临时 `<data_dir>/landmarks_draft.yaml`，支持 `stage_approach_from_robot`、`capture_from_robot`、`upsert_skill_landmark`、`resolve`、`absorb_draft_into_skill`；
+  - `TaskExecutor.set_native_tool_bridge(spec_resolver, invoker)`：无反向导入地将只读/感知原生工具（`vision_detect`、`vision_segment`、`camera_capture`、`landmark_manage`、`robot_state`）安全桥接至 `workflow.json` DAG，并严格拦截控制/元工具（`plan_execute`/`drag_mode`/`teach_skill`/`reset_safety` 等）；
+  - MCP 资源新增 `robot://landmarks` 与 `/runtime/landmarks`，Layer 1 语音快路径支持「开启打点示教」「记住这里叫 XX」「记进出预备点」「准备调用 XX 抓 YY / 夹好了继续」零延迟分流。
 
 ---
 

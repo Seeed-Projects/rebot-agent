@@ -124,6 +124,9 @@ class LocalRobotStateSource:
             "tracking": self._rt.tracking_session.snapshot(),
             "teaching": self._rt.teaching.status_snapshot(),
         }
+        draft_lms = self._rt.landmarks.load_draft_landmarks()
+        if draft_lms:
+            robot_state["draft_landmarks"] = [lm.compact_summary() for lm in draft_lms]
 
         objects_fresh = world.is_fresh("objects", self._rt.config.world.object_ttl_sec, now_m)
         world_state = {

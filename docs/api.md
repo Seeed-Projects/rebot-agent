@@ -176,13 +176,15 @@
 | `GET` | `/api/v1/arm/drag-mode` | 查询独立自由拖拽/零重力模式状态（`active`, `paused`, `payload_kg`, `is_holding_object`, `elapsed_sec`, `timeout_sec=null`） |
 | `POST` | `/api/v1/arm/drag-mode` | 控制独立自由拖拽/零重力模式（`action`: `enter`/`exit`/`pause`/`resume`/`weigh_payload`/`set_payload`/`clear_payload`/`release_gripper`/`status`；支持 `payload_kg`/`auto_weigh`/`keep_gripper_locked`，无超时限制） |
 | `GET` | `/api/v1/teaching/status` | 获取当前拖动示教状态快照（录制态、帧数、时长、步骤标注、夹爪状态、最近保存技能） |
-| `POST` | `/api/v1/teaching/start` | 停稳已有任务并经 `SafetySupervisor` 切入重力补偿示教模式（`goal`, 可选 `skill_name`/`kp`/`kd`） |
-| `POST` | `/api/v1/teaching/gripper` | 示教期间安全控制夹爪开合（`open`/`close`/`half`/`set`，保持力矩防掉落并记录关键帧） |
+| `POST` | `/api/v1/teaching/start` | 停稳已有任务并经 `SafetySupervisor` 切入重力补偿示教模式（`goal`, 可选 `skill_name`/`teach_mode: "auto"|"trajectory"|"waypoint"`/`kp`/`kd`） |
+| `POST` | `/api/v1/teaching/gripper` | 示教期间安全控制夹爪开合（`open`/`close`/`half`/`set`/`release`，保持力矩防掉落并记录关键帧） |
 | `POST` | `/api/v1/teaching/mark` | 记录当前时间点的语义步骤标注并抓拍可选关键帧 |
 | `POST` | `/api/v1/teaching/anchor` | 主动记录当前悬停位的 L2 前景预对准视觉锚点（`label`, `target_query`） |
+| `POST` | `/api/v1/teaching/landmark` | 示教期间零运动记录归属本技能的 6-DoF 空间地标（`action: "mark"|"stage_approach"|"set_approach"`） |
+| `POST` | `/api/v1/teaching/tool-step` | 示教期间开启/结束方式 2 手拖占位自动裁剪或零跨度插入声明式 Tool 步骤（`action: "begin"|"end"|"insert"`） |
 | `POST` | `/api/v1/teaching/wait` | 插入显式参数化等待段（`duration_sec`） |
 | `POST` | `/api/v1/teaching/pause` / `/resume` | 原地锁稳暂停示教 / 恢复重力补偿继续录制 |
-| `POST` | `/api/v1/teaching/finish` | 锁稳机械臂、按需提取 L2 视觉锚点、分段编译并保存至 `data/skills/learned/<slug>/`，立即热加载入 `SkillCatalog` |
+| `POST` | `/api/v1/teaching/finish` | 锁稳机械臂、按需裁剪占位帧、自动分流编译为纯 L1 或多步混合 DAG（`workflow.json` + `<slug>/landmarks.json`）并热加载入 `SkillCatalog`（支持可选 `compile_mode`） |
 | `POST` | `/api/v1/teaching/cancel` | 安全退出重力补偿并丢弃未保存缓冲 |
 | `POST` | `/api/v1/teaching/re-teach-segment` | 安全局部单段重教：移至指定段起点并锁稳在 `PAUSED` 态，待手扶确认 `resume` 后仅重录替换该段 |
 | `POST` | `/api/v1/teaching/mock-drag` | 仅仿真模式：模拟人工拖动关节/位姿以验证端到端示教流程 |
@@ -190,6 +192,12 @@
 | `POST` | `/api/v1/skills/learned/{skill_name}/refine` | 免重录增量微调（段级 XYZ/Yaw 偏置、单段/全局调速、改等待、开关 L2 视觉对准、追加触发语、删冗余段） |
 | `POST` | `/api/v1/skills/learned/{skill_name}/rollback` | 从 `revisions/` 版本快照一键撤销最近一次（或指定版本）技能优化/微调 |
 | `GET` | `/api/v1/skills/catalog/{skill_name}/keyframes/{filename}` | 安全读取习得技能的关键帧 JPEG/PNG 缩略图 |
+| `GET` | `/api/v1/skills/{skill_name}/landmarks` | 读取指定技能目录内 `landmarks.json` 的空间地标列表 |
+| `POST` | `/api/v1/skills/{skill_name}/landmarks/mark` | 零运动采样当前 6-DoF 位姿并写入指定技能的 `landmarks.json`（自动消费已暂存的双点预备位） |
+| `POST` | `/api/v1/skills/{skill_name}/landmarks/{landmark_id}/set-approach` | 将当前 6-DoF 位姿绑定为该技能指定地标的双点无碰撞进出预备位 |
+| `DELETE` | `/api/v1/skills/{skill_name}/landmarks/{landmark_id}` | 删除指定技能内的空间地标 |
+| `POST` | `/api/v1/skills/{skill_name}/landmarks/{landmark_id}/goto` | 经 `SafetySupervisor` 安全前往指定技能的 6-DoF 地标（`landmark_phase: "approach_then_target"|"target"|"approach"|"retract"`） |
+| `GET` / `POST` / `DELETE` | `/api/v1/landmarks/draft`、`/api/v1/landmarks/mark`、`/api/v1/landmarks/stage-approach`、`/api/v1/landmarks/draft/{landmark_id}` | 非示教态临时草稿地标管理与双点进出预备位暂存（编排新技能时可由 `save_workflow` 自动打包迁入该技能 `landmarks.json`） |
 
 ## 8. WebSocket 实时通道
 

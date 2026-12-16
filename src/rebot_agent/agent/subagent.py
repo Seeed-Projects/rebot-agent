@@ -51,6 +51,8 @@ _TOOL_LABELS: dict[str, str] = {
     "skill_manage": "加载/运行技能工作流",
     "teach_skill": "控制机械臂拖动示教",
     "drag_mode": "控制机械臂自由拖拽/零重力模式",
+    "landmark_manage": "技能空间地标打点与管理",
+    "wait_for": "精准可取消等待",
     "replay_learned_skill": "回放已学习的本地技能",
     "robot_state": "查询机械臂与环境状态",
     "task_control": "查询/控制设备任务",
@@ -59,7 +61,7 @@ _TOOL_LABELS: dict[str, str] = {
 
 
 _NON_MOTION_SUBAGENT_TOOLS: frozenset[str] = frozenset(
-    {"robot_state", "memory_manage", "camera_capture", "vision_detect", "vision_segment"}
+    {"robot_state", "memory_manage", "camera_capture", "vision_detect", "vision_segment", "landmark_manage"}
 )
 
 
@@ -1040,6 +1042,11 @@ class ForegroundTeachToolset(AbstractToolset[Any]):
                         "gripper",
                         "mark_step",
                         "mark_anchor",
+                        "mark_landmark",
+                        "stage_approach",
+                        "begin_tool_step",
+                        "end_tool_step",
+                        "insert_tool_step",
                         "add_wait",
                         "pause",
                         "resume",
@@ -1051,17 +1058,40 @@ class ForegroundTeachToolset(AbstractToolset[Any]):
                         "rollback_refine",
                     ],
                     "description": (
-                        "start: 进入重力补偿示教模式；status: 查询示教进度；"
+                        "start: 进入重力补偿示教模式（可选 teach_mode='auto'|'waypoint'）；status: 查询示教进度；"
                         "gripper: 示教期间开合夹爪（保压防掉落）；mark_step: 标记当前步骤；"
-                        "mark_anchor: 记录 L2 视觉锚点；add_wait: 插入参数化等待段；"
+                        "mark_anchor: 记录 L2 视觉锚点；mark_landmark: 记录归属本技能的 6-DoF 空间地标；"
+                        "stage_approach: 暂存双点无碰撞进出预备位；"
+                        "begin_tool_step / end_tool_step: 方式2手拖占位自动裁剪（占位区间帧替换为声明式 Tool）；"
+                        "insert_tool_step: 零跨度插入 Tool 步骤；add_wait: 插入参数化等待段；"
                         "pause/resume: 暂停锁稳或继续拖动；finish: 结束示教并编译保存；cancel: 放弃；"
-                        "optimize: 净化平滑已学技能轨迹（修 A->B 绕弯抖动）；"
-                        "refine: 免重录口头微调（XYZ/Yaw 偏置、改速度/等待、开关视觉对准、加触发语）；"
-                        "re_teach_segment: 安全局部单段重教；rollback_refine: 撤销上次优化。"
+                        "optimize / refine / re_teach_segment / rollback_refine: 优化与微调已学技能。"
                     ),
                 },
                 "goal": {"type": "string", "description": "[start] 要学习的动作目标名，如「泡咖啡」。"},
+                "teach_mode": {
+                    "type": "string",
+                    "enum": ["auto", "trajectory", "waypoint"],
+                    "description": "[start] 示教模式：auto（默认统一入口）| waypoint（纯打点+Tool 编排，不录废轨迹）。",
+                },
+                "compile_mode": {
+                    "type": "string",
+                    "enum": ["auto", "trajectory", "waypoint"],
+                    "description": "[finish] 可选在保存时覆盖编译模式。",
+                },
                 "skill_name": {"type": "string", "description": "[start/finish/optimize/refine/re_teach_segment/rollback_refine] 技能英文 slug。"},
+                "landmark_name": {"type": "string", "description": "[mark_landmark] 地标名称，如「咖啡机出水口」。"},
+                "landmark_kind": {
+                    "type": "string",
+                    "enum": ["pose", "place_zone", "recess_target", "press_target", "grasp_point", "waypoint"],
+                },
+                "landmark_phase": {
+                    "type": "string",
+                    "enum": ["approach_then_target", "target", "approach", "retract"],
+                },
+                "tool_name": {"type": "string", "description": "[begin_tool_step/insert_tool_step] Tool/Skill 名（如 'pick_object'）。"},
+                "tool_params": {"type": "object", "description": "[begin_tool_step/insert_tool_step] Tool 默认参数。"},
+                "param_bindings": {"type": "object", "description": "[begin_tool_step/insert_tool_step] 参数模板映射。"},
                 "gripper_action": {
                     "type": "string",
                     "enum": ["open", "close", "half", "set", "release"],

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
+from rebot_agent.robot_runtime.landmarks import LandmarkKind
 from rebot_agent.robot_runtime.lease import CallerContext
 from rebot_agent.robot_runtime.tools.models import ToolCallResult, ToolExecutionMode, ToolSpec
 from rebot_agent.robot_runtime.tools.registry import ToolRegistry
@@ -22,6 +23,11 @@ class TeachSkillInput(BaseModel):
         "gripper",
         "mark_step",
         "mark_anchor",
+        "mark_landmark",
+        "stage_approach",
+        "begin_tool_step",
+        "end_tool_step",
+        "insert_tool_step",
         "add_wait",
         "pause",
         "resume",
@@ -35,20 +41,53 @@ class TeachSkillInput(BaseModel):
         default="status",
         description=(
             "拖动示教与技能优化操作："
-            "start（开启重力补偿拖动示教）| status（查询示教状态）| "
+            "start（开启重力补偿拖动示教，支持 teach_mode='auto'|'waypoint'）| status（查询示教状态）| "
             "gripper（示教中控制夹爪开合防掉落）| mark_step（记录步骤标注）| "
-            "mark_anchor（记录 L2 预对准视觉锚点）| add_wait（插入参数化等待段）| "
-            "pause/resume（暂停锁稳/继续拖动）| finish（结束示教并编译保存）| cancel（放弃示教）| "
-            "optimize（一键净化平滑已学技能轨迹，优化 A->B 抖动绕弯与多余短停顿）| "
-            "refine（免重录口头微调：XYZ/Yaw 偏置、单段/全局调速、改等待、开关视觉对准、追加触发语、删冗余段）| "
-            "re_teach_segment（安全局部单段重教：移至该段起点锁稳待手扶确认后仅重拖该段替换）| "
-            "rollback_refine（一键撤销最近一次优化/微调）。"
+            "mark_anchor（记录 L2 预对准视觉锚点）| "
+            "mark_landmark（示教中记录归属本技能的 6-DoF 空间地标）| stage_approach（暂存双点无碰撞进出预备位）| "
+            "begin_tool_step / end_tool_step（方式2手拖占位自动裁剪：占位区间原始手拖帧编译时自动替换为声明式 Tool 调用）| "
+            "insert_tool_step（零跨度直接插入一条声明式 Tool 步骤，适合 waypoint 模式）| "
+            "add_wait（插入参数化等待段）| pause/resume（暂停锁稳/继续拖动）| "
+            "finish（结束示教并编译保存，可按需指定 compile_mode）| cancel（放弃示教）| "
+            "optimize / refine / re_teach_segment / rollback_refine（已学技能优化与微调）。"
         ),
     )
     goal: str | None = Field(default=None, description="[start] 要学习的任务中文/英文目标描述，如「泡咖啡」。")
+    teach_mode: Literal["auto", "trajectory", "waypoint"] = Field(
+        default="auto",
+        description="[start] 示教模式：auto（默认统一入口：无 Tool 则纯 L1，插 Tool 则自动编译为混合 DAG）| waypoint（打点编排模式：只采地标/Tool/夹爪/等待，不回放手拖轨迹）。",
+    )
+    compile_mode: Literal["auto", "trajectory", "waypoint"] | None = Field(
+        default=None,
+        description="[finish] 可选在结束编译时覆盖编译模式（auto/trajectory/waypoint）。",
+    )
     skill_name: str | None = Field(
         default=None,
         description="[start/finish/optimize/refine/re_teach_segment/rollback_refine] 技能英文 slug，如 'make-coffee'。",
+    )
+    landmark_name: str | None = Field(
+        default=None,
+        description="[mark_landmark] 空间地标名称（如「咖啡机出水口」「美式按钮」）。",
+    )
+    landmark_kind: LandmarkKind = Field(
+        default="pose",
+        description="[mark_landmark] 地标类型：pose | place_zone | recess_target | press_target | grasp_point | waypoint。",
+    )
+    landmark_phase: Literal["approach_then_target", "target", "approach", "retract"] = Field(
+        default="approach_then_target",
+        description="[mark_landmark] waypoint 编排前往该地标时的阶段模式。",
+    )
+    tool_name: str | None = Field(
+        default=None,
+        description="[begin_tool_step/insert_tool_step] 要替换为的 Tool/Skill 名称（如 'pick_object'、'place_object'、'vision_detect'）。",
+    )
+    tool_params: dict[str, Any] = Field(
+        default_factory=dict,
+        description="[begin_tool_step/insert_tool_step] 该 Tool 步骤的静态/默认参数字典。",
+    )
+    param_bindings: dict[str, str] = Field(
+        default_factory=dict,
+        description="[begin_tool_step/insert_tool_step] 参数模板映射，如 {'target': 'cup'} 会编译为 target='{{cup}}'。",
     )
     description: str | None = Field(default=None, description="[finish] 可选技能描述。")
     trigger_phrases: list[str] | None = Field(default=None, description="[finish/refine] 自然语言触发短语列表。")
@@ -122,9 +161,13 @@ def register_teach_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
             return ToolCallResult(ok=True, status="success", message=msg, data=snap)
 
         if action == "start":
+            t_mode = str(args.get("teach_mode") or "auto")
+            if t_mode not in ("auto", "trajectory", "waypoint"):
+                t_mode = "auto"
             res = await rt.teaching.start_session(
                 goal=str(args.get("goal") or "").strip() or "自定义示教动作",
                 skill_name=args.get("skill_name"),
+                teach_mode=t_mode,  # type: ignore[arg-type]
             )
             return ToolCallResult(
                 ok=bool(res.get("ok")),
@@ -174,6 +217,78 @@ def register_teach_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
                 data=res,
             )
 
+        if action == "stage_approach":
+            res = await rt.teaching.stage_landmark_approach()
+            return ToolCallResult(
+                ok=bool(res.get("ok")),
+                status="success" if res.get("ok") else "failed",
+                error_code="" if res.get("ok") else "TEACH_APPROACH_FAILED",
+                message=str(res.get("message") or ""),
+                data=res,
+            )
+
+        if action == "mark_landmark":
+            lm_name = str(args.get("landmark_name") or args.get("step_label") or "").strip()
+            lm_kind = str(args.get("landmark_kind") or "pose").strip()
+            if lm_kind not in ("pose", "place_zone", "recess_target", "press_target", "grasp_point", "waypoint"):
+                lm_kind = "pose"
+            lm_phase = str(args.get("landmark_phase") or "approach_then_target").strip()
+            if lm_phase not in ("approach_then_target", "target", "approach", "retract"):
+                lm_phase = "approach_then_target"
+            res = await rt.teaching.mark_landmark(
+                name=lm_name,
+                kind=lm_kind,  # type: ignore[arg-type]
+                landmark_phase=lm_phase,  # type: ignore[arg-type]
+                overwrite=bool(args.get("overwrite", True)),
+            )
+            return ToolCallResult(
+                ok=bool(res.get("ok")),
+                status="success" if res.get("ok") else "failed",
+                error_code="" if res.get("ok") else "TEACH_LANDMARK_FAILED",
+                message=str(res.get("message") or ""),
+                data=res,
+            )
+
+        if action == "begin_tool_step":
+            res = await rt.teaching.begin_tool_step(
+                tool_name=str(args.get("tool_name") or "").strip(),
+                tool_params=dict(args.get("tool_params") or {}),
+                param_bindings=dict(args.get("param_bindings") or {}),
+                label=str(args.get("step_label") or ""),
+            )
+            return ToolCallResult(
+                ok=bool(res.get("ok")),
+                status="success" if res.get("ok") else "failed",
+                error_code="" if res.get("ok") else "TEACH_TOOL_STEP_FAILED",
+                message=str(res.get("message") or ""),
+                data=res,
+            )
+
+        if action == "end_tool_step":
+            res = await rt.teaching.end_tool_step(label=str(args.get("step_label") or ""))
+            return ToolCallResult(
+                ok=bool(res.get("ok")),
+                status="success" if res.get("ok") else "failed",
+                error_code="" if res.get("ok") else "TEACH_TOOL_STEP_FAILED",
+                message=str(res.get("message") or ""),
+                data=res,
+            )
+
+        if action == "insert_tool_step":
+            res = await rt.teaching.insert_tool_step(
+                tool_name=str(args.get("tool_name") or "").strip(),
+                tool_params=dict(args.get("tool_params") or {}),
+                param_bindings=dict(args.get("param_bindings") or {}),
+                label=str(args.get("step_label") or ""),
+            )
+            return ToolCallResult(
+                ok=bool(res.get("ok")),
+                status="success" if res.get("ok") else "failed",
+                error_code="" if res.get("ok") else "TEACH_TOOL_STEP_FAILED",
+                message=str(res.get("message") or ""),
+                data=res,
+            )
+
         if action == "add_wait":
             dur = float(args.get("wait_sec") or 3.0)
             res = await rt.teaching.add_wait(dur, label=str(args.get("step_label") or ""))
@@ -204,11 +319,15 @@ def register_teach_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
             )
 
         if action == "finish":
+            c_mode = args.get("compile_mode")
+            if c_mode not in ("auto", "trajectory", "waypoint"):
+                c_mode = None
             res = await rt.teaching.finish_session(
                 skill_name=args.get("skill_name"),
                 description=args.get("description"),
                 trigger_phrases=args.get("trigger_phrases"),
                 overwrite=bool(args.get("overwrite", True)),
+                compile_mode=c_mode,  # type: ignore[arg-type]
             )
             return ToolCallResult(
                 ok=bool(res.get("ok")),

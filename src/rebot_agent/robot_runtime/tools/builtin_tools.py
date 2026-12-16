@@ -8,7 +8,8 @@ Each category lives in its own focused module:
 - `task_tools.py`     -> `task_control`     (status / list / pause / resume / cancel / confirm / soft_stop)
 - `plan_tools.py`     -> `plan_execute`     (submit / replace_remaining)
 - `skill_tools.py`    -> `skill_manage`     (list / load / read_resource / run_workflow)
-- `teach_tools.py`    -> `teach_skill`      (kinesthetic teaching recording & L2 optimization)
+- `teach_tools.py`    -> `teach_skill`      (kinesthetic teaching recording, tool placeholders & optimization)
+- `landmark_tools.py` -> `landmark_manage`  (skill-scoped 6-DoF spatial landmark marking)
 - `drag_tools.py`     -> `drag_mode`        (unlimited free-drag / zero-gravity mode)
 - `memory_tools.py`   -> `memory_manage`    (read / save / delete)
 
@@ -23,6 +24,7 @@ from typing import TYPE_CHECKING
 
 from rebot_agent.robot_runtime.tools.camera_tools import register_camera_tools
 from rebot_agent.robot_runtime.tools.drag_tools import register_drag_tools
+from rebot_agent.robot_runtime.tools.landmark_tools import register_landmark_tools
 from rebot_agent.robot_runtime.tools.memory_tools import register_memory_tools
 from rebot_agent.robot_runtime.tools.plan_tools import register_plan_tools
 from rebot_agent.robot_runtime.tools.registry import ToolRegistry
@@ -47,5 +49,6 @@ def register_builtin_runtime_tools(rt: RobotRuntime, registry: ToolRegistry) -> 
     register_plan_tools(rt, registry)
     register_skill_tools(rt, registry)
     register_teach_tools(rt, registry)
+    register_landmark_tools(rt, registry)
     register_drag_tools(rt, registry)
     register_memory_tools(rt, registry)

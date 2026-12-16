@@ -47,7 +47,7 @@ logger = logging.getLogger("rebot_agent.agent.gateway")
 
 # Strict Layer-1 read-only MCP tool whitelist (NO physical motion / vision write tools!)
 FOREGROUND_READONLY_MCP_TOOLS: frozenset[str] = frozenset(
-    {"robot_state", "task_control", "memory_manage"}
+    {"robot_state", "task_control", "memory_manage", "landmark_manage"}
 )
 
 _CONFIRM_YES = ("确认", "好的", "可以", "执行", "是的", "行", "ok", "yes", "confirm")
@@ -192,6 +192,124 @@ _DRAG_WEIGHT_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*(kg|千克|公斤|g|克|斤)",
     flags=re.IGNORECASE,
 )
+
+# Skill-scoped spatial landmark & Mode-2 hybrid Tool placeholder fast-path patterns
+_WAYPOINT_TEACH_START_RE = re.compile(
+    r"(?:开启|打开|进入|开始)(?:打点示教|打点编排示教|编排示教|打点模式)(?:[，,：:\s]*(?:教(?:我)?|做|学)?(.{1,24}))?$",
+    flags=re.IGNORECASE,
+)
+_LANDMARK_STAGE_APPROACH_PHRASES = (
+    "记进出预备点",
+    "记录进出预备点",
+    "记预备点",
+    "记录预备点",
+    "记安全预备点",
+    "打预备点",
+    "记外侧预备点",
+    "设为预备点",
+    "stage approach",
+)
+_LANDMARK_MARK_NAMED_RES = (
+    re.compile(
+        r"(?:记住|记下|记录|把)(?:这里|这儿|当前位置|这个位置|这个点|这点)(?:叫做?|设为|记为|标记为|命名为|为)\s*([^，。！？!?,\s]{1,20})",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:打个?地?标?点|空间打点|标记地标|记个?地标)(?:叫做?|为|：|:|\s)*([^，。！？!?,\s]{1,20})",
+        flags=re.IGNORECASE,
+    ),
+)
+_TOOL_BLOCK_END_PHRASES = (
+    "工具步骤结束",
+    "结束工具步骤",
+    "结束工具占位",
+    "结束占位",
+    "占位结束",
+    "夹好了",
+    "抓好了",
+    "放好了",
+    "工具好了",
+    "好了继续",
+    "继续下一步",
+    "继续录制",
+    "end tool step",
+    "tool done",
+)
+_TOOL_BLOCK_BEGIN_ASCII_RE = re.compile(
+    r"(?:准备|这一步|接下来|这里|现在)?(?:调用|使用|用)\s*([a-zA-Z][a-zA-Z0-9_.-]{2,40})(?:\s*(?:来|去)?(.{0,24}))?$",
+    flags=re.IGNORECASE,
+)
+_TOOL_BLOCK_BEGIN_ZH_MAP: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(r"(?:准备|这一步|接下来|这里|现在).{0,5}(?:抓取工具|抓物工具|夹取工具|自动抓取|用抓取)(.{0,18})"),
+        "pick_object",
+    ),
+    (
+        re.compile(r"(?:准备|这一步|接下来|这里|现在).{0,5}(?:放置工具|放物工具|自动放置|用放置)(.{0,18})"),
+        "place_object",
+    ),
+    (
+        re.compile(r"(?:准备|这一步|接下来|这里|现在).{0,5}(?:视觉检测|检测工具|识别工具|找物品)(.{0,18})"),
+        "vision_detect",
+    ),
+]
+
+
+def _infer_landmark_kind_from_name(name: str) -> str:
+    s = (name or "").strip().lower()
+    if any(k in s for k in ("出水口", "凹槽", "杯槽", "槽", "洞", "口", "spout", "recess", "slot")):
+        return "recess_target"
+    if any(k in s for k in ("按钮", "按键", "开关", "键", "button", "switch", "press")):
+        return "press_target"
+    if any(k in s for k in ("放置", "上菜", "放杯", "杯垫", "桌面", "区", "place", "serve", "zone")):
+        return "place_zone"
+    if any(k in s for k in ("抓取", "取物", "取杯", "拿", "grasp", "pick")):
+        return "grasp_point"
+    return "pose"
+
+
+def _parse_named_landmark_utterance(clean: str) -> tuple[str, str] | None:
+    """Return `(landmark_name, inferred_kind)` if utterance explicitly names a spatial landmark."""
+    text = (clean or "").strip()
+    if not text or any(k in text for k in ("视觉锚点", "记锚点", "打锚点", "记录锚点", "记个锚点")):
+        return None
+    for pat in _LANDMARK_MARK_NAMED_RES:
+        m = pat.search(text)
+        if m:
+            raw_name = re.sub(r"[。！？!?.,，\s]+$", "", m.group(1).strip())
+            if raw_name and raw_name not in ("锚点", "视觉锚点", "预备点"):
+                return raw_name, _infer_landmark_kind_from_name(raw_name)
+    return None
+
+
+def _parse_begin_tool_step_utterance(clean: str) -> tuple[str, dict[str, Any]] | None:
+    """Parse Mode-2 tool placeholder start phrases during active teaching."""
+    text = (clean or "").strip()
+    if not text:
+        return None
+    m_ascii = _TOOL_BLOCK_BEGIN_ASCII_RE.search(text)
+    if m_ascii:
+        tool_name = m_ascii.group(1).strip()
+        tail = re.sub(r"[。！？!?.,，\s]+$", "", (m_ascii.group(2) or "").strip())
+        params: dict[str, Any] = {}
+        if tail:
+            m_obj = re.search(r"(?:抓|夹|拿|放|找|检测|识别)(?:起|住|一下|取)?(.{1,16})$", tail)
+            target_txt = (m_obj.group(1) if m_obj else tail).strip()
+            if target_txt:
+                params["target"] = target_txt
+        return tool_name, params
+    for pat, tool_name in _TOOL_BLOCK_BEGIN_ZH_MAP:
+        m = pat.search(text)
+        if m:
+            tail = re.sub(r"[。！？!?.,，\s]+$", "", (m.group(1) or "").strip())
+            params = {}
+            if tail:
+                m_obj = re.search(r"(?:抓|夹|拿|放|找|检测|识别)(?:起|住|一下|取)?(.{1,16})$", tail)
+                target_txt = (m_obj.group(1) if m_obj else tail).strip()
+                if target_txt:
+                    params["target"] = target_txt
+            return tool_name, params
+    return None
 
 
 def _extract_payload_kg_from_text(text: str) -> float | None:
@@ -780,6 +898,122 @@ class AgentGateway:
             return data
         return {"ok": False, "message": "未连接机械臂运行时，无法控制自由拖拽/零重力模式。"}
 
+    async def invoke_landmark_action(
+        self,
+        payload: dict[str, Any],
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute a zero-motion skill-scoped spatial landmark action locally or over MCP."""
+        _ = session_id
+        if self._robot_runtime is not None:
+            res = await self._robot_runtime.call_tool("landmark_manage", dict(payload))
+            data = dict(res.data) if isinstance(res.data, dict) else {}
+            data.setdefault("ok", res.ok)
+            data.setdefault("message", res.message)
+            return data
+        if self._mcp_client is not None:
+            out = await self._mcp_client.call_tool("landmark_manage", dict(payload))
+            data = dict(out.get("data")) if isinstance(out, dict) and isinstance(out.get("data"), dict) else {}
+            data.setdefault("ok", bool(out.get("ok")) if isinstance(out, dict) else False)
+            data.setdefault("message", str(out.get("message") or "") if isinstance(out, dict) else "")
+            return data
+        return {"ok": False, "message": "未连接机械臂运行时，无法记录空间地标。"}
+
+    async def _try_handle_landmark_or_waypoint_turn(
+        self,
+        clean: str,
+        *,
+        session_id: str,
+        channel: str,
+        teach_active: bool,
+        started_mono: float,
+        emit_fn: Callable[[AgentStreamEvent], Awaitable[None]],
+    ) -> AgentTurnResult | None:
+        """Zero-LLM fast-path for `stage_approach`, named landmark marking, and waypoint teaching entry."""
+        low = clean.lower()
+        compact = re.sub(r"[\s。，、！？!?,.;:：；'\"“”‘’]+", "", low)
+
+        async def _emit_landmark(payload: dict[str, Any]) -> AgentTurnResult:
+            res = await self.invoke_landmark_action(payload, session_id=session_id)
+            reply_text = str(res.get("message") or ("地标操作完成。" if res.get("ok") else "地标操作失败。"))
+            await emit_fn(
+                AgentStreamEvent(
+                    event_type="text_delta",
+                    harness_id="landmark_fast_path",
+                    session_id=session_id,
+                    text=reply_text,
+                )
+            )
+            return self._finalize_turn(
+                session_id=session_id,
+                channel=channel,
+                user_text=clean,
+                harness_id="landmark_fast_path",
+                reply=reply_text,
+                reply_streamed=True,
+                control_mode="teaching" if teach_active else "landmark",
+                tool_calls=[
+                    {
+                        "tool_call_id": f"lm_fast_{payload.get('action', 'op')}",
+                        "tool_name": "landmark_manage",
+                        "args": payload,
+                        "result": res,
+                    }
+                ],
+                intent={"intent_type": "LANDMARK", "route_source": "landmark_fast_path"},
+                started_mono=started_mono,
+            )
+
+        # 1. Explicit waypoint-mode teaching entry ("开启打点示教，教泡咖啡")
+        if not teach_active:
+            m_wp = _WAYPOINT_TEACH_START_RE.search(clean)
+            if m_wp or "start waypoint teaching" in low:
+                raw_goal = (m_wp.group(1) if m_wp and m_wp.group(1) else "").strip()
+                goal_txt = _infer_teach_goal_from_utterance(raw_goal) if raw_goal else "自定义打点编排"
+                action_payload = {"action": "start", "goal": goal_txt, "teach_mode": "waypoint"}
+                res = await self.invoke_teaching_action(action_payload, session_id=session_id)
+                reply_text = str(res.get("message") or "已进入打点编排示教模式，请开始打点。")
+                await emit_fn(
+                    AgentStreamEvent(
+                        event_type="text_delta",
+                        harness_id="teaching_fast_path",
+                        session_id=session_id,
+                        text=reply_text,
+                    )
+                )
+                return self._finalize_turn(
+                    session_id=session_id,
+                    channel=channel,
+                    user_text=clean,
+                    harness_id="teaching_fast_path",
+                    reply=reply_text,
+                    reply_streamed=True,
+                    control_mode="teaching",
+                    tool_calls=[
+                        {
+                            "tool_call_id": "teach_fast_start_waypoint",
+                            "tool_name": "teach_skill",
+                            "args": action_payload,
+                            "result": res,
+                        }
+                    ],
+                    intent={"intent_type": "TEACHING", "route_source": "teaching_fast_path"},
+                    started_mono=started_mono,
+                )
+
+        # 2. Two-point safe approach staging ("记进出预备点" / "记预备点")
+        if any(_match_teach_kw(p, low, compact) for p in _LANDMARK_STAGE_APPROACH_PHRASES):
+            return await _emit_landmark({"action": "stage_approach"})
+
+        # 3. Named 6-DoF landmark marking ("记住这里叫咖啡机出水口" / "打点美式按钮")
+        parsed_lm = _parse_named_landmark_utterance(clean)
+        if parsed_lm is not None:
+            lm_name, lm_kind = parsed_lm
+            return await _emit_landmark({"action": "mark", "name": lm_name, "kind": lm_kind})
+
+        return None
+
     async def _try_handle_drag_mode_turn(
         self,
         clean: str,
@@ -979,6 +1213,39 @@ class AgentGateway:
         if any(p in low or p in compact for p in _TEACH_CANCEL_PHRASES):
             return await _finish_fast({"action": "cancel"})
 
+        # 1.2 End active Mode-2 Tool placeholder block (MUST precede _TEACH_FINISH_EXACT & gripper!)
+        active_tool_blk = teaching_snap.get("active_tool_block")
+        if active_tool_blk and any(_match_teach_kw(p, low, compact) for p in _TOOL_BLOCK_END_PHRASES):
+            return await _finish_fast({"action": "end_tool_step", "step_label": clean})
+
+        # 1.4 Begin Mode-2 Tool placeholder block ("准备用抓取工具抓杯子" / "准备调用 pick_object 抓白色杯子")
+        parsed_tool = _parse_begin_tool_step_utterance(clean)
+        if parsed_tool is not None:
+            t_name, t_params = parsed_tool
+            return await _finish_fast(
+                {
+                    "action": "begin_tool_step",
+                    "tool_name": t_name,
+                    "tool_params": t_params,
+                    "step_label": clean,
+                }
+            )
+
+        # 1.6 Zero-motion two-point approach staging & named skill-scoped landmark marking
+        if any(_match_teach_kw(p, low, compact) for p in _LANDMARK_STAGE_APPROACH_PHRASES):
+            return await _finish_fast({"action": "stage_approach"})
+        parsed_lm = _parse_named_landmark_utterance(clean)
+        if parsed_lm is not None:
+            lm_name, lm_kind = parsed_lm
+            return await _finish_fast(
+                {
+                    "action": "mark_landmark",
+                    "landmark_name": lm_name,
+                    "landmark_kind": lm_kind,
+                    "step_label": clean,
+                }
+            )
+
         # 2. Finish & compile into local learned skill
         if any(p in low or p in compact for p in _TEACH_FINISH_PHRASES) or compact_trimmed in _TEACH_FINISH_EXACT:
             return await _finish_fast({"action": "finish"})
@@ -1168,7 +1435,7 @@ class AgentGateway:
                     started_mono=t0,
                 )
 
-        # 1.5 Active kinesthetic teaching fast-path (gripper / wait / annotation / finish / cancel)
+        # 1.5 Active kinesthetic teaching fast-path (tool placeholders / landmarks / gripper / wait / finish / cancel)
         if teach_active and system_event is None and clean:
             fast_teach = await self._try_handle_active_teaching_turn(
                 clean,
@@ -1180,6 +1447,19 @@ class AgentGateway:
             )
             if fast_teach is not None:
                 return fast_teach
+
+        # 1.55 Spatial landmark marking / stage_approach / waypoint teaching entry (works in drag_mode or idle)
+        if not teach_active and system_event is None and clean:
+            fast_lm = await self._try_handle_landmark_or_waypoint_turn(
+                clean,
+                session_id=session_id,
+                channel=channel,
+                teach_active=False,
+                started_mono=t0,
+                emit_fn=_emit,
+            )
+            if fast_lm is not None:
+                return fast_lm
 
         # 1.6 Unlimited free-drag / zero-gravity mode fast-path (enter / pause / resume / exit)
         if not teach_active and system_event is None and clean:

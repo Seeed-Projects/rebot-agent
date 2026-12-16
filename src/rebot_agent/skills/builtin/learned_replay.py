@@ -122,6 +122,20 @@ class LearnedReplayInput(BaseModel):
         default=None,
         description="可选覆盖本轮回放夹取力度档位（soft 轻柔 / normal 标准 / firm 牢固抓重物）。",
     )
+    segment_ids: list[str] | None = Field(
+        default=None,
+        description="可选仅回放指定的 segment_id 列表（混合工作流分片执行用，自动跳过 tool_call/landmark_move 段）。",
+    )
+    preserve_gripper_state: bool = Field(
+        default=False,
+        description="为 true 时交接期间保持前序 Tool 抓紧的夹爪状态不重置。",
+    )
+    handover_clearance_z_m: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=0.25,
+        description="可选跨 Tool 交接时的安全净空抬升高度（米）；水平跨度较大时先垂直抬升再过渡至分片起点。",
+    )
 
 
 class LearnedReplayOutput(BaseModel):
@@ -524,35 +538,87 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
                 )
                 return False, err_code, rep.message
 
-            # 5. Safe transition to recorded starting joint posture (respects folded clearance!)
-            if traj.start_joints_rad and len(traj.start_joints_rad) == dof:
+            # 5. Select target segments (supports hybrid workflow slicing) & safe transition to slice start posture
+            if params.segment_ids is not None:
+                wanted_ids = {str(sid).strip() for sid in params.segment_ids if str(sid).strip()}
+                selected_segments = [s for s in traj.segments if s.segment_id in wanted_ids]
+            else:
+                selected_segments = list(traj.segments)
+            # Declarative DAG segments (`tool_call`, `landmark_move`) are orchestrated by workflow.json steps
+            selected_segments = [s for s in selected_segments if s.kind in ("motion", "gripper", "wait")]
+
+            start_q_target: list[float] | None = None
+            if params.segment_ids is not None:
+                first_motion = next((s for s in selected_segments if s.kind == "motion"), None)
+                if first_motion is not None:
+                    f0 = max(0, min(int(frames.shape[0]) - 1, int(first_motion.frame_start or 0)))
+                    start_q_target = [float(v) for v in frames[f0, :dof]]
+            elif traj.start_joints_rad and len(traj.start_joints_rad) == dof:
+                start_q_target = list(traj.start_joints_rad)
+
+            if start_q_target is not None and len(start_q_target) == dof:
                 arm_cur = ctx.observation.observe_arm()
                 q_cur = [float(v) for v in arm_cur.joint_positions_rad[:dof]]
-                max_err = max((abs(a - b) for a, b in zip(q_cur, traj.start_joints_rad, strict=True)), default=0.0)
+                max_err = max((abs(a - b) for a, b in zip(q_cur, start_q_target, strict=True)), default=0.0)
                 if max_err > 0.03:
                     if ctx.cancel_event.is_set():
                         return fail(SkillErrorCode.CANCELLED, f"习得技能 '{traj.display_title}' 在起始过渡前已取消。")
+                    # Optional guarded vertical handover clearance lift when bridging across a prior Tool step
+                    if params.handover_clearance_z_m and params.handover_clearance_z_m > 0.005 and max_err > 0.20:
+                        lift_z = float(arm_cur.ee_pose.z) + float(params.handover_clearance_z_m)
+                        if ws_cfg is not None and getattr(ws_cfg, "safe_workspace_bounds", None) is not None:
+                            z_max = float(getattr(ws_cfg.safe_workspace_bounds, "z_max", lift_z))
+                            lift_z = min(lift_z, z_max - 0.01)
+                        if lift_z > float(arm_cur.ee_pose.z) + 0.005:
+                            lift_pose = arm_cur.ee_pose.model_copy(update={"z": round(lift_z, 4)})
+                            lift_cmd = MotionCommand(
+                                command_type=MotionCommandType.MOVE_POSE,
+                                target_pose=lift_pose,
+                                speed_scale=min(0.45, max(0.25, eff_speed)),
+                                metadata={
+                                    "phase": "learned_handover_clearance",
+                                    "skill_name": traj.skill_name,
+                                    "preserve_gripper_state": bool(params.preserve_gripper_state),
+                                },
+                            )
+                            verdict_l, res_l = ctx.safety.execute_guarded_motion(
+                                lift_cmd,
+                                lambda spd, p=lift_pose: ctx.robot.move_pose(
+                                    p, speed_scale=spd, cancel_event=ctx.cancel_event
+                                ),
+                            )
+                            if verdict_l.allowed and res_l is not None and res_l.ok:
+                                first_motion_at = first_motion_at or res_l.first_motion_at
+                            elif ctx.cancel_event.is_set():
+                                return fail(SkillErrorCode.CANCELLED, f"习得技能 '{traj.display_title}' 在交接抬升时已取消。")
+                            else:
+                                warnings.append("跨 Tool 交接抬升净空未适用当前姿态，已直接平滑过渡至分片起点。")
+
                     ok, err_code, msg, t_mot = self._guarded_move_joints(
                         ctx,
-                        list(traj.start_joints_rad),
+                        start_q_target,
                         speed_scale=min(0.65, max(0.30, eff_speed)),
-                        metadata={"phase": "learned_start_transition", "skill_name": traj.skill_name},
+                        metadata={
+                            "phase": "learned_start_transition",
+                            "skill_name": traj.skill_name,
+                            "preserve_gripper_state": bool(params.preserve_gripper_state),
+                        },
                     )
                     first_motion_at = first_motion_at or t_mot
                     if not ok:
                         return fail(err_code, msg)
 
-            # 6. Execute each semantic segment sequentially
+            # 6. Execute each selected semantic segment sequentially
             fps = max(10.0, float(traj.fps))
             last_temp_check = -math.inf
             warned_temp = False
             q_prev = (
-                list(traj.start_joints_rad)
-                if len(traj.start_joints_rad) == dof
+                list(start_q_target)
+                if (start_q_target is not None and len(start_q_target) == dof)
                 else [float(v) for v in ctx.observation.observe_arm().joint_positions_rad[:dof]]
             )
 
-            for seg in traj.segments:
+            for seg in selected_segments:
                 if ctx.cancel_event.is_set():
                     return fail(SkillErrorCode.CANCELLED, f"习得技能 '{traj.display_title}' 已取消。")
 

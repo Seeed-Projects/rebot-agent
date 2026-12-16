@@ -34,15 +34,17 @@ class SkillCatalogItem(BaseModel):
     missing_hardware: list[str] = Field(default_factory=list)
     unavailable_reason: str = ""
     has_workflow: bool = False
+    landmarks_count: int = 0
     backed_tool_name: str | None = None
     backed_skill_id: str | None = None
     editable: bool = False
 
 
 class SkillEntry(SkillCatalogItem):
-    """Full Skill record including SKILL.md body, optional workflow JSON, and resource files."""
+    """Full Skill record including SKILL.md body, optional workflow JSON, landmarks, and resource files."""
 
     body: str = ""
     path: str = ""
     workflow: dict[str, Any] | None = None
+    landmarks: list[dict[str, Any]] = Field(default_factory=list)
     resources: list[str] = Field(default_factory=list)

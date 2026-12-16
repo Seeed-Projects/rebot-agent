@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -41,12 +42,19 @@ class PlanValidator:
         config: AppConfig,
         *,
         skill_alias_resolver: Callable[[str], str] | None = None,
+        native_tool_spec_resolver: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> None:
         self._config = config
         self._skill_alias_resolver = skill_alias_resolver
+        self._native_tool_spec_resolver = native_tool_spec_resolver
 
     def set_skill_alias_resolver(self, resolver: Callable[[str], str] | None) -> None:
         self._skill_alias_resolver = resolver
+
+    def set_native_tool_spec_resolver(
+        self, resolver: Callable[[str], dict[str, Any] | None] | None
+    ) -> None:
+        self._native_tool_spec_resolver = resolver
 
     def validate(
         self,
@@ -115,7 +123,58 @@ class PlanValidator:
 
             skill = registry.get(step.skill_id)
             if skill is None:
-                errors.append(f"Step '{step.step_id}' references unregistered skill '{step.skill_id}'.")
+                native_spec = (
+                    self._native_tool_spec_resolver(step.skill_id)
+                    if self._native_tool_spec_resolver is not None
+                    else None
+                )
+                if native_spec is None:
+                    errors.append(f"Step '{step.step_id}' references unregistered skill '{step.skill_id}'.")
+                    continue
+                if not native_spec.get("allowed_in_workflow", False):
+                    errors.append(
+                        f"Step '{step.step_id}' invokes native tool '{step.skill_id}' which is forbidden inside DAG workflows."
+                    )
+                    continue
+                # Validate references, params, condition & hardware for allowlisted read-only/perception native tool
+                refs = collect_references(step.params)
+                for ref_expr in refs:
+                    ok_ref, ref_msg = validate_reference_syntax(ref_expr)
+                    if not ok_ref:
+                        errors.append(f"Step '{step.step_id}': {ref_msg}")
+                        continue
+                    if ref_expr.startswith("$steps."):
+                        src_sid = ref_expr.split(".")[1]
+                    else:
+                        head = ref_expr.split(".")[0]
+                        src_sid = alias_map.get(head, head)
+                    if src_sid not in step_map and src_sid not in already_done:
+                        errors.append(
+                            f"Step '{step.step_id}' references unknown step/alias '{src_sid}' in '{ref_expr}'."
+                        )
+                validate_fn = native_spec.get("validate_params")
+                if callable(validate_fn) and not is_reference_value(step.params):
+                    ok_p, err_p = validate_fn(step.params)
+                    if not ok_p:
+                        errors.append(f"Step '{step.step_id}': {err_p}")
+                if step.condition:
+                    ok_cond, cond_msg = validate_condition_expression(step.condition)
+                    if not ok_cond:
+                        errors.append(f"Step '{step.step_id}': {cond_msg}")
+                req_hw_native = list(native_spec.get("required_hardware") or [])
+                if world.hardware_profile is not None and req_hw_native:
+                    avail_caps = set(world.hardware_profile.available_capabilities)
+                    unavail_map = world.hardware_profile.unavailable_capabilities
+                    for cap in req_hw_native:
+                        if cap in avail_caps:
+                            continue
+                        info = unavail_map.get(cap) or {}
+                        st = str(info.get("status") or "not_installed")
+                        reason = str(info.get("reason") or f"硬件能力 '{cap}' 当前不可用")
+                        errors.append(
+                            f"Step '{step.step_id}' ({step.skill_id}) requires unavailable hardware "
+                            f"'{cap}' ({st}): {reason}"
+                        )
                 continue
             if not registry.is_enabled(step.skill_id):
                 errors.append(f"Step '{step.step_id}' references disabled skill '{step.skill_id}'.")

@@ -40,6 +40,10 @@ class TeachEvent(BaseModel):
         "explicit_wait",
         "keyframe",
         "visual_anchor",
+        "landmark_mark",
+        "tool_block_start",
+        "tool_block_end",
+        "tool_step",
         "pause",
         "resume",
     ]
@@ -185,9 +189,9 @@ class LearnedSegment(BaseModel):
     """Semantic executable segment produced by DemoSegmenter."""
 
     segment_id: str
-    kind: Literal["motion", "gripper", "wait"]
+    kind: Literal["motion", "gripper", "wait", "tool_call", "landmark_move"]
     title: str
-    segment_role: Literal["transit", "interaction", "gripper", "wait"] = "transit"
+    segment_role: Literal["transit", "interaction", "gripper", "wait", "tool_call", "landmark"] = "transit"
     # Motion segment fields
     frame_start: int | None = None
     frame_end: int | None = None
@@ -202,6 +206,15 @@ class LearnedSegment(BaseModel):
     # Wait / dwell segment fields
     duration_sec: float = 0.0
     param_name: str | None = None  # e.g. "wait_1_sec" (overridable via replay params)
+    # Hybrid Tool call segment fields (Mode-2 placeholder replacement / explicit tool step)
+    tool_name: str | None = None
+    tool_params: dict[str, Any] = Field(default_factory=dict)
+    param_bindings: dict[str, str] = Field(default_factory=dict)
+    preserve_gripper_state: bool = True
+    # Waypoint / skill-scoped spatial landmark move fields
+    landmark_id: str | None = None
+    landmark_name: str | None = None
+    landmark_phase: Literal["approach_then_target", "target", "approach", "retract"] = "approach_then_target"
     # L2 visual anchoring, persistent verbal offset & post-action verification
     anchor_id: str | None = None
     cartesian_bias_m: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
@@ -237,6 +250,7 @@ class LearnedTrajectoryV1(BaseModel):
     keyframes: list[KeyframeAnchor] = Field(default_factory=list)
     safety_check: dict[str, Any] = Field(default_factory=dict)
     # L2 selective visual alignment, post-action verification & optimization history
+    teach_mode: Literal["auto", "trajectory", "waypoint"] = "auto"
     visual_alignment_mode: Literal["auto", "required", "off"] = "auto"
     verify_mode: Literal["auto", "proprioceptive", "vlm", "off"] = "auto"
     default_speed_scale: float | None = Field(default=None, ge=0.1, le=1.0)
@@ -262,6 +276,7 @@ class TeachSessionSnapshot(BaseModel):
     session_id: str | None = None
     state: TeachSessionState = TeachSessionState.IDLE
     mode: Literal["new_skill", "re_teach_segment"] = "new_skill"
+    teach_mode: Literal["auto", "trajectory", "waypoint"] = "auto"
     target_skill_name: str | None = None
     target_segment_id: str | None = None
     goal: str = ""
@@ -271,6 +286,10 @@ class TeachSessionSnapshot(BaseModel):
     events_count: int = 0
     keyframes_count: int = 0
     anchors_count: int = 0
+    landmarks_count: int = 0
+    tool_steps_count: int = 0
+    active_tool_block: dict[str, Any] | None = None
+    has_staged_approach: bool = False
     gripper_open_ratio: float = 1.0
     gripper_compliant: bool = False
     arm_control_mode: str = ""
@@ -294,6 +313,12 @@ class CompiledLearnedSkill(BaseModel):
     motion_segments: int
     gripper_segments: int
     wait_segments: int
+    tool_call_segments: int = 0
+    landmark_segments: int = 0
+    landmarks_saved: int = 0
+    workflow_steps_count: int = 1
+    compiled_style: Literal["l1_trajectory", "hybrid_trajectory_tools", "hybrid_waypoint_tools"] = "l1_trajectory"
+    pending_tools: list[str] = Field(default_factory=list)
     wait_parameters: dict[str, float] = Field(default_factory=dict)
     keyframes_saved: int = 0
     visual_anchors_count: int = 0

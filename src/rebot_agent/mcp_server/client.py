@@ -184,6 +184,13 @@ class RobotMcpClient:
             resp.raise_for_status()
             return dict(resp.json())
 
+    async def get_landmarks(self, *, skill_name: str = "") -> dict[str, Any]:
+        params = {"skill_name": skill_name} if skill_name else None
+        async with httpx.AsyncClient(headers=self._headers(), timeout=10.0) as client:
+            resp = await client.get(f"{self.runtime_base_url}/runtime/landmarks", params=params)
+            resp.raise_for_status()
+            return dict(resp.json())
+
     async def soft_stop_all(self, *, reason: str = "Soft stop") -> dict[str, Any]:
         async with httpx.AsyncClient(headers=self._headers(), timeout=10.0) as client:
             resp = await client.post(

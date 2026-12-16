@@ -3445,6 +3445,8 @@ class ReBotB601Adapter(RobotAdapter):
                         except Exception as exc:
                             logger.debug("B601 pre-switch disable joint%d ignored: %s", idx + 1, exc)
                 if disabled_any:
+                    with self._lock:
+                        self._last_telemetry_at = time.monotonic()
                     time.sleep(0.06)
 
             # 2. Switch control mode with return-value verification & single retry;
@@ -3456,6 +3458,9 @@ class ReBotB601Adapter(RobotAdapter):
                         ok_mode = arm_sdk.arm.mode_mit()
                     else:
                         ok_mode = arm_sdk.arm.mode_pos_vel(vlim=init_vlim)
+                    # Active CAN register write completed without bus disconnect -> refresh telemetry watchdog
+                    with self._lock:
+                        self._last_telemetry_at = time.monotonic()
                     if ok_mode is not False:
                         break
                     logger.warning(
@@ -3468,6 +3473,8 @@ class ReBotB601Adapter(RobotAdapter):
                 arm_sdk.arm.enable()
                 if has_gripper:
                     arm_sdk.gripper.enable()
+                with self._lock:
+                    self._last_telemetry_at = time.monotonic()
 
             if ok_mode is False:
                 raise RuntimeError(f"Damiao arm mode switch to '{target_mode}' failed on one or more joints.")
@@ -3512,6 +3519,8 @@ class ReBotB601Adapter(RobotAdapter):
                         mot = motor_map.get(jname)
                         if mot is not None and callable(getattr(mot, "enable", None)):
                             mot.enable()
+                    with self._lock:
+                        self._last_telemetry_at = time.monotonic()
                     time.sleep(0.05)
                     try:
                         q_all, qd_all, tau_all = arm_sdk.get_state(request_feedback=True)

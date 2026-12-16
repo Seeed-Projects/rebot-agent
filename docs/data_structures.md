@@ -245,11 +245,22 @@ stateDiagram-v2
 
 - **`TeachSessionState` (StrEnum)**：`IDLE | RECORDING | PAUSED | COMPILING | FAILED`
 - **`TeachSampleFrame`**：`t_sec`（单调相对秒）、`joints_rad[6]`、`ee_pose_xyz[3]`、`ee_pose_rpy[3]`、`gripper_open_ratio`、`gripper_holding`、`joint_torques_nm[6]`
-- **`TeachEvent`**：`t_sec`、`kind`（`gripper | annotation | explicit_wait | keyframe | visual_anchor | pause | resume`）、`label`、`payload`
+- **`TeachEvent`**：`t_sec`、`kind`（`gripper | annotation | explicit_wait | keyframe | visual_anchor | landmark_mark | tool_block_start | tool_block_end | tool_step | pause | resume`）、`label`、`payload`
 - **`VisualAnchorSpec`**：L2 前景隔离视觉锚点（`anchor_id`、`role`、`target_segment_ids`、`alignment_strategy`、`target_query`/`target_label`、`ref_bbox_norm`、`ref_fg_polygon_norm`、`ref_hsv_hist`、`ref_image_rel_path`、`ref_joints_rad`、`anchor_quality`、`max_correction_xy_m`/`z_m`/`yaw_deg`、`on_align_failure`）
 - **`PostVerifySpec`**：动作后真实传感闭环验收契约（`check_gripper_holding`、`expected_open_ratio`、`ref_post_image_rel_path`、`verify_prompt`）
 - **`RefinementRecord`**：可回滚优化/微调/单段重教历史条目（`revision_id`、`op_kind`、`summary`、`patch`、`backup_rel_path`）
 - **`KeyframeAnchor`**：`keyframe_id`、`t_sec`、`trigger`、`image_rel_path`（`keyframes/*.jpg`）、`joints_rad`、`ee_pose_base_link`、`gripper_open_ratio`、`calibration_version`、`visual_anchor`（序列化 `VisualAnchorSpec`）
-- **`LearnedSegment`**：`segment_id`、`kind`（`motion | gripper | wait`）、`segment_role`（`transit | interaction | gripper | wait`）、`title`、`frame_start`/`frame_end`、`speed_scale_override`、`gripper_action`/`target_open_ratio`、`duration_sec`/`param_name`、`anchor_id`、`cartesian_bias_m`、`yaw_bias_deg`、`verify_spec`、`annotation`、`keyframe_ids`
-- **`LearnedTrajectoryV1`**：落盘至 `data/skills/learned/<slug>/trajectory.json`（兼容 v1.0 / v1.1），含 `recorded_mode`、`arm_build`、`fps`、`start_joints_rad`、`end_joints_rad`、`wait_parameters`、`segments`、`frames_encoded`、`keyframes`、`visual_alignment_mode`（`auto | required | off`）、`verify_mode`、`default_speed_scale`、`refinement_history`、`safety_check`
-- **`TeachSessionSnapshot`**：`active`、`session_id`、`state`、`mode`（`new_skill | re_teach_segment`）、`target_skill_name`、`target_segment_id`、`goal`、`suggested_name`、`elapsed_sec`、`sample_count`、`events_count`、`keyframes_count`、`anchors_count`、`gripper_open_ratio`、`gripper_compliant`、`arm_control_mode`、`gravity_comp_active`、`last_event`、`recent_annotations`、`last_saved_skill`、`error`
+- **`LearnedSegment`**：`segment_id`、`kind`（`motion | gripper | wait | tool_call | landmark_move`）、`segment_role`（`transit | interaction | gripper | wait | tool_call | landmark`）、`title`、`frame_start`/`frame_end`、`speed_scale_override`、`gripper_action`/`target_open_ratio`、`duration_sec`/`param_name`、`tool_name`/`tool_params`/`param_bindings`/`preserve_gripper_state`、`landmark_id`/`landmark_name`/`landmark_phase`、`anchor_id`、`cartesian_bias_m`、`yaw_bias_deg`、`verify_spec`、`annotation`、`keyframe_ids`
+- **`LearnedTrajectoryV1`**：落盘至 `data/skills/learned/<slug>/trajectory.json`（兼容 v1.0 / v1.1），含 `recorded_mode`、`arm_build`、`teach_mode`（`auto | trajectory | waypoint`）、`fps`、`start_joints_rad`、`end_joints_rad`、`wait_parameters`、`segments`、`frames_encoded`、`keyframes`、`visual_alignment_mode`（`auto | required | off`）、`verify_mode`、`default_speed_scale`、`refinement_history`、`safety_check`
+- **`TeachSessionSnapshot`**：`active`、`session_id`、`state`、`mode`（`new_skill | re_teach_segment`）、`teach_mode`（`auto | trajectory | waypoint`）、`target_skill_name`、`target_segment_id`、`goal`、`suggested_name`、`elapsed_sec`、`sample_count`、`events_count`、`keyframes_count`、`anchors_count`、`landmarks_count`、`tool_steps_count`、`active_tool_block`、`has_staged_approach`、`gripper_open_ratio`、`gripper_compliant`、`arm_control_mode`、`gravity_comp_active`、`last_event`、`recent_annotations`、`last_saved_skill`、`error`
+- **`CompiledLearnedSkill`**：`compiled_style`（`l1_trajectory | hybrid_trajectory_tools | hybrid_waypoint_tools`）、`tool_call_segments`、`landmark_segments`、`landmarks_saved`、`workflow_steps_count`、`pending_tools: list[str]` 等编译回执字段
+
+---
+
+## 12. 技能内空间地标数据模型 (`src/rebot_agent/robot_runtime/landmarks.py`)
+
+- **`SpatialLandmark`**：随对应技能独立存放在 `<skill_dir>/landmarks.json`（或非示教期暂存 `<data_dir>/landmarks_draft.yaml`），严禁跨技能串联覆盖：
+  - 身份与分类：`landmark_id`（ASCII slug）、`name`、`aliases: list[str]`、`kind`（`pose | place_zone | recess_target | press_target | grasp_point | waypoint`）
+  - 精确 6-DoF 目标位姿：`joints_rad: list[float]`、`ee_pose_base_link: {x, y, z, roll, pitch, yaw}`（`base_link` 米/弧度）、`gripper_open_ratio`
+  - 无碰撞安全进出预备位：`approach_joints_rad` / `approach_ee_pose_base_link`（实录双点优先）、`approach_offset_m`（开放桌面类 `place_zone`/`grasp_point` 默认 `[0, 0, 0.08]`，凹槽/按钮类 `recess_target`/`press_target` 默认 `[0, 0, 0]` 防碰撞顶盖）、`retract_offset_m`
+  - Hard Invariant #8 诚实隔离字段：`recorded_mode`（`hardware | simulation`）、`arm_build`（`dm | rs | sim`）、`recorded_adapter`、`calibration_version`、`captured_while_moving`、`notes`、`created_at_wall`、`updated_at_wall`

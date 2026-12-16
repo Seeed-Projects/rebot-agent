@@ -23,6 +23,15 @@ from typing import TYPE_CHECKING, Any, Literal
 from rebot_agent.core.config import AppConfig
 from rebot_agent.core.event_bus import EventBus
 from rebot_agent.hardware.base import MotionCommand, MotionCommandType, RobotAdapter
+from rebot_agent.robot_runtime.landmarks import (
+    LandmarkKind,
+    SkillLandmarkManager,
+    SpatialLandmark,
+    default_approach_offset_for_kind,
+    match_landmark_in_list,
+    resolve_robot_arm_build,
+    slugify_landmark_id,
+)
 from rebot_agent.robot_runtime.teaching.anchor_extractor import (
     RollingCameraFrame,
     VisualAnchorExtractor,
@@ -51,6 +60,7 @@ if TYPE_CHECKING:
     from rebot_agent.calibration.service import CalibrationService
     from rebot_agent.executor.engine import TaskExecutor
     from rebot_agent.robot_runtime.skills.manager import SkillManager
+    from rebot_agent.robot_runtime.tools.registry import ToolRegistry
     from rebot_agent.vision.detectors import UnifiedObjectDetector
     from rebot_agent.vision.fastsam import FastSamSegmenter
 
@@ -84,6 +94,8 @@ class TeachSessionManager:
         semantic_enricher: SemanticEnricher | None = None,
         detector: UnifiedObjectDetector | None = None,
         segmenter: FastSamSegmenter | None = None,
+        landmark_manager: SkillLandmarkManager | None = None,
+        tool_registry: ToolRegistry | None = None,
     ) -> None:
         self._config = config
         self._robot = robot
@@ -97,6 +109,8 @@ class TeachSessionManager:
         self._semantic_enricher = semantic_enricher
         self._detector = detector
         self._segmenter = segmenter
+        self._landmarks = landmark_manager
+        self._tool_registry = tool_registry
         self._optimizer = SkillOptimizer(
             self._skill_manager,
             self._config.teaching,
@@ -106,6 +120,7 @@ class TeachSessionManager:
         self._lock = threading.RLock()
         self._state: TeachSessionState = TeachSessionState.IDLE
         self._session_mode: Literal["new_skill", "re_teach_segment"] = "new_skill"
+        self._teach_mode: Literal["auto", "trajectory", "waypoint"] = "auto"
         self._target_skill_name: str | None = None
         self._target_segment_id: str | None = None
         self._session_id: str | None = None
@@ -119,6 +134,10 @@ class TeachSessionManager:
         self._events: list[TeachEvent] = []
         self._keyframes: list[KeyframeAnchor] = []
         self._keyframe_jpegs: dict[str, bytes] = {}
+        self._session_landmarks: list[SpatialLandmark] = []
+        self._session_staged_approach: dict[str, Any] | None = None
+        self._active_tool_block: dict[str, Any] | None = None
+        self._tool_steps_count: int = 0
         max_roll = max(
             4,
             int(round(float(config.teaching.rolling_camera_hz) * float(config.teaching.rolling_camera_window_sec))),
@@ -142,6 +161,21 @@ class TeachSessionManager:
 
     def set_semantic_enricher(self, enricher: SemanticEnricher | None) -> None:
         self._semantic_enricher = enricher
+
+    def set_landmark_manager(self, landmark_manager: SkillLandmarkManager | None) -> None:
+        self._landmarks = landmark_manager
+
+    def set_tool_registry(self, tool_registry: ToolRegistry | None) -> None:
+        self._tool_registry = tool_registry
+
+    def list_session_landmarks(self) -> list[SpatialLandmark]:
+        with self._lock:
+            return [lm.model_copy(deep=True) for lm in self._session_landmarks]
+
+    def resolve_session_landmark(self, query: str) -> SpatialLandmark | None:
+        with self._lock:
+            hit = match_landmark_in_list(self._session_landmarks, query)
+            return hit.model_copy(deep=True) if hit is not None else None
 
     @property
     def is_active(self) -> bool:
@@ -167,6 +201,7 @@ class TeachSessionManager:
                 session_id=self._session_id if active else None,
                 state=self._state,
                 mode=self._session_mode if active else "new_skill",
+                teach_mode=self._teach_mode if active else "auto",
                 target_skill_name=self._target_skill_name if active else None,
                 target_segment_id=self._target_segment_id if active else None,
                 goal=self._goal if active else "",
@@ -176,6 +211,10 @@ class TeachSessionManager:
                 events_count=len(self._events) if active else 0,
                 keyframes_count=len(self._keyframes) if active else 0,
                 anchors_count=sum(1 for k in self._keyframes if k.trigger == "visual_anchor") if active else 0,
+                landmarks_count=len(self._session_landmarks) if active else 0,
+                tool_steps_count=self._tool_steps_count if active else 0,
+                active_tool_block=dict(self._active_tool_block) if (active and self._active_tool_block) else None,
+                has_staged_approach=bool(self._session_staged_approach is not None) if active else False,
                 gripper_open_ratio=round(self._world.snapshot().gripper_feedback.open_ratio, 3),
                 gripper_compliant=bool(getattr(self._robot, "is_gripper_compliant", False)),
                 arm_control_mode=str(getattr(self._robot, "arm_control_mode", "") or ""),
@@ -199,9 +238,14 @@ class TeachSessionManager:
             self._cam_buf_stop.set()
             self._state = TeachSessionState.IDLE
             self._session_mode = "new_skill"
+            self._teach_mode = "auto"
             self._target_skill_name = None
             self._target_segment_id = None
             self._session_id = None
+            self._session_landmarks = []
+            self._session_staged_approach = None
+            self._active_tool_block = None
+            self._tool_steps_count = 0
             self._last_error = f"示教因安全事件中止（{new_state.value}）：{reason}"
             self._last_event = self._last_error
         self._event_bus.publish_threadsafe(
@@ -417,6 +461,7 @@ class TeachSessionManager:
         *,
         goal: str,
         skill_name: str | None = None,
+        teach_mode: Literal["auto", "trajectory", "waypoint"] = "auto",
         kp: float | None = None,
         kd: float | None = None,
         capture_keyframes: bool | None = None,
@@ -426,6 +471,9 @@ class TeachSessionManager:
             return {"ok": False, "message": "示教功能已在配置中关闭。", "teaching": self.status_snapshot()}
 
         clean_goal = (goal or "").strip() or "自定义示教动作"
+        eff_teach_mode: Literal["auto", "trajectory", "waypoint"] = (
+            teach_mode if teach_mode in ("auto", "trajectory", "waypoint") else "auto"
+        )
         with self._lock:
             if self.is_active:
                 return {
@@ -498,6 +546,7 @@ class TeachSessionManager:
         with self._lock:
             self._state = TeachSessionState.RECORDING
             self._session_mode = "new_skill"
+            self._teach_mode = eff_teach_mode
             self._target_skill_name = None
             self._target_segment_id = None
             self._session_id = sid
@@ -511,10 +560,15 @@ class TeachSessionManager:
             self._events = []
             self._keyframes = []
             self._keyframe_jpegs = {}
+            self._session_landmarks = []
+            self._session_staged_approach = None
+            self._active_tool_block = None
+            self._tool_steps_count = 0
             self._rolling_frames.clear()
             self._kf_seq = 0
             self._last_error = ""
-            self._last_event = f"已开启示教：{clean_goal}"
+            mode_tag = "打点编排示教" if eff_teach_mode == "waypoint" else "示教"
+            self._last_event = f"已开启{mode_tag}：{clean_goal}"
 
         # Record initial sample and start keyframe immediately
         await asyncio.to_thread(self._capture_single_sample_sync)
@@ -529,23 +583,34 @@ class TeachSessionManager:
                 "session_id": sid,
                 "goal": clean_goal,
                 "suggested_name": suggested,
+                "teach_mode": eff_teach_mode,
                 "keep_voice_awake": bool(self._config.teaching.keep_voice_awake_during_teach),
                 "teaching": snap,
             },
             source="teaching_manager",
             priority=80,
         )
+        if eff_teach_mode == "waypoint":
+            prefix = "已先回到停靠位（park）并进入" if parked_before_teach else "已进入"
+            start_msg = (
+                f"{prefix}打点编排示教模式（waypoint），请开始编排「{clean_goal}」："
+                "拖到关键位置说「记住这里叫 XX」（凹槽/按钮可先说「记进出预备点」），"
+                "或说「准备调用某工具 … 好了继续」插入 Tool 步骤，完成后说「教完了」自动生成多步工作流。"
+            )
+        else:
+            start_msg = (
+                f"已先回到折叠停靠位（park）并进入重力补偿示教模式，请开始示范「{clean_goal}」。"
+                if parked_before_teach
+                else f"已在停靠位进入重力补偿示教模式，请开始示范「{clean_goal}」。"
+            )
         return {
             "ok": True,
             "session_id": sid,
             "goal": clean_goal,
             "suggested_name": suggested,
+            "teach_mode": eff_teach_mode,
             "parked_before_teach": parked_before_teach,
-            "message": (
-                f"已先回到折叠停靠位（park）并进入重力补偿示教模式，请开始示范「{clean_goal}」。"
-                if parked_before_teach
-                else f"已在停靠位进入重力补偿示教模式，请开始示范「{clean_goal}」。"
-            ),
+            "message": start_msg,
             "teaching": snap,
         }
 
@@ -687,6 +752,389 @@ class TeachSessionManager:
                 if has_img
                 else f"已记录锚点「{clean_label}」（当前未读到摄像头画面，将仅记录关节位姿）。"
             ),
+            "teaching": snap,
+        }
+
+    # --- Skill-Scoped Spatial Landmark Marking & Mode-2 Tool Placeholder Insertion ---
+
+    async def stage_landmark_approach(self) -> dict[str, Any]:
+        """Stage current arm posture as the two-point safe approach for the next landmark marked in teaching."""
+        with self._lock:
+            if not self.is_active:
+                return {"ok": False, "message": "当前未处于示教模式。", "teaching": self.status_snapshot()}
+        arm = await asyncio.to_thread(self._robot.read_arm_state)
+        staged = {
+            "joints_rad": [round(float(v), 5) for v in arm.joint_positions_rad],
+            "ee_pose_base_link": {
+                "x": round(float(arm.ee_pose.x), 5),
+                "y": round(float(arm.ee_pose.y), 5),
+                "z": round(float(arm.ee_pose.z), 5),
+                "roll": round(float(arm.ee_pose.roll), 5),
+                "pitch": round(float(arm.ee_pose.pitch), 5),
+                "yaw": round(float(arm.ee_pose.yaw), 5),
+            },
+            "captured_while_moving": bool(arm.is_moving),
+            "staged_at_wall": time.time(),
+        }
+        with self._lock:
+            self._session_staged_approach = staged
+            self._last_event = "已暂存双点进出预备位（下一个打点将自动配对）"
+        snap = self.status_snapshot()
+        await self._event_bus.publish("teaching.progress", snap, source="teaching_manager", priority=55)
+        xyz = staged["ee_pose_base_link"]
+        return {
+            "ok": True,
+            "staged_approach": staged,
+            "message": (
+                f"已暂存当前位置为双点进出预备位（{xyz['x']:.3f}, {xyz['y']:.3f}, {xyz['z']:.3f} m）。"
+                "现在请将机械臂推进到目标点并说「记住这里叫 XX」，系统将自动绑定无碰撞进出路径。"
+            ),
+            "teaching": snap,
+        }
+
+    async def mark_landmark(
+        self,
+        *,
+        name: str,
+        kind: LandmarkKind = "pose",
+        aliases: list[str] | None = None,
+        approach_offset_m: list[float] | None = None,
+        retract_offset_m: list[float] | None = None,
+        notes: str = "",
+        overwrite: bool = True,
+        landmark_phase: Literal["approach_then_target", "target", "approach", "retract"] = "approach_then_target",
+    ) -> dict[str, Any]:
+        """Mark a skill-scoped 6-DoF spatial landmark directly inside the active teaching session."""
+        clean_name = (name or "").strip()
+        if not clean_name:
+            return {"ok": False, "message": "地标名称不能为空。", "teaching": self.status_snapshot()}
+        with self._lock:
+            if not self.is_active:
+                return {"ok": False, "message": "当前未处于示教模式。", "teaching": self.status_snapshot()}
+
+        arm = await asyncio.to_thread(self._robot.read_arm_state)
+        grip = await asyncio.to_thread(self._robot.read_gripper_feedback)
+        world_snap = self._world.snapshot()
+
+        with self._lock:
+            staged = self._session_staged_approach
+            self._session_staged_approach = None
+
+        app_joints: list[float] | None = None
+        app_pose: dict[str, float] | None = None
+        if staged is not None:
+            app_joints = [float(v) for v in staged.get("joints_rad") or []] or None
+            raw_p = staged.get("ee_pose_base_link")
+            if isinstance(raw_p, dict):
+                app_pose = {str(k): float(v) for k, v in raw_p.items()}
+
+        eff_offset = (
+            [round(float(v), 4) for v in approach_offset_m[:3]]
+            if approach_offset_m is not None and len(approach_offset_m) >= 3
+            else ([0.0, 0.0, 0.0] if app_joints is not None else default_approach_offset_for_kind(kind))
+        )
+        eff_retract = (
+            [round(float(v), 4) for v in retract_offset_m[:3]]
+            if retract_offset_m is not None and len(retract_offset_m) >= 3
+            else None
+        )
+        now = time.time()
+        lm = SpatialLandmark(
+            landmark_id=slugify_landmark_id(clean_name),
+            name=clean_name,
+            aliases=[str(a).strip() for a in (aliases or []) if str(a).strip()],
+            kind=kind,
+            joints_rad=[round(float(v), 5) for v in arm.joint_positions_rad],
+            ee_pose_base_link={
+                "x": round(float(arm.ee_pose.x), 5),
+                "y": round(float(arm.ee_pose.y), 5),
+                "z": round(float(arm.ee_pose.z), 5),
+                "roll": round(float(arm.ee_pose.roll), 5),
+                "pitch": round(float(arm.ee_pose.pitch), 5),
+                "yaw": round(float(arm.ee_pose.yaw), 5),
+            },
+            gripper_open_ratio=round(float(grip.open_ratio), 3),
+            approach_joints_rad=app_joints,
+            approach_ee_pose_base_link=app_pose,
+            approach_offset_m=eff_offset,
+            retract_offset_m=eff_retract,
+            recorded_mode="simulation" if self._robot.is_simulation else "hardware",
+            arm_build=resolve_robot_arm_build(self._robot, self._world),
+            recorded_adapter=str(getattr(self._robot, "adapter_name", "") or ""),
+            calibration_version=world_snap.calibration_version if world_snap.calibration_valid else None,
+            captured_while_moving=bool(arm.is_moving),
+            notes=(notes or "").strip(),
+            created_at_wall=now,
+            updated_at_wall=now,
+        )
+
+        with self._lock:
+            existing_idx = next(
+                (
+                    idx
+                    for idx, cur in enumerate(self._session_landmarks)
+                    if cur.landmark_id == lm.landmark_id or cur.name == lm.name
+                ),
+                None,
+            )
+            if existing_idx is not None:
+                if not overwrite:
+                    return {
+                        "ok": False,
+                        "message": f"当前示教会话已存在同名地标「{clean_name}」。",
+                        "teaching": self.status_snapshot(),
+                    }
+                prev_lm = self._session_landmarks[existing_idx]
+                lm = lm.model_copy(update={"created_at_wall": prev_lm.created_at_wall, "updated_at_wall": now})
+                self._session_landmarks[existing_idx] = lm
+            else:
+                self._session_landmarks.append(lm)
+
+            t_rel = self._rel_time_locked()
+            self._events.append(
+                TeachEvent(
+                    t_sec=t_rel,
+                    kind="landmark_mark",
+                    label=lm.name,
+                    payload={
+                        "landmark_id": lm.landmark_id,
+                        "name": lm.name,
+                        "kind": lm.kind,
+                        "landmark_phase": landmark_phase,
+                    },
+                )
+            )
+            self._last_event = f"已为本技能打点：{lm.name} ({lm.landmark_id})"
+
+        await asyncio.to_thread(self._capture_single_sample_sync, force=True)
+        await asyncio.to_thread(self._capture_keyframe_sync, trigger="annotation", label=f"地标:{lm.name}")
+        snap = self.status_snapshot()
+        await self._event_bus.publish("teaching.progress", snap, source="teaching_manager", priority=55)
+        app_note = "（已配对双点无碰撞预备位）" if lm.approach_joints_rad else ""
+        xyz = lm.ee_pose_base_link
+        return {
+            "ok": True,
+            "scope": "teaching_session",
+            "landmark": lm.model_dump(),
+            "message": (
+                f"已为当前示教技能记录空间地标「{lm.name}」(`{lm.landmark_id}`){app_note}，"
+                f"末端 ({xyz['x']:.3f}, {xyz['y']:.3f}, {xyz['z']:.3f}) m。"
+            ),
+            "teaching": snap,
+        }
+
+    async def set_landmark_approach(self, name: str) -> dict[str, Any]:
+        """Bind current arm posture as the two-point safe approach for an already-marked session landmark."""
+        clean = (name or "").strip()
+        if not clean:
+            return {"ok": False, "message": "请提供要绑定预备位的地标名称。", "teaching": self.status_snapshot()}
+        with self._lock:
+            if not self.is_active:
+                return {"ok": False, "message": "当前未处于示教模式。", "teaching": self.status_snapshot()}
+            hit = match_landmark_in_list(self._session_landmarks, clean)
+            if hit is None:
+                return {
+                    "ok": False,
+                    "message": f"当前示教会话中未找到地标「{clean}」。",
+                    "teaching": self.status_snapshot(),
+                }
+        arm = await asyncio.to_thread(self._robot.read_arm_state)
+        app_q = [round(float(v), 5) for v in arm.joint_positions_rad]
+        app_p = {
+            "x": round(float(arm.ee_pose.x), 5),
+            "y": round(float(arm.ee_pose.y), 5),
+            "z": round(float(arm.ee_pose.z), 5),
+            "roll": round(float(arm.ee_pose.roll), 5),
+            "pitch": round(float(arm.ee_pose.pitch), 5),
+            "yaw": round(float(arm.ee_pose.yaw), 5),
+        }
+        updated: SpatialLandmark | None = None
+        with self._lock:
+            for idx, cur in enumerate(self._session_landmarks):
+                if cur.landmark_id == hit.landmark_id:
+                    updated = cur.model_copy(
+                        update={
+                            "approach_joints_rad": app_q,
+                            "approach_ee_pose_base_link": app_p,
+                            "updated_at_wall": time.time(),
+                        }
+                    )
+                    self._session_landmarks[idx] = updated
+                    self._last_event = f"已绑定地标「{updated.name}」的双点进出预备位"
+                    break
+        if updated is None:
+            return {"ok": False, "message": f"未找到地标「{clean}」。", "teaching": self.status_snapshot()}
+        snap = self.status_snapshot()
+        await self._event_bus.publish("teaching.progress", snap, source="teaching_manager", priority=55)
+        return {
+            "ok": True,
+            "landmark": updated.model_dump(),
+            "message": f"已将当前位姿绑定为地标「{updated.name}」的双点无碰撞进出预备位。",
+            "teaching": snap,
+        }
+
+    def _is_tool_registered(self, tool_name: str) -> bool:
+        if self._tool_registry is None:
+            return True
+        if self._tool_registry.get(tool_name) is not None:
+            return True
+        canonical = self._tool_registry.resolve_canonical_skill_id(tool_name)
+        return self._tool_registry.get(canonical) is not None
+
+    async def begin_tool_step(
+        self,
+        *,
+        tool_name: str,
+        tool_params: dict[str, Any] | None = None,
+        param_bindings: dict[str, str] | None = None,
+        label: str = "",
+    ) -> dict[str, Any]:
+        """Start a Mode-2 hand-drag placeholder block; raw frames until `end_tool_step` will be auto-cropped."""
+        clean_tool = (tool_name or "").strip()
+        if not clean_tool:
+            return {"ok": False, "message": "开启 Tool 占位段需要提供 `tool_name`。", "teaching": self.status_snapshot()}
+        with self._lock:
+            if not self.is_active:
+                return {"ok": False, "message": "当前未处于示教模式。", "teaching": self.status_snapshot()}
+
+        # Snapshot boundary frame right before placeholder block begins
+        await asyncio.to_thread(self._capture_single_sample_sync, force=True)
+
+        clean_params = dict(tool_params or {})
+        clean_bindings = {
+            str(k).strip(): str(v).strip()
+            for k, v in (param_bindings or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
+        clean_label = (label or "").strip() or f"调用 {clean_tool}"
+        with self._lock:
+            t_rel = self._rel_time_locked()
+            self._events.append(
+                TeachEvent(
+                    t_sec=t_rel,
+                    kind="tool_block_start",
+                    label=clean_label,
+                    payload={
+                        "tool_name": clean_tool,
+                        "tool_params": clean_params,
+                        "param_bindings": clean_bindings,
+                    },
+                )
+            )
+            self._active_tool_block = {
+                "tool_name": clean_tool,
+                "label": clean_label,
+                "started_t_sec": t_rel,
+                "tool_params": clean_params,
+                "param_bindings": clean_bindings,
+            }
+            self._tool_steps_count += 1
+            self._last_event = f"Tool 占位进行中：{clean_label} ({clean_tool})"
+
+        registered = self._is_tool_registered(clean_tool)
+        pending_note = "" if registered else f"（注：`{clean_tool}` 尚未注册，保存时将标为待实装 Tool 步骤）"
+        snap = self.status_snapshot()
+        await self._event_bus.publish("teaching.progress", snap, source="teaching_manager", priority=60)
+        return {
+            "ok": True,
+            "tool_name": clean_tool,
+            "tool_registered": registered,
+            "active_tool_block": dict(self._active_tool_block or {}),
+            "message": (
+                f"已开启 Tool 占位段「{clean_label}」（`{clean_tool}`）{pending_note}。"
+                "请直接手拖完成该过渡示范，期间原始轨迹编译时会自动裁剪替换为 Tool 调用；"
+                "完成后说「夹好了 / 工具步骤结束」继续后续录制。"
+            ),
+            "teaching": snap,
+        }
+
+    async def end_tool_step(self, *, label: str = "") -> dict[str, Any]:
+        """Close the active Mode-2 hand-drag placeholder block and resume normal trajectory recording."""
+        with self._lock:
+            if not self.is_active:
+                return {"ok": False, "message": "当前未处于示教模式。", "teaching": self.status_snapshot()}
+            if self._active_tool_block is None:
+                return {
+                    "ok": False,
+                    "message": "当前没有进行中的 Tool 占位段。",
+                    "teaching": self.status_snapshot(),
+                }
+            active_blk = dict(self._active_tool_block)
+            t_rel = self._rel_time_locked()
+            clean_label = (label or "").strip() or active_blk.get("label") or f"结束 {active_blk['tool_name']}"
+            self._events.append(
+                TeachEvent(
+                    t_sec=t_rel,
+                    kind="tool_block_end",
+                    label=clean_label,
+                    payload={"tool_name": active_blk["tool_name"]},
+                )
+            )
+            self._active_tool_block = None
+            self._last_event = f"已结束 Tool 占位段：{active_blk['label']}，恢复正常录制"
+
+        # Capture clean boundary frame right at handover posture
+        await asyncio.to_thread(self._capture_single_sample_sync, force=True)
+        snap = self.status_snapshot()
+        await self._event_bus.publish("teaching.progress", snap, source="teaching_manager", priority=60)
+        return {
+            "ok": True,
+            "closed_tool_block": active_blk,
+            "message": (
+                f"已结束 Tool 占位段「{active_blk['label']}」（编译时该段手拖帧会自动裁剪为 `{active_blk['tool_name']}` 调用），"
+                "现在可以继续示范下一步了。"
+            ),
+            "teaching": snap,
+        }
+
+    async def insert_tool_step(
+        self,
+        *,
+        tool_name: str,
+        tool_params: dict[str, Any] | None = None,
+        param_bindings: dict[str, str] | None = None,
+        label: str = "",
+    ) -> dict[str, Any]:
+        """Insert a zero-span declarative tool step at the current point (ideal for `waypoint` mode)."""
+        clean_tool = (tool_name or "").strip()
+        if not clean_tool:
+            return {"ok": False, "message": "插入 Tool 步骤需要提供 `tool_name`。", "teaching": self.status_snapshot()}
+        with self._lock:
+            if not self.is_active:
+                return {"ok": False, "message": "当前未处于示教模式。", "teaching": self.status_snapshot()}
+            t_rel = self._rel_time_locked()
+            clean_params = dict(tool_params or {})
+            clean_bindings = {
+                str(k).strip(): str(v).strip()
+                for k, v in (param_bindings or {}).items()
+                if str(k).strip() and str(v).strip()
+            }
+            clean_label = (label or "").strip() or f"调用 {clean_tool}"
+            self._events.append(
+                TeachEvent(
+                    t_sec=t_rel,
+                    kind="tool_step",
+                    label=clean_label,
+                    payload={
+                        "tool_name": clean_tool,
+                        "tool_params": clean_params,
+                        "param_bindings": clean_bindings,
+                    },
+                )
+            )
+            self._tool_steps_count += 1
+            self._last_event = f"已插入 Tool 步骤：{clean_label} ({clean_tool})"
+
+        await asyncio.to_thread(self._capture_single_sample_sync, force=True)
+        registered = self._is_tool_registered(clean_tool)
+        pending_note = "" if registered else f"（注：`{clean_tool}` 尚未注册，将作为待实装 Tool 保存）"
+        snap = self.status_snapshot()
+        await self._event_bus.publish("teaching.progress", snap, source="teaching_manager", priority=55)
+        return {
+            "ok": True,
+            "tool_name": clean_tool,
+            "tool_registered": registered,
+            "message": f"已插入 Tool 步骤「{clean_label}」（`{clean_tool}`）{pending_note}。",
             "teaching": snap,
         }
 
@@ -989,6 +1437,7 @@ class TeachSessionManager:
         description: str | None = None,
         trigger_phrases: list[str] | None = None,
         overwrite: bool = True,
+        compile_mode: Literal["auto", "trajectory", "waypoint"] | None = None,
     ) -> dict[str, Any]:
         """Lock arm, segment & compile demonstration into `data/skills/learned/<slug>/`, and hot-load."""
         with self._lock:
@@ -1006,6 +1455,7 @@ class TeachSessionManager:
         with self._lock:
             sid = self._session_id
             mode = self._session_mode
+            recorded_teach_mode = self._teach_mode
             target_skill = self._target_skill_name
             target_seg = self._target_segment_id
             goal = self._goal
@@ -1015,6 +1465,7 @@ class TeachSessionManager:
             keyframes = list(self._keyframes)
             kf_jpegs = dict(self._keyframe_jpegs)
             rolling = list(self._rolling_frames)
+            session_landmarks = [lm.model_copy(deep=True) for lm in self._session_landmarks]
 
         # Branch A: Partial single-segment re-teach splice into existing skill
         if mode == "re_teach_segment" and target_skill and target_seg:
@@ -1057,7 +1508,7 @@ class TeachSessionManager:
                     "teaching": self.status_snapshot(),
                 }
 
-        # Branch B: Compile brand-new learned skill with selective L2 visual anchor extraction
+        # Branch B: Compile brand-new learned skill (auto-dispatches pure L1 vs multi-step hybrid DAG)
         try:
             world_snap = self._world.snapshot()
             recorded_mode: Literal["hardware", "simulation"] = (
@@ -1065,6 +1516,11 @@ class TeachSessionManager:
             )
             arm_build = _resolve_arm_build(self._robot, self._config)
             target_slug = slugify_skill_name(skill_name or suggested or goal)
+            eff_teach_mode: Literal["auto", "trajectory", "waypoint"] = (
+                compile_mode
+                if compile_mode in ("trajectory", "waypoint")
+                else recorded_teach_mode
+            )
 
             segmenter = DemoSegmenter(self._config.teaching, self._config.hardware.arm_limits)
             traj, seg_warnings = segmenter.segment(
@@ -1078,20 +1534,28 @@ class TeachSessionManager:
                 recorded_adapter=self._robot.adapter_name,
                 arm_build=arm_build,
                 calibration_version=world_snap.calibration_version if world_snap.calibration_valid else None,
+                teach_mode=eff_teach_mode,
             )
 
-            anchor_extractor = VisualAnchorExtractor(
-                self._config.teaching,
-                detector=self._detector,
-                segmenter=self._segmenter,
-            )
-            traj, kf_jpegs, anchor_warnings = await asyncio.to_thread(
-                anchor_extractor.enrich_trajectory,
-                trajectory=traj,
-                keyframe_jpegs=kf_jpegs,
-                rolling_frames=rolling,
-            )
-            seg_warnings.extend(anchor_warnings)
+            # Only invoke legacy L2 wrist-cam visual anchor extractor when user explicitly marked visual_anchor
+            # AND we are not in hybrid tool/waypoint mode. Default simple L1 stays cleanly visual_alignment="off".
+            has_explicit_anchor = any(e.kind == "visual_anchor" for e in events)
+            has_tool_calls = any(s.kind == "tool_call" for s in traj.segments)
+            if has_explicit_anchor and eff_teach_mode != "waypoint" and not has_tool_calls:
+                anchor_extractor = VisualAnchorExtractor(
+                    self._config.teaching,
+                    detector=self._detector,
+                    segmenter=self._segmenter,
+                )
+                traj, kf_jpegs, anchor_warnings = await asyncio.to_thread(
+                    anchor_extractor.enrich_trajectory,
+                    trajectory=traj,
+                    keyframe_jpegs=kf_jpegs,
+                    rolling_frames=rolling,
+                )
+                seg_warnings.extend(anchor_warnings)
+            else:
+                traj = traj.model_copy(update={"visual_alignment_mode": "off"})
 
             compiler = DemoToSkillCompiler(
                 learned_skills_dir=self._skill_manager.learned_skills_dir,
@@ -1110,6 +1574,8 @@ class TeachSessionManager:
                 explicit_triggers=trigger_phrases,
                 overwrite=overwrite,
                 warnings=seg_warnings,
+                landmarks=session_landmarks,
+                available_tool_resolver=self._is_tool_registered,
             )
 
             # Hot-load into SkillManager immediately so next user turn can execute it!
@@ -1118,9 +1584,14 @@ class TeachSessionManager:
             with self._lock:
                 self._state = TeachSessionState.IDLE
                 self._session_mode = "new_skill"
+                self._teach_mode = "auto"
                 self._target_skill_name = None
                 self._target_segment_id = None
                 self._session_id = None
+                self._session_landmarks = []
+                self._session_staged_approach = None
+                self._active_tool_block = None
+                self._tool_steps_count = 0
                 self._last_saved_skill = compiled_dict
                 self._last_event = f"已学会并保存本地技能：{compiled.skill_name}（{compiled.display_title}）"
                 self._last_error = ""
@@ -1135,17 +1606,28 @@ class TeachSessionManager:
                 source="teaching_manager",
                 priority=80,
             )
-            l2_hint = (
-                f"（含 {compiled.visual_anchors_count} 个 L2 视觉锚点，支持目标微移自适应）"
-                if compiled.visual_anchors_count > 0
-                else ""
-            )
+            extra_parts: list[str] = []
+            if compiled.compiled_style == "hybrid_waypoint_tools":
+                extra_parts.append(f"打点编排 {compiled.workflow_steps_count} 步工作流")
+            elif compiled.compiled_style == "hybrid_trajectory_tools":
+                extra_parts.append(f"轨迹+Tool 混合 {compiled.workflow_steps_count} 步工作流")
+            if compiled.landmarks_saved > 0:
+                extra_parts.append(f"含 {compiled.landmarks_saved} 个技能空间地标")
+            if compiled.visual_anchors_count > 0:
+                extra_parts.append(f"含 {compiled.visual_anchors_count} 个 L2 视觉锚点")
+            if compiled.pending_tools:
+                extra_parts.append(f"待实装 Tool: {', '.join(compiled.pending_tools)}")
+            hint = f"（{'，'.join(extra_parts)}）" if extra_parts else ""
             return {
                 "ok": True,
                 "skill": compiled_dict,
                 "message": (
-                    f"好了，我已经学会「{compiled.display_title}」{l2_hint}，并且把它保存在本地 skill（{compiled.skill_name}）了，"
-                    "下次你可以直接让我完成这个任务咯，现在你可以试试。"
+                    f"好了，我已经学会「{compiled.display_title}」{hint}，并且把它保存在本地 skill（{compiled.skill_name}）了，"
+                    + (
+                        "待对应 Tool 注册上线后即可运行。"
+                        if compiled.pending_tools
+                        else "下次你可以直接让我完成这个任务咯，现在你可以试试。"
+                    )
                 ),
                 "teaching": self.status_snapshot(),
             }
@@ -1153,7 +1635,12 @@ class TeachSessionManager:
             logger.warning("Failed to compile taught demonstration '%s': %s", goal, exc)
             with self._lock:
                 self._state = TeachSessionState.IDLE
+                self._teach_mode = "auto"
                 self._session_id = None
+                self._session_landmarks = []
+                self._session_staged_approach = None
+                self._active_tool_block = None
+                self._tool_steps_count = 0
                 self._last_error = str(exc)
                 self._last_event = f"示教保存失败：{exc}"
             await self._event_bus.publish(
@@ -1178,6 +1665,7 @@ class TeachSessionManager:
             goal = self._goal
             self._state = TeachSessionState.IDLE
             self._session_mode = "new_skill"
+            self._teach_mode = "auto"
             self._target_skill_name = None
             self._target_segment_id = None
             self._session_id = None
@@ -1185,6 +1673,10 @@ class TeachSessionManager:
             self._events = []
             self._keyframes = []
             self._keyframe_jpegs = {}
+            self._session_landmarks = []
+            self._session_staged_approach = None
+            self._active_tool_block = None
+            self._tool_steps_count = 0
             self._rolling_frames.clear()
             self._last_event = f"已取消示教（{reason}）" if was_active else self._last_event
         await self._event_bus.publish(

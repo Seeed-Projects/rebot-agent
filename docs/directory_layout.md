@@ -47,9 +47,10 @@ src/rebot_agent/
 │   └── runtime.py             # AgentRuntime 一体化组合 Facade（装配 RobotRuntime + MCP + Gateway + Channels）
 │
 ├── robot_runtime/             # [统一设备侧运行时 · 零 Web / 零 Agent 依赖]
-│   ├── runtime.py             # 无前端 RobotRuntime（硬件/安全/世界/标定/HardwareProfile/Tool/Skill/DAG 执行器）
+│   ├── runtime.py             # 无前端 RobotRuntime（硬件/安全/世界/标定/HardwareProfile/SkillLandmark/Tool/Skill/DAG 执行器）
 │   ├── lease.py               # ControlLeaseManager（独占控制租约 + Epoch 围栏仲裁）
 │   ├── hardware_profile.py    # HardwareProfileManager（实际外设装配清单、USB探测、能力评估、动态门控与持久化）
+│   ├── landmarks.py           # SkillLandmarkManager & SpatialLandmark（技能内 <skill_dir>/landmarks.json、双点预备位与草稿吸收）
 │   ├── tools/                 # 原子工具与能力管理（严禁暴露 reset_safety）
 │   │   ├── models.py          # ToolSpec（含 required_hardware / optional_hardware）、ToolExecutionMode、ToolCallResult
 │   │   ├── registry.py        # ToolRegistry（原生工具 + SkillRegistry 自动热同步 + 按硬件可见性策略裁剪）
@@ -58,25 +59,26 @@ src/rebot_agent/
 │   │   ├── camera_tools.py    # camera_capture（实时抓拍 JPEG + MCP 原生 ImageContent + 本地快照保存）
 │   │   ├── vision_tools.py    # vision_detect（YuNet/YOLO/VLM 三级检测）& vision_segment（FastSAM 实例分割）
 │   │   ├── tracking_tools.py  # tracking_control（无锁实时跟拍构图/距离/换目标/暂停/停止）
-│   │   ├── teach_tools.py     # teach_skill（L1/L2 拖动示教录制、视觉锚点、局部重教、技能优化/微调/回滚）
+│   │   ├── landmark_tools.py  # landmark_manage（零运动 6-DoF 空间打点、双点预备位与草稿/技能地标管理）
+│   │   ├── teach_tools.py     # teach_skill（auto/waypoint 示教分流、技能打点、方式2 Tool 占位、局部重教、优化/微调/回滚）
 │   │   ├── drag_tools.py      # drag_mode（不限时自由拖拽/零重力、重物 0.5s 称重与防上飘负载补偿）
 │   │   ├── task_tools.py      # task_control（status / list / pause / resume / cancel / confirm / soft_stop）
 │   │   ├── plan_tools.py      # plan_execute（submit / replace_remaining）
-│   │   ├── skill_tools.py     # skill_manage（list / load / read_resource / run_workflow）
+│   │   ├── skill_tools.py     # skill_manage（list / load / read_resource / run_workflow / save_workflow / delete）
 │   │   ├── memory_tools.py    # memory_manage（read / save / delete）
 │   │   └── builtin_tools.py   # 聚合注册入口
-│   ├── teaching/              # 拖动示教自学习、L2 视觉锚点提取与技能优化/版本管理子系统
-│   │   ├── models.py          # TeachSessionSnapshot、TeachSegment、VisualAnchorSpec、LearnedSkillArtifact、SkillRefineRequest
+│   ├── teaching/              # 技能自学习、方式2占位裁剪、三态混合编译与持续优化子系统（详见 docs/skill_self_learning.md）
+│   │   ├── models.py          # TeachSessionSnapshot、TeachEvent、LearnedSegment(含 tool_call/landmark_move)、LearnedTrajectoryV1、CompiledLearnedSkill
 │   │   ├── codec.py           # 25Hz 轨迹帧二进制压缩编解码（防 JSON 膨胀）与安全读取
-│   │   ├── segmenter.py       # 速度/夹爪/标注驱动自动分段（trajectory / gripper / wait / visual_align）
-│   │   ├── anchor_extractor.py # L2 抓取前悬停帧检索、FastSAM 前景掩码分割与多尺度特征锚点提取
-│   │   ├── compiler.py        # 编译生成 SKILL.md + workflow.json + skill.json + keyframes/ 并触发热加载
-│   │   ├── optimizer.py       # TrajectoryOptimizer（RDP 保形抽稀 + Minimum-Jerk 平滑、增量微调与 revisions/ 回滚）
-│   │   └── manager.py         # TeachSessionManager（25Hz 采样 + 2Hz 环形视觉缓冲 + 安全停靠切 MIT + 单段重教）
-│   └── skills/                # 渐进式 SKILL.md + 自包含垂类技能包 + workflow.json + 插件统一管理
-│       ├── models.py          # SkillCatalogItem（含 required_hardware / available / missing_hardware）、SkillDocEntry
+│   │   ├── segmenter.py       # DemoSegmenter（方式2 Tool 占位自动裁剪、夹爪/等待切分、waypoint 零轨迹分段与软限位预检）
+│   │   ├── anchor_extractor.py # （可选显式启用）L2 抓取前悬停帧检索、FastSAM 前景掩码分割与多尺度特征锚点提取
+│   │   ├── compiler.py        # DemoToSkillCompiler（纯 L1 / 轨迹+Tool / 纯打点+Tool 三态编译 + landmarks.json + pending_tools 提示）
+│   │   ├── optimizer.py       # SkillOptimizer（RDP 保形抽稀 + Minimum-Jerk 平滑、增量微调与 revisions/ 回滚）
+│   │   └── manager.py         # TeachSessionManager（25Hz 采样 + 会话地标/Tool 占位管理 + 安全停靠切 MIT + 单段重教）
+│   └── skills/                # 渐进式 SKILL.md + 自包含垂类技能包 + 混合 workflow.json + landmarks.json + 插件统一管理
+│       ├── models.py          # SkillCatalogItem（含 required_hardware / available / landmarks_count）、SkillEntry
 │       ├── loader.py          # 自包含垂类包隔离命名空间加载器 (`_rebot_skill_pkg.<name>`) 与 AST 安全审计门禁
-│       └── manager.py         # SkillManager（目录扫描、自包含 BaseSkill 热发现/注册、传递硬件依赖推导、资源白名单隔离、工作流转 DAG）
+│       └── manager.py         # SkillManager（目录扫描、静态工作流/地标校验、save_workflow、资源隔离、工作流转 DAG）
 │
 ├── mcp_server/                # [独立 Robot MCP Server & 跨进程客户端]
 │   ├── auth.py                # McpTokenManager（临时会话 Token + 外部 SHA-256 哈希 Token 持久化）
@@ -124,12 +126,13 @@ src/rebot_agent/
 │   ├── kinematics.py          # 相机-末端近似几何/免标定 Jacobian 步进与安全位姿限幅
 │   └── visual_anchor.py       # L2 抗背景变化前景视觉锚点匹配、目标存在性判别与免标定对准伺服
 ├── skills/                    # [底层 BaseSkill SDK、ObservationAdapter、.zip AST 审计包管理与 Remote Hub]
-│   ├── builtin/               # 6 大底座原语技能（实机 & 仿真通用；垂类自包含技能包见仓库顶层 skills/builtin/）
-│   │   ├── arm.py             # arm.control -> arm_control（home / park / look_desk / look_forward / move_relative / move_joints / move_to_pose）
+│   ├── builtin/               # 7 大底座原语技能（实机 & 仿真通用；垂类自包含技能包见仓库顶层 skills/builtin/）
+│   │   ├── arm.py             # arm.control -> arm_control（home / park / look_desk / look_forward / move_relative / move_joints / move_to_pose / goto_landmark）
 │   │   ├── gripper.py         # gripper.control -> gripper_control（open / close / half / set + grip_force: soft/normal/firm 力控档位）
+│   │   ├── timing.py          # timing.wait -> wait_for（50ms 级可取消标准等待原语）
 │   │   ├── interaction.py     # interaction.control -> interaction_control（turn_to_speaker / get_sound_direction）
 │   │   ├── vision.py          # vision.inspect -> vision_inspect（USB 摄像头抓拍 + VLM 识图 / 桌面观测）
-│   │   ├── learned_replay.py  # learned.replay -> replay_learned_skill（L1/L2 习得技能回放、视觉锚点对准与仿真/真机安全隔离）
+│   │   ├── learned_replay.py  # learned.replay -> replay_learned_skill（全量/segment_ids 分片回放、交接保夹持与仿真/真机安全隔离）
 │   │   └── tracking/          # tracking.nanotrack -> track_visual_target（真实 ONNX NanoTrack 眼在手上伺服）
 │   └── simulation/            # 仅在仿真模式 (is_simulation=True) 注册的 3D 取放模拟技能
 │       └── pick_place.py      # sim.locate_object / sim.pick_object / sim.place_object
@@ -158,7 +161,7 @@ web/src/
     ├── AgentPage.tsx          # 2. Agent 与 MCP（Harness 切换 | 模型池 | MCP 与 6 段 Context | 持久化记忆 MEMORY.md 4 子页）
     ├── ModelsPage.tsx         #    └ 嵌入 AgentPage 子页的模型池组件（按当前 Harness 动态标注作用范围）
     ├── VoicePage.tsx          # 3. 语音服务（VoiceChannel / ReSpeaker / STT / TTS / 唤醒词）
-    ├── SkillsPage.tsx         # 4. 工具与技能（原子工具含硬件依赖/MCP隐藏态 / 拖动示教与习得技能优化·微调·回滚 / SKILL.md / .zip 插件）
+    ├── SkillsPage.tsx         # 4. 工具与技能（原子工具 / auto·waypoint 示教与 Tool 占位 / 技能内 landmarks.json / 混合 DAG 视图 / 优化回滚 / .zip 插件）
     ├── CalibrationPage.tsx    # 5. 相机标定
     ├── TasksPage.tsx          # 6. 任务管理（DAG 步骤与状态）
     ├── PlaygroundPage.tsx     # 7. 交互调试（SSE 流式回复、Tool Call 卡片、控制模式徽章）
@@ -177,7 +180,8 @@ web/src/
 | `data/hardware_profile_custom.yaml` | 运行时热持久化 | **否** | 实际硬件外设装配清单与自定义外设覆盖（含安装状态、安全关键标识与提供能力） |
 | `data/memory/MEMORY.md` | 运行时热持久化 | **否** | 人类可读/可直接编辑的跨 Harness 持久化记忆（用户偏好、桌面物品习惯、操作教训；自动脱敏零密钥） |
 | `data/mcp_tokens.yaml` | 运行时热持久化 | **否** | 外部 MCP Token 的 SHA-256 哈希元数据（**严禁落盘明文 Token**） |
-| `data/skills/{custom,learned}/` | 运行时热持久化 | **否** | 用户新建及拖动示教习得技能包（`SKILL.md`、`workflow.json`、`skill.json`、`keyframes/`、`revisions/`） |
+| `data/skills/{custom,learned}/` | 运行时热持久化 | **否** | 用户对话编排与示教习得技能包（`SKILL.md`、`workflow.json`、`trajectory.json`、`landmarks.json`、`keyframes/`、`revisions/`） |
+| `data/landmarks_draft.yaml` | 运行时热持久化 | **否** | 非示教态（如自由拖拽）临时暂存的 6-DoF 草稿空间地标，创建新技能时由 `save_workflow` 自动打包迁入 `<skill_dir>/landmarks.json` |
 | `data/secrets.enc` & `.master_key` | 运行时生成 | **否** | Fernet 加密密钥库（严禁提交或泄露） |
 | `data/{workspace_desk,models,voice}_custom.yaml` | 运行时热持久化 | **否** | 桌面布局、模型路由、语音设备自定义覆盖 |
 | `data/rebot_agent.db` | 运行时生成 | **否** | SQLite WAL 持久化数据库 |
