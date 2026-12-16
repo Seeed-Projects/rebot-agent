@@ -55,6 +55,14 @@ export const SkillsPage: React.FC = () => {
   const [teachStepLabel, setTeachStepLabel] = useState("");
   const [teachWaitSec, setTeachWaitSec] = useState("5");
   const [teachBusy, setTeachBusy] = useState(false);
+  const [refineSegId, setRefineSegId] = useState("");
+  const [refineDxCm, setRefineDxCm] = useState("0");
+  const [refineDyCm, setRefineDyCm] = useState("0");
+  const [refineDzCm, setRefineDzCm] = useState("0");
+  const [refineYawDeg, setRefineYawDeg] = useState("0");
+  const [refineSpeed, setRefineSpeed] = useState("");
+  const [refineTrigger, setRefineTrigger] = useState("");
+  const [optBusy, setOptBusy] = useState(false);
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [selected, setSelected] = useState<SkillItem | null>(null);
   const [paramsText, setParamsText] = useState("{}");
@@ -622,7 +630,11 @@ export const SkillsPage: React.FC = () => {
                     <>
                       <span>·</span>
                       <span className="text-emerald-300">
-                        {teachStatus.arm_control_mode === "mit" ? "MIT 无缝" : teachStatus.arm_control_mode}
+                        {teachStatus.arm_control_mode === "mit"
+                          ? "MIT 重力补偿"
+                          : teachStatus.arm_control_mode === "posvel"
+                            ? "位置模式 POS_VEL"
+                            : teachStatus.arm_control_mode}
                       </span>
                     </>
                   )}
@@ -686,6 +698,20 @@ export const SkillsPage: React.FC = () => {
                     className="rounded-lg bg-sky-600/80 px-2.5 py-1 text-[11px] text-white hover:bg-sky-500 disabled:opacity-40"
                   >
                     打步骤标
+                  </button>
+                  <button
+                    disabled={teachBusy}
+                    onClick={() =>
+                      void runTeachOp(
+                        () => api.teachingMarkAnchor(teachStepLabel.trim() || "视觉锚点", teachStepLabel.trim()),
+                        "记录视觉锚点失败",
+                        () => setTeachStepLabel("")
+                      )
+                    }
+                    className="rounded-lg bg-violet-600/80 px-2.5 py-1 text-[11px] text-white hover:bg-violet-500 disabled:opacity-40"
+                    title="在抓物/按键前 15~20cm 悬停位抓拍清晰前景参考图作为 L2 视觉锚点"
+                  >
+                    记录视觉锚点
                   </button>
                   <input
                     value={teachWaitSec}
@@ -869,45 +895,334 @@ export const SkillsPage: React.FC = () => {
                   {selectedDoc.body}
                 </pre>
                 {selectedDoc.trajectory_summary && (
-                  <div className="rounded-lg border border-indigo-500/30 bg-indigo-950/15 p-3 space-y-2">
+                  <div className="rounded-lg border border-indigo-500/30 bg-indigo-950/15 p-3 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                       <span className="font-semibold text-indigo-200">
-                        习得轨迹分段结构（{selectedDoc.trajectory_summary.segments?.length || 0} 段 ·{" "}
+                        L2 视觉锚定与技能优化工作台（{selectedDoc.trajectory_summary.segments?.length || 0} 段 ·{" "}
                         {selectedDoc.trajectory_summary.total_duration_sec ?? 0}s）
                       </span>
-                      <span className="font-mono text-[10px] text-slate-400">
-                        mode={selectedDoc.trajectory_summary.recorded_mode || "unknown"} · build=
-                        {selectedDoc.trajectory_summary.arm_build || "sim"}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                        <span
+                          className={`rounded border px-1.5 py-0.5 ${
+                            selectedDoc.trajectory_summary.visual_alignment_mode &&
+                            selectedDoc.trajectory_summary.visual_alignment_mode !== "off"
+                              ? "border-violet-500/40 bg-violet-500/15 text-violet-200"
+                              : "border-slate-700 bg-slate-900 text-slate-400"
+                          }`}
+                        >
+                          视觉对准: {selectedDoc.trajectory_summary.visual_alignment_mode || "off"}
+                        </span>
+                        <span className="text-slate-400">
+                          mode={selectedDoc.trajectory_summary.recorded_mode || "unknown"} · build=
+                          {selectedDoc.trajectory_summary.arm_build || "sim"}
+                        </span>
+                      </div>
                     </div>
+
+                    {/* Quick Optimization & Rollback Toolbar */}
+                    <div className="flex flex-wrap items-center gap-2 border-y border-indigo-500/20 py-2">
+                      <button
+                        disabled={optBusy}
+                        onClick={async () => {
+                          setOptBusy(true);
+                          try {
+                            const r = await api.optimizeLearnedSkill(selectedDoc.name, {
+                              mode: "simplify_transit",
+                              drop_short_waits_sec: 2.2,
+                            });
+                            setBanner({ kind: "ok", text: r.message });
+                            await handleOpenDoc(selectedDoc.name);
+                            await loadToolsAndDocs();
+                          } catch (err) {
+                            setBanner({ kind: "err", text: `轨迹净化失败：${String(err)}` });
+                          } finally {
+                            setOptBusy(false);
+                          }
+                        }}
+                        className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+                        title="仅对自由转移段执行 RDP 保形化简 + Minimum-Jerk 平滑，并清理短犹豫停顿，保留精细抓取段"
+                      >
+                        一键净化平滑轨迹
+                      </button>
+                      <button
+                        disabled={optBusy}
+                        onClick={async () => {
+                          const nextMode =
+                            selectedDoc.trajectory_summary?.visual_alignment_mode === "off" ? "auto" : "off";
+                          setOptBusy(true);
+                          try {
+                            const r = await api.refineLearnedSkill(selectedDoc.name, {
+                              visual_alignment_mode: nextMode,
+                            });
+                            setBanner({ kind: "ok", text: r.message });
+                            await handleOpenDoc(selectedDoc.name);
+                            await loadToolsAndDocs();
+                          } catch (err) {
+                            setBanner({ kind: "err", text: `切换视觉模式失败：${String(err)}` });
+                          } finally {
+                            setOptBusy(false);
+                          }
+                        }}
+                        className="rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                      >
+                        {selectedDoc.trajectory_summary.visual_alignment_mode === "off"
+                          ? "开启 L2 视觉对准"
+                          : "切回纯 L1（关视觉）"}
+                      </button>
+                      {(selectedDoc.trajectory_summary.refinement_history?.length || 0) > 0 && (
+                        <button
+                          disabled={optBusy}
+                          onClick={async () => {
+                            setOptBusy(true);
+                            try {
+                              const r = await api.rollbackLearnedSkill(selectedDoc.name);
+                              setBanner({ kind: "ok", text: r.message });
+                              await handleOpenDoc(selectedDoc.name);
+                              await loadToolsAndDocs();
+                            } catch (err) {
+                              setBanner({ kind: "err", text: `撤销优化失败：${String(err)}` });
+                            } finally {
+                              setOptBusy(false);
+                            }
+                          }}
+                          className="rounded-lg bg-amber-600/20 px-2.5 py-1 text-[11px] text-amber-200 hover:bg-amber-600/35 disabled:opacity-40"
+                        >
+                          撤销上次优化 ({selectedDoc.trajectory_summary.refinement_history?.length})
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Segments List with Single-Segment Re-Teach & Delete Wait */}
                     {selectedDoc.trajectory_summary.segments && selectedDoc.trajectory_summary.segments.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
+                      <div className="space-y-1">
                         {selectedDoc.trajectory_summary.segments.map((seg, idx) => (
-                          <span
+                          <div
                             key={seg.segment_id || idx}
-                            className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-200"
+                            className="flex flex-wrap items-center justify-between gap-1.5 rounded border border-slate-800 bg-slate-950/70 px-2 py-1 text-[10px] text-slate-200"
                           >
-                            {idx + 1}. [{seg.kind}] {seg.title}
-                            {seg.param_name ? ` (${seg.param_name})` : ""}
-                          </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-slate-400">#{idx + 1}</span>
+                              <span className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[9px] text-sky-300">
+                                {seg.kind === "motion" ? seg.segment_role || "transit" : seg.kind}
+                              </span>
+                              <span className="font-medium">{seg.title}</span>
+                              {seg.duration_sec !== undefined && (
+                                <span className="text-slate-400">{seg.duration_sec}s</span>
+                              )}
+                              {seg.anchor_id && (
+                                <span className="rounded bg-violet-500/20 px-1 py-0.5 text-[9px] text-violet-200">
+                                  锚点 {seg.anchor_id}
+                                </span>
+                              )}
+                              {seg.speed_scale_override && (
+                                <span className="rounded bg-sky-500/15 px-1 py-0.5 text-[9px] text-sky-200">
+                                  {seg.speed_scale_override}x
+                                </span>
+                              )}
+                              {seg.cartesian_bias_m &&
+                                seg.cartesian_bias_m.some((v) => Math.abs(v) > 1e-4) && (
+                                  <span className="rounded bg-emerald-500/15 px-1 py-0.5 font-mono text-[9px] text-emerald-200">
+                                    Δ[
+                                    {seg.cartesian_bias_m.map((v) => `${(v * 100).toFixed(1)}`).join(",")}
+                                    ]cm
+                                  </span>
+                                )}
+                            </div>
+                            <div className="flex items-center gap-1">
+                              {seg.kind === "motion" && (
+                                <>
+                                  <button
+                                    disabled={optBusy}
+                                    onClick={() => setRefineSegId(seg.segment_id)}
+                                    className="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] text-slate-300 hover:bg-slate-700"
+                                  >
+                                    选中微调
+                                  </button>
+                                  <button
+                                    disabled={teachBusy || Boolean(teachStatus?.active)}
+                                    onClick={() =>
+                                      void runTeachOp(
+                                        () => api.teachingReteachSegment(selectedDoc.name, seg.segment_id),
+                                        "启动单段重教失败"
+                                      )
+                                    }
+                                    className="rounded bg-indigo-600/30 px-1.5 py-0.5 text-[9px] text-indigo-200 hover:bg-indigo-600/50 disabled:opacity-40"
+                                    title="安全移至该段起点锁稳，待手扶确认后仅重教这一段"
+                                  >
+                                    重教此段
+                                  </button>
+                                </>
+                              )}
+                              {seg.kind === "wait" && (
+                                <button
+                                  disabled={optBusy}
+                                  onClick={async () => {
+                                    setOptBusy(true);
+                                    try {
+                                      const r = await api.refineLearnedSkill(selectedDoc.name, {
+                                        delete_segment_id: seg.segment_id,
+                                      });
+                                      setBanner({ kind: "ok", text: r.message });
+                                      await handleOpenDoc(selectedDoc.name);
+                                      await loadToolsAndDocs();
+                                    } catch (err) {
+                                      setBanner({ kind: "err", text: `删除等待段失败：${String(err)}` });
+                                    } finally {
+                                      setOptBusy(false);
+                                    }
+                                  }}
+                                  className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[9px] text-rose-300 hover:bg-rose-500/35"
+                                >
+                                  删此停顿
+                                </button>
+                              )}
+                            </div>
+                          </div>
                         ))}
                       </div>
                     )}
+
+                    {/* Incremental Refinement Form (XYZ cm / Yaw / Speed / Trigger) */}
+                    <div className="rounded border border-slate-800 bg-slate-950/60 p-2 space-y-1.5 text-[10px]">
+                      <div className="text-slate-300 font-medium">
+                        增量微调（免重录，目标段：{refineSegId || "全部运动段"}）
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <label className="text-slate-400">
+                          ΔX(cm)
+                          <input
+                            type="number"
+                            step="0.5"
+                            value={refineDxCm}
+                            onChange={(e) => setRefineDxCm(e.target.value)}
+                            className="ml-1 w-14 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                          />
+                        </label>
+                        <label className="text-slate-400">
+                          ΔY(cm)
+                          <input
+                            type="number"
+                            step="0.5"
+                            value={refineDyCm}
+                            onChange={(e) => setRefineDyCm(e.target.value)}
+                            className="ml-1 w-14 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                          />
+                        </label>
+                        <label className="text-slate-400">
+                          ΔZ(cm)
+                          <input
+                            type="number"
+                            step="0.5"
+                            value={refineDzCm}
+                            onChange={(e) => setRefineDzCm(e.target.value)}
+                            className="ml-1 w-14 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                          />
+                        </label>
+                        <label className="text-slate-400">
+                          偏航(°)
+                          <input
+                            type="number"
+                            step="1"
+                            value={refineYawDeg}
+                            onChange={(e) => setRefineYawDeg(e.target.value)}
+                            className="ml-1 w-12 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                          />
+                        </label>
+                        <label className="text-slate-400">
+                          速度
+                          <input
+                            type="number"
+                            step="0.05"
+                            min="0.1"
+                            max="1.0"
+                            placeholder="如 0.5"
+                            value={refineSpeed}
+                            onChange={(e) => setRefineSpeed(e.target.value)}
+                            className="ml-1 w-14 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-slate-100"
+                          />
+                        </label>
+                        <input
+                          value={refineTrigger}
+                          onChange={(e) => setRefineTrigger(e.target.value)}
+                          placeholder="新增触发语（可选）"
+                          className="w-28 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-100"
+                        />
+                        <button
+                          disabled={optBusy}
+                          onClick={async () => {
+                            const dx = (Number(refineDxCm) || 0) / 100;
+                            const dy = (Number(refineDyCm) || 0) / 100;
+                            const dz = (Number(refineDzCm) || 0) / 100;
+                            const yaw = Number(refineYawDeg) || 0;
+                            const spd = refineSpeed.trim() ? Number(refineSpeed) : null;
+                            const payload: Parameters<typeof api.refineLearnedSkill>[1] = {
+                              segment_target: refineSegId || null,
+                            };
+                            if (Math.abs(dx) > 1e-5 || Math.abs(dy) > 1e-5 || Math.abs(dz) > 1e-5) {
+                              payload.offset_xyz_m = [dx, dy, dz];
+                            }
+                            if (Math.abs(yaw) > 1e-3) {
+                              payload.offset_yaw_deg = yaw;
+                            }
+                            if (spd !== null && !Number.isNaN(spd)) {
+                              if (refineSegId) payload.segment_speed_scale = spd;
+                              else payload.default_speed_scale = spd;
+                            }
+                            if (refineTrigger.trim()) {
+                              payload.add_trigger_phrases = [refineTrigger.trim()];
+                            }
+                            setOptBusy(true);
+                            try {
+                              const r = await api.refineLearnedSkill(selectedDoc.name, payload);
+                              setBanner({ kind: "ok", text: r.message });
+                              setRefineDxCm("0");
+                              setRefineDyCm("0");
+                              setRefineDzCm("0");
+                              setRefineYawDeg("0");
+                              setRefineSpeed("");
+                              setRefineTrigger("");
+                              await handleOpenDoc(selectedDoc.name);
+                              await loadToolsAndDocs();
+                            } catch (err) {
+                              setBanner({ kind: "err", text: `保存微调失败：${String(err)}` });
+                            } finally {
+                              setOptBusy(false);
+                            }
+                          }}
+                          className="rounded bg-emerald-600 px-2 py-0.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+                        >
+                          应用微调
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Keyframes Gallery with L2 Visual Anchor Badges */}
                     {selectedDoc.trajectory_summary.keyframes &&
                       selectedDoc.trajectory_summary.keyframes.some((k) => Boolean(k.image_url)) && (
                         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 pt-1">
                           {selectedDoc.trajectory_summary.keyframes
                             .filter((k) => Boolean(k.image_url))
                             .map((kf) => (
-                              <div key={kf.keyframe_id} className="rounded border border-slate-800 bg-slate-950 p-1">
+                              <div
+                                key={kf.keyframe_id}
+                                className={`rounded border bg-slate-950 p-1 ${
+                                  kf.visual_anchor ? "border-violet-500/60" : "border-slate-800"
+                                }`}
+                              >
                                 <img
                                   src={kf.image_url || ""}
                                   alt={kf.label || kf.trigger}
                                   className="h-20 w-full rounded object-cover"
                                 />
-                                <div className="mt-1 truncate text-[10px] text-slate-400">
+                                <div className="mt-1 truncate text-[10px] text-slate-300">
                                   {kf.label || kf.trigger} ({kf.t_sec}s)
                                 </div>
+                                {kf.visual_anchor && (
+                                  <div className="mt-0.5 truncate text-[9px] text-violet-300">
+                                    L2 锚点 · {kf.visual_anchor.target_label || kf.visual_anchor.role || "anchor"} (
+                                    {kf.visual_anchor.anchor_quality || "med"})
+                                  </div>
+                                )}
                               </div>
                             ))}
                         </div>

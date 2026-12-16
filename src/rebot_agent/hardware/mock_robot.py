@@ -1137,8 +1137,9 @@ class MockRobotAdapter(RobotAdapter):
         kd: float | None = None,
         tau_scale: list[float] | None = None,
         transition_duration: float | None = None,
+        park_first: bool = True,
     ) -> dict[str, Any]:
-        _ = (kp, kd, tau_scale, transition_duration)
+        _ = (kp, kd, tau_scale, transition_duration, park_first)
         with self._lock:
             if not self._online:
                 return {"ok": False, "gravity_comp_active": False, "message": "仿真机械臂未连接。"}

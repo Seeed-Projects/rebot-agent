@@ -177,11 +177,16 @@
 | `POST` | `/api/v1/teaching/start` | 停稳已有任务并经 `SafetySupervisor` 切入重力补偿示教模式（`goal`, 可选 `skill_name`/`kp`/`kd`） |
 | `POST` | `/api/v1/teaching/gripper` | 示教期间安全控制夹爪开合（`open`/`close`/`half`/`set`，保持力矩防掉落并记录关键帧） |
 | `POST` | `/api/v1/teaching/mark` | 记录当前时间点的语义步骤标注并抓拍可选关键帧 |
+| `POST` | `/api/v1/teaching/anchor` | 主动记录当前悬停位的 L2 前景预对准视觉锚点（`label`, `target_query`） |
 | `POST` | `/api/v1/teaching/wait` | 插入显式参数化等待段（`duration_sec`） |
 | `POST` | `/api/v1/teaching/pause` / `/resume` | 原地锁稳暂停示教 / 恢复重力补偿继续录制 |
-| `POST` | `/api/v1/teaching/finish` | 锁稳机械臂、分段编译并保存至 `data/skills/learned/<slug>/`，立即热加载入 `SkillCatalog` |
+| `POST` | `/api/v1/teaching/finish` | 锁稳机械臂、按需提取 L2 视觉锚点、分段编译并保存至 `data/skills/learned/<slug>/`，立即热加载入 `SkillCatalog` |
 | `POST` | `/api/v1/teaching/cancel` | 安全退出重力补偿并丢弃未保存缓冲 |
+| `POST` | `/api/v1/teaching/re-teach-segment` | 安全局部单段重教：移至指定段起点并锁稳在 `PAUSED` 态，待手扶确认 `resume` 后仅重录替换该段 |
 | `POST` | `/api/v1/teaching/mock-drag` | 仅仿真模式：模拟人工拖动关节/位姿以验证端到端示教流程 |
+| `POST` | `/api/v1/skills/learned/{skill_name}/optimize` | 一键轨迹净化平滑（RDP 关键航点保形化简 + Minimum-Jerk 重规划自由转移段，可选删短停顿） |
+| `POST` | `/api/v1/skills/learned/{skill_name}/refine` | 免重录增量微调（段级 XYZ/Yaw 偏置、单段/全局调速、改等待、开关 L2 视觉对准、追加触发语、删冗余段） |
+| `POST` | `/api/v1/skills/learned/{skill_name}/rollback` | 从 `revisions/` 版本快照一键撤销最近一次（或指定版本）技能优化/微调 |
 | `GET` | `/api/v1/skills/catalog/{skill_name}/keyframes/{filename}` | 安全读取习得技能的关键帧 JPEG/PNG 缩略图 |
 
 ## 8. WebSocket 实时通道

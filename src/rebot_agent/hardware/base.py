@@ -355,12 +355,13 @@ class RobotAdapter(ABC):
         kd: float | None = None,
         tau_scale: list[float] | None = None,
         transition_duration: float | None = None,
+        park_first: bool = True,
     ) -> dict[str, Any]:
         """Enter compliant gravity-compensation mode for human kinesthetic drag-teaching.
 
         Must ONLY be called through `SafetySupervisor.enter_teach_mode()`.
         """
-        _ = (kp, kd, tau_scale, transition_duration)
+        _ = (kp, kd, tau_scale, transition_duration, park_first)
         return {
             "ok": False,
             "gravity_comp_active": False,

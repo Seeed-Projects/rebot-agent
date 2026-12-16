@@ -172,6 +172,7 @@ class DemoSegmenter:
                     segment_id=f"motion_{motion_idx}",
                     kind="motion",
                     title=title,
+                    segment_role="transit",
                     frame_start=f_start,
                     frame_end=f_end,
                     duration_sec=round(dur, 2),
@@ -199,6 +200,7 @@ class DemoSegmenter:
                         segment_id=f"gripper_{gripper_idx}",
                         kind="gripper",
                         title=title,
+                        segment_role="gripper",
                         gripper_action=action,
                         target_open_ratio=round(ratio, 3),
                         expect_holding=bool(brk.expect_holding or action == "close"),
@@ -219,6 +221,7 @@ class DemoSegmenter:
                         segment_id=f"wait_{wait_idx}",
                         kind="wait",
                         title=title,
+                        segment_role="wait",
                         duration_sec=dur,
                         param_name=param_name,
                         annotation=ann,
@@ -306,8 +309,8 @@ class DemoSegmenter:
                 i_end = min(n - 1, i + 1)
                 break
 
-        # Never trim past explicit gripper / wait / annotation events
-        action_events = [e for e in events if e.kind in ("gripper", "explicit_wait", "annotation")]
+        # Never trim past explicit gripper / wait / annotation / visual_anchor events
+        action_events = [e for e in events if e.kind in ("gripper", "explicit_wait", "annotation", "visual_anchor")]
         if action_events:
             ev_min = min(e.t_sec for e in action_events)
             ev_max = max(e.t_sec for e in action_events)

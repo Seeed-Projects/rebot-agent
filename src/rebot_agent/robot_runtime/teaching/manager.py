@@ -16,12 +16,18 @@ import logging
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from rebot_agent.core.config import AppConfig
 from rebot_agent.core.event_bus import EventBus
 from rebot_agent.hardware.base import MotionCommand, MotionCommandType, RobotAdapter
+from rebot_agent.robot_runtime.teaching.anchor_extractor import (
+    RollingCameraFrame,
+    VisualAnchorExtractor,
+)
+from rebot_agent.robot_runtime.teaching.codec import decode_trajectory_frames
 from rebot_agent.robot_runtime.teaching.compiler import (
     DemoToSkillCompiler,
     SemanticEnricher,
@@ -29,11 +35,13 @@ from rebot_agent.robot_runtime.teaching.compiler import (
 )
 from rebot_agent.robot_runtime.teaching.models import (
     KeyframeAnchor,
+    LearnedTrajectoryV1,
     TeachEvent,
     TeachSampleFrame,
     TeachSessionSnapshot,
     TeachSessionState,
 )
+from rebot_agent.robot_runtime.teaching.optimizer import SkillOptimizer, _match_segments
 from rebot_agent.robot_runtime.teaching.segmenter import DemoSegmenter
 from rebot_agent.safety.states import SafetyState
 from rebot_agent.safety.supervisor import SafetySupervisor
@@ -43,6 +51,8 @@ if TYPE_CHECKING:
     from rebot_agent.calibration.service import CalibrationService
     from rebot_agent.executor.engine import TaskExecutor
     from rebot_agent.robot_runtime.skills.manager import SkillManager
+    from rebot_agent.vision.detectors import UnifiedObjectDetector
+    from rebot_agent.vision.fastsam import FastSamSegmenter
 
 logger = logging.getLogger("rebot_agent.robot_runtime.teaching")
 
@@ -72,6 +82,8 @@ class TeachSessionManager:
         calibration: CalibrationService | None = None,
         executor: TaskExecutor | None = None,
         semantic_enricher: SemanticEnricher | None = None,
+        detector: UnifiedObjectDetector | None = None,
+        segmenter: FastSamSegmenter | None = None,
     ) -> None:
         self._config = config
         self._robot = robot
@@ -83,9 +95,19 @@ class TeachSessionManager:
         self._calibration = calibration
         self._executor = executor
         self._semantic_enricher = semantic_enricher
+        self._detector = detector
+        self._segmenter = segmenter
+        self._optimizer = SkillOptimizer(
+            self._skill_manager,
+            self._config.teaching,
+            self._config.hardware.arm_limits,
+        )
 
         self._lock = threading.RLock()
         self._state: TeachSessionState = TeachSessionState.IDLE
+        self._session_mode: Literal["new_skill", "re_teach_segment"] = "new_skill"
+        self._target_skill_name: str | None = None
+        self._target_segment_id: str | None = None
         self._session_id: str | None = None
         self._goal: str = ""
         self._suggested_name: str = ""
@@ -97,12 +119,19 @@ class TeachSessionManager:
         self._events: list[TeachEvent] = []
         self._keyframes: list[KeyframeAnchor] = []
         self._keyframe_jpegs: dict[str, bytes] = {}
+        max_roll = max(
+            4,
+            int(round(float(config.teaching.rolling_camera_hz) * float(config.teaching.rolling_camera_window_sec))),
+        )
+        self._rolling_frames: deque[RollingCameraFrame] = deque(maxlen=max_roll)
         self._last_event: str = ""
         self._last_saved_skill: dict[str, Any] | None = None
         self._last_error: str = ""
 
         self._sampler_stop = threading.Event()
         self._sampler_thread: threading.Thread | None = None
+        self._cam_buf_stop = threading.Event()
+        self._cam_buf_thread: threading.Thread | None = None
         self._kf_seq: int = 0
 
         # Auto-abort teaching safely if SafetySupervisor triggers E-Stop / Fault Stop
@@ -137,12 +166,16 @@ class TeachSessionManager:
                 active=active,
                 session_id=self._session_id if active else None,
                 state=self._state,
+                mode=self._session_mode if active else "new_skill",
+                target_skill_name=self._target_skill_name if active else None,
+                target_segment_id=self._target_segment_id if active else None,
                 goal=self._goal if active else "",
                 suggested_name=self._suggested_name if active else "",
                 elapsed_sec=round(elapsed, 2),
                 sample_count=len(self._samples) if active else 0,
                 events_count=len(self._events) if active else 0,
                 keyframes_count=len(self._keyframes) if active else 0,
+                anchors_count=sum(1 for k in self._keyframes if k.trigger == "visual_anchor") if active else 0,
                 gripper_open_ratio=round(self._world.snapshot().gripper_feedback.open_ratio, 3),
                 gripper_compliant=bool(getattr(self._robot, "is_gripper_compliant", False)),
                 arm_control_mode=str(getattr(self._robot, "arm_control_mode", "") or ""),
@@ -163,7 +196,11 @@ class TeachSessionManager:
             sid = self._session_id
             goal = self._goal
             self._sampler_stop.set()
+            self._cam_buf_stop.set()
             self._state = TeachSessionState.IDLE
+            self._session_mode = "new_skill"
+            self._target_skill_name = None
+            self._target_segment_id = None
             self._session_id = None
             self._last_error = f"示教因安全事件中止（{new_state.value}）：{reason}"
             self._last_event = self._last_error
@@ -309,10 +346,69 @@ class TeachSessionManager:
 
     def _stop_sampler_thread(self) -> None:
         self._sampler_stop.set()
+        self._cam_buf_stop.set()
         t = self._sampler_thread
         if t is not None and t.is_alive():
             t.join(timeout=1.5)
         self._sampler_thread = None
+        ct = self._cam_buf_thread
+        if ct is not None and ct.is_alive():
+            ct.join(timeout=1.5)
+        self._cam_buf_thread = None
+
+    def _start_rolling_camera_thread(self) -> None:
+        """Dedicated low-rate (2Hz) rolling camera snapshot buffer for L2 look-back pre-approach anchor extraction."""
+        if not self._capture_keyframes or self._calibration is None:
+            return
+        cam_mgr = getattr(self._calibration, "camera", None)
+        if cam_mgr is None:
+            return
+        self._cam_buf_stop.clear()
+        period = 1.0 / max(0.5, float(self._config.teaching.rolling_camera_hz))
+
+        def _cam_loop() -> None:
+            while not self._cam_buf_stop.is_set():
+                t0 = time.monotonic()
+                with self._lock:
+                    st = self._state
+                    t_rel = self._rel_time_locked()
+                if st == TeachSessionState.RECORDING:
+                    try:
+                        raw, _w, _h, _meta = cam_mgr.capture_frame_jpeg(
+                            view="primary",
+                            max_width=640,
+                            jpeg_quality=72,
+                            allow_mock=bool(self._robot.is_simulation),
+                        )
+                        if raw:
+                            arm = self._robot.read_arm_state()
+                            rf = RollingCameraFrame(
+                                t_sec=t_rel,
+                                joints_rad=[round(float(v), 5) for v in arm.joint_positions_rad],
+                                ee_pose_base_link={
+                                    "x": round(float(arm.ee_pose.x), 4),
+                                    "y": round(float(arm.ee_pose.y), 4),
+                                    "z": round(float(arm.ee_pose.z), 4),
+                                    "roll": round(float(arm.ee_pose.roll), 4),
+                                    "pitch": round(float(arm.ee_pose.pitch), 4),
+                                    "yaw": round(float(arm.ee_pose.yaw), 4),
+                                },
+                                jpeg_bytes=bytes(raw),
+                            )
+                            with self._lock:
+                                if self._state == TeachSessionState.RECORDING:
+                                    self._rolling_frames.append(rf)
+                    except Exception as exc:
+                        logger.debug("Rolling teaching camera frame skipped: %s", exc)
+                sleep_for = max(0.05, period - (time.monotonic() - t0))
+                self._cam_buf_stop.wait(sleep_for)
+
+        self._cam_buf_thread = threading.Thread(
+            target=_cam_loop,
+            name="rebot-teach-cam-buf",
+            daemon=True,
+        )
+        self._cam_buf_thread.start()
 
     # --- Public Async Lifecycle API ---
 
@@ -397,6 +493,9 @@ class TeachSessionManager:
 
         with self._lock:
             self._state = TeachSessionState.RECORDING
+            self._session_mode = "new_skill"
+            self._target_skill_name = None
+            self._target_segment_id = None
             self._session_id = sid
             self._goal = clean_goal
             self._suggested_name = suggested
@@ -408,6 +507,7 @@ class TeachSessionManager:
             self._events = []
             self._keyframes = []
             self._keyframe_jpegs = {}
+            self._rolling_frames.clear()
             self._kf_seq = 0
             self._last_error = ""
             self._last_event = f"已开启示教：{clean_goal}"
@@ -416,6 +516,7 @@ class TeachSessionManager:
         await asyncio.to_thread(self._capture_single_sample_sync)
         await asyncio.to_thread(self._capture_keyframe_sync, trigger="start", label="示教起点")
         self._start_sampler_thread()
+        self._start_rolling_camera_thread()
 
         snap = self.status_snapshot()
         await self._event_bus.publish(
@@ -551,6 +652,239 @@ class TeachSessionManager:
         await self._event_bus.publish("teaching.progress", snap, source="teaching_manager", priority=50)
         return {"ok": True, "label": clean, "message": f"已记录步骤标注：{clean}。", "teaching": snap}
 
+    async def mark_anchor(self, *, label: str = "", target_query: str = "") -> dict[str, Any]:
+        """Capture an explicit high-priority L2 pre-approach visual anchor snapshot during teaching."""
+        with self._lock:
+            if not self.is_active:
+                return {"ok": False, "message": "当前未处于示教模式。", "teaching": self.status_snapshot()}
+            t_rel = self._rel_time_locked()
+            clean_label = (label or target_query or "视觉锚点").strip()
+            self._events.append(
+                TeachEvent(
+                    t_sec=t_rel,
+                    kind="visual_anchor",
+                    label=clean_label,
+                    payload={"target_query": (target_query or "").strip()},
+                )
+            )
+            self._last_event = f"已记录 L2 视觉锚点：{clean_label}"
+        await asyncio.to_thread(self._capture_single_sample_sync, force=True)
+        kf = await asyncio.to_thread(self._capture_keyframe_sync, trigger="visual_anchor", label=clean_label)
+        has_img = bool(kf and self._keyframe_jpegs.get(kf.keyframe_id))
+        snap = self.status_snapshot()
+        await self._event_bus.publish("teaching.progress", snap, source="teaching_manager", priority=55)
+        return {
+            "ok": True,
+            "keyframe_id": kf.keyframe_id if kf else None,
+            "image_captured": has_img,
+            "label": clean_label,
+            "message": (
+                f"已记录视觉锚点「{clean_label}」（已抓拍参考画面，继续示范抓取/按键即可）。"
+                if has_img
+                else f"已记录锚点「{clean_label}」（当前未读到摄像头画面，将仅记录关节位姿）。"
+            ),
+            "teaching": snap,
+        }
+
+    async def start_segment_reteach(
+        self,
+        *,
+        skill_name: str,
+        segment_id: str,
+        kp: float | None = None,
+        kd: float | None = None,
+    ) -> dict[str, Any]:
+        """Safely start partial single-segment re-teaching without dropping the elevated arm.
+
+        Moves via SafetySupervisor to the segment's starting posture and holds steady in `PAUSED`
+        state until the user supports the arm and confirms `resume`.
+        """
+        if not self._config.teaching.enabled:
+            return {"ok": False, "message": "示教功能已在配置中关闭。", "teaching": self.status_snapshot()}
+        with self._lock:
+            if self.is_active:
+                return {
+                    "ok": False,
+                    "message": f"当前已在示教「{self._goal}」中，请先结束或取消当前示教。",
+                    "teaching": self.status_snapshot(),
+                }
+
+        try:
+            _entry, raw = self._skill_manager.load_learned_trajectory(skill_name)
+            traj = LearnedTrajectoryV1.model_validate(raw)
+        except (KeyError, FileNotFoundError, ValueError) as exc:
+            return {"ok": False, "message": f"无法加载待重教技能 '{skill_name}'：{exc}", "teaching": self.status_snapshot()}
+
+        matched = _match_segments(traj.segments, segment_id, kind_filter="motion")
+        if not matched:
+            return {
+                "ok": False,
+                "message": f"在技能「{traj.display_title}」中未找到可重教的运动段 '{segment_id}'。",
+                "teaching": self.status_snapshot(),
+            }
+        target_seg = matched[0]
+        frames = decode_trajectory_frames(traj.frames_encoded)
+        dof = int(traj.dof)
+        f_start = max(0, min(frames.shape[0] - 1, int(target_seg.frame_start or 0)))
+        q_seg_start = [float(v) for v in frames[f_start, :dof]]
+
+        if self._executor is not None:
+            await self._executor.soft_stop_all(reason=f"Preparing segment re-teach for '{skill_name}:{target_seg.segment_id}'")
+
+        # Drop-proof POS_VEL -> MIT preparation: NEVER switch POS_VEL -> MIT while elevated in mid-air!
+        # If the hardware adapter runs normal motion in POS_VEL, fold safely to `park` first,
+        # switch to stiff MIT+g(q) hold at `park`, and THEN smoothly raise to `q_seg_start` in MIT.
+        prep_mit_fn = getattr(self._robot, "prepare_mit_mode_at_park", None)
+        restore_mode_fn = getattr(self._robot, "restore_configured_arm_mode_at_park", None)
+        switched_mit_for_reteach = False
+        if callable(prep_mit_fn) and str(getattr(self._robot, "arm_control_mode", "") or "") != "mit":
+            park_q = self._robot.get_preset_joints("park")
+            if park_q:
+                arm_cur = await asyncio.to_thread(self._robot.read_arm_state)
+                q_cur = arm_cur.joint_positions_rad[: len(park_q)]
+                max_diff = max((abs(float(a) - float(b)) for a, b in zip(q_cur, park_q, strict=True)), default=0.0)
+                if max_diff > 0.12:
+                    park_cmd = MotionCommand(
+                        command_type=MotionCommandType.PARK,
+                        speed_scale=0.6,
+                        metadata={"phase": "pre_reteach_park", "skill_name": skill_name, "segment_id": target_seg.segment_id},
+                    )
+                    verdict_p, park_res = await asyncio.to_thread(
+                        self._safety.execute_guarded_motion,
+                        park_cmd,
+                        lambda spd: self._robot.park(speed_scale=spd),
+                    )
+                    if not verdict_p.allowed:
+                        return {
+                            "ok": False,
+                            "message": f"单段重教前回停靠位（park）被安全门禁拦截：{verdict_p.reason}",
+                            "teaching": self.status_snapshot(),
+                        }
+                    if park_res is None or not park_res.ok:
+                        return {
+                            "ok": False,
+                            "message": f"单段重教前回停靠位（park）失败：{park_res.message if park_res else 'park failed'}",
+                            "teaching": self.status_snapshot(),
+                        }
+            prep_res = await asyncio.to_thread(prep_mit_fn)
+            if not bool(prep_res.get("ok")):
+                return {
+                    "ok": False,
+                    "message": str(prep_res.get("message") or "停靠位切入 MIT 模式失败，已取消单段重教。"),
+                    "teaching": self.status_snapshot(),
+                }
+            switched_mit_for_reteach = bool(prep_res.get("switched", False))
+
+        # Guarded move to segment start posture (now safely inside MIT+g(q) when on hardware!)
+        cmd_start = MotionCommand(
+            command_type=MotionCommandType.MOVE_JOINTS,
+            target_joints_rad=q_seg_start,
+            speed_scale=0.5,
+            metadata={"phase": "pre_reteach_move", "skill_name": skill_name, "segment_id": target_seg.segment_id},
+        )
+        verdict, move_res = await asyncio.to_thread(
+            self._safety.execute_guarded_motion,
+            cmd_start,
+            lambda spd: self._robot.move_joints(q_seg_start, speed_scale=spd),
+        )
+        if not verdict.allowed:
+            if switched_mit_for_reteach and callable(restore_mode_fn):
+                await asyncio.to_thread(restore_mode_fn)
+            return {"ok": False, "message": f"移至重教段起点被安全门禁拦截：{verdict.reason}", "teaching": self.status_snapshot()}
+        if move_res is None or not move_res.ok:
+            if switched_mit_for_reteach and callable(restore_mode_fn):
+                await asyncio.to_thread(restore_mode_fn)
+            return {
+                "ok": False,
+                "message": f"移至重教段起点失败：{move_res.message if move_res else 'move failed'}",
+                "teaching": self.status_snapshot(),
+            }
+
+        ok, msg = await asyncio.to_thread(
+            self._safety.enter_teach_mode,
+            reason=f"re_teach_segment:{skill_name}:{target_seg.segment_id}",
+            kp=kp,
+            kd=kd,
+            park_first=False,
+        )
+        if not ok:
+            if switched_mit_for_reteach and callable(restore_mode_fn):
+                await asyncio.to_thread(restore_mode_fn)
+            return {"ok": False, "message": f"无法进入单段重教模式：{msg}", "teaching": self.status_snapshot()}
+
+        # CRITICAL SAFETY: immediately lock steady in PAUSED posture so elevated arm NEVER sags before user holds it!
+        await asyncio.to_thread(self._robot.pause_gravity_compensation)
+
+        sid = f"reteach_{uuid.uuid4().hex[:8]}"
+        now_m = time.monotonic()
+        with self._lock:
+            self._state = TeachSessionState.PAUSED
+            self._session_mode = "re_teach_segment"
+            self._target_skill_name = traj.skill_name
+            self._target_segment_id = target_seg.segment_id
+            self._session_id = sid
+            self._goal = f"{traj.display_title} · 重教「{target_seg.title}」"
+            self._suggested_name = traj.skill_name
+            self._started_mono = now_m
+            self._paused_total_sec = 0.0
+            self._paused_at_mono = now_m
+            self._capture_keyframes = bool(self._config.teaching.capture_keyframes)
+            self._samples = []
+            self._events = []
+            self._keyframes = []
+            self._keyframe_jpegs = {}
+            self._rolling_frames.clear()
+            self._kf_seq = 0
+            self._last_error = ""
+            self._last_event = f"已就位并锁稳在「{target_seg.title}」起点，请扶好机械臂后说「继续」开始重教"
+
+        await asyncio.to_thread(self._capture_single_sample_sync, force=True)
+        self._start_sampler_thread()
+        self._start_rolling_camera_thread()
+
+        snap = self.status_snapshot()
+        await self._event_bus.publish("teaching.started", {"session_id": sid, "mode": "re_teach_segment", "teaching": snap}, source="teaching_manager", priority=80)
+        return {
+            "ok": True,
+            "session_id": sid,
+            "mode": "re_teach_segment",
+            "skill_name": traj.skill_name,
+            "segment_id": target_seg.segment_id,
+            "segment_title": target_seg.title,
+            "message": (
+                f"已将机械臂平滑移至「{target_seg.title}」起点并原地锁稳（零下坠）。"
+                "请用手扶好机械臂后说「继续」（或点击恢复拖动）开始重教这一段，完成后说「教完了」自动替换保存。"
+            ),
+            "teaching": snap,
+        }
+
+    # --- Post-Teaching Optimization / Refinement / Rollback Facades ---
+
+    async def optimize_skill(
+        self,
+        skill_name: str,
+        *,
+        mode: Literal["simplify_transit", "direct_transit", "smooth_all"] = "simplify_transit",
+        segment_target: str | None = None,
+        simplify_tol_rad: float = 0.06,
+        drop_short_waits_sec: float | None = None,
+    ) -> dict[str, Any]:
+        report = await asyncio.to_thread(
+            self._optimizer.optimize_trajectory,
+            skill_name,
+            mode=mode,
+            segment_target=segment_target,
+            simplify_tol_rad=simplify_tol_rad,
+            drop_short_waits_sec=drop_short_waits_sec,
+        )
+        return {"ok": True, **report.model_dump()}
+
+    async def refine_skill(self, skill_name: str, **kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(self._optimizer.refine, skill_name, **kwargs)
+
+    async def rollback_skill(self, skill_name: str, *, revision_id: str | None = None) -> dict[str, Any]:
+        return await asyncio.to_thread(self._optimizer.rollback, skill_name, revision_id=revision_id)
+
     async def add_wait(self, duration_sec: float, *, label: str = "") -> dict[str, Any]:
         """Insert an explicit parameterized wait segment at the current point in the demonstration."""
         dur = max(0.3, min(300.0, float(duration_sec)))
@@ -667,13 +1001,59 @@ class TeachSessionManager:
 
         with self._lock:
             sid = self._session_id
+            mode = self._session_mode
+            target_skill = self._target_skill_name
+            target_seg = self._target_segment_id
             goal = self._goal
             suggested = self._suggested_name
             samples = list(self._samples)
             events = list(self._events)
             keyframes = list(self._keyframes)
             kf_jpegs = dict(self._keyframe_jpegs)
+            rolling = list(self._rolling_frames)
 
+        # Branch A: Partial single-segment re-teach splice into existing skill
+        if mode == "re_teach_segment" and target_skill and target_seg:
+            try:
+                replaced = await asyncio.to_thread(
+                    self._optimizer.replace_segment,
+                    target_skill,
+                    target_seg,
+                    new_samples=samples,
+                    new_keyframes=keyframes,
+                    new_keyframe_jpegs=kf_jpegs,
+                )
+                with self._lock:
+                    self._state = TeachSessionState.IDLE
+                    self._session_mode = "new_skill"
+                    self._target_skill_name = None
+                    self._target_segment_id = None
+                    self._session_id = None
+                    self._last_event = str(replaced.get("message") or "单段重教已完成。")
+                    self._last_error = ""
+                await self._event_bus.publish(
+                    "teaching.skill_saved",
+                    {"session_id": sid, "mode": "re_teach_segment", "result": replaced},
+                    source="teaching_manager",
+                    priority=80,
+                )
+                return {**replaced, "teaching": self.status_snapshot()}
+            except Exception as exc:
+                with self._lock:
+                    self._state = TeachSessionState.IDLE
+                    self._session_mode = "new_skill"
+                    self._target_skill_name = None
+                    self._target_segment_id = None
+                    self._session_id = None
+                    self._last_error = str(exc)
+                    self._last_event = f"单段重教替换失败：{exc}"
+                return {
+                    "ok": False,
+                    "message": f"机械臂已安全锁稳，但单段重教替换失败：{exc}",
+                    "teaching": self.status_snapshot(),
+                }
+
+        # Branch B: Compile brand-new learned skill with selective L2 visual anchor extraction
         try:
             world_snap = self._world.snapshot()
             recorded_mode: Literal["hardware", "simulation"] = (
@@ -695,6 +1075,19 @@ class TeachSessionManager:
                 arm_build=arm_build,
                 calibration_version=world_snap.calibration_version if world_snap.calibration_valid else None,
             )
+
+            anchor_extractor = VisualAnchorExtractor(
+                self._config.teaching,
+                detector=self._detector,
+                segmenter=self._segmenter,
+            )
+            traj, kf_jpegs, anchor_warnings = await asyncio.to_thread(
+                anchor_extractor.enrich_trajectory,
+                trajectory=traj,
+                keyframe_jpegs=kf_jpegs,
+                rolling_frames=rolling,
+            )
+            seg_warnings.extend(anchor_warnings)
 
             compiler = DemoToSkillCompiler(
                 learned_skills_dir=self._skill_manager.learned_skills_dir,
@@ -720,6 +1113,9 @@ class TeachSessionManager:
             compiled_dict = compiled.model_dump()
             with self._lock:
                 self._state = TeachSessionState.IDLE
+                self._session_mode = "new_skill"
+                self._target_skill_name = None
+                self._target_segment_id = None
                 self._session_id = None
                 self._last_saved_skill = compiled_dict
                 self._last_event = f"已学会并保存本地技能：{compiled.skill_name}（{compiled.display_title}）"
@@ -735,11 +1131,16 @@ class TeachSessionManager:
                 source="teaching_manager",
                 priority=80,
             )
+            l2_hint = (
+                f"（含 {compiled.visual_anchors_count} 个 L2 视觉锚点，支持目标微移自适应）"
+                if compiled.visual_anchors_count > 0
+                else ""
+            )
             return {
                 "ok": True,
                 "skill": compiled_dict,
                 "message": (
-                    f"好了，我已经学会「{compiled.display_title}」，并且把它保存在本地 skill（{compiled.skill_name}）了，"
+                    f"好了，我已经学会「{compiled.display_title}」{l2_hint}，并且把它保存在本地 skill（{compiled.skill_name}）了，"
                     "下次你可以直接让我完成这个任务咯，现在你可以试试。"
                 ),
                 "teaching": self.status_snapshot(),
@@ -772,11 +1173,15 @@ class TeachSessionManager:
             sid = self._session_id
             goal = self._goal
             self._state = TeachSessionState.IDLE
+            self._session_mode = "new_skill"
+            self._target_skill_name = None
+            self._target_segment_id = None
             self._session_id = None
             self._samples = []
             self._events = []
             self._keyframes = []
             self._keyframe_jpegs = {}
+            self._rolling_frames.clear()
             self._last_event = f"已取消示教（{reason}）" if was_active else self._last_event
         await self._event_bus.publish(
             "teaching.cancelled",

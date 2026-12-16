@@ -118,6 +118,7 @@ class SafetySupervisor:
         kd: float | None = None,
         tau_scale: list[float] | None = None,
         transition_duration: float | None = None,
+        park_first: bool = True,
     ) -> tuple[bool, str]:
         """Guarded transition into kinesthetic gravity-compensation teaching mode.
 
@@ -170,6 +171,7 @@ class SafetySupervisor:
                     kd=kd,
                     tau_scale=tau_scale,
                     transition_duration=transition_duration,
+                    park_first=park_first,
                 )
             except Exception as exc:
                 with self._lock:

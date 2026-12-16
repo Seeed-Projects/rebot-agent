@@ -1403,6 +1403,55 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ label }),
     }),
+  teachingMarkAnchor: (label = "", target_query = "") =>
+    request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/anchor", {
+      method: "POST",
+      body: JSON.stringify({ label, target_query }),
+    }),
+  teachingReteachSegment: (skill_name: string, segment_id: string) =>
+    request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/re-teach-segment", {
+      method: "POST",
+      body: JSON.stringify({ skill_name, segment_id }),
+    }),
+  optimizeLearnedSkill: (
+    skill_name: string,
+    payload: {
+      mode?: "simplify_transit" | "direct_transit" | "smooth_all";
+      segment_target?: string | null;
+      simplify_tol_rad?: number;
+      drop_short_waits_sec?: number | null;
+    } = {}
+  ) =>
+    request<{ ok: boolean; message: string; revision_id?: string; path_reduction_pct?: number }>(
+      `/api/v1/skills/learned/${encodeURIComponent(skill_name)}/optimize`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  refineLearnedSkill: (
+    skill_name: string,
+    payload: {
+      segment_target?: string | null;
+      offset_xyz_m?: number[] | null;
+      offset_yaw_deg?: number | null;
+      reset_offsets?: boolean;
+      segment_speed_scale?: number | null;
+      default_speed_scale?: number | null;
+      wait_overrides?: Record<string, number> | null;
+      visual_alignment_mode?: "auto" | "required" | "off" | null;
+      verify_mode?: "auto" | "proprioceptive" | "vlm" | "off" | null;
+      target_query?: string | null;
+      add_trigger_phrases?: string[] | null;
+      delete_segment_id?: string | null;
+    }
+  ) =>
+    request<{ ok: boolean; message: string; revision_id?: string }>(
+      `/api/v1/skills/learned/${encodeURIComponent(skill_name)}/refine`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  rollbackLearnedSkill: (skill_name: string, revision_id?: string) =>
+    request<{ ok: boolean; message: string; rolled_back_revision?: string }>(
+      `/api/v1/skills/learned/${encodeURIComponent(skill_name)}/rollback`,
+      { method: "POST", body: JSON.stringify({ revision_id: revision_id || null }) }
+    ),
   teachingAddWait: (duration_sec: number, label = "") =>
     request<{ ok: boolean; message: string; teaching: TeachingStatusPayload }>("/api/v1/teaching/wait", {
       method: "POST",
@@ -1688,20 +1737,43 @@ export interface LearnedTrajectorySummary {
   recorded_adapter?: string;
   arm_build?: string;
   total_duration_sec?: number;
+  default_speed_scale?: number | null;
+  visual_alignment_mode?: "auto" | "required" | "off";
+  verify_mode?: "auto" | "proprioceptive" | "vlm" | "off";
   wait_parameters?: Record<string, number>;
+  refinement_history?: Array<{
+    revision_id: string;
+    op_kind: string;
+    summary: string;
+    applied_at_wall?: number;
+  }>;
   segments?: Array<{
     segment_id: string;
     kind: string;
+    segment_role?: string;
     title: string;
     duration_sec?: number;
     param_name?: string | null;
     gripper_action?: string | null;
+    anchor_id?: string | null;
+    speed_scale_override?: number | null;
+    cartesian_bias_m?: number[];
+    yaw_bias_deg?: number;
   }>;
   keyframes?: Array<{
     keyframe_id: string;
     t_sec: number;
     trigger: string;
     label?: string;
+    visual_anchor?: {
+      anchor_id?: string;
+      role?: string;
+      target_label?: string;
+      target_query?: string;
+      anchor_quality?: string;
+      feature_count?: number;
+      target_segment_ids?: string[];
+    } | null;
     image_url?: string | null;
   }>;
 }
@@ -1718,12 +1790,16 @@ export interface TeachingStatusPayload {
   active: boolean;
   session_id: string | null;
   state: string;
+  mode?: "new_skill" | "re_teach_segment";
+  target_skill_name?: string | null;
+  target_segment_id?: string | null;
   goal: string;
   suggested_name: string;
   elapsed_sec: number;
   sample_count: number;
   events_count: number;
   keyframes_count: number;
+  anchors_count?: number;
   gripper_open_ratio: number;
   gripper_compliant?: boolean;
   arm_control_mode?: string;

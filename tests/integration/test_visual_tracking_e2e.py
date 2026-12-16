@@ -350,11 +350,9 @@ def test_b601_dm_stream_joint_target_respects_layer1_limits_and_soft_stop(tmp_pa
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         assert res.ok is True
         assert elapsed_ms < 50.0
-        # Unified MIT 200Hz software velocity limiter smoothly ramps toward 0.12 rad at <= 0.225 rad/s (~0.53s)
-        time.sleep(0.05)
-        st_early = adapter.read_arm_state()
-        assert 0.0 < st_early.joint_positions_rad[0] < 0.05
-        time.sleep(0.65)
+        # Default B601-DM normal motion runs in POS_VEL mode, sending velocity-bounded targets cleanly
+        assert adapter.arm_control_mode == "posvel"
+        time.sleep(0.08)
         st = adapter.read_arm_state()
         assert st.joint_positions_rad[0] == pytest.approx(0.12, abs=0.02)
 

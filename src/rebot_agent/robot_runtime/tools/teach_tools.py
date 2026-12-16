@@ -21,34 +21,81 @@ class TeachSkillInput(BaseModel):
         "status",
         "gripper",
         "mark_step",
+        "mark_anchor",
         "add_wait",
         "pause",
         "resume",
         "finish",
         "cancel",
+        "optimize",
+        "refine",
+        "re_teach_segment",
+        "rollback_refine",
     ] = Field(
         default="status",
         description=(
-            "拖动示教控制操作："
+            "拖动示教与技能优化操作："
             "start（开启重力补偿拖动示教）| status（查询示教状态）| "
-            "gripper（示教中控制夹爪开合防掉落）| mark_step（记录当前步骤语义标注）| "
-            "add_wait（插入参数化等待段）| pause（暂停并锁稳当前位置）| "
-            "resume（恢复拖动示教）| finish（结束示教并编译保存为本地 learned skill 热加载）| "
-            "cancel（放弃示教并锁稳机械臂）。"
+            "gripper（示教中控制夹爪开合防掉落）| mark_step（记录步骤标注）| "
+            "mark_anchor（记录 L2 预对准视觉锚点）| add_wait（插入参数化等待段）| "
+            "pause/resume（暂停锁稳/继续拖动）| finish（结束示教并编译保存）| cancel（放弃示教）| "
+            "optimize（一键净化平滑已学技能轨迹，优化 A->B 抖动绕弯与多余短停顿）| "
+            "refine（免重录口头微调：XYZ/Yaw 偏置、单段/全局调速、改等待、开关视觉对准、追加触发语、删冗余段）| "
+            "re_teach_segment（安全局部单段重教：移至该段起点锁稳待手扶确认后仅重拖该段替换）| "
+            "rollback_refine（一键撤销最近一次优化/微调）。"
         ),
     )
     goal: str | None = Field(default=None, description="[start] 要学习的任务中文/英文目标描述，如「泡咖啡」。")
-    skill_name: str | None = Field(default=None, description="[start/finish] 可选指定英文技能 slug，如 'make-coffee'。")
+    skill_name: str | None = Field(
+        default=None,
+        description="[start/finish/optimize/refine/re_teach_segment/rollback_refine] 技能英文 slug，如 'make-coffee'。",
+    )
     description: str | None = Field(default=None, description="[finish] 可选技能描述。")
-    trigger_phrases: list[str] | None = Field(default=None, description="[finish] 可选自然语言触发短语列表。")
+    trigger_phrases: list[str] | None = Field(default=None, description="[finish/refine] 自然语言触发短语列表。")
     gripper_action: Literal["open", "close", "half", "set", "release"] = Field(
         default="close",
         description="[gripper] 夹爪动作：open（松开张开）| close（夹紧闭合）| half（半开）| set（按 open_ratio）| release（释放为手掰柔顺态）。",
     )
     open_ratio: float | None = Field(default=None, ge=0.0, le=1.0, description="[gripper] 仅 action='set' 时的开合比例。")
-    step_label: str | None = Field(default=None, description="[mark_step/add_wait/gripper] 步骤语义标注，如「拿杯子」「按按钮」。")
+    step_label: str | None = Field(default=None, description="[mark_step/mark_anchor/add_wait/gripper] 步骤语义标注。")
+    target_query: str | None = Field(default=None, description="[mark_anchor/refine] L2 视觉锚点目标物体名（如 '水杯'/'按钮'）。")
     wait_sec: float | None = Field(default=None, ge=0.3, le=300.0, description="[add_wait] 等待时长（秒）。")
     overwrite: bool = Field(default=True, description="[finish] 若同名习得技能已存在是否覆盖更新。")
+    # Post-teaching optimization & refinement parameters
+    segment_id: str | None = Field(
+        default=None,
+        description="[optimize/refine/re_teach_segment] 目标步骤段 ID、序号或中文名（如 'motion_1' / '第1段' / '拿杯子' / 'all'）。",
+    )
+    optimize_mode: Literal["simplify_transit", "direct_transit", "smooth_all"] = Field(
+        default="simplify_transit",
+        description="[optimize] 轨迹优化模式：simplify_transit（保形化简自由转移段，推荐）| direct_transit（平滑直达）| smooth_all（全段轻度平滑）。",
+    )
+    simplify_tol_rad: float = Field(default=0.06, ge=0.015, le=0.25, description="[optimize] RDP 关键航点化简容差（弧度）。")
+    drop_short_waits_sec: float | None = Field(
+        default=None,
+        ge=0.3,
+        le=10.0,
+        description="[optimize] 可选清理短于该秒数的无标注犹豫停顿段。",
+    )
+    offset_xyz_m: list[float] | None = Field(
+        default=None,
+        description="[refine] 段级笛卡尔增量偏置 [dx, dy, dz]（米制，单次限幅 ±0.05m，如往左1cm传 [0, 0.01, 0]）。",
+    )
+    offset_yaw_deg: float | None = Field(default=None, ge=-15.0, le=15.0, description="[refine] 段级偏航角增量（度）。")
+    reset_offsets: bool = Field(default=False, description="[refine] 是否清零匹配段的空间偏置。")
+    speed_scale: float | None = Field(default=None, ge=0.1, le=1.0, description="[refine] 单段或默认回放速度倍率。")
+    apply_speed_globally: bool = Field(default=False, description="[refine] true 改全局默认速度，false 改指定段速度。")
+    wait_overrides: dict[str, float] | None = Field(default=None, description="[refine] 持久化更新等待段时长（秒）。")
+    visual_alignment_mode: Literal["auto", "required", "off"] | None = Field(
+        default=None,
+        description="[refine] 切换该技能的 L2 视觉对准策略（off 即按纯 L1 走）。",
+    )
+    verify_mode: Literal["auto", "proprioceptive", "vlm", "off"] | None = Field(
+        default=None,
+        description="[refine] 切换该技能的动作后闭环验收模式。",
+    )
+    delete_segment_id: str | None = Field(default=None, description="[refine] 删除冗余步骤段（如误录等待段）。")
+    revision_id: str | None = Field(default=None, description="[rollback_refine] 可选指定回滚的版本号，留空则撤销最近一次。")
 
 
 def register_teach_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
@@ -100,6 +147,19 @@ def register_teach_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
                 ok=bool(res.get("ok")),
                 status="success" if res.get("ok") else "rejected",
                 error_code="" if res.get("ok") else "INVALID_PARAMS",
+                message=str(res.get("message") or ""),
+                data=res,
+            )
+
+        if action == "mark_anchor":
+            res = await rt.teaching.mark_anchor(
+                label=str(args.get("step_label") or ""),
+                target_query=str(args.get("target_query") or ""),
+            )
+            return ToolCallResult(
+                ok=bool(res.get("ok")),
+                status="success" if res.get("ok") else "failed",
+                error_code="" if res.get("ok") else "TEACH_ANCHOR_FAILED",
                 message=str(res.get("message") or ""),
                 data=res,
             )
@@ -157,6 +217,89 @@ def register_teach_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
                 data=res,
             )
 
+        if action == "optimize":
+            sname = str(args.get("skill_name") or "").strip()
+            if not sname:
+                return ToolCallResult(ok=False, status="rejected", error_code="INVALID_PARAMS", message="optimize 需要提供 skill_name。")
+            try:
+                res = await rt.teaching.optimize_skill(
+                    sname,
+                    mode=str(args.get("optimize_mode") or "simplify_transit"),  # type: ignore[arg-type]
+                    segment_target=args.get("segment_id"),
+                    simplify_tol_rad=float(args.get("simplify_tol_rad") or 0.06),
+                    drop_short_waits_sec=args.get("drop_short_waits_sec"),
+                )
+                return ToolCallResult(ok=True, status="success", message=str(res.get("message") or ""), data=res)
+            except Exception as exc:
+                return ToolCallResult(ok=False, status="failed", error_code="OPTIMIZE_FAILED", message=str(exc))
+
+        if action == "refine":
+            sname = str(args.get("skill_name") or "").strip()
+            if not sname:
+                return ToolCallResult(ok=False, status="rejected", error_code="INVALID_PARAMS", message="refine 需要提供 skill_name。")
+            try:
+                spd = args.get("speed_scale")
+                glob_spd = bool(args.get("apply_speed_globally", False))
+                res = await rt.teaching.refine_skill(
+                    sname,
+                    segment_target=args.get("segment_id"),
+                    offset_xyz_m=args.get("offset_xyz_m"),
+                    offset_yaw_deg=args.get("offset_yaw_deg"),
+                    reset_offsets=bool(args.get("reset_offsets", False)),
+                    segment_speed_scale=(None if glob_spd else spd),
+                    default_speed_scale=(spd if (glob_spd or not args.get("segment_id")) else None),
+                    wait_overrides=args.get("wait_overrides"),
+                    visual_alignment_mode=args.get("visual_alignment_mode"),
+                    verify_mode=args.get("verify_mode"),
+                    target_query=args.get("target_query"),
+                    add_trigger_phrases=args.get("trigger_phrases"),
+                    delete_segment_id=args.get("delete_segment_id"),
+                )
+                return ToolCallResult(
+                    ok=bool(res.get("ok")),
+                    status="success" if res.get("ok") else "failed",
+                    error_code="" if res.get("ok") else "REFINE_FAILED",
+                    message=str(res.get("message") or ""),
+                    data=res,
+                )
+            except Exception as exc:
+                return ToolCallResult(ok=False, status="failed", error_code="REFINE_FAILED", message=str(exc))
+
+        if action == "re_teach_segment":
+            sname = str(args.get("skill_name") or "").strip()
+            seg_id = str(args.get("segment_id") or "").strip()
+            if not sname or not seg_id:
+                return ToolCallResult(
+                    ok=False,
+                    status="rejected",
+                    error_code="INVALID_PARAMS",
+                    message="re_teach_segment 需要提供 skill_name 和 segment_id。",
+                )
+            res = await rt.teaching.start_segment_reteach(skill_name=sname, segment_id=seg_id)
+            return ToolCallResult(
+                ok=bool(res.get("ok")),
+                status="success" if res.get("ok") else "failed",
+                error_code="" if res.get("ok") else "RETEACH_FAILED",
+                message=str(res.get("message") or ""),
+                data=res,
+            )
+
+        if action == "rollback_refine":
+            sname = str(args.get("skill_name") or "").strip()
+            if not sname:
+                return ToolCallResult(ok=False, status="rejected", error_code="INVALID_PARAMS", message="rollback_refine 需要提供 skill_name。")
+            try:
+                res = await rt.teaching.rollback_skill(sname, revision_id=args.get("revision_id"))
+                return ToolCallResult(
+                    ok=bool(res.get("ok")),
+                    status="success" if res.get("ok") else "failed",
+                    error_code="" if res.get("ok") else "ROLLBACK_FAILED",
+                    message=str(res.get("message") or ""),
+                    data=res,
+                )
+            except Exception as exc:
+                return ToolCallResult(ok=False, status="failed", error_code="ROLLBACK_FAILED", message=str(exc))
+
         return ToolCallResult(
             ok=False,
             status="rejected",
@@ -168,11 +311,12 @@ def register_teach_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
         ToolSpec(
             name="teach_skill",
             canonical_id="runtime.teach_skill",
-            title="拖动示教与本地技能学习",
+            title="拖动示教、L2 视觉锚点与技能持续优化",
             description=(
-                "控制机械臂重力补偿拖动示教全流程：开启示教 (start)、查询状态 (status)、"
-                "示教期控夹爪防掉落 (gripper)、步骤语义打标 (mark_step)、插入等待 (add_wait)、"
-                "暂停/恢复 (pause/resume)、结束并编译为本地 learned skill 热加载 (finish) 或取消 (cancel)。"
+                "控制机械臂重力补偿拖动示教与已习得技能优化全流程：开启示教 (start)、查询状态 (status)、"
+                "控夹爪 (gripper)、步骤打标 (mark_step)、记录 L2 视觉锚点 (mark_anchor)、插入等待 (add_wait)、"
+                "暂停/恢复 (pause/resume)、编译保存 (finish)、取消 (cancel)、轨迹净化平滑 (optimize)、"
+                "免重录口头微调 (refine)、安全局部单段重教 (re_teach_segment) 与撤销回滚 (rollback_refine)。"
             ),
             category="teaching",
             execution_mode=ToolExecutionMode.REQUEST_RESPONSE,
@@ -180,7 +324,7 @@ def register_teach_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
             side_effect_level=SideEffectLevel.REVERSIBLE,
             required_resources=[HardwareResource.ARM_MOTION],
             required_hardware=["arm"],
-            tags=["teaching", "kinesthetic", "skill_learning", "gravity_compensation"],
+            tags=["teaching", "kinesthetic", "skill_learning", "l2_visual_anchor", "optimization"],
         ),
         _teach_skill,
         input_model=TeachSkillInput,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
@@ -441,7 +441,7 @@ class VisionConfig(BaseModel):
 
 
 class TeachingConfig(BaseModel):
-    """Configuration for kinesthetic drag-teaching, demo segmentation, and learned skill compilation."""
+    """Configuration for kinesthetic drag-teaching, L2 visual anchoring, optimization, and skill compilation."""
 
     enabled: bool = True
     sample_hz: float = Field(default=25.0, ge=5.0, le=50.0)
@@ -456,6 +456,21 @@ class TeachingConfig(BaseModel):
     park_before_teach: bool = True
     keep_voice_awake_during_teach: bool = True
     archive_raw_episode: bool = False  # Reserved for L3 LeRobot/RLDS imitation-learning episode export
+    # L2 Visual Anchoring, Trajectory Cleanup & Closed-Loop Verification
+    rolling_camera_hz: float = Field(default=2.0, ge=0.5, le=5.0)
+    rolling_camera_window_sec: float = Field(default=8.0, ge=2.0, le=20.0)
+    auto_extract_pre_approach_anchors: bool = True
+    auto_clean_transit_jitter: bool = True
+    visual_alignment_enabled: bool = True
+    visual_align_max_xy_m: float = Field(default=0.15, ge=0.02, le=0.30)
+    visual_align_max_z_m: float = Field(default=0.08, ge=0.02, le=0.20)
+    visual_align_max_yaw_deg: float = Field(default=25.0, ge=0.0, le=60.0)
+    visual_align_max_iters: int = Field(default=18, ge=3, le=40)
+    visual_align_timeout_sec: float = Field(default=8.0, ge=1.0, le=30.0)
+    visual_align_convergence_px: float = Field(default=8.0, ge=1.0, le=40.0)
+    visual_align_on_failure: Literal["abort", "fallback_l1"] = "abort"
+    post_verify_mode: Literal["auto", "proprioceptive", "vlm", "off"] = "auto"
+    vlm_enrich_keyframes: bool = True
 
 
 class AppConfig(BaseModel):

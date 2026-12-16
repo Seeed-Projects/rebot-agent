@@ -208,10 +208,11 @@ def test_b601_gravity_comp_blocked_when_layer1_unverified(tmp_path: Path) -> Non
 
 
 def test_b601_gravity_comp_fade_soft_limit_gripper_and_zero_jump_exit(tmp_path: Path) -> None:
-    """Verify B601-DM default unified MIT mode always parks to [0,0,0,0,0,0] before teaching,
+    """Verify optional unified MIT mode (`arm_control_mode='mit'`) parks to [0,0,0,0,0,0] before teaching,
     enters/pauses/resumes/exits with 0ms mode switches, and unconditionally releases gripper
     to zero-resistance hand-draggable MIT (kp=0, kd=0) even if left partially closed with residual torque."""
     cfg = _make_b601_config(tmp_path, verified=True)
+    cfg.hardware.transport["arm_control_mode"] = "mit"
     cfg.hardware.transport["default_joint_velocity_rad_s"] = 0.90
     cfg.hardware.transport["max_safe_joint_velocity_rad_s"] = 0.90
     init_q = [0.0, -0.45, -0.55, 0.20, 0.0, 0.0]
@@ -325,10 +326,11 @@ def test_b601_gravity_comp_fade_soft_limit_gripper_and_zero_jump_exit(tmp_path: 
 
 
 def test_b601_posvel_fallback_auto_parks_before_mit_switch_and_exit(tmp_path: Path) -> None:
-    """When conservative arm_control_mode='posvel' is configured, NEVER switch POS_VEL<->MIT in mid-air:
-    automatically fold to park ([0,0,0,0,0,0]) before entering MIT and before switching back to POS_VEL."""
+    """Default B601-DM config uses POS_VEL for normal motion and MIT+g(q) for teaching:
+    NEVER switch POS_VEL<->MIT in mid-air; auto-park before entering MIT and before exiting back to POS_VEL."""
     cfg = _make_b601_config(tmp_path, verified=True)
-    cfg.hardware.transport["arm_control_mode"] = "posvel"
+    # Default in configs/hardware_b601_dm.yaml is now "posvel" without any manual override
+    assert cfg.hardware.transport["arm_control_mode"] == "posvel"
     cfg.hardware.transport["default_joint_velocity_rad_s"] = 0.90
     cfg.hardware.transport["max_safe_joint_velocity_rad_s"] = 0.90
     elevated_q = [0.0, -0.45, -0.55, 0.20, 0.0, 0.0]
@@ -381,6 +383,82 @@ def test_b601_posvel_fallback_auto_parks_before_mit_switch_and_exit(tmp_path: Pa
         assert fake_sdk.arm.mode == "pos_vel"
         assert len(q_at_mode_pos_vel) == 1
         # MUST have safely folded back to park in stiff MIT BEFORE switching to POS_VEL!
+        assert float(np.max(np.abs(q_at_mode_pos_vel[0]))) <= 0.18
+    finally:
+        adapter.disconnect(park_first=False)
+
+
+def test_b601_posvel_segment_reteach_never_switches_mode_in_midair(tmp_path: Path) -> None:
+    """Drop-proof L2 partial segment re-teach in default POS_VEL mode:
+    1. Rejects prepare_mit_mode_at_park() while elevated;
+    2. Parks in POS_VEL -> switches POS_VEL->MIT ONLY at park -> rises to elevated q_seg_start in MIT;
+    3. Enters gravity comp with park_first=False cleanly at q_seg_start without dropping or bouncing to park;
+    4. Exits back to POS_VEL ONLY after folding back to park in MIT."""
+    cfg = _make_b601_config(tmp_path, verified=True)
+    cfg.hardware.transport["default_joint_velocity_rad_s"] = 0.90
+    cfg.hardware.transport["max_safe_joint_velocity_rad_s"] = 0.90
+    elevated_q = [0.0, -0.45, -0.55, 0.20, 0.0, 0.0]
+    seg_start_q = [0.18, -0.50, -0.60, 0.25, 0.0, 0.0]
+    fake_sdk = _FakeB601TeachSDK(elevated_q, initial_gripper=-2.0)
+
+    q_at_mode_mit: list[np.ndarray] = []
+    q_at_mode_pos_vel: list[np.ndarray] = []
+    orig_mit = fake_sdk.arm.mode_mit
+    orig_pv = fake_sdk.arm.mode_pos_vel
+
+    def _spy_mit() -> bool:
+        with fake_sdk._lock:
+            q_at_mode_mit.append(fake_sdk.q[:6].copy())
+        return orig_mit()
+
+    def _spy_pv(vlim: np.ndarray | None = None) -> bool:
+        with fake_sdk._lock:
+            q_at_mode_pos_vel.append(fake_sdk.q[:6].copy())
+        return orig_pv(vlim)
+
+    fake_sdk.arm.mode_mit = _spy_mit  # type: ignore[method-assign]
+    fake_sdk.arm.mode_pos_vel = _spy_pv  # type: ignore[method-assign]
+
+    adapter = ReBotB601Adapter(
+        cfg,
+        root_dir=REPO_ROOT,
+        sdk_arm_factory=lambda _yaml: fake_sdk,
+        kinematics_backend=_FakeKinematics(),
+    )
+    adapter.connect()
+    try:
+        assert adapter.arm_control_mode == "posvel"
+        # Refuses mid-air POS_VEL -> MIT switch!
+        rej = adapter.prepare_mit_mode_at_park()
+        assert rej["ok"] is False
+        assert len(q_at_mode_mit) == 0
+
+        # Park in POS_VEL -> switch to stiff MIT at park -> move up to elevated segment start
+        assert adapter.park(speed_scale=0.8).ok is True
+        prep = adapter.prepare_mit_mode_at_park()
+        assert prep["ok"] is True
+        assert prep["switched"] is True
+        assert adapter.arm_control_mode == "mit"
+        assert len(q_at_mode_mit) == 1
+        assert float(np.max(np.abs(q_at_mode_mit[0]))) <= 0.15
+
+        assert adapter.move_joints(seg_start_q, speed_scale=0.8).ok is True
+        # Enter teaching at elevated seg_start_q seamlessly (already in MIT, park_first=False)
+        res_gc = adapter.enter_gravity_compensation(transition_duration=0.05, park_first=False)
+        assert res_gc["ok"] is True
+        assert res_gc["seamless_transition"] is True
+        assert res_gc["parked_before_switch"] is False
+        assert len(q_at_mode_mit) == 1  # Zero extra mode_mit() call!
+        # Remained cleanly at elevated seg_start_q instead of bouncing back to park
+        assert adapter.read_arm_state().joint_positions_rad[0] == pytest.approx(0.18, abs=0.04)
+
+        # Lock paused, then exit -> folds back to park in MIT BEFORE switching back to POS_VEL!
+        assert adapter.pause_gravity_compensation()["ok"] is True
+        q_at_mode_pos_vel.clear()
+        res_exit = adapter.exit_gravity_compensation()
+        assert res_exit["ok"] is True
+        assert adapter.arm_control_mode == "posvel"
+        assert len(q_at_mode_pos_vel) == 1
         assert float(np.max(np.abs(q_at_mode_pos_vel[0]))) <= 0.18
     finally:
         adapter.disconnect(park_first=False)

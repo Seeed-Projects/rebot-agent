@@ -288,3 +288,22 @@ vision:
   lost_timeout_sec: 8.0
   # 优先使用已核验手眼标定；未标定时自动回退 B601-DM/RS 标称腕部外参并诚实标注 nominal_urdf
   allow_nominal_urdf_fallback: true
+
+teaching:
+  enabled: true
+  park_before_teach: true
+  capture_keyframes: true
+  rolling_camera_hz: 2.0
+  rolling_camera_window_sec: 8.0
+  auto_extract_pre_approach_anchors: true
+  auto_clean_transit_jitter: true
+  visual_alignment_enabled: true
+  visual_align_max_xy_m: 0.15
+  visual_align_max_z_m: 0.08
+  visual_align_max_yaw_deg: 25.0
+  visual_align_max_iters: 18
+  visual_align_timeout_sec: 8.0
+  visual_align_convergence_px: 8.0
+  visual_align_on_failure: "abort"
+  post_verify_mode: "auto"
+  vlm_enrich_keyframes: true

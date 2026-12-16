@@ -11,7 +11,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -330,6 +330,44 @@ class TeachGripperBody(BaseModel):
 
 class TeachMarkBody(BaseModel):
     label: str
+
+
+class TeachAnchorBody(BaseModel):
+    label: str = ""
+    target_query: str = ""
+
+
+class TeachReteachSegmentBody(BaseModel):
+    skill_name: str
+    segment_id: str
+    kp: float | None = None
+    kd: float | None = None
+
+
+class LearnedSkillOptimizeBody(BaseModel):
+    mode: Literal["simplify_transit", "direct_transit", "smooth_all"] = "simplify_transit"
+    segment_target: str | None = None
+    simplify_tol_rad: float = Field(default=0.06, ge=0.015, le=0.25)
+    drop_short_waits_sec: float | None = Field(default=None, ge=0.3, le=10.0)
+
+
+class LearnedSkillRefineBody(BaseModel):
+    segment_target: str | None = None
+    offset_xyz_m: list[float] | None = None
+    offset_yaw_deg: float | None = Field(default=None, ge=-15.0, le=15.0)
+    reset_offsets: bool = False
+    segment_speed_scale: float | None = Field(default=None, ge=0.1, le=1.0)
+    default_speed_scale: float | None = Field(default=None, ge=0.1, le=1.0)
+    wait_overrides: dict[str, float] | None = None
+    visual_alignment_mode: Literal["auto", "required", "off"] | None = None
+    verify_mode: Literal["auto", "proprioceptive", "vlm", "off"] | None = None
+    target_query: str | None = None
+    add_trigger_phrases: list[str] | None = None
+    delete_segment_id: str | None = None
+
+
+class LearnedSkillRollbackBody(BaseModel):
+    revision_id: str | None = None
 
 
 class TeachWaitBody(BaseModel):
@@ -1619,7 +1657,11 @@ def create_app(
                     "recorded_adapter": raw_traj.get("recorded_adapter"),
                     "arm_build": raw_traj.get("arm_build"),
                     "total_duration_sec": raw_traj.get("total_duration_sec"),
+                    "default_speed_scale": raw_traj.get("default_speed_scale"),
+                    "visual_alignment_mode": raw_traj.get("visual_alignment_mode") or "off",
+                    "verify_mode": raw_traj.get("verify_mode") or "auto",
                     "wait_parameters": raw_traj.get("wait_parameters") or {},
+                    "refinement_history": raw_traj.get("refinement_history") or [],
                     "segments": raw_traj.get("segments") or [],
                     "keyframes": [
                         {
@@ -1627,6 +1669,7 @@ def create_app(
                             "t_sec": kf.get("t_sec"),
                             "trigger": kf.get("trigger"),
                             "label": kf.get("label"),
+                            "visual_anchor": kf.get("visual_anchor"),
                             "image_url": (
                                 f"/api/v1/skills/catalog/{skill_name}/keyframes/{Path(str(kf['image_rel_path'])).name}"
                                 if kf.get("image_rel_path")
@@ -1692,6 +1735,78 @@ def create_app(
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=str(res.get("message") or "步骤标注失败。"))
         return res
+
+    @app.post("/api/v1/teaching/anchor")
+    async def teaching_mark_anchor(body: TeachAnchorBody | None = None) -> dict[str, Any]:
+        req = body or TeachAnchorBody()
+        res = await rt.teaching.mark_anchor(label=req.label, target_query=req.target_query)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "记录视觉锚点失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/re-teach-segment")
+    async def teaching_reteach_segment(body: TeachReteachSegmentBody) -> dict[str, Any]:
+        await rt.agent_gateway.subagents.cancel(reason="web_teaching_reteach", stop_robot=True)
+        res = await rt.teaching.start_segment_reteach(
+            skill_name=body.skill_name,
+            segment_id=body.segment_id,
+            kp=body.kp,
+            kd=body.kd,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "启动单段重教失败。"))
+        return res
+
+    @app.post("/api/v1/skills/learned/{skill_name}/optimize")
+    async def optimize_learned_skill(skill_name: str, body: LearnedSkillOptimizeBody | None = None) -> dict[str, Any]:
+        req = body or LearnedSkillOptimizeBody()
+        try:
+            return await rt.teaching.optimize_skill(
+                skill_name,
+                mode=req.mode,
+                segment_target=req.segment_target,
+                simplify_tol_rad=req.simplify_tol_rad,
+                drop_short_waits_sec=req.drop_short_waits_sec,
+            )
+        except (KeyError, FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/skills/learned/{skill_name}/refine")
+    async def refine_learned_skill(skill_name: str, body: LearnedSkillRefineBody) -> dict[str, Any]:
+        try:
+            res = await rt.teaching.refine_skill(
+                skill_name,
+                segment_target=body.segment_target,
+                offset_xyz_m=body.offset_xyz_m,
+                offset_yaw_deg=body.offset_yaw_deg,
+                reset_offsets=body.reset_offsets,
+                segment_speed_scale=body.segment_speed_scale,
+                default_speed_scale=body.default_speed_scale,
+                wait_overrides=body.wait_overrides,
+                visual_alignment_mode=body.visual_alignment_mode,
+                verify_mode=body.verify_mode,
+                target_query=body.target_query,
+                add_trigger_phrases=body.add_trigger_phrases,
+                delete_segment_id=body.delete_segment_id,
+            )
+            if not res.get("ok"):
+                raise HTTPException(status_code=400, detail=str(res.get("message") or "微调未生效。"))
+            return res
+        except (KeyError, FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/skills/learned/{skill_name}/rollback")
+    async def rollback_learned_skill(
+        skill_name: str, body: LearnedSkillRollbackBody | None = None
+    ) -> dict[str, Any]:
+        req = body or LearnedSkillRollbackBody()
+        try:
+            res = await rt.teaching.rollback_skill(skill_name, revision_id=req.revision_id)
+            if not res.get("ok"):
+                raise HTTPException(status_code=400, detail=str(res.get("message") or "无法撤销优化。"))
+            return res
+        except (KeyError, FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/teaching/wait")
     async def teaching_add_wait(body: TeachWaitBody) -> dict[str, Any]:

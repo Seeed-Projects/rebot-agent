@@ -770,11 +770,13 @@ class ReBotB601Adapter(RobotAdapter):
 
     def _configured_arm_control_mode(self) -> str:
         raw = str(self._transport().get("arm_control_mode") or "").strip().lower()
-        if raw in ("mit",):
+        if raw in ("mit", "mit_gravity", "mit_gc"):
             return "mit"
         if raw in ("posvel", "pos_vel"):
             return "posvel"
-        return "mit" if self._config.hardware.adapter == "rebot_b601_dm" else "posvel"
+        # Default normal motion mode is motor-internal POS_VEL;
+        # kinesthetic teaching folds to park and switches to MIT + Pinocchio g(q).
+        return "posvel"
 
     @property
     def arm_control_mode(self) -> str:
@@ -2979,8 +2981,115 @@ class ReBotB601Adapter(RobotAdapter):
             arm_sdk.arm.enable()
             if has_gripper:
                 arm_sdk.gripper.enable()
+            # Immediately seed zero-jump position lock before the first 200Hz control tick
+            arm_sdk.arm.send_pos_vel(q_arm, vlim=init_vlim)
             with self._lock:
                 self._active_arm_mode = "posvel"
+
+    def prepare_mit_mode_at_park(self) -> dict[str, Any]:
+        """Safely transition from POS_VEL to stiff MIT+g(q) hold ONLY while folded at `park`.
+
+        Used by L2 partial segment re-teaching (`re_teach_segment`) so the arm switches
+        POS_VEL -> MIT cleanly at `park` (zero mid-air drop) before smoothly rising to an
+        elevated segment start pose in MIT+g(q).
+        """
+        self._assert_layer1_verified()
+        with self._lock:
+            arm_sdk = self._arm_sdk
+            online = self._online
+            torque_en = self._torque_enabled
+            zero_mode = self._zero_mode
+            estop = self._estop_latched
+            active_mode = self._active_arm_mode
+        if not online or arm_sdk is None or estop or not torque_en or zero_mode:
+            return {"ok": False, "arm_control_mode": active_mode, "message": "机械臂未处于可切换使能状态。"}
+        if active_mode == "mit":
+            return {"ok": True, "arm_control_mode": "mit", "switched": False, "message": "当前已处于 MIT 模式。"}
+        if not self._is_near_park_pose(tol_rad=0.15):
+            return {
+                "ok": False,
+                "arm_control_mode": active_mode,
+                "message": "机械臂当前未处于折叠停靠位（park），禁止在半空从 POS_VEL 切换至 MIT 模式。",
+            }
+
+        prof = self._load_gravity_comp_profile()
+        hold_kp, hold_kd = self._resolve_mit_hold_gains(arm_sdk)
+        with self._bus_lock:
+            with self._lock:
+                if not self._online or self._arm_sdk is None or self._estop_latched:
+                    return {"ok": False, "arm_control_mode": self._active_arm_mode, "message": "硬件状态变化。"}
+                self._gc_transitioning = True
+                self._gc_hold_kp = hold_kp
+                self._gc_hold_kd = hold_kd
+                self._gc_compliant_kp = self._resolve_gc_vector(prof["kp"], 1.5)
+                self._gc_compliant_kd = self._resolve_gc_vector(prof["kd"], 1.0)
+                self._gc_tau_scale = self._resolve_gc_vector(prof["tau_scale"], 1.0)
+                self._gc_joint_direction = self._resolve_gc_vector(prof["joint_direction"], 1.0)
+                self._gc_tau_cap = self._resolve_gc_vector(prof["tau_cap_nm"], 9.0)
+                self._gc_transition_duration = max(0.05, min(3.0, float(prof["transition_duration"])))
+                q_hold = self._q_meas.copy()
+                qd_hold = self._qd_meas.copy()
+            try:
+                tau_hold = self._compute_gravity_comp_tau(q_hold, qd_hold, include_soft_wall=False)
+                arm_sdk.arm.mode_mit()
+                arm_sdk.arm.send_mit(
+                    pos=q_hold,
+                    vel=np.zeros(self._dof, dtype=np.float64),
+                    kp=hold_kp,
+                    kd=hold_kd,
+                    tau=tau_hold,
+                )
+                with self._lock:
+                    self._active_arm_mode = "mit"
+                    self._q_target = q_hold.copy()
+                    self._q_cmd = q_hold.copy()
+                    self._mit_integral = np.zeros(self._dof, dtype=np.float64)
+                    self._gc_exit_started_at = 0.0
+                    self._gc_transitioning = False
+            except Exception as exc:
+                with self._lock:
+                    self._gc_transitioning = False
+                return {"ok": False, "arm_control_mode": self._active_arm_mode, "message": f"停靠位切入 MIT 失败：{exc}"}
+
+        return {"ok": True, "arm_control_mode": "mit", "switched": True, "message": "已在停靠位安全切入 MIT 保持态。"}
+
+    def restore_configured_arm_mode_at_park(self) -> dict[str, Any]:
+        """Safely fold to `park` (if needed) and restore configured `posvel` mode after an aborted MIT prep."""
+        target_mode = self._configured_arm_control_mode()
+        with self._lock:
+            arm_sdk = self._arm_sdk
+            online = self._online
+            estop = self._estop_latched
+            active_mode = self._active_arm_mode
+        if not online or arm_sdk is None or estop or active_mode == target_mode or target_mode == "mit":
+            return {"ok": True, "arm_control_mode": active_mode}
+
+        parked_ok = self._is_near_park_pose(tol_rad=0.15)
+        if not parked_ok:
+            park_res = self.park(speed_scale=0.6)
+            parked_ok = bool(park_res.ok) and self._is_near_park_pose(tol_rad=0.20)
+        if not parked_ok:
+            return {"ok": False, "arm_control_mode": self.arm_control_mode, "message": "未能安全折叠回 park，暂保持 MIT 锁定。"}
+
+        init_vlim = np.full(self._dof, self._default_safe_joint_vel(), dtype=np.float64)
+        with self._bus_lock:
+            with self._lock:
+                self._gc_transitioning = True
+                q_final = self._q_meas.copy()
+                self._q_target = q_final
+                self._q_cmd = q_final
+                self._vlim_target = init_vlim
+            try:
+                arm_sdk.arm.mode_pos_vel(vlim=init_vlim)
+                arm_sdk.arm.send_pos_vel(q_final, vlim=init_vlim)
+                with self._lock:
+                    self._active_arm_mode = "posvel"
+            except Exception as exc:
+                logger.warning("Failed to restore B601 POS_VEL mode at park: %s", exc)
+            finally:
+                with self._lock:
+                    self._gc_transitioning = False
+        return {"ok": self.arm_control_mode == "posvel", "arm_control_mode": self.arm_control_mode}
 
     def _is_near_park_pose(self, tol_rad: float = 0.15) -> bool:
         park_q = np.asarray(self._park_joints(), dtype=np.float64)

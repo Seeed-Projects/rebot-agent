@@ -16,13 +16,22 @@ import asyncio
 import logging
 import math
 import time
+from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import cv2
+import numpy as np
 from pydantic import BaseModel, Field
 
 from rebot_agent.hardware.base import MotionCommand, MotionCommandType
 from rebot_agent.robot_runtime.teaching.codec import compute_replay_frame_dt, decode_trajectory_frames
-from rebot_agent.robot_runtime.teaching.models import LearnedTrajectoryV1
+from rebot_agent.robot_runtime.teaching.models import (
+    AnchorAlignmentReport,
+    LearnedTrajectoryV1,
+    VerificationReport,
+    VisualAnchorSpec,
+)
 from rebot_agent.skills.sdk import (
     BaseSkill,
     HardwareResource,
@@ -33,9 +42,23 @@ from rebot_agent.skills.sdk import (
     SkillManifest,
     SkillResult,
 )
+from rebot_agent.vision.kinematics import (
+    URDFKinematicChain,
+    build_urdf_chain,
+    effective_joint_limits_from_config,
+)
+from rebot_agent.vision.visual_anchor import (
+    VisualAnchorAligner,
+    verify_post_action_visual,
+    warp_local_trajectory,
+)
 
 if TYPE_CHECKING:
+    from rebot_agent.calibration.service import CalibrationService
     from rebot_agent.robot_runtime.skills.manager import SkillManager
+    from rebot_agent.vision.detectors import UnifiedObjectDetector
+
+VisionVerifier = Callable[[np.ndarray, str, np.ndarray | None], Awaitable[dict[str, Any] | None]]
 
 logger = logging.getLogger("rebot_agent.skills.learned_replay")
 
@@ -75,6 +98,22 @@ class LearnedReplayInput(BaseModel):
         default=False,
         description="仅当用户明确确认后，才允许将仿真录制的轨迹以低速在真机回放（默认严禁 False）。",
     )
+    visual_alignment: Literal["auto", "required", "off"] = Field(
+        default="auto",
+        description="L2 视觉锚点对准模式：auto（仅对带锚点的抓取/交互段启用，非抓取技能走 L1）| required（强制对准）| off（纯 L1 盲放）。",
+    )
+    on_align_failure: Literal["abort", "fallback_l1"] | None = Field(
+        default=None,
+        description="视觉对准失败时的策略：abort（默认安全中止，绝不盲目下压）| fallback_l1（告警后退回 L1 原轨迹）。",
+    )
+    verify_after_action: Literal["auto", "proprioceptive", "vlm", "off"] = Field(
+        default="auto",
+        description="动作后真实传感闭环验收模式（Hard Invariant #3，失败不盲重）。",
+    )
+    segment_offsets: dict[str, list[float]] = Field(
+        default_factory=dict,
+        description="可选单次运行段级微调偏置 {segment_id: [dx_m, dy_m, dz_m]}（米制，限幅 ±0.08m）。",
+    )
 
 
 class LearnedReplayOutput(BaseModel):
@@ -86,18 +125,39 @@ class LearnedReplayOutput(BaseModel):
     gripper_actions_executed: int
     wait_sec_executed: float
     duration_sec: float
+    visual_alignment_used: bool = False
+    alignment_reports: list[dict[str, Any]] = Field(default_factory=list)
+    verification_reports: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
 
 class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOutput]):
-    """Plays kinesthetically learned skills safely through SafetySupervisor & MotionGuard."""
+    """Plays kinesthetically learned skills safely through SafetySupervisor, L2 visual anchoring,
+    SE(3) local trajectory warping, and closed-loop post-action verification.
+    """
 
     input_model = LearnedReplayInput
     output_model = LearnedReplayOutput
 
-    def __init__(self, skill_manager: SkillManager) -> None:
+    def __init__(
+        self,
+        skill_manager: SkillManager,
+        *,
+        calibration: CalibrationService | None = None,
+        model_name: str = "B601-DM",
+        detector: UnifiedObjectDetector | None = None,
+        vision_verifier: VisionVerifier | None = None,
+        default_hfov_deg: float = 78.0,
+        allow_nominal_urdf_fallback: bool = True,
+    ) -> None:
         super().__init__()
         self._skill_manager = skill_manager
+        self._calibration = calibration
+        self._model_name = model_name
+        self._detector = detector
+        self._vision_verifier = vision_verifier
+        self._default_hfov_deg = float(default_hfov_deg)
+        self._allow_nominal_urdf_fallback = bool(allow_nominal_urdf_fallback)
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
@@ -126,8 +186,9 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
     async def execute(self, ctx: SkillContext, params: LearnedReplayInput) -> SkillResult:
         self._dispatch_count += 1
         self._last_status = "running"
+        loop = asyncio.get_running_loop()
 
-        worker = asyncio.create_task(asyncio.to_thread(self._replay_sync, ctx, params))
+        worker = asyncio.create_task(asyncio.to_thread(self._replay_sync, ctx, params, loop))
         try:
             res = await asyncio.shield(worker)
             self._last_status = (
@@ -223,9 +284,17 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
             )
         return True, SkillErrorCode.OK, res.message, res.first_motion_at
 
-    def _replay_sync(self, ctx: SkillContext, params: LearnedReplayInput) -> SkillResult:
+    def _replay_sync(
+        self,
+        ctx: SkillContext,
+        params: LearnedReplayInput,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> SkillResult:
         started = time.monotonic()
         warnings: list[str] = []
+        alignment_reports: list[dict[str, Any]] = []
+        verification_reports: list[dict[str, Any]] = []
+        visual_alignment_used = False
         first_motion_at: float | None = None
         dispatched_stream = False
         segments_executed = 0
@@ -247,6 +316,9 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
                     "frames_executed": frames_executed,
                     "gripper_actions_executed": gripper_actions_executed,
                     "wait_sec_executed": round(wait_sec_executed, 2),
+                    "visual_alignment_used": visual_alignment_used,
+                    "alignment_reports": alignment_reports,
+                    "verification_reports": verification_reports,
                     "warnings": warnings,
                 },
             )
@@ -254,12 +326,16 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
         try:
             # 1. Load & parse trajectory bundle
             try:
-                _entry, raw_traj = self._skill_manager.load_learned_trajectory(params.skill_name)
+                entry, raw_traj = self._skill_manager.load_learned_trajectory(params.skill_name)
                 traj = LearnedTrajectoryV1.model_validate(raw_traj)
+                skill_dir = Path(entry.path)
             except (KeyError, FileNotFoundError, ValueError) as exc:
                 return fail(SkillErrorCode.INVALID_PARAMS, f"无法加载习得技能 '{params.skill_name}'：{exc}")
 
             runtime_build = self._resolve_runtime_build(ctx)
+            cfg_ref = getattr(ctx.world, "_config", None)
+            teach_cfg = getattr(cfg_ref, "teaching", None)
+            ws_cfg = getattr(cfg_ref, "workspace", None)
 
             # 2. Hard Invariant #8: Honest Simulation-vs-Hardware Isolation & DM/RS Build Match
             eff_speed = float(params.speed_scale)
@@ -301,6 +377,145 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
             if traj.has_gripper_actions and not gripper_installed:
                 warnings.append("当前未装配夹爪外设，将跳过示教中的夹爪开合步骤。")
 
+            # L2 Selective Alignment & Verification policies (non-grasping/off skills bypass vision cleanly!)
+            anchor_map: dict[str, VisualAnchorSpec] = traj.visual_anchor_map()
+            align_enabled = (
+                params.visual_alignment != "off"
+                and (params.visual_alignment == "required" or traj.visual_alignment_mode != "off")
+                and bool(anchor_map)
+                and bool(getattr(teach_cfg, "visual_alignment_enabled", True))
+            )
+            eff_verify_mode = (
+                params.verify_after_action
+                if params.verify_after_action != "auto"
+                else traj.verify_mode
+            )
+            # Cache aligned SE(3) transforms per anchor_id for all segments owned by that anchor
+            aligned_anchors: dict[str, tuple[list[float], np.ndarray, np.ndarray, URDFKinematicChain]] = {}
+            cached_chain_profile: tuple[URDFKinematicChain, Any] | None = None
+            pre_action_frames: dict[str, np.ndarray] = {}
+
+            def _get_chain_and_limits() -> tuple[URDFKinematicChain, np.ndarray, np.ndarray]:
+                nonlocal cached_chain_profile
+                if cached_chain_profile is None:
+                    cached_chain_profile = build_urdf_chain(self._model_name)
+                ch, prof = cached_chain_profile
+                q_lo, q_hi = effective_joint_limits_from_config(
+                    ch, prof, cfg_ref, is_simulation=ctx.robot.is_simulation
+                )
+                return ch, q_lo, q_hi
+
+            def _try_capture_live_bgr() -> np.ndarray | None:
+                if self._calibration is None:
+                    return None
+                try:
+                    left, _r, meta = self._calibration.camera.capture_frames()
+                    src = str(meta.get("source", ""))
+                    if (
+                        left is not None
+                        and left.size > 0
+                        and meta.get("live", False)
+                        and (ctx.robot.is_simulation or not src.startswith("mock_"))
+                    ):
+                        return left
+                except Exception:
+                    pass
+                return None
+
+            def _ensure_anchor_aligned(anchor: VisualAnchorSpec, seg_id: str) -> tuple[bool, SkillErrorCode, str]:
+                nonlocal first_motion_at, q_prev, visual_alignment_used
+                if anchor.anchor_id in aligned_anchors:
+                    return True, SkillErrorCode.OK, ""
+                if anchor.alignment_strategy == "disabled":
+                    return True, SkillErrorCode.OK, ""
+
+                fail_policy = params.on_align_failure or anchor.on_align_failure
+                if params.visual_alignment == "required":
+                    fail_policy = "abort"
+
+                # 1. Move to recorded anchor posture first so wrist camera views the target region
+                if len(anchor.ref_joints_rad) >= dof:
+                    q_anc = [float(v) for v in anchor.ref_joints_rad[:dof]]
+                    arm_now = ctx.observation.observe_arm()
+                    q_now = [float(v) for v in arm_now.joint_positions_rad[:dof]]
+                    if max(abs(a - b) for a, b in zip(q_now, q_anc, strict=True)) > 0.04:
+                        ok_m, ec_m, msg_m, t_mot = self._guarded_move_joints(
+                            ctx,
+                            q_anc,
+                            speed_scale=min(0.55, max(0.25, eff_speed)),
+                            metadata={"phase": "l2_move_to_anchor", "anchor_id": anchor.anchor_id, "segment_id": seg_id},
+                        )
+                        first_motion_at = first_motion_at or t_mot
+                        if not ok_m:
+                            return False, ec_m, msg_m
+                        q_prev = q_anc
+                    if not ctx.robot.is_simulation and ctx.cancel_event.wait(0.20):
+                        return False, SkillErrorCode.CANCELLED, "视觉对准前已取消。"
+
+                # 2. Load reference anchor JPEG from skill directory
+                ref_path = (skill_dir / anchor.ref_image_rel_path).resolve() if anchor.ref_image_rel_path else None
+                ref_bgr = (
+                    cv2.imread(str(ref_path), cv2.IMREAD_COLOR)
+                    if (ref_path is not None and skill_dir.resolve() in ref_path.parents and ref_path.is_file())
+                    else None
+                )
+                if ref_bgr is None or ref_bgr.size == 0:
+                    msg = f"锚点「{anchor.anchor_id}」缺少参考图像文件，无法执行 L2 视觉对准。"
+                    rep = AnchorAlignmentReport(
+                        anchor_id=anchor.anchor_id,
+                        segment_id=seg_id,
+                        ok=False,
+                        fallback_used=(fail_policy == "fallback_l1"),
+                        message=msg,
+                    )
+                    alignment_reports.append(rep.model_dump())
+                    if fail_policy == "fallback_l1":
+                        warnings.append(f"{msg} 已按策略退回 L1 轨迹。")
+                        return True, SkillErrorCode.OK, ""
+                    return False, SkillErrorCode.PRECONDITION_FAILED, msg
+
+                # 3. Run foreground-isolated closed-loop IBVS alignment via SafetySupervisor
+                aligner = VisualAnchorAligner(
+                    calibration=self._calibration,
+                    model_name=self._model_name,
+                    detector=self._detector,
+                    default_hfov_deg=self._default_hfov_deg,
+                    allow_nominal_urdf_fallback=self._allow_nominal_urdf_fallback,
+                )
+                rep, q_al, T_teach, T_al, ch = aligner.align(
+                    ctx,
+                    anchor=anchor,
+                    ref_bgr=ref_bgr,
+                    segment_id=seg_id,
+                    speed_scale=min(0.45, eff_speed),
+                    max_iters=int(getattr(teach_cfg, "visual_align_max_iters", 18)),
+                    timeout_sec=float(getattr(teach_cfg, "visual_align_timeout_sec", 8.0)),
+                )
+                if ctx.cancel_event.is_set():
+                    alignment_reports.append(rep.model_dump())
+                    return False, SkillErrorCode.CANCELLED, rep.message or "视觉对准已取消。"
+
+                if rep.ok and T_teach is not None and T_al is not None and ch is not None:
+                    alignment_reports.append(rep.model_dump())
+                    aligned_anchors[anchor.anchor_id] = (q_al, T_teach, T_al, ch)
+                    q_prev = list(q_al)
+                    visual_alignment_used = True
+                    return True, SkillErrorCode.OK, ""
+
+                if fail_policy == "fallback_l1":
+                    rep.fallback_used = True
+                    alignment_reports.append(rep.model_dump())
+                    warnings.append(f"视觉对准未通过（{rep.message}），已按显式降级策略退回 L1 轨迹。")
+                    return True, SkillErrorCode.OK, ""
+
+                alignment_reports.append(rep.model_dump())
+                err_code = (
+                    SkillErrorCode.OBJECT_NOT_FOUND
+                    if ("未" in rep.message or "移走" in rep.message or "目标" in rep.message)
+                    else SkillErrorCode.POSTCONDITION_FAILED
+                )
+                return False, err_code, rep.message
+
             # 5. Safe transition to recorded starting joint posture (respects folded clearance!)
             if traj.start_joints_rad and len(traj.start_joints_rad) == dof:
                 arm_cur = ctx.observation.observe_arm()
@@ -321,7 +536,6 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
 
             # 6. Execute each semantic segment sequentially
             fps = max(10.0, float(traj.fps))
-            nominal_dt = (1.0 / fps) / max(0.20, eff_speed)
             last_temp_check = -math.inf
             warned_temp = False
             q_prev = (
@@ -334,13 +548,66 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
                 if ctx.cancel_event.is_set():
                     return fail(SkillErrorCode.CANCELLED, f"习得技能 '{traj.display_title}' 已取消。")
 
+                # Trigger L2 visual alignment when entering the first segment of an anchored interaction block
+                if align_enabled and seg.anchor_id and seg.anchor_id in anchor_map:
+                    ok_a, ec_a, msg_a = _ensure_anchor_aligned(anchor_map[seg.anchor_id], seg.segment_id)
+                    if not ok_a:
+                        return fail(ec_a, msg_a)
+
                 if seg.kind == "motion":
                     f_start = max(0, int(seg.frame_start or 0))
                     f_end = min(int(frames.shape[0]), int(seg.frame_end or 0))
                     if f_end <= f_start:
                         segments_executed += 1
                         continue
-                    seg_arr = frames[f_start:f_end]
+                    seg_arr = frames[f_start:f_end].copy()
+
+                    # Apply L2 SE(3) anchor warp and/or persistent/one-shot Cartesian bias with offline pre-check!
+                    one_shot = params.segment_offsets.get(seg.segment_id) or [0.0, 0.0, 0.0]
+                    persisted_bias = list(seg.cartesian_bias_m[:3]) + [0.0] * max(0, 3 - len(seg.cartesian_bias_m))
+                    total_bias = [
+                        float(np.clip(persisted_bias[i] + (float(one_shot[i]) if i < len(one_shot) else 0.0), -0.10, 0.10))
+                        for i in range(3)
+                    ]
+                    has_bias = any(abs(v) > 1e-4 for v in total_bias) or abs(float(seg.yaw_bias_deg)) > 1e-2
+                    al_state = aligned_anchors.get(seg.anchor_id) if seg.anchor_id else None
+
+                    if al_state is not None or has_bias:
+                        if al_state is not None:
+                            q_al, T_teach, T_al, ch = al_state
+                            _, q_lo, q_hi = _get_chain_and_limits()
+                            q_seed0 = q_al if seg.segment_id == anchor_map[seg.anchor_id].target_segment_ids[0] else q_prev  # type: ignore[index]
+                        else:
+                            ch, q_lo, q_hi = _get_chain_and_limits()
+                            T_teach = ch.ee_pose(seg_arr[0, :dof])
+                            T_al = T_teach.copy()
+                            q_seed0 = seg_arr[0, :dof]
+
+                        warp_res = warp_local_trajectory(
+                            seg_arr,
+                            chain=ch,
+                            T_anchor_teach=T_teach,
+                            T_anchor_aligned=T_al,
+                            q_seed_start=q_seed0,
+                            cartesian_bias_m=total_bias,
+                            yaw_bias_deg=float(seg.yaw_bias_deg),
+                            q_min=q_lo,
+                            q_max=q_hi,
+                            workspace_bounds=getattr(ws_cfg, "safe_workspace_bounds", None),
+                            keep_out_zones=getattr(ws_cfg, "keep_out_zones", ()),
+                            enforce_workspace=not ctx.robot.is_simulation,
+                        )
+                        if not warp_res.ok:
+                            return fail(SkillErrorCode.SAFETY_BLOCKED, warp_res.reason)
+                        seg_arr = warp_res.warped_frames
+                        warnings.extend(warp_res.warnings)
+
+                    seg_eff_speed = (
+                        min(0.35 if (not ctx.robot.is_simulation and traj.recorded_mode == "simulation") else 1.0, float(seg.speed_scale_override))
+                        if seg.speed_scale_override is not None
+                        else eff_speed
+                    )
+                    nominal_dt = (1.0 / fps) / max(0.20, seg_eff_speed)
 
                     # Smoothly bridge small discontinuity if previous pose drifted slightly from segment start
                     q_seg0 = [float(v) for v in seg_arr[0, :dof]]
@@ -349,7 +616,7 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
                         ok, err_code, msg, t_mot = self._guarded_move_joints(
                             ctx,
                             q_seg0,
-                            speed_scale=min(0.55, eff_speed),
+                            speed_scale=min(0.55, seg_eff_speed),
                             metadata={"phase": "segment_bridge", "skill_name": traj.skill_name, "segment_id": seg.segment_id},
                         )
                         first_motion_at = first_motion_at or t_mot
@@ -379,7 +646,7 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
                         cmd = MotionCommand(
                             command_type=MotionCommandType.REPLAY_TRAJECTORY,
                             target_joints_rad=q_rad,
-                            speed_scale=eff_speed,
+                            speed_scale=seg_eff_speed,
                             metadata={
                                 "phase": "learned_motion",
                                 "skill_name": traj.skill_name,
@@ -432,6 +699,11 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
                     if not gripper_installed:
                         segments_executed += 1
                         continue
+                    if eff_verify_mode != "off" and seg.verify_spec and seg.verify_spec.enabled:
+                        pre_img = _try_capture_live_bgr()
+                        if pre_img is not None:
+                            pre_action_frames[seg.segment_id] = pre_img
+
                     ratio = 0.5 if seg.target_open_ratio is None else max(0.0, min(1.0, float(seg.target_open_ratio)))
                     cmd_g = MotionCommand(
                         command_type=MotionCommandType.SET_GRIPPER,
@@ -458,6 +730,93 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
                         first_motion_at = g_res.first_motion_at
                     gripper_actions_executed += 1
                     segments_executed += 1
+
+                    # Hard Invariant #3: Closed-Loop Post-Action Verification (NEVER substitute SkillReceipt; NEVER blindly retry!)
+                    if eff_verify_mode != "off" and seg.verify_spec is not None and seg.verify_spec.enabled:
+                        if not ctx.robot.is_simulation and ctx.cancel_event.wait(0.15):
+                            return fail(SkillErrorCode.CANCELLED, "动作后核验前已取消。")
+                        grip_obs = ctx.observation.observe_gripper()
+                        spec_v = seg.verify_spec
+                        grip_checked = bool(spec_v.check_gripper_holding)
+                        grip_passed = True
+                        obs_notes: list[str] = []
+
+                        if grip_checked:
+                            exp_r = spec_v.expected_open_ratio
+                            if grip_obs.is_holding_detected:
+                                grip_passed = True
+                                obs_notes.append(f"夹爪反馈已稳稳夹持（开合度 {grip_obs.open_ratio:.0%}）")
+                            elif exp_r is not None and exp_r > 0.10 and grip_obs.open_ratio >= max(0.05, exp_r * 0.45):
+                                grip_passed = True
+                                obs_notes.append(f"夹爪开合度 {grip_obs.open_ratio:.0%} 与示教握持宽度 {exp_r:.0%} 一致")
+                            else:
+                                grip_passed = False
+                                obs_notes.append(
+                                    f"检测到疑似空抓：示教握持开合度为 {exp_r:.0%}" if exp_r is not None else "检测到疑似空抓"
+                                )
+                                obs_notes[-1] += f"，当前实测开合度 {grip_obs.open_ratio:.0%} 且未触发夹持阻力。"
+
+                        # Optional lightweight visual + bounded VLM judge (strictly stationary, no blind retry)
+                        vis_checked = False
+                        vis_passed = True
+                        vlm_checked = False
+                        vlm_passed = True
+                        conf_v = 1.0 if grip_passed else 0.15
+
+                        if grip_passed and eff_verify_mode in ("auto", "vlm"):
+                            live_post = _try_capture_live_bgr()
+                            ref_post = None
+                            if spec_v.ref_post_image_rel_path:
+                                rp = (skill_dir / spec_v.ref_post_image_rel_path).resolve()
+                                if skill_dir.resolve() in rp.parents and rp.is_file():
+                                    ref_post = cv2.imread(str(rp), cv2.IMREAD_COLOR)
+                            if live_post is not None:
+                                vis_checked = True
+                                _v_ok, v_conf, v_note = verify_post_action_visual(
+                                    live_post,
+                                    ref_post_bgr=ref_post,
+                                    pre_action_bgr=pre_action_frames.get(seg.segment_id),
+                                )
+                                obs_notes.append(v_note)
+                                conf_v = v_conf
+                                if self._vision_verifier is not None and loop is not None and spec_v.verify_prompt:
+                                    try:
+                                        vlm_res = asyncio.run_coroutine_threadsafe(
+                                            self._vision_verifier(live_post, spec_v.verify_prompt, ref_post),
+                                            loop,
+                                        ).result(timeout=6.0)
+                                        if isinstance(vlm_res, dict) and "passed" in vlm_res:
+                                            vlm_checked = True
+                                            vlm_passed = bool(vlm_res.get("passed", True))
+                                            conf_v = float(vlm_res.get("confidence", conf_v))
+                                            if vlm_res.get("observation"):
+                                                obs_notes.append(f"VLM核验：{vlm_res['observation']}")
+                                    except Exception as exc:
+                                        logger.debug("Post-action VLM verification skipped: %s", exc)
+
+                        overall_ok = grip_passed and vis_passed and vlm_passed
+                        v_rep = VerificationReport(
+                            segment_id=seg.segment_id,
+                            ok=overall_ok,
+                            mode=eff_verify_mode,
+                            gripper_checked=grip_checked,
+                            gripper_passed=grip_passed,
+                            visual_checked=vis_checked,
+                            visual_passed=vis_passed,
+                            vlm_checked=vlm_checked,
+                            vlm_passed=vlm_passed,
+                            measured_open_ratio=round(float(grip_obs.open_ratio), 3),
+                            is_holding_detected=bool(grip_obs.is_holding_detected),
+                            confidence=round(float(conf_v), 3),
+                            observation="；".join(obs_notes),
+                        )
+                        verification_reports.append(v_rep.model_dump())
+                        if not overall_ok:
+                            ec_v = SkillErrorCode.GRASP_EMPTY if not grip_passed else SkillErrorCode.POSTCONDITION_FAILED
+                            return fail(
+                                ec_v,
+                                f"步骤「{seg.title}」动作后传感核验未通过（已安全中止，严禁盲目重试）：{v_rep.observation}",
+                            )
 
                 elif seg.kind == "wait":
                     base_dur = float(seg.duration_sec)
@@ -525,13 +884,17 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
                 gripper_actions_executed=gripper_actions_executed,
                 wait_sec_executed=round(wait_sec_executed, 2),
                 duration_sec=round(finished - started, 3),
+                visual_alignment_used=visual_alignment_used,
+                alignment_reports=alignment_reports,
+                verification_reports=verification_reports,
                 warnings=warnings,
             )
+            l2_tag = "（已通过 L2 视觉锚点对准）" if visual_alignment_used else ""
             return SkillResult(
                 ok=True,
                 error_code=SkillErrorCode.OK,
                 message=(
-                    f"已完成已学习技能「{traj.display_title}」（{segments_executed} 段 / {frames_executed} 帧，"
+                    f"已完成已学习技能「{traj.display_title}」{l2_tag}（{segments_executed} 段 / {frames_executed} 帧，"
                     f"夹爪动作 {gripper_actions_executed} 次，等待 {wait_sec_executed:g}s）。"
                 ),
                 output=out.model_dump(),

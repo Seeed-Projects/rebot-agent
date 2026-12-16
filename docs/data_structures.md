@@ -245,8 +245,11 @@ stateDiagram-v2
 
 - **`TeachSessionState` (StrEnum)**：`IDLE | RECORDING | PAUSED | COMPILING | FAILED`
 - **`TeachSampleFrame`**：`t_sec`（单调相对秒）、`joints_rad[6]`、`ee_pose_xyz[3]`、`ee_pose_rpy[3]`、`gripper_open_ratio`、`gripper_holding`、`joint_torques_nm[6]`
-- **`TeachEvent`**：`t_sec`、`kind`（`gripper | annotation | explicit_wait | keyframe | pause | resume`）、`label`、`payload`
-- **`KeyframeAnchor`**：`keyframe_id`、`t_sec`、`trigger`、`image_rel_path`（`keyframes/*.jpg`）、`joints_rad`、`ee_pose_base_link`、`gripper_open_ratio`、`calibration_version`、`visual_anchor`（预留 L2 视觉偏移锚点）
-- **`LearnedSegment`**：`segment_id`、`kind`（`motion | gripper | wait`）、`title`、`frame_start`/`frame_end`、`gripper_action`/`target_open_ratio`、`duration_sec`/`param_name`（如 `wait_1_sec`）、`annotation`、`keyframe_ids`
-- **`LearnedTrajectoryV1`**：落盘至 `data/skills/learned/<slug>/trajectory.json`，含 `recorded_mode`（`hardware | simulation`）、`arm_build`（`dm | rs | sim`）、`fps`、`start_joints_rad`、`end_joints_rad`、`wait_parameters`、`segments`、`frames_encoded`（Format-3 int32 二阶差分 + zlib + base64）、`keyframes`、`safety_check`
-- **`TeachSessionSnapshot`**：`active`、`session_id`、`state`、`goal`、`suggested_name`、`elapsed_sec`、`sample_count`、`events_count`、`keyframes_count`、`gripper_open_ratio`、`gravity_comp_active`、`last_event`、`recent_annotations`、`last_saved_skill`、`error`
+- **`TeachEvent`**：`t_sec`、`kind`（`gripper | annotation | explicit_wait | keyframe | visual_anchor | pause | resume`）、`label`、`payload`
+- **`VisualAnchorSpec`**：L2 前景隔离视觉锚点（`anchor_id`、`role`、`target_segment_ids`、`alignment_strategy`、`target_query`/`target_label`、`ref_bbox_norm`、`ref_fg_polygon_norm`、`ref_hsv_hist`、`ref_image_rel_path`、`ref_joints_rad`、`anchor_quality`、`max_correction_xy_m`/`z_m`/`yaw_deg`、`on_align_failure`）
+- **`PostVerifySpec`**：动作后真实传感闭环验收契约（`check_gripper_holding`、`expected_open_ratio`、`ref_post_image_rel_path`、`verify_prompt`）
+- **`RefinementRecord`**：可回滚优化/微调/单段重教历史条目（`revision_id`、`op_kind`、`summary`、`patch`、`backup_rel_path`）
+- **`KeyframeAnchor`**：`keyframe_id`、`t_sec`、`trigger`、`image_rel_path`（`keyframes/*.jpg`）、`joints_rad`、`ee_pose_base_link`、`gripper_open_ratio`、`calibration_version`、`visual_anchor`（序列化 `VisualAnchorSpec`）
+- **`LearnedSegment`**：`segment_id`、`kind`（`motion | gripper | wait`）、`segment_role`（`transit | interaction | gripper | wait`）、`title`、`frame_start`/`frame_end`、`speed_scale_override`、`gripper_action`/`target_open_ratio`、`duration_sec`/`param_name`、`anchor_id`、`cartesian_bias_m`、`yaw_bias_deg`、`verify_spec`、`annotation`、`keyframe_ids`
+- **`LearnedTrajectoryV1`**：落盘至 `data/skills/learned/<slug>/trajectory.json`（兼容 v1.0 / v1.1），含 `recorded_mode`、`arm_build`、`fps`、`start_joints_rad`、`end_joints_rad`、`wait_parameters`、`segments`、`frames_encoded`、`keyframes`、`visual_alignment_mode`（`auto | required | off`）、`verify_mode`、`default_speed_scale`、`refinement_history`、`safety_check`
+- **`TeachSessionSnapshot`**：`active`、`session_id`、`state`、`mode`（`new_skill | re_teach_segment`）、`target_skill_name`、`target_segment_id`、`goal`、`suggested_name`、`elapsed_sec`、`sample_count`、`events_count`、`keyframes_count`、`anchors_count`、`gripper_open_ratio`、`gripper_compliant`、`arm_control_mode`、`gravity_comp_active`、`last_event`、`recent_annotations`、`last_saved_skill`、`error`

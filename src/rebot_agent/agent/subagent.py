@@ -1036,30 +1036,52 @@ class ForegroundTeachToolset(AbstractToolset[Any]):
                         "status",
                         "gripper",
                         "mark_step",
+                        "mark_anchor",
                         "add_wait",
                         "pause",
                         "resume",
                         "finish",
                         "cancel",
+                        "optimize",
+                        "refine",
+                        "re_teach_segment",
+                        "rollback_refine",
                     ],
                     "description": (
                         "start: 进入重力补偿示教模式；status: 查询示教进度；"
                         "gripper: 示教期间开合夹爪（保压防掉落）；mark_step: 标记当前步骤；"
-                        "add_wait: 插入参数化等待段；pause/resume: 暂停锁稳或继续拖动；"
-                        "finish: 结束示教并编译热加载为本地 learned skill；cancel: 放弃并锁稳。"
+                        "mark_anchor: 记录 L2 视觉锚点；add_wait: 插入参数化等待段；"
+                        "pause/resume: 暂停锁稳或继续拖动；finish: 结束示教并编译保存；cancel: 放弃；"
+                        "optimize: 净化平滑已学技能轨迹（修 A->B 绕弯抖动）；"
+                        "refine: 免重录口头微调（XYZ/Yaw 偏置、改速度/等待、开关视觉对准、加触发语）；"
+                        "re_teach_segment: 安全局部单段重教；rollback_refine: 撤销上次优化。"
                     ),
                 },
                 "goal": {"type": "string", "description": "[start] 要学习的动作目标名，如「泡咖啡」。"},
-                "skill_name": {"type": "string", "description": "[start/finish] 可选技能英文 slug。"},
+                "skill_name": {"type": "string", "description": "[start/finish/optimize/refine/re_teach_segment/rollback_refine] 技能英文 slug。"},
                 "gripper_action": {
                     "type": "string",
                     "enum": ["open", "close", "half", "set", "release"],
                     "description": "[gripper] 夹爪动作：open/close/half/set/release（释放手掰柔顺态）。",
                 },
                 "open_ratio": {"type": "number", "description": "[gripper] action='set' 时的开合比例 0..1。"},
-                "step_label": {"type": "string", "description": "[mark_step/add_wait/gripper] 步骤语义标注。"},
+                "step_label": {"type": "string", "description": "[mark_step/mark_anchor/add_wait/gripper] 步骤语义标注。"},
+                "target_query": {"type": "string", "description": "[mark_anchor/refine] L2 视觉锚点目标物体名。"},
                 "wait_sec": {"type": "number", "description": "[add_wait] 等待秒数。"},
                 "overwrite": {"type": "boolean", "default": True, "description": "[finish] 同名技能是否覆盖更新。"},
+                "segment_id": {"type": "string", "description": "[optimize/refine/re_teach_segment] 步骤段 ID、序号或中文名。"},
+                "optimize_mode": {"type": "string", "enum": ["simplify_transit", "direct_transit", "smooth_all"]},
+                "drop_short_waits_sec": {"type": "number", "description": "[optimize] 可选删减短于该秒数的误录停顿。"},
+                "offset_xyz_m": {"type": "array", "items": {"type": "number"}, "description": "[refine] [dx,dy,dz] 米制增量偏置。"},
+                "offset_yaw_deg": {"type": "number", "description": "[refine] 偏航角增量（度）。"},
+                "speed_scale": {"type": "number", "description": "[refine] 单段或全局回放速度倍率 0.1..1.0。"},
+                "apply_speed_globally": {"type": "boolean", "description": "[refine] 是否应用为默认全局速度。"},
+                "wait_overrides": {"type": "object", "description": "[refine] 更新等待段时长字典。"},
+                "visual_alignment_mode": {"type": "string", "enum": ["auto", "required", "off"]},
+                "verify_mode": {"type": "string", "enum": ["auto", "proprioceptive", "vlm", "off"]},
+                "trigger_phrases": {"type": "array", "items": {"type": "string"}, "description": "[finish/refine] 触发语列表。"},
+                "delete_segment_id": {"type": "string", "description": "[refine] 删除指定多余步骤段。"},
+                "revision_id": {"type": "string", "description": "[rollback_refine] 指定回滚版本号（可选）。"},
             },
             "required": ["action"],
         }

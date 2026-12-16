@@ -9,6 +9,7 @@ Produces a zero-dynamic-code declarative skill bundle under `data/skills/learned
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -151,18 +152,46 @@ class DemoToSkillCompiler:
         triggers = build_trigger_phrases(trajectory.goal, extra=explicit_triggers)
         description = (explicit_description or "").strip()
 
-        # Optional semantic enrichment via ModelRouter (fails soft to deterministic compiler)
+        # Optional multimodal LLM/VLM semantic enrichment via ModelRouter (fails soft to deterministic compiler)
+        enriched_seg_titles: dict[str, str] = {}
+        enriched_anchor_targets: dict[str, dict[str, Any]] = {}
         if self._semantic_enricher is not None and not explicit_description:
             try:
+                # Select up to 3 representative keyframe JPEGs (anchor -> gripper -> start/end)
+                rep_kfs: list[KeyframeAnchor] = []
+                for trig_pref in ("visual_anchor", "pre_approach", "gripper_close", "annotation", "start", "end"):
+                    for kf in trajectory.keyframes:
+                        if kf.trigger == trig_pref and keyframe_jpegs.get(kf.keyframe_id) and kf not in rep_kfs:
+                            rep_kfs.append(kf)
+                            if len(rep_kfs) >= 3:
+                                break
+                    if len(rep_kfs) >= 3:
+                        break
+                kf_images_b64 = [
+                    {
+                        "keyframe_id": kf.keyframe_id,
+                        "trigger": kf.trigger,
+                        "label": kf.label,
+                        "jpeg_b64": base64.b64encode(keyframe_jpegs[kf.keyframe_id]).decode("ascii"),
+                    }
+                    for kf in rep_kfs
+                ]
                 enriched = await self._semantic_enricher(
                     {
                         "goal": trajectory.goal,
                         "display_title": display_title,
                         "suggested_slug": base_slug,
                         "segments": [
-                            {"id": s.segment_id, "kind": s.kind, "title": s.title, "duration_sec": s.duration_sec}
+                            {
+                                "id": s.segment_id,
+                                "kind": s.kind,
+                                "role": s.segment_role,
+                                "title": s.title,
+                                "duration_sec": s.duration_sec,
+                            }
                             for s in trajectory.segments
                         ],
+                        "keyframes": kf_images_b64,
                     }
                 )
                 if isinstance(enriched, dict):
@@ -177,6 +206,18 @@ class DemoToSkillCompiler:
                             trajectory.goal,
                             extra=[str(x) for x in enriched["trigger_phrases"]] + list(explicit_triggers or []),
                         )
+                    if isinstance(enriched.get("segment_titles"), dict):
+                        enriched_seg_titles = {
+                            str(k): str(v).strip()
+                            for k, v in enriched["segment_titles"].items()
+                            if str(v).strip()
+                        }
+                    if isinstance(enriched.get("anchor_targets"), dict):
+                        enriched_anchor_targets = {
+                            str(k): v
+                            for k, v in enriched["anchor_targets"].items()
+                            if isinstance(v, dict)
+                        }
             except Exception as exc:
                 logger.debug("Semantic skill enrichment skipped (fallback to deterministic): %s", exc)
 
@@ -200,19 +241,59 @@ class DemoToSkillCompiler:
         keyframes_saved = 0
         for kf in trajectory.keyframes:
             raw_jpg = keyframe_jpegs.get(kf.keyframe_id)
+            img_rel = kf.image_rel_path
             if raw_jpg:
                 kf_dir.mkdir(parents=True, exist_ok=True)
                 fname = f"{kf.keyframe_id}_{re.sub(r'[^a-z0-9_]+', '', kf.trigger.lower()) or 'snap'}.jpg"
                 (kf_dir / fname).write_bytes(raw_jpg)
-                saved_keyframes.append(kf.model_copy(update={"image_rel_path": f"keyframes/{fname}"}))
+                img_rel = f"keyframes/{fname}"
                 keyframes_saved += 1
-            else:
-                saved_keyframes.append(kf)
+
+            va = dict(kf.visual_anchor) if isinstance(kf.visual_anchor, dict) else None
+            if va is not None:
+                if img_rel:
+                    va["ref_image_rel_path"] = img_rel
+                meta_hit = enriched_anchor_targets.get(kf.keyframe_id)
+                if meta_hit:
+                    if meta_hit.get("target_query") and not va.get("target_query"):
+                        va["target_query"] = str(meta_hit["target_query"]).strip()
+                    if meta_hit.get("verify_prompt"):
+                        va["verify_prompt"] = str(meta_hit["verify_prompt"]).strip()
+
+            saved_keyframes.append(
+                kf.model_copy(
+                    update={
+                        "image_rel_path": img_rel,
+                        "visual_anchor": va,
+                    }
+                )
+            )
+
+        updated_segments = []
+        for seg in trajectory.segments:
+            upd: dict[str, Any] = {}
+            if seg.segment_id in enriched_seg_titles:
+                upd["title"] = enriched_seg_titles[seg.segment_id]
+            if seg.verify_spec is not None:
+                # Attach post-action reference image if an end/gripper keyframe was saved
+                ref_post_rel = seg.verify_spec.ref_post_image_rel_path
+                if not ref_post_rel:
+                    for skf in saved_keyframes:
+                        if skf.keyframe_id in seg.keyframe_ids and skf.image_rel_path:
+                            ref_post_rel = skf.image_rel_path
+                            break
+                if ref_post_rel != seg.verify_spec.ref_post_image_rel_path:
+                    upd["verify_spec"] = seg.verify_spec.model_copy(
+                        update={"ref_post_image_rel_path": ref_post_rel}
+                    )
+            updated_segments.append(seg.model_copy(update=upd) if upd else seg)
 
         final_traj = trajectory.model_copy(
             update={
                 "skill_name": slug,
                 "display_title": display_title,
+                "default_speed_scale": trajectory.default_speed_scale or self._default_speed,
+                "segments": updated_segments,
                 "keyframes": saved_keyframes,
             }
         )
@@ -224,120 +305,19 @@ class DemoToSkillCompiler:
         )
 
         # Build & write executable workflow.json (zero dynamic Python code; composable DAG step!)
-        workflow = {
-            "goal": f"执行已学习技能：{display_title}",
-            "priority": 55,
-            "defaults": {
-                "speed_scale": self._default_speed,
-                "wait_scale": 1.0,
-                "wait_overrides": {},
-                "return_posture": "keep",
-            },
-            "steps": [
-                {
-                    "step_id": f"replay_{re.sub(r'[^a-zA-Z0-9_]+', '_', slug)}",
-                    "title": f"执行习得动作：{display_title}",
-                    "skill_id": "learned.replay",
-                    "params": {
-                        "skill_name": slug,
-                        "speed_scale": "{{speed_scale}}",
-                        "wait_scale": "{{wait_scale}}",
-                        "wait_overrides": "{{wait_overrides}}",
-                        "return_posture": "{{return_posture}}",
-                    },
-                    "depends_on": [],
-                    "on_failure": "abort",
-                    "expected_postconditions": [],
-                }
-            ],
-        }
+        workflow = render_learned_workflow(final_traj, default_speed_scale=self._default_speed)
         (dest / "workflow.json").write_text(
             json.dumps(workflow, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
 
         # Build & write SKILL.md
-        req_hw = ["arm", "gripper"] if final_traj.has_gripper_actions else ["arm"]
-        params_meta: dict[str, Any] = {
-            "speed_scale": {
-                "type": "number",
-                "default": self._default_speed,
-                "range": [0.1, 1.0],
-                "description": "回放速度安全倍率（默认保守值，越大越快，仍受硬件安全上限约束）",
-            },
-            "wait_scale": {
-                "type": "number",
-                "default": 1.0,
-                "range": [0.1, 3.0],
-                "description": "全局等待时长缩放倍率",
-            },
-        }
-        for wkey, wval in final_traj.wait_parameters.items():
-            params_meta[wkey] = {
-                "type": "number",
-                "default": wval,
-                "description": f"示教等待段 {wkey} 默认秒数（可通过 wait_overrides 覆盖）",
-            }
-
-        frontmatter = {
-            "name": slug,
-            "description": description,
-            "version": "1.0.0",
-            "execution_type": "learned_trajectory",
-            "recorded_mode": final_traj.recorded_mode,
-            "tags": ["learned", "kinesthetic_teaching", final_traj.arm_build],
-            "trigger_phrases": triggers,
-            "required_tools": ["replay_learned_skill"],
-            "required_hardware": req_hw,
-            "parameters": params_meta,
-            "status": "active",
-        }
-
-        seg_lines = []
-        for i, seg in enumerate(final_traj.segments, start=1):
-            extra = ""
-            if seg.kind == "motion":
-                n_f = (seg.frame_end or 0) - (seg.frame_start or 0)
-                extra = f"（轨迹运动，{n_f} 帧 / 约 {seg.duration_sec:g}s）"
-            elif seg.kind == "gripper":
-                extra = f"（夹爪动作：{seg.gripper_action}，目标开合 {seg.target_open_ratio:.0%}）"
-            elif seg.kind == "wait":
-                extra = f"（可调等待：{seg.duration_sec:g}s，参数 `{seg.param_name}`）"
-            seg_lines.append(f"{i}. **{seg.title}** {extra}")
-
-        mode_note = (
-            "真机重力补偿实录（B601 实机校验可用）"
-            if final_traj.recorded_mode == "hardware"
-            else "仿真模式录制（默认仅限仿真环境回放，切勿直接盲目上真机）"
-        )
-        body = "\n".join(
-            [
-                f"# {display_title}（示教习得技能）",
-                "",
-                f"- **原始目标**：{final_traj.goal}",
-                f"- **录制模式**：{mode_note}（适配器：`{final_traj.recorded_adapter}`，构型：`{final_traj.arm_build}`）",
-                f"- **预计时长**：约 {final_traj.total_duration_sec:g} 秒（含 {len(final_traj.segments)} 个语义段，{keyframes_saved} 张关键帧快照）",
-                f"- **推荐触发语**：{', '.join(triggers) if triggers else display_title}",
-                "",
-                "## 动作分段明细",
-                *seg_lines,
-                "",
-                "## 调用与组合方式",
-                f"- 直接执行：`skill_manage(action=\"run_workflow\", skill_name=\"{slug}\", wait=true)`",
-                f"- 调速或改等待时长：`replay_learned_skill(skill_name=\"{slug}\", speed_scale=0.5, wait_overrides={{\"wait_1_sec\": 10.0}}, wait=true)`",
-                f"- 多技能 DAG 组合：在 `plan_execute(action=\"submit\")` 步骤中使用 `skill_id: \"learned.replay\"` 与 `params: {{\"skill_name\": \"{slug}\"}}`，可自由串联视觉感知、声源转向与情绪表达。",
-                "",
-                "## 安全约束",
-                "- 回放全程经 `SafetySupervisor.execute_guarded_motion()` 门禁保护，属于 `PHYSICAL_STATE_CHANGE` 动作，失败后严禁盲目重试。",
-                "- 随时支持语音「停止 / 别动」软停停稳或「急停」立即断电锁死。",
-            ]
-        )
-        md_text = (
-            "---\n"
-            + yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False).strip()
-            + "\n---\n\n"
-            + body.strip()
-            + "\n"
+        md_text = render_learned_skill_markdown(
+            final_traj,
+            description=description,
+            triggers=triggers,
+            default_speed_scale=self._default_speed,
+            keyframes_saved=keyframes_saved,
         )
         (dest / "SKILL.md").write_text(md_text, encoding="utf-8")
 
@@ -372,6 +352,7 @@ class DemoToSkillCompiler:
             ep_file.write_text(json.dumps(ep_payload, ensure_ascii=False), encoding="utf-8")
             episode_path_str = str(ep_file)
 
+        anchors = final_traj.visual_anchors()
         return CompiledLearnedSkill(
             skill_name=slug,
             display_title=display_title,
@@ -385,8 +366,186 @@ class DemoToSkillCompiler:
             wait_segments=sum(1 for s in final_traj.segments if s.kind == "wait"),
             wait_parameters=dict(final_traj.wait_parameters),
             keyframes_saved=keyframes_saved,
+            visual_anchors_count=len(anchors),
+            visual_alignment_mode=final_traj.visual_alignment_mode,
             total_duration_sec=final_traj.total_duration_sec,
             warnings=all_warnings,
             episode_id=episode_id,
             episode_archive_path=episode_path_str,
         )
+
+
+def render_learned_workflow(
+    traj: LearnedTrajectoryV1,
+    *,
+    default_speed_scale: float = 0.65,
+) -> dict[str, Any]:
+    """Build declarative `workflow.json` payload synchronized with `traj` L2 defaults."""
+    eff_speed = float(traj.default_speed_scale or default_speed_scale)
+    return {
+        "goal": f"执行已学习技能：{traj.display_title}",
+        "priority": 55,
+        "defaults": {
+            "speed_scale": eff_speed,
+            "wait_scale": 1.0,
+            "wait_overrides": {},
+            "return_posture": "keep",
+            "visual_alignment": traj.visual_alignment_mode,
+            "verify_after_action": traj.verify_mode,
+        },
+        "steps": [
+            {
+                "step_id": f"replay_{re.sub(r'[^a-zA-Z0-9_]+', '_', traj.skill_name)}",
+                "title": f"执行习得动作：{traj.display_title}",
+                "skill_id": "learned.replay",
+                "params": {
+                    "skill_name": traj.skill_name,
+                    "speed_scale": "{{speed_scale}}",
+                    "wait_scale": "{{wait_scale}}",
+                    "wait_overrides": "{{wait_overrides}}",
+                    "return_posture": "{{return_posture}}",
+                    "visual_alignment": "{{visual_alignment}}",
+                    "verify_after_action": "{{verify_after_action}}",
+                },
+                "depends_on": [],
+                "on_failure": "abort",
+                "expected_postconditions": [],
+            }
+        ],
+    }
+
+
+def render_learned_skill_markdown(
+    traj: LearnedTrajectoryV1,
+    *,
+    description: str,
+    triggers: list[str],
+    default_speed_scale: float = 0.65,
+    keyframes_saved: int | None = None,
+) -> str:
+    """Render `SKILL.md` frontmatter + body reflecting L1/L2 anchors, wait parameters, and optimization tools."""
+    slug = traj.skill_name
+    display_title = traj.display_title
+    eff_speed = float(traj.default_speed_scale or default_speed_scale)
+    anchors = traj.visual_anchors()
+    kf_count = (
+        keyframes_saved
+        if keyframes_saved is not None
+        else sum(1 for k in traj.keyframes if k.image_rel_path)
+    )
+    req_hw = ["arm", "gripper"] if traj.has_gripper_actions else ["arm"]
+    params_meta: dict[str, Any] = {
+        "speed_scale": {
+            "type": "number",
+            "default": eff_speed,
+            "range": [0.1, 1.0],
+            "description": "回放速度安全倍率（默认保守值，越大越快，仍受硬件安全上限约束）",
+        },
+        "wait_scale": {
+            "type": "number",
+            "default": 1.0,
+            "range": [0.1, 3.0],
+            "description": "全局等待时长缩放倍率",
+        },
+        "visual_alignment": {
+            "type": "string",
+            "default": traj.visual_alignment_mode,
+            "enum": ["auto", "required", "off"],
+            "description": "L2 视觉锚点对准模式（auto：有锚点时自动视觉对准；off：纯 L1 轨迹回放）",
+        },
+        "verify_after_action": {
+            "type": "string",
+            "default": traj.verify_mode,
+            "enum": ["auto", "proprioceptive", "vlm", "off"],
+            "description": "动作后真实传感闭环验收模式",
+        },
+    }
+    for wkey, wval in traj.wait_parameters.items():
+        params_meta[wkey] = {
+            "type": "number",
+            "default": wval,
+            "description": f"示教等待段 {wkey} 默认秒数（可通过 wait_overrides 覆盖）",
+        }
+
+    tags = ["learned", "kinesthetic_teaching", traj.arm_build]
+    if anchors and traj.visual_alignment_mode != "off":
+        tags.append("l2_visual_anchor")
+
+    frontmatter = {
+        "name": slug,
+        "description": description,
+        "version": f"1.{len(traj.refinement_history)}.0",
+        "execution_type": "learned_trajectory",
+        "recorded_mode": traj.recorded_mode,
+        "tags": tags,
+        "trigger_phrases": triggers,
+        "required_tools": ["replay_learned_skill"],
+        "required_hardware": req_hw,
+        "parameters": params_meta,
+        "status": "active",
+    }
+
+    seg_lines = []
+    for i, seg in enumerate(traj.segments, start=1):
+        extra = ""
+        if seg.kind == "motion":
+            n_f = (seg.frame_end or 0) - (seg.frame_start or 0)
+            role_tag = "交互段" if seg.segment_role == "interaction" else "转移段"
+            anc_tag = f"，锚点 `{seg.anchor_id}`" if seg.anchor_id else ""
+            bias_tag = (
+                f"，偏置 Δ={[round(v * 100, 1) for v in seg.cartesian_bias_m]}cm"
+                if any(abs(v) > 1e-4 for v in seg.cartesian_bias_m)
+                else ""
+            )
+            spd_tag = f"，速度 {seg.speed_scale_override:g}x" if seg.speed_scale_override else ""
+            extra = f"（{role_tag}，{n_f} 帧 / 约 {seg.duration_sec:g}s{anc_tag}{bias_tag}{spd_tag}）"
+        elif seg.kind == "gripper":
+            ratio = 0.0 if seg.target_open_ratio is None else seg.target_open_ratio
+            extra = f"（夹爪动作：{seg.gripper_action}，目标开合 {ratio:.0%}）"
+        elif seg.kind == "wait":
+            extra = f"（可调等待：{seg.duration_sec:g}s，参数 `{seg.param_name}`）"
+        seg_lines.append(f"{i}. **{seg.title}** (`{seg.segment_id}`) {extra}")
+
+    mode_note = (
+        "真机重力补偿实录（B601 实机校验可用）"
+        if traj.recorded_mode == "hardware"
+        else "仿真模式录制（默认仅限仿真环境回放，切勿直接盲目上真机）"
+    )
+    l2_note = (
+        f"L2 视觉锚定已启用（{len(anchors)} 个前景锚点，模式 `{traj.visual_alignment_mode}`，免标定可用）"
+        if anchors and traj.visual_alignment_mode != "off"
+        else "L1 纯轨迹回放模式（无抓取/无锚点动作，零视觉阻塞）"
+    )
+    body = "\n".join(
+        [
+            f"# {display_title}（示教习得技能）",
+            "",
+            f"- **原始目标**：{traj.goal}",
+            f"- **录制模式**：{mode_note}（适配器：`{traj.recorded_adapter}`，构型：`{traj.arm_build}`）",
+            f"- **执行层级**：{l2_note}",
+            f"- **预计时长**：约 {traj.total_duration_sec:g} 秒（含 {len(traj.segments)} 个语义段，{kf_count} 张关键帧快照）",
+            f"- **推荐触发语**：{', '.join(triggers) if triggers else display_title}",
+            "",
+            "## 动作分段明细",
+            *seg_lines,
+            "",
+            "## 调用、微调与持续优化",
+            f"- 直接执行：`skill_manage(action=\"run_workflow\", skill_name=\"{slug}\", wait=true)`",
+            f"- 调速或改等待时长：`replay_learned_skill(skill_name=\"{slug}\", speed_scale=0.5, wait_overrides={{\"wait_1_sec\": 10.0}}, wait=true)`",
+            f"- 轨迹净化平滑（去抖/优化 A→B 绕弯）：`teach_skill(action=\"optimize\", skill_name=\"{slug}\", optimize_mode=\"simplify_transit\")`",
+            f"- 口头增量微调（偏置/单段调速/新增触发语）：`teach_skill(action=\"refine\", skill_name=\"{slug}\", ...)`",
+            f"- 局部单段重教（免重头录制）：`teach_skill(action=\"re_teach_segment\", skill_name=\"{slug}\", segment_id=\"...\")`",
+            f"- 撤销上次优化：`teach_skill(action=\"rollback_refine\", skill_name=\"{slug}\")`",
+            "",
+            "## 安全约束",
+            "- 回放全程经 `SafetySupervisor.execute_guarded_motion()` 门禁保护，属于 `PHYSICAL_STATE_CHANGE` 动作，失败后严禁盲目重试。",
+            "- 随时支持语音「停止 / 别动」软停停稳或「急停」立即断电锁死。",
+        ]
+    )
+    return (
+        "---\n"
+        + yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False).strip()
+        + "\n---\n\n"
+        + body.strip()
+        + "\n"
+    )

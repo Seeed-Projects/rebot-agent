@@ -75,6 +75,17 @@ _TEACH_FINISH_PHRASES = (
 )
 _TEACH_FINISH_EXACT = frozenset({"好了", "好啦", "可以了", "完成", "完成了", "搞定", "搞定了", "保存", "done", "finish"})
 _TEACH_CANCEL_PHRASES = ("取消示教", "放弃示教", "不教了", "别教了", "退出示教", "取消录制", "cancel teaching")
+_TEACH_ANCHOR_PHRASES = (
+    "记录锚点",
+    "记个锚点",
+    "视觉锚点",
+    "打锚点",
+    "记锚点",
+    "记住这个位置",
+    "记住目标",
+    "mark anchor",
+    "set anchor",
+)
 _TEACH_RESUME_EXACT = frozenset({"继续", "继续吧", "继续示教", "继续拖动", "恢复示教", "恢复拖动", "resume"})
 _TEACH_GRIPPER_HALF = ("半开", "夹爪半开", "开一半", "半合", "half gripper", "half open")
 _TEACH_GRIPPER_RELEASE = ("释放夹爪", "手掰夹爪", "夹爪手掰", "夹爪零重力", "夹爪松力", "free gripper", "release torque")
@@ -746,6 +757,13 @@ class AgentGateway:
                     {"action": "add_wait", "wait_sec": secs, "step_label": clean},
                     reply_override=f"记下了，这里等待 {secs:g} 秒。",
                 )
+
+        # 5.5 Explicit L2 visual anchor snapshot ("记录锚点" / "记个锚点" / "记住这个位置")
+        if any(p in low or p in compact for p in _TEACH_ANCHOR_PHRASES):
+            return await _finish_fast(
+                {"action": "mark_anchor", "step_label": clean},
+                reply_override="好的，已记录这里的视觉锚点，继续示范抓取或按键即可。",
+            )
 
         # 6. Status question falls through to foreground read-only handling
         if any(k in low for k in ("状态", "几帧", "进度", "多久", "status")):

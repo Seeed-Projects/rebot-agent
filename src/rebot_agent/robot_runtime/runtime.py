@@ -72,6 +72,7 @@ class RobotRuntime:
         replan_callback: ReplanCallback | None = None,
         vision_inspector: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None,
         vision_grounder: VlmGrounder | None = None,
+        vision_verifier: Callable[[Any, str, Any | None], Awaitable[dict[str, Any] | None]] | None = None,
     ) -> None:
         self.config = config or load_config(config_path=config_path, root_dir=root_dir)
         self._root_dir = Path(root_dir) if root_dir is not None else Path.cwd()
@@ -177,7 +178,18 @@ class RobotRuntime:
             hardware_profile=self.hardware_profile,
         )
         # Register guarded learned-trajectory replay skill (`learned.replay` -> `replay_learned_skill`)
-        self.skills.register(LearnedTrajectoryReplaySkill(self.skill_manager), overwrite=True)
+        self.skills.register(
+            LearnedTrajectoryReplaySkill(
+                self.skill_manager,
+                calibration=self.calibration,
+                model_name=self.config.hardware.model_name,
+                detector=self.object_detector,
+                vision_verifier=vision_verifier,
+                default_hfov_deg=self.config.vision.default_hfov_deg,
+                allow_nominal_urdf_fallback=self.config.vision.allow_nominal_urdf_fallback,
+            ),
+            overwrite=True,
+        )
         self.tool_registry.sync_from_skill_registry(notify=False)
 
         # Deterministic DAG Executor (Plan-and-Execute)
@@ -207,6 +219,8 @@ class RobotRuntime:
             data_dir=self._data_dir,
             calibration=self.calibration,
             executor=self.executor,
+            detector=self.object_detector,
+            segmenter=self.segmenter,
         )
 
         # Shared ToolRuntime (Direct Tool Calling + Plan-and-Execute unified safety & verification kernel)

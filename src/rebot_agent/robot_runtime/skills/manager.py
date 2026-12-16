@@ -497,6 +497,44 @@ class SkillManager:
             raise ValueError(f"Invalid trajectory.json format in skill '{skill_name}'.")
         return entry, raw
 
+    def save_learned_trajectory(
+        self,
+        skill_name: str,
+        traj_payload: dict[str, Any],
+        *,
+        workflow_payload: dict[str, Any] | None = None,
+        skill_md_text: str | None = None,
+        notify: bool = True,
+    ) -> Path:
+        """Atomically persist updated learned skill assets (`trajectory.json`, `workflow.json`, `SKILL.md`)."""
+        entry = self.load_skill(skill_name)
+        if entry is None or not entry.path:
+            raise KeyError(f"Learned skill '{skill_name}' not found.")
+        base = Path(entry.path)
+        if not base.is_dir():
+            raise FileNotFoundError(f"Learned skill directory missing: {base}")
+
+        def _atomic_write(path: Path, text: str) -> None:
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            tmp.replace(path)
+
+        traj_path = base / "trajectory.json"
+        _atomic_write(traj_path, json.dumps(traj_payload, ensure_ascii=False, indent=2))
+        if workflow_payload is not None:
+            _atomic_write(base / "workflow.json", json.dumps(workflow_payload, ensure_ascii=False, indent=2))
+        if skill_md_text is not None:
+            _atomic_write(base / "SKILL.md", skill_md_text)
+
+        self.refresh(notify=notify)
+        return traj_path
+
+    def list_learned_revisions(self, skill_name: str) -> list[dict[str, Any]]:
+        """List saved rollback revision records for a learned trajectory skill."""
+        _entry, raw = self.load_learned_trajectory(skill_name)
+        hist = raw.get("refinement_history")
+        return [dict(item) for item in hist if isinstance(item, dict)] if isinstance(hist, list) else []
+
     def resolve_keyframe_path(self, skill_name: str, filename: str) -> Path:
         """Safely resolve a JPEG keyframe inside `<skill_dir>/keyframes/` (blocks traversal)."""
         entry = self.load_skill(skill_name)

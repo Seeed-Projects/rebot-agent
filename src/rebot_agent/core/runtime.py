@@ -94,6 +94,7 @@ class AgentRuntime:
             replan_callback=self._handle_dynamic_replan,
             vision_inspector=self._inspect_desk_with_camera_and_vlm,
             vision_grounder=self._ground_object_with_vlm,
+            vision_verifier=self._verify_action_with_vlm,
         )
 
         # Backwards-compatible aliases pointing directly to RobotRuntime internals
@@ -543,32 +544,148 @@ class AgentRuntime:
         return zone_id
 
     async def _enrich_taught_skill_with_llm(self, summary: dict[str, Any]) -> dict[str, Any] | None:
-        """Optional fast LLM semantic enrichment for newly taught skills (fails soft to deterministic)."""
+        """Optional fast multimodal VLM / LLM semantic enrichment for newly taught skills (fails soft)."""
         has_real_provider = any(
             p.enabled and p.kind != "mock" for p in self.config.models.providers
         )
         if not has_real_provider:
             return None
+
+        raw_kfs = summary.get("keyframes") if isinstance(summary.get("keyframes"), list) else []
+        images_b64: list[str] = []
+        kf_meta: list[dict[str, Any]] = []
+        if self.config.teaching.vlm_enrich_keyframes and raw_kfs:
+            for item in raw_kfs[:3]:
+                if isinstance(item, dict) and item.get("jpeg_b64"):
+                    images_b64.append(str(item["jpeg_b64"]))
+                    kf_meta.append(
+                        {
+                            "keyframe_id": item.get("keyframe_id"),
+                            "trigger": item.get("trigger"),
+                            "label": item.get("label"),
+                        }
+                    )
+
+        cap: ModelCapability = ModelCapability.CHAT
+        use_images = False
+        if images_b64:
+            for cand_cap in (ModelCapability.VISION_SEMANTIC, ModelCapability.VISION_LOCAL):
+                prov = self.models.primary_provider(cand_cap)
+                if prov is not None and prov.config.kind != "mock":
+                    cap = cand_cap
+                    use_images = True
+                    break
+
+        clean_summary = {
+            "goal": summary.get("goal"),
+            "display_title": summary.get("display_title"),
+            "suggested_slug": summary.get("suggested_slug"),
+            "segments": summary.get("segments") or [],
+            "keyframes": kf_meta,
+        }
         try:
             prompt = (
-                "根据机械臂示教摘要生成简洁 JSON（严禁输出 Markdown 围栏）：\n"
+                "根据机械臂示教摘要（及附带关键帧图片）生成简洁严格 JSON（严禁输出 Markdown 围栏）：\n"
                 '{"slug":"简短英文kebab-case技能名","description":"1句清晰的中文能力描述，说明何时调用",'
-                '"trigger_phrases":["2到5个常见中文口语触发短语"]}\n'
-                f"示教信息：{summary}"
+                '"trigger_phrases":["2到5个常见中文口语触发短语"],'
+                '"segment_titles":{"motion_1":"可选更自然中文步骤名"},'
+                '"anchor_targets":{"kf_001":{"target_query":"主要操作目标物体名","verify_prompt":"动作后视觉验收问题"}}}\n'
+                f"示教信息：{clean_summary}"
             )
             req = ModelRequest(
-                capability=ModelCapability.CHAT,
+                capability=cap,
                 messages=[
-                    ChatMessage(role="system", content="你是机械臂技能元数据整理助手，只输出严格 JSON。"),
+                    ChatMessage(role="system", content="你是机械臂技能元数据与视觉锚点整理助手，只输出严格 JSON。"),
                     ChatMessage(role="user", content=prompt),
                 ],
+                images_b64=images_b64 if use_images else [],
                 temperature=0.1,
-                max_tokens=220,
+                max_tokens=340,
                 json_mode=True,
             )
-            resp = await asyncio.wait_for(self.models.complete(req), timeout=4.0)
+            resp = await asyncio.wait_for(self.models.complete(req), timeout=6.0 if use_images else 4.0)
             if isinstance(resp.parsed_json, dict):
                 return resp.parsed_json
         except Exception as exc:
-            logger.debug("LLM taught-skill enrichment skipped: %s", exc)
+            logger.debug("LLM/VLM taught-skill enrichment skipped: %s", exc)
         return None
+
+    async def _verify_action_with_vlm(
+        self,
+        live_bgr: Any,
+        prompt: str,
+        ref_bgr: Any | None = None,
+    ) -> dict[str, Any] | None:
+        """Bounded-timeout multimodal VLM post-action judge (returns None cleanly if no real VLM configured)."""
+        import json
+        import re
+
+        import cv2
+
+        cap: ModelCapability | None = None
+        for cand_cap in (ModelCapability.VISION_SEMANTIC, ModelCapability.VISION_LOCAL):
+            prov = self.models.primary_provider(cand_cap)
+            if prov is not None and prov.config.kind != "mock":
+                cap = cand_cap
+                break
+        if cap is None:
+            return None
+
+        def _encode_small(img: Any) -> str | None:
+            if img is None or getattr(img, "size", 0) == 0:
+                return None
+            h, w = img.shape[:2]
+            resized = (
+                cv2.resize(img, (480, max(60, int(round(h * (480.0 / w))))), interpolation=cv2.INTER_AREA)
+                if w > 480
+                else img
+            )
+            ok_enc, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            return base64.b64encode(buf.tobytes()).decode("ascii") if ok_enc else None
+
+        imgs: list[str] = []
+        if ref_bgr is not None:
+            b_ref = await asyncio.to_thread(_encode_small, ref_bgr)
+            if b_ref:
+                imgs.append(b_ref)
+        b_live = await asyncio.to_thread(_encode_small, live_bgr)
+        if not b_live:
+            return None
+        imgs.append(b_live)
+
+        img_hint = "第1张为示教参考完成图，第2张为当前动作后实时画面。" if len(imgs) == 2 else "图片为当前动作后实时画面。"
+        try:
+            resp = await asyncio.wait_for(
+                self.models.complete(
+                    ModelRequest(
+                        capability=cap,
+                        messages=[
+                            ChatMessage(
+                                role="system",
+                                content=(
+                                    "你是机械臂动作后视觉核验裁判。请如实判断动作是否达成目标，仅输出严格 JSON："
+                                    '{"passed": true/false, "confidence": 0.0~1.0, "observation": "一句简短中文观察结论"}。'
+                                    "不要臆测，若画面模糊无法确认请设 passed=true 且降低 confidence。"
+                                ),
+                            ),
+                            ChatMessage(role="user", content=f"{img_hint}请核验：{prompt}"),
+                        ],
+                        images_b64=imgs,
+                        max_tokens=160,
+                        temperature=0.0,
+                    )
+                ),
+                timeout=5.0,
+            )
+            raw = resp.content.strip()
+            m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+            if not m:
+                return None
+            parsed = json.loads(m.group(0))
+            if not isinstance(parsed, dict) or "passed" not in parsed:
+                return None
+            parsed["model_name"] = resp.model_name
+            return parsed
+        except Exception as exc:
+            logger.debug("VLM post-action verification skipped: %s", exc)
+            return None
