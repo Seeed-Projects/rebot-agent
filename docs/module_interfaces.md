@@ -366,7 +366,8 @@ class CalibrationService:
 | `voice.barge_in` / `voice.hardware_state` / `voice.doa_updated` / `voice.wake_word_detected` / `voice.turn_completed` | `VoicePipeline` / `HardwareAudioController` | 55–85 | `state`, `current_rms`, `doa_deg`, `wake_word`, `score`, `transcript`, `reply`, `first_voice_response_ms` |
 | `agent.subagent_started` / `agent.subagent_progress` / `agent.subagent_completed` / `agent.subagent_failed` / `agent.subagent_cancelled` | `SubagentManager` | 60–80 | `job_id`, `parent_session_id`, `harness_id`, `goal`, `state`, `step_count`, `current_phase`, `last_tool`, `final_summary`, `error`, `job` |
 | `safety.teach_mode_changed` | `SafetySupervisor` | 85 | `active`, `reason`, `state` |
-| `teaching.started` / `teaching.progress` / `teaching.skill_saved` / `teaching.cancelled` | `TeachSessionManager` | 40–95 | `session_id`, `goal`, `keep_voice_awake`, `skill`, `teaching` |
+| `drag_mode.changed` | `drag_mode_tool` | 80 | `active`, `paused`, `action`, `payload_kg`, `is_holding_object`, `gripper_compliant`, `elapsed_sec`, `timeout_sec` |
+| `teaching.started` / `teaching.progress` / `teaching.paused` / `teaching.resumed` / `teaching.step_marked` / `teaching.anchor_marked` / `teaching.skill_saved` / `teaching.cancelled` | `TeachSessionManager` | 40–95 | `session_id`, `goal`, `keep_voice_awake`, `skill`, `teaching` |
 
 ### 3.10 三层协同双循环接口契约 (`src/rebot_agent/agent/subagent.py` & `src/rebot_agent/core/stop_keywords.py`)
 - **`classify_stop_intent(text, *, extra_soft_stop_keywords=None, pending_confirm=False) -> Literal["estop", "soft_stop"] | None`**：零 LLM 归一化停机分类器（去标点与语气词、英文词边界、排除“停靠/不要停”等误伤），由 `voice/audio_io.py`、`voice/pipeline.py`、`channels/voice_channel.py`、`agent/gateway.py` 共享。
@@ -378,14 +379,22 @@ class CalibrationService:
 - **`ForegroundSubagentToolset`**（本地注入 Layer 1 `PydanticAIAdapter`，严禁污染 `robot_runtime/`）：暴露 `subagent_control(action="dispatch|status|steer|cancel", goal=..., hint=..., max_steps=..., replace_active=True)`。
 - **`AgentAdapter.stream_turn(...)` 可选扩展参数**：`max_steps`, `timeout_sec`, `allowed_tools`, `extra_toolsets`, `capability_preference` (`"chat"` | `"planning"`), `model_override`。`PydanticAIAdapter.interrupt(session_id)` 通过 `CancellationToken` + 已注册的 `_active_tasks[session_id]` 实现毫秒级真中断。
 
-### 3.11 拖动示教与习得技能回放契约 (`robot_runtime/teaching/` & `skills/builtin/learned_replay.py`)
-- **`RobotAdapter` 重力补偿扩展钩子**：`is_gravity_comp_active`、`enter_gravity_compensation(kp, kd, tau_scale, transition_duration)`、`exit_gravity_compensation()`（仅允许通过 `SafetySupervisor.enter_teach_mode()` / `exit_teach_mode()` 调用）。
-- **`SafetySupervisor` 示教安全门禁**：`is_teach_mode`、`enter_teach_mode(...)`、`exit_teach_mode(...)`；示教期间 `MotionGuard` 硬阻断一切自动臂体运动，仅放行 `metadata.allow_in_teach_mode == True` 的 `SET_GRIPPER`，急停与关节硬限位保持 60Hz 最高优监控。
-- **`TeachSessionManager`（归属 `RobotRuntime.teaching`）**：`start_session`、`control_gripper`、`mark_step`、`add_wait`、`pause_session`、`resume_session`、`finish_session`、`cancel_session`、`record_mock_drag`（仅仿真）、`status_snapshot`。
-- **MCP 与内置工具契约**：
-  - 原生工具 `teach_skill(action="start|status|gripper|mark_step|add_wait|pause|resume|finish|cancel", ...)` 与跨进程 `/runtime/teaching`、`/runtime/teaching/action`；
-  - 内置技能 `learned.replay`（MCP `replay_learned_skill`），声明 `SideEffectLevel.PHYSICAL_STATE_CHANGE`，支持 `speed_scale`、`wait_scale`、`wait_overrides`、`return_posture`，并强制执行仿真/真机隔离与 DM/RS 构型核验；
-  - Layer 1 前台通过 `ForegroundTeachToolset`（`teach_control`）同步启停示教，示教期语音唤醒窗口由 `teaching.*` 事件自动保活。
+### 3.11 拖动示教（L1/L2）、技能优化、不限时自由拖拽与夹爪实时力控契约 (`robot_runtime/teaching/`、`tools/{teach_tools,drag_tools}.py`、`skills/builtin/{learned_replay,gripper}.py`)
+- **`RobotAdapter` 混合控制、重力补偿、重物负载与夹爪力控扩展钩子**：
+  - 模式与示教钩子：`arm_control_mode`、`is_gravity_comp_active`、`is_gripper_compliant`、`gravity_comp_payload_kg`、`transport_config()`；
+  - 停靠位安全切模式：`prepare_mit_mode_at_park()`、`restore_configured_arm_mode_at_park()`（仅允许在 `park` `[0,0,0,0,0,0]` 折叠态切换 `POS_VEL ↔ MIT`，内部通过 `_mode_io_lock` 隔离 200Hz 总线心跳、仅逐臂关节失能切换、强制 `enable()` 并核验 `status_code != 0`，不动夹爪 `0x07`）；
+  - 重力补偿与重物称重：`enter_gravity_compensation(kp, kd, tau_scale, transition_duration, park_first=True, payload_kg=0.0, keep_gripper_locked=False)`、`pause_gravity_compensation()`、`resume_gravity_compensation()`、`exit_gravity_compensation()`、`release_gripper_compliant()`、`set_gravity_comp_payload(payload_kg, ...)`、`estimate_payload_kg(apply_compensation=True, resume_after=True)`（仅允许通过 `SafetySupervisor.enter_teach_mode()` / `exit_teach_mode()` 进入/退出）；松爪/开爪/退出/急停自动将负载补偿清零防上飘；
+  - 夹爪实时力控：`set_gripper(open_ratio, *, target_object_id=None, max_torque_nm=None)`（200Hz MIT 位置前导限幅 + 速度斜坡 + 实测温度线性降额 + 45s 无人看守兜底降额 + `0x07` 失能自愈）。
+- **`SafetySupervisor` 示教/拖拽与夹爪力矩门禁**：
+  - `is_teach_mode`、`enter_teach_mode(reason, ..., park_first=True, payload_kg=0.0, keep_gripper_locked=False)`、`exit_teach_mode(reason)`；
+  - `MotionGuard` 在示教/拖拽期间硬阻断一切自动臂体运动，仅放行 `metadata.allow_in_teach_mode == True` 的 `SET_GRIPPER`，并对所有 `SET_GRIPPER` 指令强制校验 `max_torque_nm <= gripper_max_safe_torque_nm`（默认 `2.20 Nm`）；60Hz 急停、动态载荷感知碰撞阈值与关节硬限位保持最高优监控。
+- **`TeachSessionManager`（归属 `RobotRuntime.teaching`）与 `TrajectoryOptimizer`**：
+  - 录制与局部重教：`start_session`、`control_gripper`、`mark_step`、`mark_visual_anchor`、`add_wait`、`pause_session`、`resume_session`、`start_segment_reteach`、`finish_session`、`cancel_session`、`record_mock_drag`（仅仿真）、`status_snapshot`；
+  - 优化微调与回滚：`TrajectoryOptimizer.optimize_skill(...)`（RDP 保形抽稀 + Minimum-Jerk 转移段重规划）、`refine_skill(...)`（段级 XYZ/Yaw 偏置、调速、等待、L2 开关、`grip_force` 力控档位、删冗余段、追加触发语）、`rollback_skill(...)`（基于 `revisions/` 版本快照一键回滚）。
+- **MCP、Layer 1 直通与内置技能契约**：
+  - 原生工具 `teach_skill(action="start|status|gripper|mark_step|mark_anchor|add_wait|pause|resume|re_teach_segment|finish|cancel|optimize|refine|rollback", ...)` 与 `drag_mode(action="enter|exit|pause|resume|set_payload|weigh_payload|clear_payload|release_gripper|status", ...)`（无超时时间限制，不录制技能）；
+  - 内置技能 `gripper.control`（支持 `grip_force: "soft"|"normal"|"firm"` 与 `max_torque_nm`）与 `learned.replay`（MCP `replay_learned_skill`，声明 `SideEffectLevel.PHYSICAL_STATE_CHANGE`，按需执行免标定眼在手上 L2 前景视觉锚点对准、目标缺失显式失败、非抓取任务直接走 L1 纯轨迹，并强制仿真/真机与 DM/RS 构型隔离）；
+  - Layer 1 前台通过 `ForegroundTeachToolset`（`teach_control`）、`ForegroundDragToolset`（`drag_control`）及语音直通快路径同步操作示教/拖拽/夹爪，示教期语音唤醒窗口由 `teaching.*` 事件自动保活。
 
 ---
 

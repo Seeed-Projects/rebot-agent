@@ -153,7 +153,7 @@
   <header>
     <div class="brand">
       <h1 id="hdr-title">ReBot Agent — Software Architecture</h1>
-      <span>v0.2 Decoupled MCP + Hardware-Aware</span>
+      <span>v0.3 Decoupled MCP + L1/L2 Teaching &amp; Force Control</span>
     </div>
     <div class="controls">
       <div class="btn-group" aria-label="Language">
@@ -194,6 +194,10 @@
         <h2>4. Independent 60Hz Safety &amp; Headless CLI</h2>
         <p><code>safety/</code> runs on an isolated 60Hz thread with zero upper-layer imports and never exposes <code>reset_safety</code> to MCP. Run fully headless via <code>rebot-agent run</code> / <code>mcp-server</code> / <code>gateway</code> / <code>voice-channel</code> or with the optional 8-page Web Console.</p>
       </div>
+      <div class="info-card">
+        <h2>5. L1/L2 Kinesthetic Teaching, Free Drag &amp; Gripper Force Control</h2>
+        <p>B601-DM defaults to <code>POS_VEL</code> for normal motion and safely folds to <code>park</code> before atomically switching to <code>MIT + Pinocchio g(q)</code> for L1/L2 teaching (calibration-free foreground visual anchor IBVS, RDP+Minimum-Jerk optimization, refine/re-teach/rollback) and unlimited <code>drag_mode</code> with 0.5s payload auto-weighing and 200Hz force-limited gripper control.</p>
+      </div>
     </section>
 
     <section class="summary-grid" id="cards-zh" style="display:none">
@@ -212,6 +216,10 @@
       <div class="info-card">
         <h2>4. 独立 60Hz 安全监督与无前端运行</h2>
         <p><code>safety/</code> 运行于独立 60Hz 线程、严禁导入任何上层包，且 <code>reset_safety</code> 严禁暴露给 Agent/MCP。既可通过 <code>rebot-agent run</code> / <code>mcp-server</code> / <code>gateway</code> / <code>voice-channel</code> 完全无前端运行，也可一键启用 8 页面 Web 控制台。</p>
+      </div>
+      <div class="info-card">
+        <h2>5. L1/L2 拖动示教自学习、重物拖拽与夹爪实时力控</h2>
+        <p>B601-DM 常规运动默认 <code>POS_VEL</code>，进入示教/自由拖拽前强制折叠回 <code>park</code> 再原子切入 <code>MIT + Pinocchio g(q)</code>；支持 L2 免标定前景视觉锚点伺服、RDP+Minimum-Jerk 优化/局部重教/微调回滚、不限时 <code>drag_mode</code>（0.5s 静止自动称重 + 松爪清零防上飘）与 200Hz 夹爪实时力控（<code>soft/normal/firm</code> + 温升线性降额）。</p>
       </div>
     </section>
   </main>

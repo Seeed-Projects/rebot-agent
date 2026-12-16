@@ -169,7 +169,7 @@
 | `POST` | `/api/v1/hardware/arm/zero` | 电机零力矩安全校零（需 `confirm_zero=true`；支持全 6 轴、单轴或夹爪写入硬件零点） |
 | `POST` | `/api/v1/hardware/arm/gripper-calibration` | 将当前实测（或指定）夹爪弧度标定为 `closed` (0%) 或 `open` (100%) 端点并持久化（原生支持正/负开合方向） |
 
-## 7.5 拖动示教与本地习得技能接口
+## 7.7 拖动示教、不限时自由拖拽与本地习得技能接口
 
 | Method | Path | 说明 |
 |---|---|---|
@@ -193,6 +193,6 @@
 
 ## 8. WebSocket 实时通道
 
-- **`WS /ws/events`**：连接后推送 `init` 初始快照；随后实时广播全部 `EventBus` 事件（`task.*`、`safety.*`、`model.*`、`voice.*`、`agent.*`、`teaching.*`）及 2Hz 遥测快照（`type: "telemetry"`，含 `teaching` 字段）。
+- **`WS /ws/events`**：连接后推送 `init` 初始快照；随后实时广播全部 `EventBus` 事件（`task.*`、`safety.*`、`model.*`、`voice.*`、`agent.*`、`teaching.*`、`drag_mode.*`）及 2Hz 遥测快照（`type: "telemetry"`，含 `teaching` 字段）。
 - **`WS /ws/audio`**：支持发送 `{"type": "voice_turn", "transcript_hint": "...", "audio_b64": "..."}` 或 `{"type": "barge_in"}`，经 `VoiceChannel` 实时返回 `voice_result`（含 TTS 分块音频）。
 - **`WS /ws/agent`**：交互式 Agent 流式通道，发送 `{"type": "turn", "text": "...", "session_id": "..."}` 或 `{"type": "interrupt", "session_id": "..."}`，实时推送 `stream_event`（`text_delta` / `tool_call` / `tool_result` / `turn_complete`）与最终 `turn_result`。

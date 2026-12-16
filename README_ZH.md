@@ -47,6 +47,10 @@
 - **双模控制（Direct Tool Calling + 确定性 DAG Plan-and-Execute）**：单步原子调用与多步 DAG（`submit_plan` / `run_skill_workflow`，支持 `$ref` / `$steps.<id>.output.<k>`、环路静态检查、`PHYSICAL_STATE_CHANGE` 禁盲重、资源互斥锁、乐观锁部分重规划 `replace_remaining_plan` 及 `SkillReceipt`/`ObservationAdapter` 分离后置核验）全部共用同一条安全执行链路。
 - **显式 6 段式 Context Builder 与 `MEMORY.md` 持久化记忆**：按轮装配带 Token 预算估算的 6 段上下文（`LocalRobotStateSource` 与远程 `McpRobotStateSource` 快照完全等价），并从人类可直接编辑热重载的 `data/memory/MEMORY.md` 中按中英文相关性自动召回用户偏好、物体习惯与操作教训（通过 `read_memory` / `save_memory` / `delete_memory` MCP 工具与 `robot://memory` 跨 Pydantic AI / Claude Code / Codex / BYOA 共享，内置近似去重与密钥脱敏，绝不替代实时传感坐标）。
 - **独立 Voice Channel 与 ReSpeaker 硬件音频管线**：支持 ReSpeaker XVF3800 USB 声源定位（DoA）、本地 `openWakeWord` ONNX 唤醒词、VAD、流式 STT/TTS（OpenAI 兼容 / 火山引擎豆包语音 / Edge TTS / Mock）、播报打断（Barge-in）及本地零 LLM 停止/急停直达旁路。
+- **L1/L2 拖动示教自学习、不限时重物拖拽与 200Hz 夹爪实时力控**：
+  - **教一次即可学会并热回放（`teach_skill` + `learned.replay`）**：手把手在 Pinocchio 零重力补偿下演示任务（25Hz 关节 + 2Hz 环形视觉缓冲），自动分段编译落盘至 `data/skills/learned/<slug>/` 并立即热加载；支持**免标定 L2 抗背景变化前景视觉锚点 IBVS 对准**（目标拿走明确报失败、无抓取任务按 L1 纯轨迹走）、一键 **RDP + Minimum-Jerk 轨迹优化**、免重录微调、安全单段重教与 `revisions/` 版本一键回滚。
+  - **B601-DM 混合控防掉臂与不限时重物拖拽（`drag_mode`）**：常规自主运动默认达妙 `POS_VEL` 位置速度闭环；进出示教/拖拽强制先回 `park` 再原子切换 `POS_VEL ↔ MIT + Pinocchio g(q)` 并核验全轴使能；不限时自由拖拽支持手动报重量或 0.5s 静止自动称重，带重物默认保持夹爪锁定，松爪/开爪/退出/急停自动清零负载补偿防上飘。
+  - **200Hz 夹爪实时力控与温升保护（`gripper_control`）**：支持 `soft`（0.40 Nm）/ `normal`（0.90 Nm）/ `firm`（1.80 Nm）三档力控与 `MotionGuard` 硬上限（`2.20 Nm`），毫秒级 MIT 位置前导限幅、实测温度线性降额（`58°C → 68°C`）与 45s 无人看守兜底保护。
 - **渐进式技能库与 AST 安全审计 `.zip` 插件生态**：统一管理 `SKILL.md` + 声明式 `workflow.json`（自动传递推导所需硬件）与 `.zip` 动态技能插件（Zip-Slip 检查、AST 静态安全审计、SHA-256 远端 Skill Hub 安装发布、热覆盖恢复）及 AI 技能开发 Skill（`.agents/skills/develop-rebot-skill/SKILL.md`）。
 - **可选 8 页面 React Web 控制台与单/双目相机标定**：
   1. **系统概览**：2D 等比例交互桌面态势图 + **实际硬件装配与能力档案**交互面板（外设开关、USB 探测、增删自定义外设）
