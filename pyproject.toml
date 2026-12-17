@@ -27,6 +27,8 @@ dependencies = [
     "openwakeword>=0.6.0",
     "mcp>=1.9.0",
     "pydantic-ai-slim[openai,anthropic,mcp]>=0.2.0",
+    "sherpa-onnx>=1.12.0",
+    "pypinyin>=0.53.0",
 ]
 
 [project.optional-dependencies]

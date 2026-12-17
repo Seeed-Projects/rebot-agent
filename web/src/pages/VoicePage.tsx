@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   api,
+  type SherpaKwsStatus,
   type SttVendorPreset,
   type TtsVendorPreset,
   type VadServiceStatus,
@@ -25,7 +26,7 @@ import {
 
 const STATE_LABELS: Record<string, { label: string; cls: string }> = {
   idle: { label: "未监听", cls: "bg-slate-800 text-slate-300 border-slate-700" },
-  awaiting_wake: { label: "待唤醒 (openWakeWord 本地监听)", cls: "bg-indigo-500/20 text-indigo-300 border-indigo-500/40" },
+  awaiting_wake: { label: "待唤醒 (本地声学监听)", cls: "bg-indigo-500/20 text-indigo-300 border-indigo-500/40" },
   woken: { label: "已唤醒！正在语音应答...", cls: "bg-emerald-500/25 text-emerald-200 border-emerald-400/60" },
   listening: { label: "ReSpeaker 监听中", cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/40" },
   speech_detected: { label: "检测到人声，录音中...", cls: "bg-sky-500/20 text-sky-300 border-sky-500/50" },
@@ -61,11 +62,14 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
   const [vadStatus, setVadStatus] = useState<VadServiceStatus | null>(null);
   const [downloadingVad, setDownloadingVad] = useState(false);
   const [wakeCatalog, setWakeCatalog] = useState<WakeWordModelsCatalog | null>(null);
+  const [sherpaStatus, setSherpaStatus] = useState<SherpaKwsStatus | null>(null);
+  const [downloadingSherpa, setDownloadingSherpa] = useState(false);
   const [downloadingWake, setDownloadingWake] = useState(false);
   const [uploadingWake, setUploadingWake] = useState(false);
   const [testingWake, setTestingWake] = useState(false);
   const [wakeWordsInput, setWakeWordsInput] = useState("");
   const [wakeModelsInput, setWakeModelsInput] = useState("");
+  const [sherpaKeywordsInput, setSherpaKeywordsInput] = useState("你好MOSS, Hello MOSS, Hey MOSS, 嗨MOSS");
   const wakeFileRef = useRef<HTMLInputElement>(null);
 
   const [healthStatus, setHealthStatus] = useState<Record<string, unknown> | null>(null);
@@ -93,11 +97,19 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
       setCfg(c);
       setWakeWordsInput(Array.isArray(c.wake_words) ? c.wake_words.map(String).join(", ") : "小臂, rebot, 你好机械臂");
       setWakeModelsInput(Array.isArray(c.wake_word_models) ? c.wake_word_models.map(String).join(", ") : "hey_jarvis");
+      setSherpaKeywordsInput(
+        Array.isArray(c.sherpa_kws_keywords)
+          ? c.sherpa_kws_keywords.map(String).join("\n")
+          : "你好MOSS\nHello MOSS\nHey MOSS\n嗨MOSS"
+      );
       if (vc.vad_status) {
         setVadStatus(vc.vad_status);
       }
       if (vc.wakeword_models_catalog) {
         setWakeCatalog(vc.wakeword_models_catalog);
+      }
+      if (vc.sherpa_kws_status) {
+        setSherpaStatus(vc.sherpa_kws_status);
       }
       setSttKeyMasked(vc.stt_key_masked || "");
       setTtsKeyMasked(vc.tts_key_masked || "");
@@ -257,19 +269,60 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
     }
   };
 
+  const handleDownloadSherpaKws = async () => {
+    setDownloadingSherpa(true);
+    setNotice(null);
+    try {
+      const res = await api.downloadSherpaKwsModel(false);
+      if (res.sherpa_kws_status) setSherpaStatus(res.sherpa_kws_status);
+      setNotice({
+        kind: "ok",
+        text: res.downloaded
+          ? `Sherpa-ONNX 中英双语模型下载完成 (${Math.round(res.size_bytes / 1024 / 1024)} MB)`
+          : `Sherpa-ONNX 中英双语模型已就绪 (${Math.round(res.size_bytes / 1024 / 1024)} MB)`,
+      });
+    } catch (err) {
+      setNotice({ kind: "err", text: `下载 Sherpa-ONNX 中英唤醒模型失败：${String(err)}` });
+    } finally {
+      setDownloadingSherpa(false);
+    }
+  };
+
   const runWakeWordMicTest = async () => {
     setTestingWake(true);
     setNotice(null);
+    const provider = String(cfg.wake_word_provider || "openwakeword");
+    const isSherpa = provider === "sherpa_kws";
     const models = parseListInput(wakeModelsInput);
-    const threshold = Number(cfg.wake_word_threshold ?? 0.5);
-    setTestLog(`正在通过 ReSpeaker 录音 3.0 秒测试本地 openWakeWord 唤醒词（模型：${models.join(", ")}，阈值：${threshold}）...`);
+    const keywords = parseListInput(sherpaKeywordsInput);
+    const score = Number(cfg.sherpa_kws_score ?? 1.8);
+    const threshold = isSherpa
+      ? Number(cfg.sherpa_kws_threshold ?? 0.22)
+      : Number(cfg.wake_word_threshold ?? 0.5);
+    setTestLog(
+      isSherpa
+        ? `正在通过 ReSpeaker 录音 3.0 秒测试 Sherpa-ONNX 中英唤醒词（词表：${keywords.join(" / ")}，boost=${score}，阈值=${threshold}）...`
+        : `正在通过 ReSpeaker 录音 3.0 秒测试本地 openWakeWord 唤醒词（模型：${models.join(", ")}，阈值：${threshold}）...`
+    );
     try {
-      const res = await api.testWakeWord({
-        record_from_mic: true,
-        duration_sec: 3.0,
-        models: models.length > 0 ? models : ["hey_jarvis"],
-        threshold,
-      });
+      const res = await api.testWakeWord(
+        isSherpa
+          ? {
+              record_from_mic: true,
+              duration_sec: 3.0,
+              provider: "sherpa_kws",
+              keywords: keywords.length > 0 ? keywords : ["你好MOSS", "Hello MOSS", "Hey MOSS", "嗨MOSS"],
+              score,
+              threshold,
+            }
+          : {
+              record_from_mic: true,
+              duration_sec: 3.0,
+              provider: "openwakeword",
+              models: models.length > 0 ? models : ["hey_jarvis"],
+              threshold,
+            }
+      );
       if (!res.ok) {
         setTestLog(`唤醒词测试失败：${res.error || "未知错误"}`);
         setNotice({ kind: "err", text: res.error || "唤醒词测试失败" });
@@ -299,6 +352,7 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
     try {
       const parsedWakeWords = parseListInput(wakeWordsInput);
       const parsedWakeModels = parseListInput(wakeModelsInput);
+      const parsedSherpaKeywords = parseListInput(sherpaKeywordsInput);
       const rawSilence = Number(cfg.vad_silence_sec ?? 0.65);
       const clampedSilence = Number.isFinite(rawSilence) ? Math.min(3.0, Math.max(0.3, rawSilence)) : 0.65;
       const rawVadThreshold = Number(cfg.vad_threshold ?? 0.5);
@@ -317,6 +371,10 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
         vad_silence_sec: clampedSilence,
         wake_words: parsedWakeWords.length > 0 ? parsedWakeWords : ["小臂", "rebot", "你好机械臂"],
         wake_word_models: parsedWakeModels.length > 0 ? parsedWakeModels : ["hey_jarvis"],
+        sherpa_kws_keywords:
+          parsedSherpaKeywords.length > 0
+            ? parsedSherpaKeywords
+            : ["你好MOSS", "Hello MOSS", "Hey MOSS", "嗨MOSS"],
         remote_stt_base_url: useCustomSttUrl
           ? String(cfg.remote_stt_base_url || "").trim()
           : activeSttPreset?.default_base_url || "",
@@ -334,6 +392,9 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
       }
       if (res.wakeword_models_catalog) {
         setWakeCatalog(res.wakeword_models_catalog);
+      }
+      if (res.sherpa_kws_status) {
+        setSherpaStatus(res.sherpa_kws_status);
       }
       setSttKeyMasked(res.stt_key_masked || "");
       setTtsKeyMasked(res.tts_key_masked || "");
@@ -752,7 +813,7 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
       {/* VAD (Silero v6 / Energy), WakeWord (openWakeWord), DoA and playback settings */}
         <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold">VAD (Silero v6)、本地唤醒词 (openWakeWord)、DoA 与播报策略</h3>
+            <h3 className="text-sm font-semibold">VAD (Silero v6)、本地唤醒词 (Sherpa-ONNX / openWakeWord)、DoA 与播报策略</h3>
             {String(cfg.vad_provider || "silero_vad") === "silero_vad" && (
               <div className="flex items-center gap-2 text-[11px]">
                 <span
@@ -982,12 +1043,173 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
                 onChange={(e) => setCfg({ ...cfg, wake_word_provider: e.target.value })}
                 className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200"
               >
-                <option value="openwakeword">本地声学唤醒 (openWakeWord · ONNX，推荐)</option>
+                <option value="sherpa_kws">本地中英多词唤醒 (Sherpa-ONNX KWS · Zipformer，推荐中英混合)</option>
+                <option value="openwakeword">本地声学唤醒 (openWakeWord · ONNX)</option>
                 <option value="mock_wake">文本关键词匹配 (STT 识别后过滤)</option>
               </select>
             </div>
 
-            {String(cfg.wake_word_provider || "mock_wake") === "openwakeword" ? (
+            {String(cfg.wake_word_provider || "mock_wake") === "sherpa_kws" ? (
+              <div className="space-y-3 border-t border-slate-800 pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-slate-300 font-medium">Sherpa-ONNX 中英双语唤醒模型 (Zipformer-3M)</span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] ${
+                        sherpaStatus?.model_ready
+                          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                          : "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                      }`}
+                    >
+                      {sherpaStatus?.model_ready
+                        ? `模型已就绪 (${Math.round((sherpaStatus.size_bytes || 0) / 1024 / 1024)} MB · ${sherpaStatus.use_int8 ? "int8" : "fp32"})`
+                        : "模型未下载"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={downloadingSherpa}
+                      onClick={() => void handleDownloadSherpaKws()}
+                      className="inline-flex items-center gap-1 rounded bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      <Download className="h-3 w-3" />
+                      {downloadingSherpa ? "下载中..." : "检查/下载中英模型"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={testingWake}
+                      onClick={() => void runWakeWordMicTest()}
+                      className="inline-flex items-center gap-1 rounded bg-slate-800 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                    >
+                      <Mic className="h-3 w-3" />
+                      {testingWake ? "录音检测中..." : "3秒录音测试唤醒"}
+                    </button>
+                  </div>
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-400">
+                    中英多唤醒词列表（每行或逗号分隔；支持自然文本如 <code className="text-indigo-300">你好MOSS</code>、<code className="text-indigo-300">Hey MOSS :1.6 #0.25</code> 或原生音素语法）
+                  </span>
+                  <textarea
+                    rows={4}
+                    value={sherpaKeywordsInput}
+                    onChange={(e) => {
+                      setSherpaKeywordsInput(e.target.value);
+                      setCfg({ ...cfg, sherpa_kws_keywords: parseListInput(e.target.value) });
+                    }}
+                    placeholder={"你好MOSS\nHello MOSS\nHey MOSS\n嗨MOSS"}
+                    className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </label>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                  <label className="space-y-1">
+                    <span className="text-slate-400">
+                      关键词增益 Boost ({Number(cfg.sherpa_kws_score ?? 1.8).toFixed(1)})
+                    </span>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={4.0}
+                      step={0.1}
+                      value={Number(cfg.sherpa_kws_score ?? 1.8)}
+                      onChange={(e) => setCfg({ ...cfg, sherpa_kws_score: Number(e.target.value) })}
+                      className="w-full accent-indigo-500"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-400">
+                      触发阈值 ({Number(cfg.sherpa_kws_threshold ?? 0.22).toFixed(2)})
+                    </span>
+                    <input
+                      type="range"
+                      min={0.05}
+                      max={0.6}
+                      step={0.01}
+                      value={Number(cfg.sherpa_kws_threshold ?? 0.22)}
+                      onChange={(e) => setCfg({ ...cfg, sherpa_kws_threshold: Number(e.target.value) })}
+                      className="w-full accent-indigo-500"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-400">唤醒防抖冷却 (秒)</span>
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={15}
+                      step={0.5}
+                      value={Number(cfg.wake_word_cooldown_sec ?? 2.0)}
+                      onChange={(e) => setCfg({ ...cfg, wake_word_cooldown_sec: Number(e.target.value) })}
+                      className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-400">唤醒后等待指令窗口 (秒)</span>
+                    <input
+                      type="number"
+                      min={3}
+                      max={60}
+                      step={1}
+                      value={Number(cfg.wake_word_session_timeout_sec ?? 10.0)}
+                      onChange={(e) => setCfg({ ...cfg, wake_word_session_timeout_sec: Number(e.target.value) })}
+                      className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 items-end">
+                  <label className="space-y-1">
+                    <span className="text-slate-400">唤醒应答语（留空则仅播放双音提示音）</span>
+                    <input
+                      value={String(cfg.wake_word_reply_text ?? "我在，请说。")}
+                      onChange={(e) => setCfg({ ...cfg, wake_word_reply_text: e.target.value })}
+                      placeholder="我在，请说。"
+                      className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5"
+                    />
+                  </label>
+                  <label className="flex items-center gap-2 pb-1.5 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(cfg.wake_word_reply_enabled ?? true)}
+                      onChange={(e) => setCfg({ ...cfg, wake_word_reply_enabled: e.target.checked })}
+                    />
+                    唤醒后立即语音应答（缓存零延迟播报，播放期间自动防回声）
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 items-center text-[11px]">
+                  <label className="space-y-1">
+                    <span className="text-slate-400">自定义 keywords.txt 路径（可选，留空按上方词表自动编译）</span>
+                    <input
+                      value={String(cfg.sherpa_kws_keywords_file ?? "")}
+                      onChange={(e) => setCfg({ ...cfg, sherpa_kws_keywords_file: e.target.value })}
+                      placeholder="例如: data/models/sherpa_kws/keywords_moss.txt"
+                      className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-slate-200"
+                    />
+                  </label>
+                  <div className="space-y-1.5 pt-3 text-slate-400">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(cfg.sherpa_kws_use_int8 ?? true)}
+                        onChange={(e) => setCfg({ ...cfg, sherpa_kws_use_int8: e.target.checked })}
+                      />
+                      使用 int8 量化模型（推荐，CPU 占用 &lt; 4%）
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(cfg.wake_word_auto_download ?? true)}
+                        onChange={(e) => setCfg({ ...cfg, wake_word_auto_download: e.target.checked })}
+                      />
+                      缺失模型时自动下载（目录：{sherpaStatus?.model_dir || "data/models/sherpa_kws"}）
+                    </label>
+                  </div>
+                </div>
+              </div>
+            ) : String(cfg.wake_word_provider || "mock_wake") === "openwakeword" ? (
               <div className="space-y-3 border-t border-slate-800 pt-3">
                 <div className="space-y-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">

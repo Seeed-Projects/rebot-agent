@@ -44,6 +44,11 @@ from rebot_agent.robot_runtime.lease import CallerContext, LeaseScope
 from rebot_agent.robot_runtime.tools.camera_tools import resolve_captures_dir
 from rebot_agent.voice.audio_io import list_audio_devices
 from rebot_agent.voice.providers import pcm16_rms
+from rebot_agent.voice.sherpa_kws import (
+    SherpaKwsWakeWordProvider,
+    download_sherpa_kws_model,
+    sherpa_kws_status,
+)
 from rebot_agent.voice.silero_vad import download_silero_vad_model
 from rebot_agent.voice.wakeword import (
     OpenWakeWordProvider,
@@ -105,6 +110,12 @@ class VoiceConfigUpdateBody(BaseModel):
     wake_word_reply_enabled: bool | None = None
     wake_word_reply_text: str | None = None
     wake_word_enabled: bool | None = None
+    sherpa_kws_keywords: list[str] | None = None
+    sherpa_kws_keywords_file: str | None = None
+    sherpa_kws_model_dir: str | None = None
+    sherpa_kws_score: float | None = Field(default=None, ge=0.1, le=10.0)
+    sherpa_kws_threshold: float | None = Field(default=None, ge=0.01, le=0.99)
+    sherpa_kws_use_int8: bool | None = None
     doa_enabled: bool | None = None
     doa_usb_vid: int | None = None
     doa_usb_pid: int | None = None
@@ -124,6 +135,7 @@ class VoiceConfigUpdateBody(BaseModel):
     stt_api_key: str | None = None
     tts_api_key: str | None = None
     audio_input_device: str | None = None
+    audio_input_channel: str | None = None
     audio_output_device: str | None = None
     hardware_playback_enabled: bool | None = None
     playback_volume_percent: int | None = Field(default=None, ge=0, le=100)
@@ -139,8 +151,11 @@ class WakeWordTestBody(BaseModel):
     audio_b64: str = ""
     record_from_mic: bool = False
     duration_sec: float = Field(default=3.0, ge=1.0, le=10.0)
+    provider: str | None = None
     models: list[str] | None = None
-    threshold: float | None = Field(default=None, ge=0.05, le=0.99)
+    keywords: list[str] | None = None
+    score: float | None = Field(default=None, ge=0.1, le=10.0)
+    threshold: float | None = Field(default=None, ge=0.01, le=0.99)
 
 
 class VoiceTestSttBody(BaseModel):
@@ -888,6 +903,12 @@ def create_app(
             "hardware": audio_hw.status_snapshot(),
             "vad_status": voice.vad_provider.health_info(),
             "wakeword_models_catalog": list_openwakeword_models(voice.wake_word_models_dir),
+            "sherpa_kws_status": sherpa_kws_status(
+                voice.sherpa_kws_models_dir,
+                model_dir=cfg.sherpa_kws_model_dir,
+                root_dir=base_dir,
+                use_int8=cfg.sherpa_kws_use_int8,
+            ),
         }
 
     @app.put("/api/v1/voice/config")
@@ -924,6 +945,12 @@ def create_app(
             "has_tts_key": rt.secrets.has_secret(updated.active_tts_key_ref),
             "vad_status": voice.vad_provider.health_info(),
             "wakeword_models_catalog": list_openwakeword_models(voice.wake_word_models_dir),
+            "sherpa_kws_status": sherpa_kws_status(
+                voice.sherpa_kws_models_dir,
+                model_dir=updated.sherpa_kws_model_dir,
+                root_dir=base_dir,
+                use_int8=updated.sherpa_kws_use_int8,
+            ),
         }
 
     @app.post("/api/v1/voice/vad/download")
@@ -971,7 +998,42 @@ def create_app(
             "threshold": cfg.wake_word_threshold,
             "cooldown_sec": cfg.wake_word_cooldown_sec,
             "session_timeout_sec": cfg.wake_word_session_timeout_sec,
+            "sherpa_kws_status": sherpa_kws_status(
+                voice.sherpa_kws_models_dir,
+                model_dir=cfg.sherpa_kws_model_dir,
+                root_dir=base_dir,
+                use_int8=cfg.sherpa_kws_use_int8,
+            ),
         }
+
+    @app.post("/api/v1/voice/wakeword/sherpa/download")
+    async def download_sherpa_kws_endpoint(force: bool = Query(default=False)) -> dict[str, Any]:
+        cfg = voice.config
+        try:
+            res = await asyncio.to_thread(
+                download_sherpa_kws_model,
+                voice.sherpa_kws_models_dir,
+                force=force,
+            )
+            rt.log_buffer.record(
+                level="INFO",
+                category="voice",
+                message=(
+                    f"Sherpa-ONNX KWS model {res['model_id']} ready at {res['model_dir']} "
+                    f"(downloaded={res['downloaded']}, bytes={res['size_bytes']})"
+                ),
+            )
+            return {
+                **res,
+                "sherpa_kws_status": sherpa_kws_status(
+                    voice.sherpa_kws_models_dir,
+                    model_dir=cfg.sherpa_kws_model_dir,
+                    root_dir=base_dir,
+                    use_int8=cfg.sherpa_kws_use_int8,
+                ),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"下载 Sherpa-ONNX 中英唤醒模型失败: {exc}") from exc
 
     @app.post("/api/v1/voice/wakeword/models/download")
     async def download_wakeword_models_endpoint(body: WakeWordDownloadBody) -> dict[str, Any]:
@@ -1032,7 +1094,9 @@ def create_app(
             doa_dump: dict[str, Any] | None = None
             if body.record_from_mic:
                 wav_bytes = await audio_hw.record_clip(
-                    duration_sec=body.duration_sec, input_device=cfg.audio_input_device
+                    duration_sec=body.duration_sec,
+                    input_device=cfg.audio_input_device,
+                    input_channel=cfg.audio_input_channel,
                 )
                 if cfg.doa_enabled:
                     doa_dump = (await audio_hw.read_doa(cfg=cfg)).model_dump()
@@ -1042,26 +1106,53 @@ def create_app(
                 raise ValueError("请提供 audio_b64 或设置 record_from_mic=true。")
 
             rms = round(pcm16_rms(wav_bytes[44:] if wav_bytes[:4] == b"RIFF" else wav_bytes), 1)
-            models = body.models if body.models is not None else list(cfg.wake_word_models)
-            threshold = body.threshold if body.threshold is not None else cfg.wake_word_threshold
-            if (
-                body.models is None
-                and body.threshold is None
-                and isinstance(voice.wake_provider, OpenWakeWordProvider)
-            ):
-                detector = voice.wake_provider
+            eff_provider = (body.provider or cfg.wake_word_provider or "openwakeword").strip()
+            if eff_provider == "sherpa_kws":
+                keywords = body.keywords if body.keywords is not None else list(cfg.sherpa_kws_keywords)
+                score = body.score if body.score is not None else cfg.sherpa_kws_score
+                threshold = body.threshold if body.threshold is not None else cfg.sherpa_kws_threshold
+                if (
+                    body.keywords is None
+                    and body.score is None
+                    and body.threshold is None
+                    and isinstance(voice.wake_provider, SherpaKwsWakeWordProvider)
+                ):
+                    detector: Any = voice.wake_provider
+                else:
+                    detector = SherpaKwsWakeWordProvider(
+                        keywords=keywords,
+                        keywords_file=cfg.sherpa_kws_keywords_file,
+                        keywords_score=score,
+                        keywords_threshold=threshold,
+                        cooldown_sec=cfg.wake_word_cooldown_sec,
+                        model_dir=cfg.sherpa_kws_model_dir,
+                        models_dir=voice.sherpa_kws_models_dir,
+                        root_dir=base_dir,
+                        use_int8=cfg.sherpa_kws_use_int8,
+                        auto_download=cfg.wake_word_auto_download,
+                    )
             else:
-                detector = OpenWakeWordProvider(
-                    models=models,
-                    threshold=threshold,
-                    cooldown_sec=cfg.wake_word_cooldown_sec,
-                    models_dir=voice.wake_word_models_dir,
-                    root_dir=base_dir,
-                    auto_download=cfg.wake_word_auto_download,
-                )
+                models = body.models if body.models is not None else list(cfg.wake_word_models)
+                threshold = body.threshold if body.threshold is not None else cfg.wake_word_threshold
+                if (
+                    body.models is None
+                    and body.threshold is None
+                    and isinstance(voice.wake_provider, OpenWakeWordProvider)
+                ):
+                    detector = voice.wake_provider
+                else:
+                    detector = OpenWakeWordProvider(
+                        models=models,
+                        threshold=threshold,
+                        cooldown_sec=cfg.wake_word_cooldown_sec,
+                        models_dir=voice.wake_word_models_dir,
+                        root_dir=base_dir,
+                        auto_download=cfg.wake_word_auto_download,
+                    )
             match = await asyncio.to_thread(detector.detect_audio_clip, wav_bytes)
             result: dict[str, Any] = {
                 "ok": True,
+                "provider": eff_provider,
                 **match.model_dump(),
                 "rms": rms,
                 "audio_bytes": len(wav_bytes),
@@ -1090,7 +1181,9 @@ def create_app(
         cfg = voice.config
         try:
             wav_bytes = await audio_hw.record_clip(
-                duration_sec=body.duration_sec, input_device=cfg.audio_input_device
+                duration_sec=body.duration_sec,
+                input_device=cfg.audio_input_device,
+                input_channel=cfg.audio_input_channel,
             )
             rms = round(pcm16_rms(wav_bytes[44:]), 1)
             doa_dump = (await audio_hw.read_doa(cfg=cfg)).model_dump() if cfg.doa_enabled else None

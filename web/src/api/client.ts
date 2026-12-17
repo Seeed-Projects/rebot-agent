@@ -500,6 +500,16 @@ export interface WakeWordModelsCatalog {
   custom: WakeWordCustomModel[];
 }
 
+export interface SherpaKwsStatus {
+  installed: boolean;
+  model_ready: boolean;
+  model_id: string;
+  model_dir: string;
+  use_int8: boolean;
+  size_bytes: number;
+  has_en_phone: boolean;
+}
+
 export interface VadLiveStatus {
   mode: string;
   version?: string;
@@ -527,6 +537,7 @@ export interface VoiceHardwareStatus {
   state: string;
   session_id: string;
   input_device: string;
+  input_channel?: string;
   output_device: string;
   current_rms: number;
   peak_rms: number;
@@ -815,6 +826,7 @@ export const api = {
       hardware?: VoiceHardwareStatus;
       vad_status?: VadServiceStatus;
       wakeword_models_catalog?: WakeWordModelsCatalog;
+      sherpa_kws_status?: SherpaKwsStatus;
     }>("/api/v1/voice/config"),
   updateVoiceConfig: (payload: Record<string, unknown>) =>
     request<{
@@ -826,6 +838,7 @@ export const api = {
       has_tts_key?: boolean;
       vad_status?: VadServiceStatus;
       wakeword_models_catalog?: WakeWordModelsCatalog;
+      sherpa_kws_status?: SherpaKwsStatus;
     }>("/api/v1/voice/config", { method: "PUT", body: JSON.stringify(payload) }),
   downloadVadModel: (force = false) =>
     request<{
@@ -863,6 +876,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ models }),
     }),
+  downloadSherpaKwsModel: (force = false) =>
+    request<{
+      ok: boolean;
+      downloaded: boolean;
+      model_id: string;
+      model_dir: string;
+      size_bytes: number;
+      sherpa_kws_status?: SherpaKwsStatus;
+    }>(`/api/v1/voice/wakeword/sherpa/download?force=${force ? "true" : "false"}`, {
+      method: "POST",
+    }),
   uploadWakeWordModel: async (file: File) => {
     const fd = new FormData();
     fd.append("file", file);
@@ -881,7 +905,10 @@ export const api = {
     record_from_mic?: boolean;
     duration_sec?: number;
     audio_b64?: string;
+    provider?: string;
     models?: string[];
+    keywords?: string[];
+    score?: number;
     threshold?: number;
   }) =>
     request<{

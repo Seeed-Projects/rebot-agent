@@ -42,6 +42,7 @@ from rebot_agent.voice.providers import (
     OpenAICompatSttProvider,
     OpenAICompatTtsProvider,
 )
+from rebot_agent.voice.sherpa_kws import SherpaKwsWakeWordProvider
 from rebot_agent.voice.silero_vad import SileroVadProvider, resolve_silero_model_path
 from rebot_agent.voice.volcengine import VolcengineSttProvider, VolcengineTtsProvider
 from rebot_agent.voice.wakeword import OpenWakeWordProvider
@@ -172,6 +173,10 @@ class VoicePipeline:
         return self._data_dir / "wakeword_models"
 
     @property
+    def sherpa_kws_models_dir(self) -> Path:
+        return self._data_dir / "models" / "sherpa_kws"
+
+    @property
     def is_speaking(self) -> bool:
         return self._is_speaking
 
@@ -289,6 +294,19 @@ class VoicePipeline:
                 cooldown_sec=self._config.wake_word_cooldown_sec,
                 models_dir=self.wake_word_models_dir,
                 root_dir=self._root_dir,
+                auto_download=self._config.wake_word_auto_download,
+            )
+        elif self._config.wake_word_provider == "sherpa_kws":
+            self._wake = SherpaKwsWakeWordProvider(
+                keywords=self._config.sherpa_kws_keywords,
+                keywords_file=self._config.sherpa_kws_keywords_file,
+                keywords_score=self._config.sherpa_kws_score,
+                keywords_threshold=self._config.sherpa_kws_threshold,
+                cooldown_sec=self._config.wake_word_cooldown_sec,
+                model_dir=self._config.sherpa_kws_model_dir,
+                models_dir=self.sherpa_kws_models_dir,
+                root_dir=self._root_dir,
+                use_int8=self._config.sherpa_kws_use_int8,
                 auto_download=self._config.wake_word_auto_download,
             )
         else:
@@ -702,7 +720,12 @@ class VoicePipeline:
             "enabled": self._config.wake_word_enabled,
             "wake_words": list(self._config.wake_words),
             "wake_word_models": list(self._config.wake_word_models),
-            "threshold": self._config.wake_word_threshold,
+            "sherpa_kws_keywords": list(self._config.sherpa_kws_keywords),
+            "threshold": (
+                self._config.sherpa_kws_threshold
+                if self._config.wake_word_provider == "sherpa_kws"
+                else self._config.wake_word_threshold
+            ),
         }
         vad_health = {
             **self._vad.health_info(),

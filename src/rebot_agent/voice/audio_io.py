@@ -56,6 +56,17 @@ def pcm_to_wav_bytes(pcm_bytes: bytes, *, rate: int = SAMPLE_RATE, channels: int
     return buf.getvalue()
 
 
+def extract_channel_pcm16(stereo_pcm: bytes, channel: str) -> bytes:
+    """Extract left (ch0) or right (ch1) mono int16 PCM from interleaved stereo s16le bytes."""
+    ch = (channel or "mono").strip().lower()
+    if ch not in ("left", "right") or len(stereo_pcm) < 4:
+        return stereo_pcm
+    usable = (len(stereo_pcm) // 4) * 4
+    samples = memoryview(stereo_pcm[:usable]).cast("h")
+    offset = 0 if ch == "left" else 1
+    return samples[offset::2].tobytes()
+
+
 def generate_wake_chime_wav(rate: int = SAMPLE_RATE) -> bytes:
     """Generate a crisp, pleasant ascending two-tone chime WAV for local wake confirmation."""
     pcm = bytearray()
@@ -358,6 +369,7 @@ class HardwareAudioController:
         self._state: str = "idle"
         self._session_id: str = "respeaker_live"
         self._active_input: str = ""
+        self._active_input_channel: str = "mono"
         self._active_output: str = ""
         self._current_rms: float = 0.0
         self._peak_rms: float = 0.0
@@ -519,6 +531,7 @@ class HardwareAudioController:
             "state": self._state,
             "session_id": self._session_id,
             "input_device": self._active_input,
+            "input_channel": self._active_input_channel,
             "output_device": self._active_output,
             "current_rms": round(self._current_rms, 1),
             "peak_rms": round(self._peak_rms, 1),
@@ -563,27 +576,60 @@ class HardwareAudioController:
 
     def resolve_devices(self, input_pref: str, output_pref: str) -> tuple[str, str]:
         info = list_audio_devices()
-        in_dev = info["recommended_input"] if (not input_pref or input_pref == "auto") else input_pref
-        out_dev = info["recommended_output"] if (not output_pref or output_pref == "auto") else output_pref
+        live_inputs = {str(d.get("name", "")) for d in info.get("inputs", []) if d.get("name")}
+        live_outputs = {str(d.get("name", "")) for d in info.get("outputs", []) if d.get("name")}
+
+        if not input_pref or input_pref == "auto":
+            in_dev = info["recommended_input"]
+        elif live_inputs and input_pref not in live_inputs and info.get("recommended_input"):
+            logger.warning(
+                "Configured audio input '%s' not found; falling back to '%s'.",
+                input_pref,
+                info["recommended_input"],
+            )
+            in_dev = info["recommended_input"]
+        else:
+            in_dev = input_pref
+
+        if not output_pref or output_pref == "auto":
+            out_dev = info["recommended_output"]
+        elif live_outputs and output_pref not in live_outputs and info.get("recommended_output"):
+            logger.warning(
+                "Configured audio output '%s' not found; falling back to '%s'.",
+                output_pref,
+                info["recommended_output"],
+            )
+            out_dev = info["recommended_output"]
+        else:
+            out_dev = output_pref
+
         return in_dev, out_dev
 
-    async def record_clip(self, *, duration_sec: float = 4.0, input_device: str = "auto") -> bytes:
+    async def record_clip(
+        self,
+        *,
+        duration_sec: float = 4.0,
+        input_device: str = "auto",
+        input_channel: str = "mono",
+    ) -> bytes:
         """Record a fixed-duration 16kHz mono WAV clip from the selected microphone."""
         if shutil.which("parecord") is None:
             raise RuntimeError("未找到系统录音工具 parecord（pulseaudio-utils）。")
         in_dev, _ = await asyncio.to_thread(self.resolve_devices, input_device, "auto")
+        ch_mode = (input_channel or "mono").strip().lower()
+        capture_channels = 2 if ch_mode in ("left", "right") else CHANNELS
         cmd = [
             "parecord",
             "--raw",
             "--latency-msec=100",
             "--format=s16le",
             f"--rate={SAMPLE_RATE}",
-            f"--channels={CHANNELS}",
+            f"--channels={capture_channels}",
         ]
         if in_dev:
             cmd.append(f"--device={in_dev}")
 
-        target_bytes = int(SAMPLE_RATE * SAMPLE_WIDTH * max(0.5, min(15.0, duration_sec)))
+        target_bytes = int(SAMPLE_RATE * SAMPLE_WIDTH * capture_channels * max(0.5, min(15.0, duration_sec)))
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -591,7 +637,7 @@ class HardwareAudioController:
         )
         try:
             assert proc.stdout is not None
-            pcm = await asyncio.wait_for(proc.stdout.readexactly(target_bytes), timeout=duration_sec + 5)
+            raw_pcm = await asyncio.wait_for(proc.stdout.readexactly(target_bytes), timeout=duration_sec + 5)
         except TimeoutError as exc:
             raise RuntimeError("等待麦克风数据超时，请检查输入设备和音频服务。") from exc
         except asyncio.IncompleteReadError as exc:
@@ -603,6 +649,7 @@ class HardwareAudioController:
                 with contextlib.suppress(ProcessLookupError):
                     proc.terminate()
             await proc.communicate()
+        pcm = extract_channel_pcm16(raw_pcm, ch_mode) if capture_channels == 2 else raw_pcm
         return pcm_to_wav_bytes(pcm)
 
     def stop_playback(self) -> bool:
@@ -701,23 +748,31 @@ class HardwareAudioController:
 
         cfg = voice_pipeline.config
         in_dev, out_dev = self.resolve_devices(cfg.audio_input_device, cfg.audio_output_device)
+        in_channel = str(getattr(cfg, "audio_input_channel", "mono") or "mono").strip().lower()
+        if in_channel not in ("mono", "left", "right"):
+            in_channel = "mono"
         self._active_input = in_dev
+        self._active_input_channel = in_channel
         self._active_output = out_dev
         self._session_id = session_id
         self._last_error = ""
         self._awake_until_mono = 0.0
         self._listening = True
-        use_oww = bool(cfg.wake_word_enabled and cfg.wake_word_provider == "openwakeword")
-        self._wake_mode = "openwakeword" if use_oww else ("keyword" if cfg.wake_word_enabled else "off")
+        use_acoustic_wake = bool(
+            cfg.wake_word_enabled and cfg.wake_word_provider in ("openwakeword", "sherpa_kws")
+        )
+        self._wake_mode = (
+            cfg.wake_word_provider if use_acoustic_wake else ("keyword" if cfg.wake_word_enabled else "off")
+        )
         self._vad_mode = str(getattr(cfg, "vad_provider", "silero_vad") or "silero_vad")
         self._vad_version = str(getattr(getattr(voice_pipeline, "vad_provider", None), "version", ""))
         self._current_vad_prob = 0.0
         self._peak_vad_prob = 0.0
         self._vad_error = ""
-        self._set_state("awaiting_wake" if use_oww else "listening")
+        self._set_state("awaiting_wake" if use_acoustic_wake else "listening")
 
         self._listen_task = asyncio.create_task(
-            self._listen_loop(runtime, voice_pipeline, in_dev, out_dev, session_id),
+            self._listen_loop(runtime, voice_pipeline, in_dev, out_dev, session_id, input_channel=in_channel),
             name="respeaker-voice-loop",
         )
         return self.status_snapshot()
@@ -749,14 +804,19 @@ class HardwareAudioController:
         in_dev: str,
         out_dev: str,
         session_id: str,
+        *,
+        input_channel: str = "mono",
     ) -> None:
+        ch_mode = (input_channel or "mono").strip().lower()
+        capture_channels = 2 if ch_mode in ("left", "right") else CHANNELS
+        read_frame_bytes = FRAME_BYTES * capture_channels
         cmd = [
             "parecord",
             "--raw",
             "--latency-msec=30",
             "--format=s16le",
             f"--rate={SAMPLE_RATE}",
-            f"--channels={CHANNELS}",
+            f"--channels={capture_channels}",
         ]
         if in_dev:
             cmd.append(f"--device={in_dev}")
@@ -809,7 +869,7 @@ class HardwareAudioController:
             wp = getattr(voice_pipeline, "wake_provider", None)
             return bool(
                 c.wake_word_enabled
-                and c.wake_word_provider == "openwakeword"
+                and c.wake_word_provider in ("openwakeword", "sherpa_kws")
                 and wp is not None
                 and getattr(wp, "supports_audio_stream", False)
             )
@@ -1467,7 +1527,8 @@ class HardwareAudioController:
                     task_event_unsubs.append(self._event_bus.subscribe(topic, _on_task_event))
 
             while self._listening:
-                frame = await proc.stdout.readexactly(FRAME_BYTES)
+                raw_frame = await proc.stdout.readexactly(read_frame_bytes)
+                frame = extract_channel_pcm16(raw_frame, ch_mode) if capture_channels == 2 else raw_frame
                 rms = pcm16_rms(frame)
                 self._current_rms = rms
                 self._peak_rms = max(self._peak_rms * 0.96, rms)
@@ -1536,7 +1597,9 @@ class HardwareAudioController:
 
                 wake_provider = getattr(voice_pipeline, "wake_provider", None)
                 use_oww = is_oww_active()
-                self._wake_mode = "openwakeword" if use_oww else ("keyword" if cfg.wake_word_enabled else "off")
+                self._wake_mode = (
+                    cfg.wake_word_provider if use_oww else ("keyword" if cfg.wake_word_enabled else "off")
+                )
 
                 # Local openWakeWord streaming detection (80ms chunks)
                 if use_oww and wake_provider is not None:
@@ -1604,7 +1667,7 @@ class HardwareAudioController:
                                         "reply_text": reply_text if cfg.wake_word_reply_enabled else "",
                                         "session_id": session_id,
                                     },
-                                    source="openwakeword",
+                                    source=cfg.wake_word_provider,
                                     priority=80,
                                 )
                                 if (
