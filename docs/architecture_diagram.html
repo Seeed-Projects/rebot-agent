@@ -153,7 +153,7 @@
   <header>
     <div class="brand">
       <h1 id="hdr-title">ReBot Agent — Software Architecture</h1>
-      <span>v0.2 Decoupled MCP + Hardware-Aware</span>
+      <span>v0.3 Decoupled MCP + L1/L2 Teaching &amp; Force Control</span>
     </div>
     <div class="controls">
       <div class="btn-group" aria-label="Language">
@@ -194,6 +194,10 @@
         <h2>4. Independent 60Hz Safety &amp; Headless CLI</h2>
         <p><code>safety/</code> runs on an isolated 60Hz thread with zero upper-layer imports and never exposes <code>reset_safety</code> to MCP. Run fully headless via <code>rebot-agent run</code> / <code>mcp-server</code> / <code>gateway</code> / <code>voice-channel</code> or with the optional 8-page Web Console.</p>
       </div>
+      <div class="info-card">
+        <h2>5. Skill Self-Learning, Landmarks &amp; Hybrid Workflows</h2>
+        <p>Unified teaching entry (<code>auto</code> / <code>waypoint</code>) + Mode-2 hand-drag Tool placeholder auto-cropping + skill-scoped 6-DoF <code>landmarks.json</code> with two-point collision-free approach + dialogue <code>save_workflow</code>. B601-DM runs <code>POS_VEL</code> normally and safely parks before switching to <code>MIT + Pinocchio g(q)</code> with watchdog keep-alive, 0.5s payload auto-weighing, and 200Hz gripper force control.</p>
+      </div>
     </section>
 
     <section class="summary-grid" id="cards-zh" style="display:none">
@@ -212,6 +216,10 @@
       <div class="info-card">
         <h2>4. 独立 60Hz 安全监督与无前端运行</h2>
         <p><code>safety/</code> 运行于独立 60Hz 线程、严禁导入任何上层包，且 <code>reset_safety</code> 严禁暴露给 Agent/MCP。既可通过 <code>rebot-agent run</code> / <code>mcp-server</code> / <code>gateway</code> / <code>voice-channel</code> 完全无前端运行，也可一键启用 8 页面 Web 控制台。</p>
+      </div>
+      <div class="info-card">
+        <h2>5. 技能自学习、技能内空间地标与混合工作流编排</h2>
+        <p>支持统一示教分流（<code>auto</code> 纯 L1 / 方式 2 手拖占位自动裁剪为分片轨迹+Tool DAG / <code>waypoint</code> 纯打点编排）与对话直接编排（<code>save_workflow</code>），地标独立落盘于 <code>&lt;skill_dir&gt;/landmarks.json</code> 并支持双点无碰撞预备位。B601-DM 默认 <code>POS_VEL</code>，切 <code>MIT+Pinocchio g(q)</code> 先回 <code>park</code> 并保活看门狗，配合不限时重物称重拖拽与 200Hz 夹爪力控。</p>
       </div>
     </section>
   </main>

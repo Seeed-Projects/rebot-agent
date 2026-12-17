@@ -272,6 +272,12 @@ class RobotMcpServer:
                         description="Human-editable persistent Agent memory (user preferences, object habits, workflow lessons).",
                         mimeType="application/json",
                     ),
+                    mcp_types.Resource(
+                        uri="robot://landmarks",  # type: ignore[arg-type]
+                        name="Spatial Landmarks",
+                        description="Active teaching session & draft 6-DoF spatial landmarks (skill-scoped landmarks live inside each skill's landmarks.json).",
+                        mimeType="application/json",
+                    ),
                 ]
             )
 
@@ -294,6 +300,14 @@ class RobotMcpServer:
                 data = res.data
             elif uri == "robot://memory":
                 data = self._rt.memory.snapshot().model_dump()
+            elif uri == "robot://landmarks":
+                data = {
+                    "draft_landmarks": [lm.compact_summary() for lm in self._rt.landmarks.load_draft_landmarks()],
+                    "has_staged_approach": self._rt.landmarks.peek_staged_approach() is not None,
+                    "teaching_landmarks": [lm.compact_summary() for lm in self._rt.teaching.list_session_landmarks()]
+                    if self._rt.teaching.is_active
+                    else [],
+                }
             else:
                 raise ValueError(f"Unknown resource URI: {uri}")
             return mcp_types.ReadResourceResult(
@@ -477,6 +491,29 @@ class RobotMcpServer:
             except ValueError as exc:
                 return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
+        async def _runtime_teaching_get(request: Request) -> JSONResponse:
+            if _require_auth(request) is None:
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            return JSONResponse(self._rt.teaching.status_snapshot())
+
+        async def _runtime_teaching_action(request: Request) -> JSONResponse:
+            caller = _require_auth(request)
+            if caller is None:
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            if not caller.trusted_internal and caller.scope == LeaseScope.READ_ONLY:
+                return JSONResponse({"error": "Forbidden"}, status_code=403)
+            body = await request.json() if await request.body() else {}
+            res = await self._rt.call_tool("teach_skill", dict(body), caller=caller)
+            return JSONResponse(
+                {
+                    "ok": res.ok,
+                    "status": res.status,
+                    "message": res.message,
+                    "error_code": res.error_code,
+                    **(res.data if isinstance(res.data, dict) else {}),
+                }
+            )
+
         async def _runtime_soft_stop(request: Request) -> JSONResponse:
             caller = _require_auth(request)
             if caller is None:
@@ -577,6 +614,30 @@ class RobotMcpServer:
 
             return StreamingResponse(_gen(), media_type="text/event-stream")
 
+        async def _runtime_landmarks_get(request: Request) -> JSONResponse:
+            if _require_auth(request) is None:
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            skill_name = request.query_params.get("skill_name", "").strip()
+            if skill_name:
+                lms = self._rt.landmarks.load_skill_landmarks(skill_name)
+                return JSONResponse(
+                    {
+                        "scope": f"skill:{skill_name}",
+                        "skill_name": skill_name,
+                        "landmarks": [lm.model_dump() for lm in lms],
+                    }
+                )
+            return JSONResponse(
+                {
+                    "scope": "draft",
+                    "draft_landmarks": [lm.model_dump() for lm in self._rt.landmarks.load_draft_landmarks()],
+                    "has_staged_approach": self._rt.landmarks.peek_staged_approach() is not None,
+                    "teaching_landmarks": [lm.model_dump() for lm in self._rt.teaching.list_session_landmarks()]
+                    if self._rt.teaching.is_active
+                    else [],
+                }
+            )
+
         @asynccontextmanager
         async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
             async with session_manager.run():
@@ -594,6 +655,9 @@ class RobotMcpServer:
                 Route("/runtime/memory", _runtime_memory_post, methods=["POST"]),
                 Route("/runtime/memory", _runtime_memory_put, methods=["PUT"]),
                 Route("/runtime/memory", _runtime_memory_delete, methods=["DELETE"]),
+                Route("/runtime/teaching", _runtime_teaching_get, methods=["GET"]),
+                Route("/runtime/teaching/action", _runtime_teaching_action, methods=["POST"]),
+                Route("/runtime/landmarks", _runtime_landmarks_get, methods=["GET"]),
                 Route("/runtime/soft-stop", _runtime_soft_stop, methods=["POST"]),
                 Route("/runtime/estop", _runtime_estop, methods=["POST"]),
                 Route("/runtime/doa", _runtime_doa, methods=["POST"]),

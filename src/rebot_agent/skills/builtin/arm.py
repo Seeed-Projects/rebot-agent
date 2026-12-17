@@ -17,11 +17,12 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
 from rebot_agent.hardware.base import MotionCommand, MotionCommandType
+from rebot_agent.robot_runtime.landmarks import resolve_robot_arm_build
 from rebot_agent.skills.sdk import (
     BaseSkill,
     HardwareResource,
@@ -41,6 +42,9 @@ from rebot_agent.vision.kinematics import (
 )
 from rebot_agent.world.models import Pose3D
 
+if TYPE_CHECKING:
+    from rebot_agent.robot_runtime.landmarks import SkillLandmarkManager
+
 
 class ArmControlInput(BaseModel):
     action: Literal[
@@ -53,6 +57,7 @@ class ArmControlInput(BaseModel):
         "aim_camera",
         "move_joints",
         "move_to_pose",
+        "goto_landmark",
     ] = Field(
         default="home",
         description=(
@@ -64,7 +69,8 @@ class ArmControlInput(BaseModel):
             "move_camera_relative（沿相机当前光学坐标系前进/后退/左右/上下/偏航/俯仰，适配任意 J1 朝向）| "
             "aim_camera（单步光学逆运动学，将镜头对准画面中的归一化像素点或目标框）| "
             "move_joints（全 6 轴或单关节转动）| "
-            "move_to_pose（移动到绝对坐标 x/y/z）。"
+            "move_to_pose（移动到绝对坐标 x/y/z）| "
+            "goto_landmark（按名称/ID 安全前往技能内空间地标，支持双点无碰撞预备位进出）。"
         ),
     )
     # move_relative parameters
@@ -106,6 +112,31 @@ class ArmControlInput(BaseModel):
     y: float | None = Field(default=None, description="[move_to_pose] base_link 目标 Y 坐标（米）。")
     z: float | None = Field(default=None, description="[move_to_pose] base_link 目标 Z 坐标（米）。")
     calibration_version: str | None = Field(default=None, description="[move_to_pose] 可选标定版本号校验。")
+    # goto_landmark parameters
+    landmark: str | None = Field(
+        default=None,
+        description="[goto_landmark] 目标空间地标名称或 ID（如「咖啡机出水口」或 'coffee-spout'）。",
+    )
+    skill_name: str | None = Field(
+        default=None,
+        description="[goto_landmark] 该地标所属技能英文 slug（留空时查草稿地标区）。",
+    )
+    landmark_phase: Literal["approach_then_target", "target", "approach", "retract"] = Field(
+        default="approach_then_target",
+        description=(
+            "[goto_landmark] 进出阶段："
+            "approach_then_target（先到预备位再慢速切入目标点，默认防撞）| "
+            "target（直达目标点）| approach（仅到预备位）| retract（从目标点沿安全路径撤回预备位）。"
+        ),
+    )
+    apply_gripper: bool = Field(
+        default=False,
+        description="[goto_landmark] 到达地标后是否同步到地标记录的夹爪开合度（默认 false，防搬运时意外松爪）。",
+    )
+    allow_cross_mode: bool = Field(
+        default=False,
+        description="[goto_landmark] 仅人工确认安全后才允许将仿真地标低速跑在真机上（默认严禁 false）。",
+    )
     # Shared speed scaling
     speed_scale: float = Field(default=0.5, ge=0.05, le=1.0, description="保守速度比例（0.05–1.0，默认 0.5）。")
 
@@ -113,6 +144,9 @@ class ArmControlInput(BaseModel):
 class ArmControlOutput(BaseModel):
     action: str
     preset: str | None = None
+    landmark_id: str | None = None
+    landmark_name: str | None = None
+    landmark_phase: str | None = None
     reached_pose: dict[str, Any] | None = None
     target_joints_rad: list[float] | None = None
     measured_joints_rad: list[float] | None = None
@@ -128,6 +162,13 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
     input_model = ArmControlInput
     output_model = ArmControlOutput
 
+    def __init__(self, landmark_manager: SkillLandmarkManager | None = None) -> None:
+        super().__init__()
+        self._landmark_manager = landmark_manager
+
+    def set_landmark_manager(self, landmark_manager: SkillLandmarkManager | None) -> None:
+        self._landmark_manager = landmark_manager
+
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
             skill_id="arm.control",
@@ -136,7 +177,8 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
                 "统一控制 6 轴机械臂运动：回待机位 (home)、折叠停靠 (park)、"
                 "起来看桌面/夹爪朝下 (look_desk)、起来看水平方向/平视 (look_forward)、"
                 "base_link 相对微调 (move_relative)、沿相机光学轴前进/平移/转角 (move_camera_relative)、"
-                "单步光学逆解对准像素目标 (aim_camera)、关节角/底座旋转 (move_joints) 与绝对坐标移动 (move_to_pose)。"
+                "单步光学逆解对准像素目标 (aim_camera)、关节角/底座旋转 (move_joints)、"
+                "绝对坐标移动 (move_to_pose) 与按名安全前往空间地标 (goto_landmark)。"
             ),
             version="1.0.0",
             implementation_mode="hybrid",
@@ -173,6 +215,8 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
             return await self._exec_move_joints(ctx, params, started)
         if params.action == "move_to_pose":
             return await self._exec_move_to_pose(ctx, params, started)
+        if params.action == "goto_landmark":
+            return await self._exec_goto_landmark(ctx, params, started)
 
         self._last_status = "error"
         return SkillResult(
@@ -701,6 +745,215 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
             started_at=started,
             finished_at=time.monotonic(),
             first_motion_at=res.first_motion_at,
+        )
+
+    async def _exec_goto_landmark(self, ctx: SkillContext, params: ArmControlInput, started: float) -> SkillResult:
+        lm_query = (params.landmark or "").strip()
+        if not lm_query:
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.INVALID_PARAMS,
+                message="goto_landmark 必须提供 `landmark` 地标名称或 ID。",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+        if self._landmark_manager is None:
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.PRECONDITION_FAILED,
+                message="空间地标管理器尚未初始化，无法执行 goto_landmark。",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+
+        lm, scope = await asyncio.to_thread(
+            self._landmark_manager.resolve,
+            lm_query,
+            skill_name=(params.skill_name or "").strip() or None,
+        )
+        if lm is None:
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.INVALID_PARAMS,
+                message=f"未找到空间地标 '{lm_query}'（scope={scope}）。请先通过拖拽或示教打点记录该地标。",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+
+        # Hard Invariant #8: strict simulation-vs-hardware & DM/RS build isolation
+        eff_speed = float(params.speed_scale)
+        warnings: list[str] = []
+        if not ctx.robot.is_simulation:
+            if lm.recorded_mode == "simulation" and not params.allow_cross_mode:
+                return self._fail_blocked(
+                    f"地标「{lm.name}」是在仿真模式下记录的，默认禁止直接在真实机械臂执行。"
+                    "请在真机上重新拖拽打点（或确认安全后显式设置 allow_cross_mode=true 低速试跑）。",
+                    started,
+                )
+            if lm.recorded_mode == "simulation" and params.allow_cross_mode:
+                eff_speed = min(eff_speed, 0.35)
+                warnings.append("仿真地标在真机低速试跑，已自动限幅 speed_scale <= 0.35。")
+            runtime_build = resolve_robot_arm_build(ctx.robot, ctx.world)
+            if lm.arm_build in ("dm", "rs") and lm.arm_build != runtime_build:
+                self._last_status = "error"
+                return SkillResult(
+                    ok=False,
+                    error_code=SkillErrorCode.PRECONDITION_FAILED,
+                    message=(
+                        f"地标构型不匹配：「{lm.name}」录制于 B601-{lm.arm_build.upper()}，"
+                        f"当前运行于 B601-{runtime_build.upper()}，禁止跨构型执行。"
+                    ),
+                    started_at=started,
+                    finished_at=time.monotonic(),
+                )
+
+        if not lm.joints_rad:
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.INVALID_PARAMS,
+                message=f"地标「{lm.name}」缺少有效关节角数据。",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+
+        first_motion_at: float | None = None
+
+        async def _move_q(q_tgt: list[float], spd: float, sub_phase: str) -> SkillResult | None:
+            nonlocal first_motion_at
+            cmd = MotionCommand(
+                command_type=MotionCommandType.MOVE_JOINTS,
+                target_joints_rad=q_tgt,
+                speed_scale=spd,
+                metadata={"landmark_id": lm.landmark_id, "landmark_phase": sub_phase},
+            )
+            verdict, res = await asyncio.to_thread(
+                ctx.safety.execute_guarded_motion,
+                cmd,
+                lambda s: ctx.robot.move_joints(q_tgt, speed_scale=s, cancel_event=ctx.cancel_event),
+            )
+            if not verdict.allowed:
+                return self._fail_blocked(verdict.reason, started)
+            if res is None or not res.ok:
+                return self._fail_motion(ctx, res, f"Landmark '{lm.name}' {sub_phase} motion failed.", started)
+            if first_motion_at is None and res.first_motion_at is not None:
+                first_motion_at = res.first_motion_at
+            return None
+
+        async def _move_offset_pose(offset_xyz: list[float], spd: float, sub_phase: str) -> SkillResult | None:
+            nonlocal first_motion_at
+            pose = Pose3D(
+                x=float(lm.ee_pose_base_link.get("x", 0.0)) + float(offset_xyz[0]),
+                y=float(lm.ee_pose_base_link.get("y", 0.0)) + float(offset_xyz[1]),
+                z=float(lm.ee_pose_base_link.get("z", 0.0)) + float(offset_xyz[2]),
+                roll=float(lm.ee_pose_base_link.get("roll", 0.0)),
+                pitch=float(lm.ee_pose_base_link.get("pitch", 0.0)),
+                yaw=float(lm.ee_pose_base_link.get("yaw", 0.0)),
+                frame_id="base_link",
+                unit="m",
+                source="landmark_approach",
+            )
+            cmd = MotionCommand(
+                command_type=MotionCommandType.MOVE_POSE,
+                target_pose=pose,
+                speed_scale=spd,
+                requires_calibration_check=False,
+                metadata={"landmark_id": lm.landmark_id, "landmark_phase": sub_phase},
+            )
+            verdict, res = await asyncio.to_thread(
+                ctx.safety.execute_guarded_motion,
+                cmd,
+                lambda s: ctx.robot.move_pose(pose, speed_scale=s, cancel_event=ctx.cancel_event),
+            )
+            if not verdict.allowed:
+                return self._fail_blocked(verdict.reason, started)
+            if res is None or not res.ok:
+                return self._fail_motion(ctx, res, f"Landmark '{lm.name}' {sub_phase} pose motion failed.", started)
+            if first_motion_at is None and res.first_motion_at is not None:
+                first_motion_at = res.first_motion_at
+            return None
+
+        phase = params.landmark_phase
+        has_two_pt = bool(lm.approach_joints_rad and len(lm.approach_joints_rad) >= len(lm.joints_rad))
+        app_off = list(lm.approach_offset_m or [0.0, 0.0, 0.0])
+        ret_off = list(lm.retract_offset_m) if lm.retract_offset_m is not None else app_off
+        has_app_off = len(app_off) == 3 and any(abs(float(v)) > 1e-4 for v in app_off)
+        has_ret_off = len(ret_off) == 3 and any(abs(float(v)) > 1e-4 for v in ret_off)
+
+        if phase in ("approach", "approach_then_target"):
+            if has_two_pt and lm.approach_joints_rad is not None:
+                err_r = await _move_q(lm.approach_joints_rad[: len(lm.joints_rad)], eff_speed, "approach")
+                if err_r is not None:
+                    return err_r
+            elif has_app_off:
+                err_r = await _move_offset_pose(app_off, eff_speed, "approach")
+                if err_r is not None:
+                    return err_r
+            elif phase == "approach":
+                warnings.append(f"地标「{lm.name}」未配置预备点偏移，直接移动至目标位。")
+                err_r = await _move_q(lm.joints_rad, eff_speed, "target")
+                if err_r is not None:
+                    return err_r
+
+        if phase in ("target", "approach_then_target"):
+            # Slower gentle final entry when entering from an approach pose
+            entry_spd = min(eff_speed, 0.45) if phase == "approach_then_target" and (has_two_pt or has_app_off) else eff_speed
+            err_r = await _move_q(lm.joints_rad, entry_spd, "target")
+            if err_r is not None:
+                return err_r
+
+        if phase == "retract":
+            if has_two_pt and lm.approach_joints_rad is not None:
+                err_r = await _move_q(lm.approach_joints_rad[: len(lm.joints_rad)], min(eff_speed, 0.45), "retract")
+                if err_r is not None:
+                    return err_r
+            elif has_ret_off:
+                err_r = await _move_offset_pose(ret_off, min(eff_speed, 0.45), "retract")
+                if err_r is not None:
+                    return err_r
+            else:
+                warnings.append(f"地标「{lm.name}」未配置撤离偏移，保持当前位置。")
+
+        if params.apply_gripper and phase in ("target", "approach_then_target"):
+            g_ratio = max(0.0, min(1.0, float(lm.gripper_open_ratio)))
+            g_cmd = MotionCommand(
+                command_type=MotionCommandType.SET_GRIPPER,
+                gripper_open_ratio=g_ratio,
+                metadata={"landmark_id": lm.landmark_id},
+            )
+            g_verdict, g_res = await asyncio.to_thread(
+                ctx.safety.execute_guarded_motion,
+                g_cmd,
+                lambda _s: ctx.robot.set_gripper(g_ratio),
+            )
+            if not g_verdict.allowed:
+                return self._fail_blocked(g_verdict.reason, started)
+            if g_res is None or not g_res.ok:
+                return self._fail_motion(ctx, g_res, f"Landmark '{lm.name}' gripper sync failed.", started)
+
+        after = await asyncio.to_thread(ctx.robot.read_arm_state)
+        self._last_status = "idle"
+        self._last_error = ""
+        return SkillResult(
+            ok=True,
+            error_code=SkillErrorCode.OK,
+            message=f"已按「{phase}」安全到达空间地标「{lm.name}」(`{lm.landmark_id}`)。",
+            output={
+                "action": "goto_landmark",
+                "landmark_id": lm.landmark_id,
+                "landmark_name": lm.name,
+                "landmark_phase": phase,
+                "target_joints_rad": [round(float(v), 4) for v in lm.joints_rad],
+                "measured_joints_rad": [round(float(v), 4) for v in after.joint_positions_rad],
+                "reached_pose": after.ee_pose.model_dump(),
+                "warnings": warnings,
+            },
+            started_at=started,
+            finished_at=time.monotonic(),
+            first_motion_at=first_motion_at,
         )
 
     def _fail_blocked(self, reason: str, started: float) -> SkillResult:

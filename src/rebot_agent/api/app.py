@@ -11,7 +11,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -314,6 +314,148 @@ class ToolUpdateBody(BaseModel):
     mcp_exposed: bool | None = None
 
 
+class TeachStartBody(BaseModel):
+    goal: str = "自定义示教动作"
+    skill_name: str | None = None
+    teach_mode: Literal["auto", "trajectory", "waypoint"] = "auto"
+    kp: float | None = None
+    kd: float | None = None
+    capture_keyframes: bool | None = None
+
+
+class DragModeActionBody(BaseModel):
+    action: Literal[
+        "enter",
+        "exit",
+        "pause",
+        "resume",
+        "set_payload",
+        "weigh_payload",
+        "clear_payload",
+        "release_gripper",
+        "status",
+    ] = "status"
+    park_first: bool = True
+    payload_kg: float | None = Field(default=None, ge=0.0, le=1.20)
+    auto_weigh: bool = False
+    keep_gripper_locked: bool | None = None
+    keep_paused: bool = False
+    kp: float | None = Field(default=None, ge=0.0, le=10.0)
+    kd: float | None = Field(default=None, ge=0.0, le=5.0)
+
+
+class TeachGripperBody(BaseModel):
+    action: str = "close"  # open | close | half | set | release
+    open_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    label: str = ""
+
+
+class TeachMarkBody(BaseModel):
+    label: str
+
+
+class TeachAnchorBody(BaseModel):
+    label: str = ""
+    target_query: str = ""
+
+
+class TeachReteachSegmentBody(BaseModel):
+    skill_name: str
+    segment_id: str
+    kp: float | None = None
+    kd: float | None = None
+
+
+class LearnedSkillOptimizeBody(BaseModel):
+    mode: Literal["simplify_transit", "direct_transit", "smooth_all"] = "simplify_transit"
+    segment_target: str | None = None
+    simplify_tol_rad: float = Field(default=0.06, ge=0.015, le=0.25)
+    drop_short_waits_sec: float | None = Field(default=None, ge=0.3, le=10.0)
+
+
+class LearnedSkillRefineBody(BaseModel):
+    segment_target: str | None = None
+    offset_xyz_m: list[float] | None = None
+    offset_yaw_deg: float | None = Field(default=None, ge=-15.0, le=15.0)
+    reset_offsets: bool = False
+    segment_speed_scale: float | None = Field(default=None, ge=0.1, le=1.0)
+    default_speed_scale: float | None = Field(default=None, ge=0.1, le=1.0)
+    wait_overrides: dict[str, float] | None = None
+    visual_alignment_mode: Literal["auto", "required", "off"] | None = None
+    verify_mode: Literal["auto", "proprioceptive", "vlm", "off"] | None = None
+    target_query: str | None = None
+    add_trigger_phrases: list[str] | None = None
+    delete_segment_id: str | None = None
+    grip_force: Literal["soft", "normal", "firm"] | None = None
+    max_torque_nm: float | None = Field(default=None, ge=0.15, le=2.20)
+
+
+class LearnedSkillRollbackBody(BaseModel):
+    revision_id: str | None = None
+
+
+class TeachWaitBody(BaseModel):
+    duration_sec: float = Field(default=3.0, ge=0.3, le=300.0)
+    label: str = ""
+
+
+class TeachFinishBody(BaseModel):
+    skill_name: str | None = None
+    description: str | None = None
+    trigger_phrases: list[str] | None = None
+    overwrite: bool = True
+    compile_mode: Literal["auto", "trajectory", "waypoint"] | None = None
+
+
+class TeachLandmarkBody(BaseModel):
+    action: Literal["mark", "stage_approach", "set_approach"] = "mark"
+    name: str = ""
+    kind: Literal["pose", "place_zone", "recess_target", "press_target", "grasp_point", "waypoint"] = "pose"
+    landmark_phase: Literal["approach_then_target", "target", "approach", "retract"] = "approach_then_target"
+    aliases: list[str] = Field(default_factory=list)
+    approach_offset_m: list[float] | None = None
+    retract_offset_m: list[float] | None = None
+    notes: str = ""
+    overwrite: bool = True
+
+
+class TeachToolStepBody(BaseModel):
+    action: Literal["begin", "end", "insert"] = "begin"
+    tool_name: str = ""
+    tool_params: dict[str, Any] = Field(default_factory=dict)
+    param_bindings: dict[str, str] = Field(default_factory=dict)
+    label: str = ""
+
+
+class LandmarkMarkBody(BaseModel):
+    name: str
+    kind: Literal["pose", "place_zone", "recess_target", "press_target", "grasp_point", "waypoint"] = "pose"
+    aliases: list[str] = Field(default_factory=list)
+    approach_offset_m: list[float] | None = None
+    retract_offset_m: list[float] | None = None
+    notes: str = ""
+    overwrite: bool = True
+
+
+class LandmarkGotoBody(BaseModel):
+    landmark_phase: Literal["approach_then_target", "target", "approach", "retract"] = "approach_then_target"
+    speed_scale: float = Field(default=0.5, ge=0.1, le=1.0)
+    apply_gripper: bool = False
+    allow_cross_mode: bool = False
+    wait: bool = True
+
+
+class TeachCancelBody(BaseModel):
+    reason: str = "web_cancelled"
+
+
+class TeachMockDragBody(BaseModel):
+    joints_rad: list[float] | None = None
+    pose_xyz: list[float] | None = None
+    gripper_open_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    step_label: str = ""
+
+
 class ToolTestBody(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
     wait: bool = True
@@ -436,6 +578,7 @@ def create_app(
                             "locks": rt.executor.resource_locks_snapshot(),
                             "voice_hw": audio_hw.status_snapshot(),
                             "subagent": rt.agent_gateway.subagents.status_snapshot(),
+                            "teaching": rt.teaching.status_snapshot(),
                             "agent": {
                                 "active_harness": rt.agent_gateway.active_harness_id,
                                 "dual_loop_enabled": rt.agent_gateway.config.dual_loop_enabled,
@@ -1393,7 +1536,10 @@ def create_app(
             cfg = rt.calibration.update_camera_config(updates)
             if hasattr(rt.robot, "_usb_cam_cache_at"):
                 rt.robot._usb_cam_cache_at = 0.0  # type: ignore[attr-defined]
-            rt.hardware_profile.probe_peripherals(camera_manager=rt.calibration.camera)
+            rt.hardware_profile.probe_peripherals(
+                camera_manager=rt.calibration.camera,
+                voice_config=voice.config,
+            )
             hw_snap = rt.hardware_profile.refresh_world_snapshot()
             cam_p = hw_snap.peripherals.get("camera")
             usb_devices = await asyncio.to_thread(list_usb_video_devices)
@@ -1568,7 +1714,294 @@ def create_app(
         entry = rt.skill_manager.load_skill(skill_name)
         if entry is None:
             raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found.")
-        return {"skill": entry.model_dump()}
+        payload = entry.model_dump()
+        # Surface any pending (unregistered) tools referenced by hybrid workflow steps
+        pending_tools: list[str] = []
+        if entry.workflow and isinstance(entry.workflow.get("steps"), list):
+            for st in entry.workflow["steps"]:
+                if not isinstance(st, dict):
+                    continue
+                tname = str(st.get("skill_id") or st.get("tool") or "").strip()
+                if not tname:
+                    continue
+                canon = rt.tool_registry.resolve_canonical_skill_id(tname)
+                if rt.tool_registry.get(tname) is None and rt.tool_registry.get(canon) is None:
+                    if tname not in pending_tools:
+                        pending_tools.append(tname)
+        payload["pending_tools"] = pending_tools
+        if entry.execution_type == "learned_trajectory" or entry.origin == "learned":
+            try:
+                _e, raw_traj = rt.skill_manager.load_learned_trajectory(skill_name)
+                payload["trajectory_summary"] = {
+                    "recorded_mode": raw_traj.get("recorded_mode"),
+                    "recorded_adapter": raw_traj.get("recorded_adapter"),
+                    "arm_build": raw_traj.get("arm_build"),
+                    "total_duration_sec": raw_traj.get("total_duration_sec"),
+                    "default_speed_scale": raw_traj.get("default_speed_scale"),
+                    "visual_alignment_mode": raw_traj.get("visual_alignment_mode") or "off",
+                    "verify_mode": raw_traj.get("verify_mode") or "auto",
+                    "wait_parameters": raw_traj.get("wait_parameters") or {},
+                    "refinement_history": raw_traj.get("refinement_history") or [],
+                    "segments": raw_traj.get("segments") or [],
+                    "keyframes": [
+                        {
+                            "keyframe_id": kf.get("keyframe_id"),
+                            "t_sec": kf.get("t_sec"),
+                            "trigger": kf.get("trigger"),
+                            "label": kf.get("label"),
+                            "visual_anchor": kf.get("visual_anchor"),
+                            "image_url": (
+                                f"/api/v1/skills/catalog/{skill_name}/keyframes/{Path(str(kf['image_rel_path'])).name}"
+                                if kf.get("image_rel_path")
+                                else None
+                            ),
+                        }
+                        for kf in (raw_traj.get("keyframes") or [])
+                        if isinstance(kf, dict)
+                    ],
+                }
+            except Exception:
+                pass
+        return {"skill": payload}
+
+    @app.get("/api/v1/skills/catalog/{skill_name}/keyframes/{filename}")
+    async def get_skill_keyframe_image(skill_name: str, filename: str) -> Response:
+        try:
+            kf_path = rt.skill_manager.resolve_keyframe_path(skill_name, filename)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        media = "image/png" if kf_path.suffix.lower() == ".png" else "image/jpeg"
+        return Response(content=kf_path.read_bytes(), media_type=media)
+
+    # --- 4.5 Kinesthetic Teaching & Unlimited Free-Drag / Zero-Gravity APIs ---
+
+    @app.get("/api/v1/arm/drag-mode")
+    async def get_drag_mode_status() -> dict[str, Any]:
+        res = await rt.robot_runtime.call_tool("drag_mode", {"action": "status"})
+        return {
+            "ok": res.ok,
+            "message": res.message,
+            "drag_mode": res.data if isinstance(res.data, dict) else {},
+        }
+
+    @app.post("/api/v1/arm/drag-mode")
+    async def control_drag_mode(body: DragModeActionBody) -> dict[str, Any]:
+        payload = body.model_dump(exclude_none=True)
+        res = await rt.agent_gateway.invoke_drag_mode_action(payload)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "拖拽模式操作失败。"))
+        return res
+
+    @app.get("/api/v1/teaching/status")
+    async def get_teaching_status() -> dict[str, Any]:
+        return rt.teaching.status_snapshot()
+
+    @app.post("/api/v1/teaching/start")
+    async def start_teaching_session(body: TeachStartBody) -> dict[str, Any]:
+        await rt.agent_gateway.subagents.cancel(reason="web_teaching_start", stop_robot=True)
+        res = await rt.teaching.start_session(
+            goal=body.goal,
+            skill_name=body.skill_name,
+            teach_mode=body.teach_mode,
+            kp=body.kp,
+            kd=body.kd,
+            capture_keyframes=body.capture_keyframes,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "无法开启示教模式。"))
+        return res
+
+    @app.post("/api/v1/teaching/gripper")
+    async def teaching_control_gripper(body: TeachGripperBody) -> dict[str, Any]:
+        act = body.action if body.action in ("open", "close", "half", "set", "release") else "close"
+        res = await rt.teaching.control_gripper(
+            act,  # type: ignore[arg-type]
+            open_ratio=body.open_ratio,
+            label=body.label,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "示教夹爪控制失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/mark")
+    async def teaching_mark_step(body: TeachMarkBody) -> dict[str, Any]:
+        res = await rt.teaching.mark_step(body.label)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "步骤标注失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/anchor")
+    async def teaching_mark_anchor(body: TeachAnchorBody | None = None) -> dict[str, Any]:
+        req = body or TeachAnchorBody()
+        res = await rt.teaching.mark_anchor(label=req.label, target_query=req.target_query)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "记录视觉锚点失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/landmark")
+    async def teaching_landmark(body: TeachLandmarkBody) -> dict[str, Any]:
+        if body.action == "stage_approach":
+            res = await rt.teaching.stage_landmark_approach()
+        elif body.action == "set_approach":
+            res = await rt.teaching.set_landmark_approach(body.name)
+        else:
+            res = await rt.teaching.mark_landmark(
+                name=body.name,
+                kind=body.kind,
+                aliases=body.aliases,
+                approach_offset_m=body.approach_offset_m,
+                retract_offset_m=body.retract_offset_m,
+                notes=body.notes,
+                overwrite=body.overwrite,
+                landmark_phase=body.landmark_phase,
+            )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "示教空间打点失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/tool-step")
+    async def teaching_tool_step(body: TeachToolStepBody) -> dict[str, Any]:
+        if body.action == "end":
+            res = await rt.teaching.end_tool_step(label=body.label)
+        elif body.action == "insert":
+            res = await rt.teaching.insert_tool_step(
+                tool_name=body.tool_name,
+                tool_params=body.tool_params,
+                param_bindings=body.param_bindings,
+                label=body.label,
+            )
+        else:
+            res = await rt.teaching.begin_tool_step(
+                tool_name=body.tool_name,
+                tool_params=body.tool_params,
+                param_bindings=body.param_bindings,
+                label=body.label,
+            )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "示教 Tool 步骤操作失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/re-teach-segment")
+    async def teaching_reteach_segment(body: TeachReteachSegmentBody) -> dict[str, Any]:
+        await rt.agent_gateway.subagents.cancel(reason="web_teaching_reteach", stop_robot=True)
+        res = await rt.teaching.start_segment_reteach(
+            skill_name=body.skill_name,
+            segment_id=body.segment_id,
+            kp=body.kp,
+            kd=body.kd,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "启动单段重教失败。"))
+        return res
+
+    @app.post("/api/v1/skills/learned/{skill_name}/optimize")
+    async def optimize_learned_skill(skill_name: str, body: LearnedSkillOptimizeBody | None = None) -> dict[str, Any]:
+        req = body or LearnedSkillOptimizeBody()
+        try:
+            return await rt.teaching.optimize_skill(
+                skill_name,
+                mode=req.mode,
+                segment_target=req.segment_target,
+                simplify_tol_rad=req.simplify_tol_rad,
+                drop_short_waits_sec=req.drop_short_waits_sec,
+            )
+        except (KeyError, FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/skills/learned/{skill_name}/refine")
+    async def refine_learned_skill(skill_name: str, body: LearnedSkillRefineBody) -> dict[str, Any]:
+        try:
+            res = await rt.teaching.refine_skill(
+                skill_name,
+                segment_target=body.segment_target,
+                offset_xyz_m=body.offset_xyz_m,
+                offset_yaw_deg=body.offset_yaw_deg,
+                reset_offsets=body.reset_offsets,
+                segment_speed_scale=body.segment_speed_scale,
+                default_speed_scale=body.default_speed_scale,
+                wait_overrides=body.wait_overrides,
+                visual_alignment_mode=body.visual_alignment_mode,
+                verify_mode=body.verify_mode,
+                target_query=body.target_query,
+                add_trigger_phrases=body.add_trigger_phrases,
+                delete_segment_id=body.delete_segment_id,
+                grip_force=body.grip_force,
+                max_torque_nm=body.max_torque_nm,
+            )
+            if not res.get("ok"):
+                raise HTTPException(status_code=400, detail=str(res.get("message") or "微调未生效。"))
+            return res
+        except (KeyError, FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/skills/learned/{skill_name}/rollback")
+    async def rollback_learned_skill(
+        skill_name: str, body: LearnedSkillRollbackBody | None = None
+    ) -> dict[str, Any]:
+        req = body or LearnedSkillRollbackBody()
+        try:
+            res = await rt.teaching.rollback_skill(skill_name, revision_id=req.revision_id)
+            if not res.get("ok"):
+                raise HTTPException(status_code=400, detail=str(res.get("message") or "无法撤销优化。"))
+            return res
+        except (KeyError, FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/teaching/wait")
+    async def teaching_add_wait(body: TeachWaitBody) -> dict[str, Any]:
+        res = await rt.teaching.add_wait(body.duration_sec, label=body.label)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "添加等待段失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/pause")
+    async def teaching_pause() -> dict[str, Any]:
+        res = await rt.teaching.pause_session()
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "暂停示教失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/resume")
+    async def teaching_resume() -> dict[str, Any]:
+        res = await rt.teaching.resume_session()
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "恢复示教失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/finish")
+    async def teaching_finish(body: TeachFinishBody | None = None) -> dict[str, Any]:
+        req = body or TeachFinishBody()
+        res = await rt.teaching.finish_session(
+            skill_name=req.skill_name,
+            description=req.description,
+            trigger_phrases=req.trigger_phrases,
+            overwrite=req.overwrite,
+            compile_mode=req.compile_mode,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "编译保存示教技能失败。"))
+        return res
+
+    @app.post("/api/v1/teaching/cancel")
+    async def teaching_cancel(body: TeachCancelBody | None = None) -> dict[str, Any]:
+        req = body or TeachCancelBody()
+        return await rt.teaching.cancel_session(reason=req.reason)
+
+    @app.post("/api/v1/teaching/mock-drag")
+    async def teaching_mock_drag(body: TeachMockDragBody) -> dict[str, Any]:
+        res = await rt.teaching.record_mock_drag(
+            joints_rad=body.joints_rad,
+            pose_xyz=body.pose_xyz,
+            gripper_open_ratio=body.gripper_open_ratio,
+            step_label=body.step_label,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("message") or "仿真虚拟拖动失败。"))
+        return res
 
     @app.post("/api/v1/skills/docs")
     async def upsert_skill_doc(body: SkillDocUpsertBody) -> dict[str, Any]:
@@ -1610,6 +2043,160 @@ def create_app(
                 trusted_internal=True,
             ),
             auto_confirm=body.auto_confirm,
+        )
+        return res.model_dump()
+
+    # --- Skill-Scoped Spatial Landmarks & Draft Staging APIs ---
+
+    @app.get("/api/v1/landmarks/draft")
+    async def get_draft_landmarks() -> dict[str, Any]:
+        drafts = rt.landmarks.load_draft_landmarks()
+        return {
+            "scope": "draft",
+            "landmarks": [lm.model_dump() for lm in drafts],
+            "has_staged_approach": rt.landmarks.peek_staged_approach() is not None,
+        }
+
+    @app.post("/api/v1/landmarks/stage-approach")
+    async def stage_landmark_approach() -> dict[str, Any]:
+        if rt.teaching.is_active:
+            res = await rt.teaching.stage_landmark_approach()
+            if not res.get("ok"):
+                raise HTTPException(status_code=400, detail=str(res.get("message") or "暂存预备位失败。"))
+            return res
+        staged = await asyncio.to_thread(rt.landmarks.stage_approach_from_robot, rt.robot)
+        return {"ok": True, "staged_approach": staged, "message": "已暂存双点无碰撞进出预备位。"}
+
+    @app.post("/api/v1/landmarks/mark")
+    async def mark_draft_landmark(body: LandmarkMarkBody) -> dict[str, Any]:
+        if rt.teaching.is_active:
+            res = await rt.teaching.mark_landmark(
+                name=body.name,
+                kind=body.kind,
+                aliases=body.aliases,
+                approach_offset_m=body.approach_offset_m,
+                retract_offset_m=body.retract_offset_m,
+                notes=body.notes,
+                overwrite=body.overwrite,
+            )
+            if not res.get("ok"):
+                raise HTTPException(status_code=400, detail=str(res.get("message") or "打点失败。"))
+            return res
+        try:
+            lm = await asyncio.to_thread(
+                rt.landmarks.capture_from_robot,
+                rt.robot,
+                rt.world,
+                name=body.name,
+                kind=body.kind,
+                aliases=body.aliases,
+                approach_offset_m=body.approach_offset_m,
+                retract_offset_m=body.retract_offset_m,
+                notes=body.notes,
+                consume_staged_approach=True,
+            )
+            saved = await asyncio.to_thread(rt.landmarks.upsert_draft_landmark, lm, overwrite=body.overwrite)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "scope": "draft", "landmark": saved.model_dump()}
+
+    @app.delete("/api/v1/landmarks/draft/{landmark_id}")
+    async def delete_draft_landmark(landmark_id: str) -> dict[str, Any]:
+        deleted = await asyncio.to_thread(rt.landmarks.delete_draft_landmark, landmark_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Draft landmark '{landmark_id}' not found.")
+        return {"ok": True, "deleted": landmark_id}
+
+    @app.get("/api/v1/skills/{skill_name}/landmarks")
+    async def get_skill_landmarks(skill_name: str) -> dict[str, Any]:
+        entry = rt.skill_manager.load_skill(skill_name)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found.")
+        lms = rt.landmarks.load_skill_landmarks(skill_name)
+        return {
+            "skill_name": skill_name,
+            "landmarks": [lm.model_dump() for lm in lms],
+            "has_staged_approach": rt.landmarks.peek_staged_approach() is not None,
+        }
+
+    @app.post("/api/v1/skills/{skill_name}/landmarks/mark")
+    async def mark_skill_landmark(skill_name: str, body: LandmarkMarkBody) -> dict[str, Any]:
+        try:
+            lm = await asyncio.to_thread(
+                rt.landmarks.capture_from_robot,
+                rt.robot,
+                rt.world,
+                name=body.name,
+                kind=body.kind,
+                aliases=body.aliases,
+                approach_offset_m=body.approach_offset_m,
+                retract_offset_m=body.retract_offset_m,
+                notes=body.notes,
+                consume_staged_approach=True,
+            )
+            saved = await asyncio.to_thread(
+                rt.landmarks.upsert_skill_landmark,
+                skill_name,
+                lm,
+                overwrite=body.overwrite,
+            )
+            rt.skill_manager.refresh(notify=True)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "skill_name": skill_name, "landmark": saved.model_dump()}
+
+    @app.post("/api/v1/skills/{skill_name}/landmarks/{landmark_id}/set-approach")
+    async def set_skill_landmark_approach(skill_name: str, landmark_id: str) -> dict[str, Any]:
+        try:
+            updated = await asyncio.to_thread(
+                rt.landmarks.set_approach_from_robot,
+                rt.robot,
+                landmark_id,
+                skill_name=skill_name,
+            )
+            rt.skill_manager.refresh(notify=True)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "skill_name": skill_name, "landmark": updated.model_dump()}
+
+    @app.delete("/api/v1/skills/{skill_name}/landmarks/{landmark_id}")
+    async def delete_skill_landmark(skill_name: str, landmark_id: str) -> dict[str, Any]:
+        try:
+            deleted = await asyncio.to_thread(rt.landmarks.delete_skill_landmark, skill_name, landmark_id)
+            if not deleted:
+                raise HTTPException(status_code=404, detail=f"Landmark '{landmark_id}' not found in '{skill_name}'.")
+            rt.skill_manager.refresh(notify=True)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"ok": True, "skill_name": skill_name, "deleted": landmark_id}
+
+    @app.post("/api/v1/skills/{skill_name}/landmarks/{landmark_id}/goto")
+    async def goto_skill_landmark(
+        skill_name: str, landmark_id: str, body: LandmarkGotoBody | None = None
+    ) -> dict[str, Any]:
+        req = body or LandmarkGotoBody()
+        res = await rt.robot_runtime.call_tool(
+            "arm_control",
+            {
+                "action": "goto_landmark",
+                "skill_name": skill_name,
+                "landmark": landmark_id,
+                "landmark_phase": req.landmark_phase,
+                "speed_scale": req.speed_scale,
+                "apply_gripper": req.apply_gripper,
+                "allow_cross_mode": req.allow_cross_mode,
+            },
+            caller=CallerContext(
+                caller_id="web_landmark_goto",
+                caller_type="web",
+                scope=LeaseScope.FULL_MOTION,
+                trusted_internal=True,
+            ),
+            wait=req.wait,
         )
         return res.model_dump()
 

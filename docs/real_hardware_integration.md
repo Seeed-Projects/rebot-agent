@@ -40,6 +40,20 @@
 1. 部署官方 `Seeed-Projects/reBotArmController_ROS2`（Ubuntu 22.04 Humble 或 Ubuntu 24.04 Jazzy）。
 2. 在 `src/rebot_agent/hardware/ros2_bridge.py` 中接入 `/joint_states`、`/rebotarm/arm_status`、`FollowJointTrajectory`、`GripperCommand`、`MoveToPose`。
 
+## 2.5 B601-DM 混合控模式、拖动示教、自由拖拽与夹爪实时力控
+
+`ReBotB601Adapter` 针对 B601-DM（达妙 4340P + 4310 电机）内置以下真机物理控制特性（详见 `configs/hardware_b601_dm.yaml`）：
+
+1. **默认 `POS_VEL` 正常运动 + 停靠位门禁原子切 `MIT + Pinocchio g(q)`**：
+   - 常规自主运动（`home` / `park` / `move_joints` / `move_pose` / 技能回放）默认运行在达妙电机内部 `POS_VEL` 闭环，定位精准且无静态下垂；
+   - 进入拖动示教（`teach_skill`）或自由拖拽（`drag_mode`）前，系统强制先将机械臂平滑折叠回停靠位 `park([0,0,0,0,0,0])` 并二次核验到位，再在独立总线锁保护下逐个失能 `joint1..joint6`（不动夹爪 `0x07`）→ 写入 `MIT` 模式 → 强制重使能并校验 `status_code != 0` → 启动 200Hz Pinocchio 重力补偿；退出时先在 MIT 下原地锁稳并折叠回 `park`，再原子切回使能态 `POS_VEL`，全程杜绝半空掉臂。
+2. **不限时自由拖拽与重物负载补偿（`drag_mode`）**：
+   - 独立于示教录制，无超时时间限制且不记录 25Hz/2Hz 轨迹帧；
+   - 支持手动指定 `payload_kg`（`0..1.20 kg`，保守 90% 防上飘系数）或原地 0.5s 静止无传感自动称重（`weigh_payload` / `auto_weigh=true`，85% 防上飘）；带重物进入时默认保持夹爪锁定防掉落，开爪/松爪/退出/急停自动将负载补偿平滑归零防上飘。
+3. **200Hz MIT 夹爪实时力控与温升保护（`0x07` DM-J4310）**：
+   - 支持三档力控预设：`soft`（`0.40 Nm`，纸杯/易碎物）、`normal`（`0.90 Nm`，默认日常物体）、`firm`（`1.80 Nm`，满水杯/较重物体），并由 `MotionGuard` 硬上限拦截（`<= 2.20 Nm`）；
+   - 控制环从第 0ms 起实时执行速度斜坡与 MIT 位置前导限幅，结合实测绕组/MOS 温度在 `58°C → 68°C` 线性降额至 `0.50 Nm` 并在无人看守夹持 45s 后自动兜底降额，兼顾大行程（如 `-4.5 rad`）可靠开合与防过热掉总线。
+
 ## 3. 传感器与手眼标定接入
 
 1. **双目 / RGB-D 相机内参、双目外参与手眼标定**：打开 Web 控制台 **「相机标定」** 页面，选择实际连接的 USB 双目摄像头（单口并排 `usb_sbs` 或双设备 `usb_dual`），设置标定板规格与自动拍摄张数，按五步向导依次完成 **机械臂自动多角度稳定采集 → 单目内参 → 双目标定 → 手眼标定（Eye-in-Hand / Eye-to-Hand） → 测试验证与保存**。保存后自动写入 `data/calibrations/active_calibration.json` 并立即同步至 `WorldStateStore`；每次相机移动或重新安装后必须重新标定。

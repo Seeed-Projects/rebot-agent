@@ -84,6 +84,17 @@ class ContextBuilder:
                         "can_use_in_plan": False,
                     }
                 )
+                tool_defs.append(
+                    {
+                        "name": "teach_control",
+                        "canonical_id": "agent.teach_control",
+                        "execution_mode": "request_response",
+                        "safety_level": "medium_risk",
+                        "side_effect_level": "reversible",
+                        "description": "开启/控制/结束拖动示教，将人类示范编译并热加载为本地可复现技能。",
+                        "can_use_in_plan": False,
+                    }
+                )
         else:
             tool_defs = all_tool_defs
         tool_guide = build_tool_usage_guide(tool_defs, unavailable_tools, role=role)
@@ -130,6 +141,24 @@ class ContextBuilder:
             "history": history_items,
         }
 
+        raw_catalog = list(inputs.get("skill_catalog") or [])
+        if role == "foreground":
+            # Compact Skill Catalog slice so Layer 1 knows learned/builtin skills & capability gaps
+            skill_catalog = [
+                {
+                    "name": s.get("name"),
+                    "description": str(s.get("description") or "")[:120],
+                    "origin": s.get("origin"),
+                    "execution_type": s.get("execution_type"),
+                    "trigger_phrases": list(s.get("trigger_phrases") or [])[:5],
+                    "available": s.get("available", True),
+                    "unavailable_reason": s.get("unavailable_reason", ""),
+                }
+                for s in raw_catalog
+            ]
+        else:
+            skill_catalog = raw_catalog
+
         return AgentContextBundle(
             channel=channel,
             session_id=session_id,
@@ -142,6 +171,6 @@ class ContextBuilder:
             world_state=world_state,
             task_context=task_context,
             user_instruction=user_instruction,
-            skill_catalog=[] if role == "foreground" else list(inputs.get("skill_catalog") or []),
+            skill_catalog=skill_catalog,
             persistent_memory=dict(inputs.get("persistent_memory") or {}),
         )

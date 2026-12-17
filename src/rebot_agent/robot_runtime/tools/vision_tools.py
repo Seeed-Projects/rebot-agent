@@ -271,6 +271,7 @@ def register_vision_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
             conf_thresh=params.conf_thresh,
             max_results=params.max_results,
         )
+        rt.object_detector.cache_detection_frame(frame, meta, det_res)
 
         saved_path: str | None = None
         filename: str | None = None

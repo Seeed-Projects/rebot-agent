@@ -1,9 +1,14 @@
 """Headless real-time visual tracking skill (`tracking.nanotrack` -> MCP `track_visual_target`).
 
-Combines:
-- NanoTrack Siamese SOT (RKNN NPU / ONNX CPU / OpenCV Nano) with core-region HSV anti-drift & Global Re-ID
-- 3-channel IBVS (5-axis J1..J5 on B601-DM, 4-axis J1..J4 on B601-RS) with alpha-beta filtering,
-  nullspace posture centering, tiered anti-lunge gate, cylindrical workspace fence, and zero-velocity soft start
+Decoupled multi-threaded visual servoing runtime (aligned with `camera_holder` / `rebot_trackcam`):
+- Background USB camera grabber (`StereoCameraManager.wait_latest_frame`) keeps V4L2 frames fresh
+  with zero contention against Web MJPEG previews
+- Dedicated Vision thread runs NanoTrack Siamese SOT (RKNN NPU / ONNX CPU / OpenCV DNN) with
+  core-region HSV anti-drift, Global Re-ID, and non-blocking detector-assisted re-acquisition
+- Dedicated 100 Hz IBVS Servo loop runs 3-channel URDF DLS control (5-axis J1..J5 on B601-DM,
+  4-axis J1..J4 on B601-RS) with frame-aligned alpha-beta filtering, speed-scheduled gains/feedforward,
+  J1-free nullspace wrist unwinding, tiered anti-lunge gate, smooth LOST/PAUSED braking, and
+  per-joint velocity streaming through `SafetySupervisor.execute_guarded_motion()`
 - Lock-free live voice adjustment channel (`TrackingSessionController`) for framing `(u_ref, v_ref)`,
   apparent size (`h_ref`), exact optical-axis forward/backward jog (`forward_m`) with automatic scale
   re-anchoring, hot target retargeting, and pause/resume.
@@ -14,7 +19,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import threading
 import time
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -42,12 +50,48 @@ from rebot_agent.vision.kinematics import (
 )
 from rebot_agent.vision.models import BUNDLED_TRACKING_ASSETS_DIR
 from rebot_agent.vision.nanotrack import NanoTrackEngine
-from rebot_agent.vision.tracking_session import TrackingSessionController
+from rebot_agent.vision.tracking_session import TrackingCommand, TrackingSessionController
 
 logger = logging.getLogger("rebot_agent.skills.tracking")
 
 ASSETS = BUNDLED_TRACKING_ASSETS_DIR
 _DEFAULT_CENTER_BBOX: tuple[float, float, float, float] = (0.375, 0.375, 0.625, 0.625)
+_SERVO_RATE_HZ: float = 100.0
+_STALE_BBOX_REFRESH_SEC: float = 0.35
+
+
+@dataclass
+class _VisionSnapshot:
+    """Latest tracker output published atomically from the Vision thread to the 100 Hz Servo loop."""
+
+    seq: int = 0
+    ok: bool = False
+    bbox_norm: tuple[float, float, float, float] | None = None
+    rect_px: tuple[int, int, int, int] = (0, 0, 0, 0)
+    confidence: float = 0.0
+    timestamp_monotonic: float = 0.0
+    retarget_seq: int = 0
+    retarget_bbox_norm: tuple[float, float, float, float] | None = None
+    label: str = ""
+    query: str | None = None
+    warning: str | None = None
+    fatal_error: tuple[SkillErrorCode, str] | None = None
+
+
+def _pick_closest_bbox(
+    candidates: list[Any],
+    ref_bbox: tuple[float, float, float, float],
+) -> Any | None:
+    if not candidates:
+        return None
+    rcx = 0.5 * (ref_bbox[0] + ref_bbox[2])
+    rcy = 0.5 * (ref_bbox[1] + ref_bbox[3])
+
+    def _dist(item: Any) -> float:
+        bx1, by1, bx2, by2 = item.bbox_norm
+        return math.hypot(0.5 * (bx1 + bx2) - rcx, 0.5 * (by1 + by2) - rcy)
+
+    return min(candidates, key=_dist)
 
 
 class TrackInput(BaseModel):
@@ -182,11 +226,19 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
         self._last_status = "running"
         start = time.monotonic()
 
-        # Optional async auto-detection (supports Tier 1 YuNet, Tier 2 YOLO, and Tier 3 VLM!)
+        # Optional async auto-detection & stale-bbox alignment:
+        # 1. If bbox omitted with target_query -> detect on live frame (zero staleness).
+        # 2. If bbox supplied after an earlier vision_detect (1-4s LLM latency):
+        #    - For fast local queries (face / COCO YOLO) older than _STALE_BBOX_REFRESH_SEC,
+        #      refresh bbox on the live frame so both template and starting pose are fresh;
+        #    - Otherwise (e.g. VLM open-vocab grounding), initialize NanoTrack's exemplar &
+        #      HSV signature on the EXACT cached detection frame to avoid background pollution.
         init_bbox: tuple[float, float, float, float] | None = params.bbox
         init_label = (params.target_query or "target").strip() or "target"
         init_frame: np.ndarray | None = None
         init_meta: dict[str, Any] | None = None
+        template_frame: np.ndarray | None = None
+        template_meta: dict[str, Any] | None = None
 
         if init_bbox is None and params.target_query:
             if self.detector is None:
@@ -227,6 +279,36 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
             init_label = det_res.best_match.label_zh or det_res.best_match.label
             init_frame = frame
             init_meta = meta
+            template_frame = frame
+            template_meta = meta
+        elif init_bbox is not None and self.detector is not None:
+            cached = self.detector.get_cached_detection_for_bbox(init_bbox, max_age_sec=10.0)
+            if cached is not None:
+                template_frame, template_meta, cached_age = cached
+            else:
+                cached_age = 999.0
+
+            if (
+                params.target_query
+                and cached_age > _STALE_BBOX_REFRESH_SEC
+                and self.detector.supports_fast_local_query(params.target_query, params.detector)
+            ):
+                frame, _, meta = await asyncio.to_thread(self.calibration.camera.capture_frames)
+                source = str(meta.get("source", ""))
+                if meta.get("live") and not (source.startswith("mock_") and not ctx.robot.is_simulation):
+                    init_frame = frame
+                    init_meta = meta
+                    det_res = await self.detector.detect_async(
+                        frame,
+                        query=params.target_query,
+                        detector=params.detector,
+                    )
+                    matched = _pick_closest_bbox(det_res.detections, init_bbox) or det_res.best_match
+                    if matched is not None:
+                        init_bbox = matched.bbox_norm
+                        init_label = matched.label_zh or matched.label or init_label
+                        template_frame = frame
+                        template_meta = meta
         elif init_bbox is None:
             init_bbox = _DEFAULT_CENTER_BBOX
 
@@ -239,6 +321,8 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                 init_label,
                 init_frame,
                 init_meta,
+                template_frame,
+                template_meta,
             )
         )
         try:
@@ -262,10 +346,15 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
         init_label: str,
         init_frame: np.ndarray | None,
         init_meta: dict[str, Any] | None,
+        template_frame: np.ndarray | None = None,
+        template_meta: dict[str, Any] | None = None,
     ) -> SkillResult:
         start = time.monotonic()
         session_token: str | None = None
         tracker: NanoTrackEngine | None = None
+        vision_thread: threading.Thread | None = None
+        stop_workers = threading.Event()
+        vision_wakeup = threading.Event()
         dispatched_motion = False
 
         def fail(code: SkillErrorCode, message: str) -> SkillResult:
@@ -331,12 +420,23 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
             if min(px_x2 - px_x1, px_y2 - px_y1) < 8.0:
                 return fail(SkillErrorCode.INVALID_PARAMS, "首帧目标框太小")
 
+            # Use cached detection frame for template/HSV extraction when dimensions & source match
+            # so 1-4s LLM latency never contaminates the initial target appearance signature.
+            init_template_img = frame
+            if (
+                template_frame is not None
+                and template_meta is not None
+                and template_frame.shape[:2] == (height, width)
+                and str(template_meta.get("source", source)) == source
+            ):
+                init_template_img = template_frame
+
             tracker = NanoTrackEngine(
                 models_dir=self.models_dir,
                 score_thresh=params.score_thresh,
                 appearance_thresh=params.appearance_thresh,
             )
-            tracker.init(frame, (px_x1, px_y1, px_x2, px_y2))
+            tracker.init(init_template_img, (px_x1, px_y1, px_x2, px_y2))
 
             arm0 = ctx.observation.observe_arm()
             q0 = np.asarray(arm0.joint_positions_rad, dtype=np.float64)
@@ -348,7 +448,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
             )
             ibvs = IBVSServoController(
                 chain,
-                IBVSParams(distance_keeping=params.keep_scale),
+                IBVSParams.for_speed_scale(params.speed_scale, distance_keeping=params.keep_scale),
                 ready_pose=profile.ready_pose,
                 servo_joint_indices=profile.servo_joint_indices,
             )
@@ -357,6 +457,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                 anchor_uv=params.anchor_uv,
                 target_height_ratio=params.target_height_ratio,
             )
+
             def _current_hw_base_vel() -> float | None:
                 if ctx.robot.is_simulation:
                     return None
@@ -378,31 +479,22 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                 q_max=q_max,
                 wrist_hold_pose=(float(q0[4]), float(q0[5])),
                 speed_scale=params.speed_scale,
-                hardware_velocity_cap_rad_s=(init_hw_vel * 0.85) if init_hw_vel is not None else None,
+                hardware_velocity_cap_rad_s=(init_hw_vel * 0.90) if init_hw_vel is not None else None,
                 enforce_workspace=not ctx.robot.is_simulation,
             )
 
-            q_ref = q0.copy()
-            current_label = init_label
-            current_query = params.target_query
-            paused = False
-            lost_since: float | None = None
-            last_redetect_at: float = 0.0
-            last_bbox_norm: tuple[float, float, float, float] = init_bbox
-            last_rect_px: tuple[int, int, int, int] = (
+            init_rect_px: tuple[int, int, int, int] = (
                 int(round(px_x1)),
                 int(round(px_y1)),
                 int(round(px_x2 - px_x1)),
                 int(round(px_y2 - px_y1)),
             )
-            last_confidence: float = 1.0
-            frames = 0
 
             if self.session is not None:
                 session_token = self.session.register_active(
                     task_id=ctx.task_id,
-                    target_query=current_query,
-                    target_label=current_label,
+                    target_query=params.target_query,
+                    target_label=init_label,
                     tracker_backend=tracker.active_backend,
                     geometry_source=geom_info.geometry_source,
                     bbox_norm=init_bbox,
@@ -416,206 +508,265 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                     framing=ibvs.framing_snapshot(),
                 )
 
-            previous = time.monotonic()
-            deadline = previous + params.duration_sec
+            # Shared thread-safe state between Vision thread (camera FPS) and 100 Hz Servo loop
+            vision_started_at = time.monotonic()
+            track_lock = threading.Lock()
+            vision_state = _VisionSnapshot(
+                seq=0,
+                ok=False,
+                bbox_norm=init_bbox,
+                rect_px=init_rect_px,
+                confidence=1.0,
+                timestamp_monotonic=vision_started_at,
+                label=init_label,
+                query=params.target_query,
+            )
+            last_cam_rx_at: list[float] = [vision_started_at]
+            vision_cmd_lock = threading.Lock()
+            vision_cmds: deque[tuple[TrackingCommand, int]] = deque(maxlen=16)
+            servo_paused_flag = threading.Event()
+            shared_lost_since: list[float | None] = [None]
+            shared_appearance_thresh: list[float] = [float(tracker.appearance_thresh)]
 
-            while not ctx.cancel_event.is_set():
-                # 1. Capture live camera frame
-                captured = time.monotonic()
-                frame, _, current = camera.capture_frames()
-                if (
-                    not current.get("live")
-                    or any(
-                        current.get(k) != meta.get(k)
-                        for k in ("source", "device", "devices", "hand_eye_mode")
-                    )
-                    or frame.shape[:2] != (height, width)
-                ):
-                    return fail(SkillErrorCode.HARDWARE_ERROR, "相机读取失败或相机配置已改变")
+            is_sim_or_patched = ctx.robot.is_simulation or (
+                hasattr(camera, "_capture_frames_is_overridden")
+                and bool(camera._capture_frames_is_overridden())
+            )
 
-                # 2. Observe live arm joints
-                arm = ctx.observation.observe_arm()
-                now = time.monotonic()
-                if now - captured > 0.6 or now - arm.sampled_at > 0.6:
-                    return fail(SkillErrorCode.HARDWARE_ERROR, "相机或关节反馈过期")
-                q_meas = np.asarray(arm.joint_positions_rad, dtype=np.float64)
-                if q_meas.shape != (6,) or not np.isfinite(q_meas).all():
-                    return fail(SkillErrorCode.HARDWARE_ERROR, "无效的关节反馈")
+            def _vision_worker() -> None:
+                assert tracker is not None
+                last_cam_seq = -1
+                vision_seq = 0
+                last_redetect_at = 0.0
+                v_label = init_label
+                v_query = params.target_query
+                v_last_bbox = init_bbox
+                v_last_rect = init_rect_px
+                v_retarget_seq = 0
+                v_retarget_bbox: tuple[float, float, float, float] | None = None
 
-                dt = float(np.clip(now - previous, 0.005, 0.12))
-                previous = now
+                while not stop_workers.is_set() and not ctx.cancel_event.is_set():
+                    try:
+                        if hasattr(camera, "wait_latest_frame"):
+                            got = camera.wait_latest_frame(last_seq=last_cam_seq, timeout=0.04)
+                            if got is None:
+                                # Still drain any pending tracker parameter updates even if no new frame yet
+                                with vision_cmd_lock:
+                                    has_pending = bool(vision_cmds)
+                                if not has_pending:
+                                    continue
+                                v_frame, _, current = camera.capture_frames()
+                            else:
+                                v_frame, _, current = got
+                        else:
+                            v_frame, _, current = camera.capture_frames()
 
-                # 3. Drain lock-free live voice adjustments from TrackingSessionController
-                if self.session is not None and session_token is not None:
-                    for tcmd in self.session.drain_commands(session_token):
-                        if tcmd.kind == "pause":
-                            paused = True
-                            lost_since = None
-                        elif tcmd.kind == "resume":
-                            paused = False
-                            ibvs.reset_filters()
-                            safety_filter.clear_measurement_history()
-                            q_ref = q_meas.copy()
-                        elif tcmd.kind == "retarget":
-                            new_box = tcmd.payload.get("bbox_norm")
-                            if isinstance(new_box, (list, tuple)) and len(new_box) == 4:
-                                nb = tuple(float(np.clip(v, 0.0, 1.0)) for v in new_box)
-                                if (nb[2] - nb[0]) >= 0.015 and (nb[3] - nb[1]) >= 0.015:
-                                    tracker.init(
-                                        frame,
-                                        (nb[0] * width, nb[1] * height, nb[2] * width, nb[3] * height),
-                                    )
-                                    ibvs.set_reference(
-                                        nb,
-                                        anchor_uv=(ibvs.u_ref_norm, ibvs.v_ref_norm),
-                                    )
-                                    safety_filter.clear_measurement_history()
-                                    last_bbox_norm = (nb[0], nb[1], nb[2], nb[3])
-                                    current_label = str(tcmd.payload.get("label") or current_label)
-                                    if tcmd.payload.get("target_query") is not None:
-                                        current_query = str(tcmd.payload["target_query"])
-                                    lost_since = None
-                                    paused = False
-                        elif tcmd.kind == "adjust":
-                            p = tcmd.payload
-                            if p.get("distance_keeping") is not None:
-                                ibvs.params.distance_keeping = bool(p["distance_keeping"])
-                            if p.get("speed_scale") is not None:
-                                safety_filter.set_speed_scale(float(p["speed_scale"]))
-                            if p.get("appearance_thresh") is not None:
-                                tracker.update_params(appearance_thresh=float(p["appearance_thresh"]))
-                            if p.get("score_thresh") is not None:
-                                tracker.update_params(score_thresh=float(p["score_thresh"]))
-                            ibvs.adjust_framing(
-                                target_u=p.get("target_u"),
-                                target_v=p.get("target_v"),
-                                delta_u=float(p.get("delta_u") or 0.0),
-                                delta_v=float(p.get("delta_v") or 0.0),
-                                target_height_ratio=p.get("target_height_ratio"),
-                                scale_factor=p.get("scale_factor"),
-                                reset_framing=bool(p.get("reset_framing", False)),
+                        capture_ts = float(current.get("timestamp_monotonic") or time.monotonic())
+                        cam_seq = int(current.get("seq") or 0)
+                        if cam_seq > 0:
+                            last_cam_seq = cam_seq
+                        with track_lock:
+                            last_cam_rx_at[0] = capture_ts
+
+                        if (
+                            not current.get("live")
+                            or any(
+                                current.get(k) != meta.get(k)
+                                for k in ("source", "device", "devices", "hand_eye_mode")
                             )
-                            fwd_m = float(p.get("forward_m") or 0.0)
-                            if abs(fwd_m) >= 0.004:
-                                ibvs.enqueue_optical_forward(
-                                    fwd_m,
-                                    q_meas,
-                                    reanchor_on_complete=bool(p.get("reanchor_on_complete", True)),
+                            or v_frame.shape[:2] != (height, width)
+                        ):
+                            with track_lock:
+                                vision_state.fatal_error = (
+                                    SkillErrorCode.HARDWARE_ERROR,
+                                    "相机读取失败或相机配置已改变",
                                 )
+                            stop_workers.set()
+                            return
 
-                # 4. Run NanoTrack update (with HSV anti-drift & Global Re-ID)
-                step_res = tracker.update(frame)
-                warnings: list[str] = []
-                box_ok = False
-                bbox_norm = last_bbox_norm
-                confidence = float(step_res.confidence) if np.isfinite(step_res.confidence) else 0.0
+                        # Drain tracker-side live commands (retarget / threshold tweaks)
+                        pending_cmds: list[tuple[TrackingCommand, int]] = []
+                        with vision_cmd_lock:
+                            if vision_cmds:
+                                pending_cmds = list(vision_cmds)
+                                vision_cmds.clear()
 
-                if step_res.ok and step_res.bbox_xyxy is not None:
-                    bx1, by1, bx2, by2 = step_res.bbox_xyxy
-                    if (
-                        (bx2 - bx1) > 4.0
-                        and (by2 - by1) > 4.0
-                        and bx1 >= 0.0
-                        and by1 >= 0.0
-                        and bx2 <= width + 1.0
-                        and by2 <= height + 1.0
-                    ):
-                        bbox_norm = (
-                            float(np.clip(bx1 / width, 0.0, 1.0)),
-                            float(np.clip(by1 / height, 0.0, 1.0)),
-                            float(np.clip(bx2 / width, 0.0, 1.0)),
-                            float(np.clip(by2 / height, 0.0, 1.0)),
-                        )
-                        last_bbox_norm = bbox_norm
-                        last_rect_px = (
-                            int(round(bx1)),
-                            int(round(by1)),
-                            int(round(bx2 - bx1)),
-                            int(round(by2 - by1)),
-                        )
-                        last_confidence = confidence
-                        box_ok = True
+                        for tcmd, retarget_id in pending_cmds:
+                            if tcmd.kind == "retarget":
+                                new_box = tcmd.payload.get("bbox_norm")
+                                if isinstance(new_box, (list, tuple)) and len(new_box) == 4:
+                                    nb = tuple(float(np.clip(v, 0.0, 1.0)) for v in new_box)
+                                    if (nb[2] - nb[0]) >= 0.015 and (nb[3] - nb[1]) >= 0.015:
+                                        tracker.init(
+                                            v_frame,
+                                            (
+                                                nb[0] * width,
+                                                nb[1] * height,
+                                                nb[2] * width,
+                                                nb[3] * height,
+                                            ),
+                                        )
+                                        v_last_bbox = (nb[0], nb[1], nb[2], nb[3])
+                                        v_last_rect = (
+                                            int(round(nb[0] * width)),
+                                            int(round(nb[1] * height)),
+                                            int(round((nb[2] - nb[0]) * width)),
+                                            int(round((nb[3] - nb[1]) * height)),
+                                        )
+                                        v_label = str(tcmd.payload.get("label") or v_label)
+                                        if tcmd.payload.get("target_query") is not None:
+                                            v_query = str(tcmd.payload["target_query"])
+                                        v_retarget_seq = retarget_id
+                                        v_retarget_bbox = v_last_bbox
+                            elif tcmd.kind == "adjust":
+                                p = tcmd.payload
+                                if p.get("appearance_thresh") is not None:
+                                    tracker.update_params(
+                                        appearance_thresh=float(p["appearance_thresh"])
+                                    )
+                                    shared_appearance_thresh[0] = float(tracker.appearance_thresh)
+                                if p.get("score_thresh") is not None:
+                                    tracker.update_params(score_thresh=float(p["score_thresh"]))
 
-                # Optional periodic detector-assisted re-lock when lost for >= 1.5s
-                if (
-                    not box_ok
-                    and not paused
-                    and params.auto_redetect
-                    and current_query
-                    and self.detector is not None
-                    and lost_since is not None
-                    and (now - lost_since) >= 1.5
-                    and (now - last_redetect_at) >= 1.2
-                ):
-                    last_redetect_at = now
-                    redet = self.detector.detect_sync(
-                        frame, query=current_query, detector=params.detector
-                    )
-                    if redet.best_match is not None:
-                        rb = redet.best_match.bbox_norm
-                        tracker.init(
-                            frame,
-                            (rb[0] * width, rb[1] * height, rb[2] * width, rb[3] * height),
-                        )
-                        safety_filter.clear_measurement_history()
-                        bbox_norm = rb
-                        last_bbox_norm = rb
-                        last_rect_px = (
-                            int(round(rb[0] * width)),
-                            int(round(rb[1] * height)),
-                            int(round((rb[2] - rb[0]) * width)),
-                            int(round((rb[3] - rb[1]) * height)),
-                        )
-                        confidence = redet.best_match.confidence
-                        last_confidence = confidence
-                        box_ok = True
-                        warnings.append(f"已通过检测器自动重新锁定「{current_label}」")
-
-                # 5. Anti-lunge gate & IBVS velocity computation
-                freeze_scale = False
-                if paused:
-                    live_state_str: Literal["tracking", "lost", "paused"] = "paused"
-                    qdot_cmd = ibvs.decay_command(dt)
-                    ibvs_eu, ibvs_ev, ibvs_es = 0.0, 0.0, 0.0
-                elif box_ok:
-                    gate_action, gate_warn = safety_filter.check_measurement(
-                        bbox_norm, confidence, min_confidence=min(params.score_thresh * 0.5, 0.25)
-                    )
-                    if gate_warn:
-                        warnings.append(gate_warn)
-                    if gate_action == "reject":
+                        # Run NanoTrack update (with HSV anti-drift & Global Re-ID)
+                        step_res = tracker.update(v_frame)
+                        v_warn: str | None = None
                         box_ok = False
-                    elif gate_action == "freeze_scale":
-                        freeze_scale = True
-
-                if not paused:
-                    if box_ok:
-                        frames += 1
-                        lost_since = None
-                        live_state_str = "tracking"
-                        ibvs_out = ibvs.compute(
-                            bbox_norm,
-                            intrinsics,
-                            q_meas,
-                            dt,
-                            new_measurement=True,
-                            measurement_dt=dt,
-                            freeze_scale=freeze_scale,
-                            now_monotonic=now,
+                        bbox_norm = v_last_bbox
+                        rect_px = v_last_rect
+                        conf = (
+                            float(step_res.confidence)
+                            if np.isfinite(step_res.confidence)
+                            else 0.0
                         )
-                        qdot_cmd = ibvs_out.qdot_full
-                        ibvs_eu, ibvs_ev, ibvs_es = ibvs_out.e_u, ibvs_out.e_v, ibvs_out.e_s
-                    else:
-                        if lost_since is None:
-                            lost_since = now
-                            safety_filter.clear_measurement_history()
-                        live_state_str = "lost"
-                        qdot_cmd = ibvs.decay_command(dt)
-                        ibvs_eu, ibvs_ev, ibvs_es = 0.0, 0.0, 0.0
-                        if (now - lost_since) >= params.lost_timeout_sec:
-                            return fail(SkillErrorCode.OBJECT_NOT_FOUND, "跟踪目标丢失超时")
 
-                # Check duration completion before dispatching another motion step
+                        if step_res.ok and step_res.bbox_xyxy is not None:
+                            bx1, by1, bx2, by2 = step_res.bbox_xyxy
+                            if (
+                                (bx2 - bx1) > 4.0
+                                and (by2 - by1) > 4.0
+                                and bx1 >= 0.0
+                                and by1 >= 0.0
+                                and bx2 <= width + 1.0
+                                and by2 <= height + 1.0
+                            ):
+                                bbox_norm = (
+                                    float(np.clip(bx1 / width, 0.0, 1.0)),
+                                    float(np.clip(by1 / height, 0.0, 1.0)),
+                                    float(np.clip(bx2 / width, 0.0, 1.0)),
+                                    float(np.clip(by2 / height, 0.0, 1.0)),
+                                )
+                                rect_px = (
+                                    int(round(bx1)),
+                                    int(round(by1)),
+                                    int(round(bx2 - bx1)),
+                                    int(round(by2 - by1)),
+                                )
+                                v_last_bbox = bbox_norm
+                                v_last_rect = rect_px
+                                box_ok = True
+
+                        # Optional periodic detector-assisted re-lock purely in Vision thread
+                        now_v = time.monotonic()
+                        with track_lock:
+                            lost_since_v = shared_lost_since[0]
+                        if (
+                            not box_ok
+                            and not servo_paused_flag.is_set()
+                            and params.auto_redetect
+                            and v_query
+                            and self.detector is not None
+                            and lost_since_v is not None
+                            and (now_v - lost_since_v) >= 1.5
+                            and (now_v - last_redetect_at) >= 1.2
+                        ):
+                            last_redetect_at = now_v
+                            redet = self.detector.detect_sync(
+                                v_frame, query=v_query, detector=params.detector
+                            )
+                            if redet.best_match is not None:
+                                rb = redet.best_match.bbox_norm
+                                tracker.init(
+                                    v_frame,
+                                    (rb[0] * width, rb[1] * height, rb[2] * width, rb[3] * height),
+                                )
+                                bbox_norm = rb
+                                rect_px = (
+                                    int(round(rb[0] * width)),
+                                    int(round(rb[1] * height)),
+                                    int(round((rb[2] - rb[0]) * width)),
+                                    int(round((rb[3] - rb[1]) * height)),
+                                )
+                                v_last_bbox = bbox_norm
+                                v_last_rect = rect_px
+                                conf = redet.best_match.confidence
+                                box_ok = True
+                                v_warn = f"已通过检测器自动重新锁定「{v_label}」"
+
+                        vision_seq += 1
+                        with track_lock:
+                            vision_state.seq = vision_seq
+                            vision_state.ok = box_ok
+                            vision_state.bbox_norm = bbox_norm
+                            vision_state.rect_px = rect_px
+                            vision_state.confidence = conf
+                            vision_state.timestamp_monotonic = capture_ts
+                            vision_state.retarget_seq = v_retarget_seq
+                            vision_state.retarget_bbox_norm = v_retarget_bbox
+                            vision_state.label = v_label
+                            vision_state.query = v_query
+                            vision_state.warning = v_warn
+
+                        if is_sim_or_patched:
+                            # Lightly pace zero-delay mock/test frames (~60 Hz) without slowing real UVC
+                            vision_wakeup.wait(0.015)
+                            vision_wakeup.clear()
+                    except (cv2.error, RuntimeError, OSError, ValueError, AttributeError) as exc:
+                        with track_lock:
+                            vision_state.fatal_error = (
+                                SkillErrorCode.HARDWARE_ERROR,
+                                f"NanoTrack: {exc}",
+                            )
+                        stop_workers.set()
+                        return
+
+            vision_thread = threading.Thread(
+                target=_vision_worker,
+                name="rebot-tracking-vision",
+                daemon=True,
+            )
+            vision_thread.start()
+
+            # ── Dedicated 100 Hz IBVS Servo Loop ─────────────────────────────────
+            q_ref = q0.copy()
+            current_label = init_label
+            current_query = params.target_query
+            paused = False
+            lost_since: float | None = None
+            last_bbox_norm: tuple[float, float, float, float] = init_bbox
+            last_rect_px: tuple[int, int, int, int] = init_rect_px
+            last_confidence: float = 1.0
+            frames = 0
+
+            servo_dt_nom = 1.0 / _SERVO_RATE_HZ
+            prev_t = time.perf_counter()
+            deadline = time.monotonic() + params.duration_sec
+            last_servo_vision_seq = 0
+            last_servo_track_ts = 0.0
+            last_retarget_applied_seq = 0
+            pending_retarget_id = 0
+            gate_action = "ok"
+            gate_warn: str | None = None
+            last_session_pub_at = 0.0
+            prev_published_state = ""
+
+            while not ctx.cancel_event.is_set() and not stop_workers.is_set():
+                t0 = time.perf_counter()
+                dt = float(np.clip(t0 - prev_t, 1e-4, 0.05))
+                prev_t = t0
+                now = time.monotonic()
+
+                # 1. Check duration completion
                 if now >= deadline:
                     if frames == 0:
                         return fail(SkillErrorCode.OBJECT_NOT_FOUND, "跟踪目标丢失")
@@ -637,15 +788,206 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                         finished_at=time.monotonic(),
                     )
 
+                # 2. Read live arm joints (uses cached FK on B601 adapter)
+                arm = ctx.robot.read_arm_state()
+                if now - arm.sampled_at > 0.6:
+                    return fail(SkillErrorCode.HARDWARE_ERROR, "相机或关节反馈过期")
+                q_meas = np.asarray(arm.joint_positions_rad, dtype=np.float64)
+                if q_meas.shape != (6,) or not np.isfinite(q_meas).all():
+                    return fail(SkillErrorCode.HARDWARE_ERROR, "无效的关节反馈")
+
+                # 3. Drain lock-free live voice adjustments (processed within 10 ms!)
+                commands_drained = False
+                if self.session is not None and session_token is not None:
+                    drained = self.session.drain_commands(session_token)
+                    commands_drained = bool(drained)
+                    for tcmd in drained:
+                        if tcmd.kind == "pause":
+                            paused = True
+                            servo_paused_flag.set()
+                            lost_since = None
+                        elif tcmd.kind == "resume":
+                            paused = False
+                            servo_paused_flag.clear()
+                            ibvs.reset_filters()
+                            safety_filter.clear_measurement_history()
+                            gate_action = "ok"
+                            gate_warn = None
+                            q_ref = q_meas.copy()
+                        elif tcmd.kind == "retarget":
+                            pending_retarget_id += 1
+                            if tcmd.payload.get("label"):
+                                current_label = str(tcmd.payload["label"])
+                            if tcmd.payload.get("target_query") is not None:
+                                current_query = str(tcmd.payload["target_query"])
+                            paused = False
+                            servo_paused_flag.clear()
+                            lost_since = None
+                            with vision_cmd_lock:
+                                vision_cmds.append((tcmd, pending_retarget_id))
+                            vision_wakeup.set()
+                        elif tcmd.kind == "adjust":
+                            p = tcmd.payload
+                            if p.get("distance_keeping") is not None:
+                                ibvs.params.distance_keeping = bool(p["distance_keeping"])
+                            if p.get("speed_scale") is not None:
+                                new_spd = float(p["speed_scale"])
+                                safety_filter.set_speed_scale(new_spd)
+                                ibvs.apply_speed_scale(new_spd)
+                            if (
+                                p.get("appearance_thresh") is not None
+                                or p.get("score_thresh") is not None
+                            ):
+                                with vision_cmd_lock:
+                                    vision_cmds.append((tcmd, pending_retarget_id))
+                                vision_wakeup.set()
+                            ibvs.adjust_framing(
+                                target_u=p.get("target_u"),
+                                target_v=p.get("target_v"),
+                                delta_u=float(p.get("delta_u") or 0.0),
+                                delta_v=float(p.get("delta_v") or 0.0),
+                                target_height_ratio=p.get("target_height_ratio"),
+                                scale_factor=p.get("scale_factor"),
+                                reset_framing=bool(p.get("reset_framing", False)),
+                            )
+                            fwd_m = float(p.get("forward_m") or 0.0)
+                            if abs(fwd_m) >= 0.004:
+                                ibvs.enqueue_optical_forward(
+                                    fwd_m,
+                                    q_meas,
+                                    reanchor_on_complete=bool(p.get("reanchor_on_complete", True)),
+                                )
+
+                # 4. Snapshot latest tracker measurement from Vision thread
+                with track_lock:
+                    tr_seq = vision_state.seq
+                    tr_ok = vision_state.ok
+                    tr_bbox = vision_state.bbox_norm
+                    tr_rect = vision_state.rect_px
+                    tr_conf = vision_state.confidence
+                    tr_ts = vision_state.timestamp_monotonic
+                    tr_retarget_seq = vision_state.retarget_seq
+                    tr_retarget_bbox = vision_state.retarget_bbox_norm
+                    tr_label = vision_state.label
+                    tr_query = vision_state.query
+                    tr_warn = vision_state.warning
+                    tr_fatal = vision_state.fatal_error
+                    cam_rx_ts = last_cam_rx_at[0]
+
+                if tr_fatal is not None:
+                    return fail(tr_fatal[0], tr_fatal[1])
+
+                if tr_retarget_seq >= pending_retarget_id:
+                    current_label = tr_label
+                    current_query = tr_query
+
+                if (
+                    tr_retarget_seq != last_retarget_applied_seq
+                    and tr_retarget_bbox is not None
+                ):
+                    last_retarget_applied_seq = tr_retarget_seq
+                    ibvs.set_reference(
+                        tr_retarget_bbox,
+                        anchor_uv=(ibvs.u_ref_norm, ibvs.v_ref_norm),
+                    )
+                    safety_filter.clear_measurement_history()
+                    gate_action = "ok"
+                    gate_warn = None
+                    last_bbox_norm = tr_retarget_bbox
+                    last_servo_vision_seq = 0
+
+                if tr_seq == 0:
+                    if now - vision_started_at > 2.0:
+                        return fail(SkillErrorCode.HARDWARE_ERROR, "相机或关节反馈过期")
+                    ctx.cancel_event.wait(0.004)
+                    continue
+
+                cam_age = now - cam_rx_ts
+                if cam_age > 2.0:
+                    return fail(SkillErrorCode.HARDWARE_ERROR, "相机或关节反馈过期")
+
+                # 5. Frame-aligned anti-lunge gate & 100 Hz IBVS computation
+                new_meas = tr_seq != last_servo_vision_seq
+                meas_dt = (
+                    (tr_ts - last_servo_track_ts)
+                    if (new_meas and last_servo_track_ts > 0.0)
+                    else dt
+                )
+
+                warnings: list[str] = []
+                if tr_warn:
+                    warnings.append(tr_warn)
+
+                cam_stalled = cam_age > 0.6
+                if cam_stalled:
+                    warnings.append(f"视频流暂缓 ({cam_age:.2f}s)，平滑减速保持姿态")
+                elif tr_ok and tr_bbox is not None:
+                    if new_meas:
+                        gate_action, gate_warn = safety_filter.check_measurement(
+                            tr_bbox,
+                            tr_conf,
+                            min_confidence=min(params.score_thresh * 0.5, 0.25),
+                        )
+                        last_servo_vision_seq = tr_seq
+                        last_servo_track_ts = tr_ts
+                        if gate_action != "reject":
+                            frames += 1
+                            last_bbox_norm = tr_bbox
+                            last_rect_px = tr_rect
+                            last_confidence = tr_conf
+                    if gate_warn:
+                        warnings.append(gate_warn)
+                else:
+                    gate_action = "reject"
+                    gate_warn = None
+                    if new_meas:
+                        last_servo_vision_seq = tr_seq
+                        last_servo_track_ts = tr_ts
+                    safety_filter.clear_measurement_history()
+
+                target_valid = (not cam_stalled) and tr_ok and tr_bbox is not None and gate_action != "reject"
+                freeze_scale = gate_action == "freeze_scale"
+
+                if paused or cam_stalled:
+                    live_state_str: Literal["tracking", "lost", "paused"] = "paused" if paused else "lost"
+                    qdot_cmd = ibvs.decay_command(dt)
+                    ibvs_eu, ibvs_ev, ibvs_es = 0.0, 0.0, 0.0
+                elif target_valid and tr_bbox is not None:
+                    lost_since = None
+                    live_state_str = "tracking"
+                    ibvs_out = ibvs.compute(
+                        tr_bbox,
+                        intrinsics,
+                        q_meas,
+                        dt,
+                        new_measurement=new_meas,
+                        measurement_dt=meas_dt,
+                        freeze_scale=freeze_scale,
+                        now_monotonic=now,
+                    )
+                    qdot_cmd = ibvs_out.qdot_full
+                    ibvs_eu, ibvs_ev, ibvs_es = ibvs_out.e_u, ibvs_out.e_v, ibvs_out.e_s
+                else:
+                    if lost_since is None:
+                        lost_since = now
+                    live_state_str = "lost"
+                    qdot_cmd = ibvs.decay_command(dt)
+                    ibvs_eu, ibvs_ev, ibvs_es = 0.0, 0.0, 0.0
+                    if (now - lost_since) >= params.lost_timeout_sec:
+                        return fail(SkillErrorCode.OBJECT_NOT_FOUND, "跟踪目标丢失超时")
+
+                with track_lock:
+                    shared_lost_since[0] = lost_since
+
                 # 6. Safety filter (rate limits, soft limits, J6 lock, FK cylinder fence)
                 if not np.isfinite(qdot_cmd).all():
                     return fail(SkillErrorCode.HARDWARE_ERROR, "无效的关节反馈或伺服解")
 
                 hw_base_vel = _current_hw_base_vel()
                 if hw_base_vel is not None:
-                    # Keep IBVS reference velocity <= 85% of hardware baseline vlim so motors
+                    # Keep IBVS reference velocity <= 90% of hardware baseline vlim so motors
                     # always have headroom to track q_ref smoothly while obeying operator speed slider.
-                    safety_filter.set_hardware_velocity_cap(hw_base_vel * 0.85)
+                    safety_filter.set_hardware_velocity_cap(hw_base_vel * 0.90)
 
                 if ctx.robot.is_simulation:
                     q_ref = q_meas.copy()
@@ -671,18 +1013,34 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                 if not np.isfinite(target).all():
                     return fail(SkillErrorCode.HARDWARE_ERROR, "无效的关节反馈或伺服解")
 
-                # 7. Dispatch guarded streaming joint target (Hard Invariant #2)
+                # 7. Dispatch guarded streaming joint target + per-joint velocities (Hard Invariant #2)
+                # Also dispatch smooth exponential braking steps on LOST/PAUSED once motion has started!
                 if ctx.cancel_event.is_set():
                     break
-                if live_state_str == "tracking" and float(np.max(np.abs(target - q_meas))) > 1e-5:
+                need_tracking_dispatch = live_state_str == "tracking" and (
+                    float(np.max(np.abs(target - q_meas))) > 1e-5
+                    or float(np.max(np.abs(sec.qd_cmd))) > 1e-4
+                )
+                need_braking_dispatch = (
+                    dispatched_motion
+                    and live_state_str in ("lost", "paused")
+                    and (
+                        float(np.max(np.abs(sec.qd_cmd))) > 1e-4
+                        or float(np.max(np.abs(target - q_ref))) > 1e-5
+                    )
+                )
+                if need_tracking_dispatch or need_braking_dispatch:
                     dispatch_speed_scale = safety_filter.speed_scale
                     if hw_base_vel is not None:
                         peak_servo_vel = float(np.max(safety_filter.qdot_max))
-                        # Ensure motor vlim (= hw_base_vel * dispatch_speed_scale) stays >= 1.2x
-                        # upper-layer IBVS rate limit without ever exceeding hw_base_vel (scale <= 1.0).
+                        # Ensure motor vlim headroom stays >= 1.2x upper-layer IBVS rate limit
+                        # without ever exceeding hw_base_vel (scale <= 1.0).
                         dispatch_speed_scale = min(
                             1.0,
-                            max(safety_filter.speed_scale, (peak_servo_vel * 1.20) / max(hw_base_vel, 0.05)),
+                            max(
+                                safety_filter.speed_scale,
+                                (peak_servo_vel * 1.20) / max(hw_base_vel, 0.05),
+                            ),
                         )
                     cmd = MotionCommand(
                         command_type=MotionCommandType.TRACK_STEP,
@@ -694,10 +1052,14 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                             "tracker_backend": tracker.active_backend,
                         },
                     )
+                    qd_list = sec.qd_cmd.tolist()
                     verdict, result = ctx.safety.execute_guarded_motion(
                         cmd,
-                        lambda speed, joints=target: ctx.robot.stream_joint_target(
-                            joints.tolist(), speed_scale=speed, cancel_event=ctx.cancel_event
+                        lambda speed, joints=target, qd=qd_list: ctx.robot.stream_joint_target(
+                            joints.tolist(),
+                            speed_scale=speed,
+                            joint_velocities_rad_s=qd,
+                            cancel_event=ctx.cancel_event,
                         ),
                     )
                     if not verdict.allowed:
@@ -711,39 +1073,65 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                         )
                     dispatched_motion = True
                     q_ref = target.copy()
-                else:
+                elif not dispatched_motion:
                     q_ref = q_meas.copy()
+                else:
+                    # Keep q_ref continuous during deadband/hold (never yank back to gravity-sagged q_meas)
+                    q_ref = target.copy()
 
-                # 8. Publish live tracking telemetry snapshot for Agent context & tracking_control
+                # 8. Publish live tracking telemetry snapshot (~25 Hz steady-state, immediate on state/cmd)
                 if self.session is not None and session_token is not None:
-                    p_cam, _ = chain.camera_pose(q_meas)
-                    self.session.update_live_state(
-                        session_token,
-                        state=live_state_str,
-                        target_query=current_query,
-                        target_label=current_label,
-                        bbox_norm=tuple(round(v, 4) for v in last_bbox_norm),
-                        confidence=round(confidence, 3),
-                        frames_tracked=frames,
-                        lost_duration_sec=round(now - lost_since, 2) if lost_since is not None else 0.0,
-                        framing=ibvs.framing_snapshot(),
-                        distance_keeping=ibvs.params.distance_keeping,
-                        speed_scale=round(safety_filter.speed_scale, 2),
-                        appearance_thresh=round(tracker.appearance_thresh, 2),
-                        optical_jog=ibvs.optical_jog_snapshot(),
-                        camera_xyz_m=[round(float(v), 3) for v in p_cam],
-                        error_u_deg=round(math.degrees(math.atan(ibvs_eu)), 2),
-                        error_v_deg=round(math.degrees(math.atan(ibvs_ev)), 2),
-                        error_scale_pct=round(ibvs_es * 100.0, 2),
-                        warnings=warnings[-5:],
+                    should_pub = (
+                        commands_drained
+                        or live_state_str != prev_published_state
+                        or frames == 1
+                        or (now - last_session_pub_at) >= 0.04
                     )
+                    if should_pub:
+                        p_cam, _ = chain.camera_pose(q_meas)
+                        self.session.update_live_state(
+                            session_token,
+                            state=live_state_str,
+                            target_query=current_query,
+                            target_label=current_label,
+                            bbox_norm=tuple(round(v, 4) for v in last_bbox_norm),
+                            confidence=round(tr_conf if target_valid else last_confidence, 3),
+                            frames_tracked=frames,
+                            lost_duration_sec=round(now - lost_since, 2)
+                            if lost_since is not None
+                            else 0.0,
+                            framing=ibvs.framing_snapshot(),
+                            distance_keeping=ibvs.params.distance_keeping,
+                            speed_scale=round(safety_filter.speed_scale, 2),
+                            appearance_thresh=round(shared_appearance_thresh[0], 2),
+                            optical_jog=ibvs.optical_jog_snapshot(),
+                            camera_xyz_m=[round(float(v), 3) for v in p_cam],
+                            error_u_deg=round(math.degrees(math.atan(ibvs_eu)), 2),
+                            error_v_deg=round(math.degrees(math.atan(ibvs_ev)), 2),
+                            error_scale_pct=round(ibvs_es * 100.0, 2),
+                            warnings=warnings[-5:],
+                        )
+                        last_session_pub_at = now
+                        prev_published_state = live_state_str
 
-                ctx.cancel_event.wait(0.02)
+                # Pace cleanly at 100 Hz while waking instantaneously on cancel
+                sleep_s = servo_dt_nom - (time.perf_counter() - t0)
+                if sleep_s > 0.0:
+                    ctx.cancel_event.wait(sleep_s)
 
+            # Check whether loop exited due to fatal vision error vs external cancellation
+            with track_lock:
+                final_fatal = vision_state.fatal_error
+            if final_fatal is not None and not ctx.cancel_event.is_set():
+                return fail(final_fatal[0], final_fatal[1])
             return fail(SkillErrorCode.CANCELLED, "已取消跟拍")
         except (cv2.error, RuntimeError, OSError, ValueError, AttributeError) as exc:
             return fail(SkillErrorCode.HARDWARE_ERROR, f"NanoTrack: {exc}")
         finally:
+            stop_workers.set()
+            vision_wakeup.set()
+            if vision_thread is not None and vision_thread.is_alive():
+                vision_thread.join(timeout=2.0)
             if dispatched_motion:
                 try:
                     ctx.robot.soft_stop()

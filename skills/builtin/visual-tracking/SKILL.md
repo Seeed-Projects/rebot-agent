@@ -25,23 +25,19 @@ status: active
      调用 `interaction_control(action="turn_to_speaker", posture="look_forward", speed_scale=0.5, wait=true)`，机械臂会一步抬起至水平平视姿态并将底座 J1 转向说话人方位角。
    - 若无声源方位角（如纯文本触发且未接麦阵）：
      调用 `arm_control(action="look_forward", speed_scale=0.5, wait=true)` 抬起平视前方。
-2. **视觉检测人脸获取初始框**：
-   - 调用 `vision_detect(query="face", detector="auto")`（自动使用离线 YuNet 人脸检测，无 YuNet 时回退 YOLOv8n 头肩估计或 VLM 兜底）。
-   - 若当前视角未检测到人脸：可左右小幅旋转底座巡视一次（`arm_control(action="move_joints", joint_index=1, delta_deg=20, wait=true)` 或 `-20`）再调用 `vision_detect(query="face")`；若仍未找到，礼貌提示用户站入镜头视野。
-3. **启动 NanoTrack + 5 轴 IBVS 实时跟拍**：
-   - 取出 `best_match.bbox_norm`，调用：
-     `track_visual_target(bbox=best_match.bbox_norm, target_query="face", anchor_uv=[0.5, 0.5], keep_scale=true, speed_scale=0.30, duration_sec=120)`
-   - 该工具为后台持久服务，调用后立即返回 `status="running"` 与 `task_id`，内部持续以 NanoTrack（含核心区 HSV 防漂移 + 全局 Re-ID）与 URDF DLS 逆运动学实现摄像头自动对准与实时跟随。
+2. **启动 NanoTrack + 100 Hz 5 轴 IBVS 实时跟拍（零延迟当帧锁框）**：
+   - **优先一步到位（推荐）**：直接调用 `track_visual_target(target_query="face", anchor_uv=[0.5, 0.5], keep_scale=true, speed_scale=0.45, duration_sec=120)`（省略 `bbox`）。技能会在同一实时画面中调用离线 YuNet 完成人脸检测并当帧初始化 NanoTrack 模板与 HSV 外观特征，彻底避免两步工具调用之间的 1–3 秒画面错位。
+   - 若当前视角返回 `OBJECT_NOT_FOUND`（未检测到人脸）：可左右小幅旋转底座巡视一次（`arm_control(action="move_joints", joint_index=1, delta_deg=20, wait=true)` 或 `-20`）再重试；若仍未找到，礼貌提示用户站入镜头视野。
+   - 若需先看画面确认多个目标再选框，也可先调 `vision_detect(query="face", detector="auto")`，再将 `best_match.bbox_norm` 连同 `target_query="face"` 一并传入 `track_visual_target`（后端会自动对齐/刷新同帧模板）。
+   - 该工具为后台持久服务，调用后立即返回 `status="running"` 与 `task_id`，内部以「独立视觉推理线程 + 100 Hz IBVS 伺服线程」持续跟随。
    - 简明回复用户已锁定并开始跟拍，告知可随时语音微调远近/画面位置或说“停止”。
 
 ### 场景 B：跟随/追踪任意物体（水杯、手机、猫、魔方等）
 1. **视角准备**：若当前处于折叠位（`park`），按目标位置调用 `arm_control(action="look_forward", wait=true)`（平视手持物/前方物体）或 `arm_control(action="look_desk", wait=true)`（俯视桌面物体）。
-2. **三级融合目标检测**：
-   - 常见 COCO 物体（如水杯、瓶子、手机、书、猫、玩偶等）：调用 `vision_detect(query="水杯", detector="auto")`，离线 YOLOv8n 快速返回精确 `bbox_norm`。
-   - 开放词表或带属性区分物体（如“左边红色的水杯”、“绿色魔方”、“桌面黑色遥控器”）：`vision_detect(query=用户描述, detector="auto", return_image=true)` 会自动调用 VLM 开放词表定位；若未配置远端 VLM，可通过返回图像或 `camera_capture` 自行识别归一化 `[x1, y1, x2, y2]`。
+2. **启动跟拍或先检测消歧**：
+   - 单一常见 COCO 物体（如水杯、瓶子、手机、书、猫、玩偶等）：可直接调用 `track_visual_target(target_query="水杯", keep_scale=true, speed_scale=0.45)` 当帧检测锁框并启动；若画面中可能有多个同名物体需确认，先调 `vision_detect(query="水杯", detector="auto")` 选出目标后再将 `bbox` 与 `target_query` 一并传入。
+   - 开放词表或带属性区分物体（如“左边红色的水杯”、“绿色魔方”、“桌面黑色遥控器”）：先调 `vision_detect(query=用户描述, detector="auto", return_image=true)` 通过 VLM 定框，再把 `bbox` 与 `target_query` 传入 `track_visual_target`（系统会自动复用 `vision_detect` 的原始同帧图像提取纯净模板与 HSV 特征）。
    - 若检测到多个同名候选目标且无法区分，简要描述位置（左/中/右）向用户确认，或默认取画面最居中/显著的目标并告知用户。
-3. **启动 NanoTrack 跟拍**：
-   - 使用确定的 `bbox_norm` 调用 `track_visual_target(bbox=..., target_query=目标名, keep_scale=true, speed_scale=0.30)`。
 
 ---
 

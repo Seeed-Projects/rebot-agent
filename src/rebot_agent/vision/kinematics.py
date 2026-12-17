@@ -229,6 +229,28 @@ class URDFKinematicChain:
         self.num_joints: int = len(self.actuated_joints)
         self.q_min = np.array([j.lower for j in self.actuated_joints], dtype=np.float64)
         self.q_max = np.array([j.upper for j in self.actuated_joints], dtype=np.float64)
+        self.ee_link_name, self.T_ee_mount = self._resolve_ee_mount_transform(
+            self.urdf_path, camera_mount_link
+        )
+
+    @staticmethod
+    def _resolve_ee_mount_transform(
+        urdf_path: Path,
+        mount_link: str,
+        candidates: Sequence[str] = ("end_link", "gripper_end", "ee_link"),
+    ) -> tuple[str, np.ndarray]:
+        """Resolve fixed transform `T_mount_ee` from `mount_link` to tip EE link if declared in URDF."""
+        for cand in candidates:
+            try:
+                chain = URDFKinematicChain._parse_chain(urdf_path, mount_link, cand)
+            except ValueError:
+                continue
+            if all(spec.joint_type == "fixed" for spec in chain):
+                T = np.eye(4, dtype=np.float64)
+                for spec in chain:
+                    T = T @ spec.origin_T
+                return cand, T
+        return mount_link, np.eye(4, dtype=np.float64)
 
     @staticmethod
     def _parse_chain(urdf_path: Path, base_link: str, tip_link: str) -> list[JointSpec]:
@@ -319,6 +341,31 @@ class URDFKinematicChain:
         """4x4 world transform of `camera_mount_link` (e.g. link6)."""
         _, T_tip = self.fk_joints(q)
         return T_tip
+
+    def ee_pose(self, q: np.ndarray) -> np.ndarray:
+        """4x4 `base_link -> end_link/gripper_end` end-effector homogeneous transform."""
+        return self.mount_link_pose(q) @ self.T_ee_mount
+
+    def ee_geometric_jacobian(
+        self,
+        q: np.ndarray,
+        joints: Sequence[int] | None = None,
+    ) -> np.ndarray:
+        """6 x k geometric Jacobian of the end-effector in `base_link` frame: `[v_base; omega_base]`."""
+        actuated_T, T_tip = self.fk_joints(q)
+        T_ee = T_tip @ self.T_ee_mount
+        p_ee = T_ee[:3, 3]
+
+        indices = list(range(self.num_joints)) if joints is None else list(joints)
+        cols: list[np.ndarray] = []
+        for idx in indices:
+            spec = self.actuated_joints[idx]
+            A_i = actuated_T[idx]
+            z_world = A_i[:3, :3] @ spec.axis
+            p_i = A_i[:3, 3]
+            Jv_world = np.cross(z_world, p_ee - p_i)
+            cols.append(np.concatenate([Jv_world, z_world]))
+        return np.array(cols, dtype=np.float64).T  # 6 x k
 
     def camera_pose(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """World pose `(p_cam, R_opt)` of the OpenCV optical camera frame.
@@ -750,3 +797,240 @@ def effective_joint_limits_from_config(
             q_min[bad] = cfg_min[bad]
             q_max[bad] = cfg_max[bad]
     return q_min, q_max
+
+
+def rotation_error_vec(R_target: np.ndarray, R_current: np.ndarray) -> np.ndarray:
+    """Compute exact 3D axis-angle rotation error `omega` in world frame such that `exp([omega]_x) R_current = R_target`."""
+    R_err = np.asarray(R_target, dtype=np.float64) @ np.asarray(R_current, dtype=np.float64).T
+    cos_theta = float(np.clip(0.5 * (np.trace(R_err) - 1.0), -1.0, 1.0))
+    theta = math.acos(cos_theta)
+    if theta < 1e-7:
+        return 0.5 * np.array(
+            [
+                R_err[2, 1] - R_err[1, 2],
+                R_err[0, 2] - R_err[2, 0],
+                R_err[1, 0] - R_err[0, 1],
+            ],
+            dtype=np.float64,
+        )
+    sin_theta = math.sin(theta)
+    if abs(sin_theta) < 1e-6:
+        # Near pi: extract principal axis from diagonal of (R_err + I) / 2
+        diag = np.maximum(0.5 * (np.diag(R_err) + 1.0), 0.0)
+        axis = np.sqrt(diag)
+        if R_err[2, 1] - R_err[1, 2] < 0.0:
+            axis[0] = -axis[0]
+        if R_err[0, 2] - R_err[2, 0] < 0.0:
+            axis[1] = -axis[1]
+        if R_err[1, 0] - R_err[0, 1] < 0.0:
+            axis[2] = -axis[2]
+        norm = float(np.linalg.norm(axis))
+        return (axis / max(norm, 1e-9)) * theta
+    vee = np.array(
+        [
+            R_err[2, 1] - R_err[1, 2],
+            R_err[0, 2] - R_err[2, 0],
+            R_err[1, 0] - R_err[0, 1],
+        ],
+        dtype=np.float64,
+    )
+    return (theta / (2.0 * sin_theta)) * vee
+
+
+@dataclass
+class EEIKSolution:
+    ok: bool
+    q_target: list[float]
+    pos_err_m: float
+    rot_err_rad: float
+    iterations: int
+    clamped_by_joint_limits: bool = False
+
+
+def solve_ee_se3_ik(
+    chain: URDFKinematicChain,
+    T_target: np.ndarray,
+    q_seed: Sequence[float],
+    *,
+    q_min: Sequence[float] | None = None,
+    q_max: Sequence[float] | None = None,
+    max_iter: int = 45,
+    pos_tol_m: float = 1.5e-3,
+    rot_tol_rad: float = 0.025,
+    damping: float = 0.035,
+    rot_weight: float = 0.35,
+    position_only: bool = False,
+) -> EEIKSolution:
+    """Warm-started Levenberg-Marquardt DLS 6-DoF SE(3) inverse kinematics for `chain.ee_pose(q)`."""
+    T_des = np.asarray(T_target, dtype=np.float64).reshape(4, 4)
+    p_des = T_des[:3, 3]
+    R_des = T_des[:3, :3]
+
+    q = np.asarray(q_seed, dtype=np.float64).reshape(chain.num_joints).copy()
+    lim_lo = np.asarray(q_min, dtype=np.float64) if q_min is not None else chain.q_min.copy()
+    lim_hi = np.asarray(q_max, dtype=np.float64) if q_max is not None else chain.q_max.copy()
+    lim_lo = np.maximum(lim_lo, chain.q_min)
+    lim_hi = np.minimum(lim_hi, chain.q_max)
+
+    q = np.clip(q, lim_lo, lim_hi)
+    clamped_lim = False
+    pos_err = float("inf")
+    rot_err = float("inf")
+    iters = 0
+
+    for it in range(1, max(1, int(max_iter)) + 1):
+        iters = it
+        T_cur = chain.ee_pose(q)
+        e_pos = p_des - T_cur[:3, 3]
+        e_rot = rotation_error_vec(R_des, T_cur[:3, :3])
+        pos_err = float(np.linalg.norm(e_pos))
+        rot_err = float(np.linalg.norm(e_rot))
+
+        if pos_err <= pos_tol_m and (position_only or rot_err <= rot_tol_rad):
+            return EEIKSolution(
+                ok=True,
+                q_target=[float(v) for v in q],
+                pos_err_m=pos_err,
+                rot_err_rad=rot_err,
+                iterations=iters,
+                clamped_by_joint_limits=clamped_lim,
+            )
+
+        J6 = chain.ee_geometric_jacobian(q)
+        if position_only:
+            J = J6[:3, :]
+            err = e_pos
+        else:
+            J = np.vstack([J6[:3, :], rot_weight * J6[3:, :]])
+            err = np.concatenate([e_pos, rot_weight * e_rot])
+
+        dq = chain.dls_solve(J, err, lam=damping)
+        max_step = 0.20
+        peak = float(np.max(np.abs(dq)))
+        if peak > max_step:
+            dq *= max_step / peak
+
+        q_next = q + dq
+        q_clip = np.clip(q_next, lim_lo, lim_hi)
+        if not np.allclose(q_clip, q_next, atol=1e-6):
+            clamped_lim = True
+        q = q_clip
+
+    T_cur = chain.ee_pose(q)
+    pos_err = float(np.linalg.norm(p_des - T_cur[:3, 3]))
+    rot_err = float(np.linalg.norm(rotation_error_vec(R_des, T_cur[:3, :3])))
+    ok = pos_err <= max(pos_tol_m * 2.0, 3.0e-3) and (position_only or rot_err <= max(rot_tol_rad * 2.0, 0.055))
+    return EEIKSolution(
+        ok=ok,
+        q_target=[float(v) for v in q],
+        pos_err_m=pos_err,
+        rot_err_rad=rot_err,
+        iterations=iters,
+        clamped_by_joint_limits=clamped_lim,
+    )
+
+
+def solve_camera_translation_step(
+    chain: URDFKinematicChain,
+    q_start: Sequence[float],
+    *,
+    dx_cam_m: float = 0.0,
+    dy_cam_m: float = 0.0,
+    dz_cam_m: float = 0.0,
+    droll_cam_rad: float = 0.0,
+    q_min: Sequence[float] | None = None,
+    q_max: Sequence[float] | None = None,
+    workspace_radius_m: tuple[float, float] = (0.10, 0.68),
+    workspace_z_min_m: float = 0.04,
+    steps: int = 12,
+    dls_lambda: float = 0.06,
+    enforce_workspace: bool = True,
+) -> OpticalIKSolution:
+    """Translate wrist camera in OpenCV optical frame (`+x` right, `+y` down, `+z` forward) + optional
+    in-plane roll about `+z_opt`, while keeping camera pitch/yaw orientation locked for grasp alignment.
+    """
+    q = np.asarray(q_start, dtype=np.float64).reshape(chain.num_joints).copy()
+    p0, R0 = chain.camera_pose(q)
+
+    lim_lo = np.asarray(q_min, dtype=np.float64) if q_min is not None else (chain.q_min + 0.03)
+    lim_hi = np.asarray(q_max, dtype=np.float64) if q_max is not None else (chain.q_max - 0.03)
+    lim_lo = np.maximum(lim_lo, chain.q_min)
+    lim_hi = np.minimum(lim_hi, chain.q_max)
+    # Prevent sudden limit-snap jumps if q_start already sits slightly past soft margin
+    eff_lo = np.minimum(lim_lo, q)
+    eff_hi = np.maximum(lim_hi, q)
+
+    n_steps = max(4, int(steps))
+    clamped_ws = False
+    clamped_lim = False
+    warnings: list[str] = []
+
+    twist_step = np.array(
+        [
+            float(dx_cam_m) / n_steps,
+            float(dy_cam_m) / n_steps,
+            float(dz_cam_m) / n_steps,
+            0.0,  # Lock optical pitch (omega_x = 0)
+            0.0,  # Lock optical yaw   (omega_y = 0)
+            float(droll_cam_rad) / n_steps,
+        ],
+        dtype=np.float64,
+    )
+
+    r_min, r_max = workspace_radius_m
+    for _ in range(n_steps):
+        J6 = chain.geometric_jacobian(q)
+        dq = chain.dls_solve(J6, twist_step, lam=dls_lambda)
+        max_step_rad = 0.08
+        peak = float(np.max(np.abs(dq)))
+        if peak > max_step_rad:
+            dq *= max_step_rad / peak
+
+        q_cand = q + dq
+        q_clip = np.clip(q_cand, eff_lo, eff_hi)
+        if not np.allclose(q_clip, q_cand, atol=1e-5):
+            clamped_lim = True
+        q_cand = q_clip
+
+        if enforce_workspace:
+            T_ee_cur = chain.ee_pose(q)
+            T_ee_nxt = chain.ee_pose(q_cand)
+            p_cur = T_ee_cur[:3, 3]
+            p_nxt = T_ee_nxt[:3, 3]
+            r_cur = math.hypot(float(p_cur[0]), float(p_cur[1]))
+            r_nxt = math.hypot(float(p_nxt[0]), float(p_nxt[1]))
+            viol = (
+                (r_nxt > r_max and r_nxt > r_cur)
+                or (r_nxt < r_min and r_nxt < r_cur)
+                or (float(p_nxt[2]) < workspace_z_min_m and float(p_nxt[2]) < float(p_cur[2]))
+            )
+            if viol:
+                clamped_ws = True
+                break
+        q = q_cand
+
+    p1, R1 = chain.camera_pose(q)
+    delta_opt = R0.T @ (p1 - p0)
+    fwd_in_0 = R0.T @ R1[:, 2]
+    ach_yaw = math.degrees(math.atan2(float(fwd_in_0[0]), max(float(fwd_in_0[2]), 1e-6)))
+    ach_pitch = math.degrees(math.atan2(float(-fwd_in_0[1]), max(float(fwd_in_0[2]), 1e-6)))
+
+    if clamped_ws:
+        warnings.append("视觉对准步进触及安全工作空间边界，已自动限幅。")
+    if clamped_lim:
+        warnings.append("视觉对准步进触及机械臂关节软限位，已自动限幅。")
+
+    return OpticalIKSolution(
+        ok=True,
+        q_target=[float(v) for v in q],
+        achieved_optical_delta_m=(
+            round(float(delta_opt[0]), 4),
+            round(float(delta_opt[1]), 4),
+            round(float(delta_opt[2]), 4),
+        ),
+        achieved_yaw_deg=round(ach_yaw, 2),
+        achieved_pitch_deg=round(ach_pitch, 2),
+        clamped_by_workspace=clamped_ws,
+        clamped_by_joint_limits=clamped_lim,
+        warnings=warnings,
+    )

@@ -429,7 +429,11 @@ class _FakeHardwareGroup:
 
     def send_mit(self, pos, vel=None, kp=None, kd=None, tau=None) -> None:
         if self._is_gripper:
-            self._sdk.apply_gripper(float(np.asarray(pos).reshape(-1)[0]))
+            if kp is None or float(np.max(np.asarray(kp, dtype=np.float64))) > 0.1:
+                self._sdk.apply_gripper(float(np.asarray(pos).reshape(-1)[0]))
+        else:
+            if kp is None or float(np.max(np.asarray(kp, dtype=np.float64))) > 10.0:
+                self._sdk.apply_arm(pos)
 
 
 class _FakeEmotionHardwareSDK:

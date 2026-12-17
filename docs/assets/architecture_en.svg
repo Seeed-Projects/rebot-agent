@@ -44,7 +44,7 @@
 
   <!-- ================= HEADER & LEGEND ================= -->
   <text x="44" y="42" class="title">ReBot Agent — Overall Software Architecture</text>
-  <text x="44" y="66" class="subtitle">3-Layer Dual-Loop (L0/L1/L2) · Pluggable Agent Harnesses · MCP Protocol Boundary · Robot Runtime · 60Hz Safety Supervisor</text>
+  <text x="44" y="66" class="subtitle">3-Layer Dual-Loop (L0/1/2) · Pluggable Harnesses · MCP Boundary · L1/L2 Teaching &amp; Free Drag · 60Hz Safety</text>
 
   <!-- 4-Color Flow Legend (fits comfortably inside x=760..1456) -->
   <g transform="translate(768, 36)">
@@ -92,11 +92,11 @@
 
     <rect x="62" y="572" width="278" height="54" rx="8" fill="#ffffff" stroke="#fecaca" stroke-width="1"/>
     <text x="72" y="592" class="sub-title">SafetySupervisor (8-State FSM)</text>
-    <text x="72" y="612" class="sub-body">Settling Confirm · Operator-Only Reset</text>
+    <text x="72" y="612" class="sub-body">Teach/Drag Gate · Settling · Operator Reset</text>
 
     <rect x="62" y="636" width="278" height="54" rx="8" fill="#ffffff" stroke="#fecaca" stroke-width="1"/>
     <text x="72" y="656" class="sub-title">MotionGuard (Sync Motion Gate)</text>
-    <text x="72" y="676" class="sub-body">Workspace · Torque · Limits · Calib · L1</text>
+    <text x="72" y="676" class="sub-body">Workspace · Arm/Grip Torque · Teach Gate · L1</text>
 
     <rect x="62" y="700" width="278" height="54" rx="8" fill="#ffffff" stroke="#fecaca" stroke-width="1"/>
     <text x="72" y="720" class="sub-title">WatchdogMonitor (Fail-Closed)</text>
@@ -137,7 +137,7 @@
 
     <rect x="430" y="246" width="302" height="38" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
     <text x="440" y="262" class="sub-title" fill="#1d4ed8">Layer 1 Main Agent (Light Pydantic AI)</text>
-    <text x="440" y="277" class="sub-body">Fast Chat Route · Read-Only + subagent_control</text>
+    <text x="440" y="277" class="sub-body">Fast Route · Read-Only + teach/drag/landmark</text>
 
     <rect x="742" y="246" width="298" height="38" rx="6" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2"/>
     <text x="752" y="262" class="sub-title" fill="#6d28d9">SubagentManager (Single-Active)</text>
@@ -175,7 +175,7 @@
     <text x="432" y="443" class="card-title" fill="#0369a1">Robot MCP Server</text>
     <rect x="790" y="427" width="248" height="22" rx="11" fill="#e0f2fe"/>
     <text x="914" y="442" text-anchor="middle" class="badge">:8001/mcp Streamable HTTP &amp; stdio</text>
-    <text x="432" y="464" class="card-body">Dynamic list_tools (hide_not_installed) · Resources: robot://{state, world, skills, hardware, memory}</text>
+    <text x="432" y="464" class="card-body">Dynamic list_tools · Resources: robot://{state, world, skills, hardware, memory, landmarks}</text>
     <text x="432" y="482" class="card-body">SHA-256 Bearer Token Auth (Zero Plaintext) · /runtime/* Headless Control Plane</text>
   </g>
 
@@ -208,23 +208,23 @@
     <text x="752" y="672" class="sub-body">• Per-Step Hardware &amp; Selective Calibration</text>
     <text x="752" y="689" class="sub-body">• Optimistic-Lock replace_remaining_plan</text>
 
-    <!-- Shared ToolRegistry / ToolRuntime / TaskExecutor -->
+    <!-- Shared ToolRegistry / ToolRuntime / TaskExecutor / Teaching / Landmarks -->
     <rect x="430" y="718" width="608" height="62" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3"/>
-    <text x="444" y="741" class="sub-title">Tool Registry &amp; ToolRuntime (24+ Native Tools + Auto-Synced Skills)</text>
-    <text x="444" y="763" class="sub-body">TaskExecutor · ResourceLockManager · ObservationAdapter · PostConditionVerifier (No Blind Retry)</text>
+    <text x="444" y="741" class="sub-title">ToolRuntime · Skill Self-Learning, Landmarks &amp; Drag (26+ Native Tools)</text>
+    <text x="444" y="763" class="sub-body">TaskExecutor · TeachSession · SkillLandmark · Native-Tool DAG Bridge · Verifier</text>
 
     <!-- Internal arrows from Dual Modes -> Shared ToolRuntime -->
     <line x1="578" y1="700" x2="578" y2="716" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)"/>
     <line x1="889" y1="700" x2="889" y2="716" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)"/>
   </g>
 
-  <!-- Row 6: Hardware Adapter, Calibration & VLM -->
+  <!-- Row 6: Hardware Adapter, Vision & Calibration -->
   <g class="shadow">
     <rect x="414" y="818" width="640" height="72" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.4"/>
-    <text x="432" y="843" class="card-title">Hardware Abstraction, Calibration &amp; Device Perception</text>
-    <rect x="820" y="827" width="218" height="22" rx="11" fill="#e2e8f0"/>
-    <text x="929" y="842" text-anchor="middle" class="card-sub">hardware/ · calibration/ · VLM</text>
-    <text x="432" y="871" class="card-body">RobotAdapter (Mock / Seeed B601-DM·RS / ROS 2) · Mono/Stereo ChArUco Hand-Eye · Camera VLM</text>
+    <text x="432" y="843" class="card-title">Hardware Abstraction, Visual Servoing &amp; Calibration</text>
+    <rect x="802" y="827" width="236" height="22" rx="11" fill="#e2e8f0"/>
+    <text x="920" y="842" text-anchor="middle" class="card-sub">hardware/ · vision/ · calibration/</text>
+    <text x="432" y="871" class="card-body">B601-DM (POS_VEL↔MIT+g(q) · 200Hz Grip Force · Auto-Weigh) · L2 Visual Anchor IBVS · ChArUco</text>
   </g>
 
   <!-- Row 7: Modular Physical / Simulated Peripherals -->
@@ -264,12 +264,12 @@
     <text x="1132" y="588" class="card-sub" fill="#6d28d9">robot_runtime/skills/ · skills/</text>
 
     <rect x="1130" y="602" width="300" height="54" rx="8" fill="#ffffff" stroke="#e9d5ff" stroke-width="1"/>
-    <text x="1140" y="622" class="sub-title">SKILL.md Progressive Catalog</text>
-    <text x="1140" y="642" class="sub-body">builtin / custom / learned · Transitive HW Deps</text>
+    <text x="1140" y="622" class="sub-title">SKILL.md · Landmarks &amp; Learned</text>
+    <text x="1140" y="642" class="sub-body">builtin / custom / learned (landmarks.json·Opt)</text>
 
     <rect x="1130" y="666" width="300" height="54" rx="8" fill="#ffffff" stroke="#e9d5ff" stroke-width="1"/>
-    <text x="1140" y="686" class="sub-title">Declarative workflow.json</text>
-    <text x="1140" y="706" class="sub-body">Compiles Directly into Verified DAG Plan</text>
+    <text x="1140" y="686" class="sub-title">Hybrid workflow.json Workflows</text>
+    <text x="1140" y="706" class="sub-body">L1 / Cropped-Tool / Waypoint / Dialogue DAG</text>
 
     <rect x="1130" y="730" width="300" height="50" rx="8" fill="#ffffff" stroke="#e9d5ff" stroke-width="1"/>
     <text x="1140" y="749" class="sub-title">.zip AST-Audited Plugins &amp; Hub</text>
@@ -320,9 +320,9 @@
   <!-- Local Skill Library -> Robot Runtime ToolRegistry -->
   <line x1="1112" y1="748" x2="1056" y2="748" stroke="#7c3aed" stroke-width="2" marker-end="url(#arr-purple)"/>
   <text x="1084" y="739" text-anchor="middle" class="arrow-lbl-purple">Load</text>
-  <!-- Hardware Adapter -> Skill Library (Future Teach / Capture) -->
-  <path d="M 1056 836 L 1280 836 L 1280 796" fill="none" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arr-purple)"/>
-  <text x="1192" y="828" text-anchor="middle" class="arrow-lbl-purple">Teach / Capture (Extensible)</text>
+  <!-- Hardware Adapter -> Skill Library (L1/L2 Kinesthetic Teaching & Visual Anchors) -->
+  <path d="M 1056 836 L 1280 836 L 1280 796" fill="none" stroke="#7c3aed" stroke-width="2" marker-end="url(#arr-purple)"/>
+  <text x="1192" y="828" text-anchor="middle" class="arrow-lbl-purple">L1/L2 Teach Capture · Visual Anchors</text>
 
   <!-- 4. Red Safety Stop & Hard Interlock Rail (Zero Crossings) -->
   <!-- Voice Channel -> SafetySupervisor (Far Left Outer Rail x=26) -->

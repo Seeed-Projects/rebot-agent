@@ -56,6 +56,12 @@ _NON_STOP_CONTEXT_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+# Phrases during kinesthetic teaching that mean "finish and save the teaching session" rather than aborting
+_TEACH_FINISH_STOP_RE = re.compile(
+    r"(停止示教|结束示教|停止录制|结束录制|停止教学|结束教学|stop\s+teach(?:ing)?|stop\s+record(?:ing)?|finish\s+teach(?:ing)?)",
+    flags=re.IGNORECASE,
+)
+
 _PUNCT_RE = re.compile(r"[\s。，、！？!?,.;:：；'\"“”‘’()（）\[\]【】~～\-—…]+")
 _TRAILING_PARTICLES_RE = re.compile(r"(?:啊|呀|吧|啦|呢|嘛|哦|哈|咯)+$")
 
@@ -79,6 +85,7 @@ def classify_stop_intent(
     *,
     extra_soft_stop_keywords: Iterable[str] | None = None,
     pending_confirm: bool = False,
+    teach_mode: bool = False,
 ) -> StopIntent:
     """Classify deterministic zero-LLM stop intents while avoiding false positives like '回到停靠位'."""
     if not text or not text.strip():
@@ -88,13 +95,17 @@ def classify_stop_intent(
     norm = normalize_stop_text(text)
     compact = _TRAILING_PARTICLES_RE.sub("", _compact_cjk(text))
 
-    # Tier-1: Emergency stop (fail-safe; always highest priority)
+    # Tier-1: Emergency stop (fail-safe; always highest priority, even during kinesthetic teaching!)
     for kw in ESTOP_KEYWORDS:
         if kw.isascii():
             if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", low):
                 return "estop"
         elif kw in low or kw in compact:
             return "estop"
+
+    # Guard: during active teaching, "停止示教 / 结束录制" finishes & compiles the skill instead of soft-stopping
+    if teach_mode and (_TEACH_FINISH_STOP_RE.search(low) or _TEACH_FINISH_STOP_RE.search(compact)):
+        return None
 
     # Guard: if user is answering a high-risk confirmation prompt with just "取消", let confirmation flow handle it
     if pending_confirm and compact in ("取消", "cancel"):

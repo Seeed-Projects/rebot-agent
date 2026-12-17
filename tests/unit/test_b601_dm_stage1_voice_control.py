@@ -52,8 +52,17 @@ class _FakeJointGroup:
         self.last_vlim = vlim.copy() if vlim is not None else None
         self._parent.apply_arm_cmd(pos, vlim)
 
-    def send_mit(self, pos: np.ndarray, **_kwargs: Any) -> None:
-        self._parent.apply_gripper_cmd(float(pos[0]))
+    def send_mit(self, pos: np.ndarray, **kwargs: Any) -> None:
+        if self.name == "arm":
+            kp = kwargs.get("kp")
+            if kp is None or float(np.max(np.asarray(kp, dtype=np.float64))) > 10.0:
+                vel = kwargs.get("vel")
+                vlim_obs = np.abs(np.asarray(vel, dtype=np.float64)) if vel is not None else None
+                self._parent.apply_arm_cmd(pos, vlim_obs)
+        else:
+            kp = kwargs.get("kp")
+            if kp is None or float(np.max(np.asarray(kp, dtype=np.float64))) > 0.1:
+                self._parent.apply_gripper_cmd(float(pos[0]))
 
 
 class _FakeRebotArmSDK:
@@ -322,7 +331,7 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
     assert rt.robot.is_peripheral_installed("gripper") is True
     assert rt.robot.is_peripheral_installed("obstacle_sensor") is False
 
-    # Hardware mode MUST expose ONLY the 15 real consolidated tools and ZERO simulation/fake tools!
+    # Hardware mode MUST expose ONLY the 18 real consolidated tools and ZERO simulation/fake tools!
     hw_tools = {s.name for s in rt.tool_registry.list_specs(enabled_only=True, mcp_only=True)}
     assert hw_tools == {
         "arm_control",
@@ -334,6 +343,9 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
         "vision_segment",
         "track_visual_target",
         "tracking_control",
+        "replay_learned_skill",
+        "teach_skill",
+        "drag_mode",
         "robot_state",
         "camera_capture",
         "task_control",

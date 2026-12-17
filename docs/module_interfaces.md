@@ -365,6 +365,9 @@ class CalibrationService:
 | `calibration.capture_progress` / `calibration.activated` | `CalibrationService` | 50 | `session_id`, `progress`, `calibration_version` |
 | `voice.barge_in` / `voice.hardware_state` / `voice.doa_updated` / `voice.wake_word_detected` / `voice.turn_completed` | `VoicePipeline` / `HardwareAudioController` | 55–85 | `state`, `current_rms`, `doa_deg`, `wake_word`, `score`, `transcript`, `reply`, `first_voice_response_ms` |
 | `agent.subagent_started` / `agent.subagent_progress` / `agent.subagent_completed` / `agent.subagent_failed` / `agent.subagent_cancelled` | `SubagentManager` | 60–80 | `job_id`, `parent_session_id`, `harness_id`, `goal`, `state`, `step_count`, `current_phase`, `last_tool`, `final_summary`, `error`, `job` |
+| `safety.teach_mode_changed` | `SafetySupervisor` | 85 | `active`, `reason`, `state` |
+| `drag_mode.changed` | `drag_mode_tool` | 80 | `active`, `paused`, `action`, `payload_kg`, `is_holding_object`, `gripper_compliant`, `elapsed_sec`, `timeout_sec` |
+| `teaching.started` / `teaching.progress` / `teaching.paused` / `teaching.resumed` / `teaching.step_marked` / `teaching.anchor_marked` / `teaching.skill_saved` / `teaching.cancelled` | `TeachSessionManager` | 40–95 | `session_id`, `goal`, `keep_voice_awake`, `skill`, `teaching` |
 
 ### 3.10 三层协同双循环接口契约 (`src/rebot_agent/agent/subagent.py` & `src/rebot_agent/core/stop_keywords.py`)
 - **`classify_stop_intent(text, *, extra_soft_stop_keywords=None, pending_confirm=False) -> Literal["estop", "soft_stop"] | None`**：零 LLM 归一化停机分类器（去标点与语气词、英文词边界、排除“停靠/不要停”等误伤），由 `voice/audio_io.py`、`voice/pipeline.py`、`channels/voice_channel.py`、`agent/gateway.py` 共享。
@@ -375,6 +378,25 @@ class CalibrationService:
   - `cancel(*, job_id=None, reason, stop_robot=True) -> dict`（`adapter.interrupt` + 取消协程 + 停稳确认）
 - **`ForegroundSubagentToolset`**（本地注入 Layer 1 `PydanticAIAdapter`，严禁污染 `robot_runtime/`）：暴露 `subagent_control(action="dispatch|status|steer|cancel", goal=..., hint=..., max_steps=..., replace_active=True)`。
 - **`AgentAdapter.stream_turn(...)` 可选扩展参数**：`max_steps`, `timeout_sec`, `allowed_tools`, `extra_toolsets`, `capability_preference` (`"chat"` | `"planning"`), `model_override`。`PydanticAIAdapter.interrupt(session_id)` 通过 `CancellationToken` + 已注册的 `_active_tasks[session_id]` 实现毫秒级真中断。
+
+### 3.11 拖动示教（L1/L2）、技能优化、不限时自由拖拽与夹爪实时力控契约 (`robot_runtime/teaching/`、`tools/{teach_tools,drag_tools}.py`、`skills/builtin/{learned_replay,gripper}.py`)
+- **`RobotAdapter` 混合控制、重力补偿、重物负载与夹爪力控扩展钩子**：
+  - 模式与示教钩子：`arm_control_mode`、`is_gravity_comp_active`、`is_gripper_compliant`、`gravity_comp_payload_kg`、`transport_config()`；
+  - 停靠位安全切模式：`prepare_mit_mode_at_park()`、`restore_configured_arm_mode_at_park()`（仅允许在 `park` `[0,0,0,0,0,0]` 折叠态切换 `POS_VEL ↔ MIT`，内部通过 `_mode_io_lock` 隔离 200Hz 总线心跳、仅逐臂关节失能切换、强制 `enable()` 并核验 `status_code != 0`，不动夹爪 `0x07`）；
+  - 重力补偿与重物称重：`enter_gravity_compensation(kp, kd, tau_scale, transition_duration, park_first=True, payload_kg=0.0, keep_gripper_locked=False)`、`pause_gravity_compensation()`、`resume_gravity_compensation()`、`exit_gravity_compensation()`、`release_gripper_compliant()`、`set_gravity_comp_payload(payload_kg, ...)`、`estimate_payload_kg(apply_compensation=True, resume_after=True)`（仅允许通过 `SafetySupervisor.enter_teach_mode()` / `exit_teach_mode()` 进入/退出）；松爪/开爪/退出/急停自动将负载补偿清零防上飘；
+  - 夹爪实时力控：`set_gripper(open_ratio, *, target_object_id=None, max_torque_nm=None)`（200Hz MIT 位置前导限幅 + 速度斜坡 + 实测温度线性降额 + 45s 无人看守兜底降额 + `0x07` 失能自愈）。
+- **`SafetySupervisor` 示教/拖拽与夹爪力矩门禁**：
+  - `is_teach_mode`、`enter_teach_mode(reason, ..., park_first=True, payload_kg=0.0, keep_gripper_locked=False)`、`exit_teach_mode(reason)`；
+  - `MotionGuard` 在示教/拖拽期间硬阻断一切自动臂体运动，仅放行 `metadata.allow_in_teach_mode == True` 的 `SET_GRIPPER`，并对所有 `SET_GRIPPER` 指令强制校验 `max_torque_nm <= gripper_max_safe_torque_nm`（默认 `2.20 Nm`）；60Hz 急停、动态载荷感知碰撞阈值与关节硬限位保持最高优监控。
+- **`TeachSessionManager`（归属 `RobotRuntime.teaching`）与 `TrajectoryOptimizer`**：
+  - 录制与局部重教：`start_session`、`control_gripper`、`mark_step`、`mark_visual_anchor`、`add_wait`、`pause_session`、`resume_session`、`start_segment_reteach`、`finish_session`、`cancel_session`、`record_mock_drag`（仅仿真）、`status_snapshot`；
+  - 优化微调与回滚：`TrajectoryOptimizer.optimize_skill(...)`（RDP 保形抽稀 + Minimum-Jerk 转移段重规划）、`refine_skill(...)`（段级 XYZ/Yaw 偏置、调速、等待、L2 开关、`grip_force` 力控档位、删冗余段、追加触发语）、`rollback_skill(...)`（基于 `revisions/` 版本快照一键回滚）。
+- **MCP、Layer 1 直通与内置技能契约**：
+  - 原生工具 `teach_skill(action="start|status|gripper|mark_step|mark_anchor|mark_landmark|stage_approach|begin_tool_step|end_tool_step|insert_tool_step|add_wait|pause|resume|re_teach_segment|finish|cancel|optimize|refine|rollback_refine", ...)`、`drag_mode(...)`（无超时限制）、`landmark_manage(action="mark|stage_approach|set_approach|list|get|delete", ...)`（零运动副作用，Layer 1 前台白名单直通）与 `skill_manage(action="list|load|read_resource|run_workflow|save_workflow|delete", ...)`；
+  - 内置技能 `arm.control(action="goto_landmark", skill_name=..., landmark=..., landmark_phase=...)`、`timing.wait`（MCP `wait_for`，50ms 级可取消等待）、`gripper.control`（`soft|normal|firm` 力控）与 `learned.replay`（支持 `segment_ids` 分片回放、`preserve_gripper_state`、`handover_clearance_z_m` 与仿真/真机隔离）；
+  - `SkillLandmarkManager`（归属 `RobotRuntime.landmarks`）：管理 `<skill_dir>/landmarks.json` 与临时 `<data_dir>/landmarks_draft.yaml`，支持 `stage_approach_from_robot`、`capture_from_robot`、`upsert_skill_landmark`、`resolve`、`absorb_draft_into_skill`；
+  - `TaskExecutor.set_native_tool_bridge(spec_resolver, invoker)`：无反向导入地将只读/感知原生工具（`vision_detect`、`vision_segment`、`camera_capture`、`landmark_manage`、`robot_state`）安全桥接至 `workflow.json` DAG，并严格拦截控制/元工具（`plan_execute`/`drag_mode`/`teach_skill`/`reset_safety` 等）；
+  - MCP 资源新增 `robot://landmarks` 与 `/runtime/landmarks`，Layer 1 语音快路径支持「开启打点示教」「记住这里叫 XX」「记进出预备点」「准备调用 XX 抓 YY / 夹好了继续」零延迟分流。
 
 ---
 

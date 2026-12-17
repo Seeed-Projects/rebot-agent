@@ -14,6 +14,7 @@ import logging
 import re
 import shutil
 import threading
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,7 @@ import yaml
 from rebot_agent.core.config import AppConfig
 from rebot_agent.core.event_bus import EventBus
 from rebot_agent.planner.plan_schema import FailureAction, PlanStep, TaskPlan
+from rebot_agent.planner.reference_resolver import collect_references, validate_reference_syntax
 from rebot_agent.robot_runtime.skills.loader import load_self_contained_skill
 from rebot_agent.robot_runtime.skills.models import (
     SkillCatalogItem,
@@ -39,9 +41,65 @@ logger = logging.getLogger("rebot_agent.robot_runtime.skills")
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
 _SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
-_INTERNAL_RESOURCE_DIRS = frozenset({"__pycache__", "motions", "assets", "scripts", "models"})
+_INTERNAL_RESOURCE_DIRS = frozenset({"__pycache__", "motions", "assets", "scripts", "models", "keyframes"})
 _BLOCKED_RESOURCE_SUFFIXES = frozenset({".py", ".pyc", ".pyo", ".so", ".onnx", ".pt", ".bin", ".zip"})
 _PACKAGE_BUILTIN_SKILLS_DIR = Path(__file__).resolve().parents[4] / "skills" / "builtin"
+
+
+_FORBIDDEN_WORKFLOW_TOOLS = frozenset(
+    {
+        "plan_execute",
+        "runtime.plan_execute",
+        "drag_mode",
+        "runtime.drag_mode",
+        "teach_skill",
+        "runtime.teach_skill",
+        "reset_safety",
+        "runtime.reset_safety",
+        "emergency_stop",
+        "runtime.emergency_stop",
+        "soft_stop",
+        "runtime.soft_stop",
+        "skill_manage",
+        "runtime.skill_manage",
+    }
+)
+
+
+def _load_skill_landmarks_summary(skill_dir: Path) -> list[dict[str, Any]]:
+    lm_file = skill_dir / "landmarks.json"
+    if not lm_file.is_file():
+        return []
+    try:
+        raw = json.loads(lm_file.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    items = raw.get("landmarks") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        p = item.get("ee_pose_base_link") or {}
+        out.append(
+            {
+                "landmark_id": str(item.get("landmark_id") or ""),
+                "name": str(item.get("name") or ""),
+                "aliases": [str(a) for a in (item.get("aliases") or []) if str(a).strip()],
+                "kind": str(item.get("kind") or "pose"),
+                "recorded_mode": str(item.get("recorded_mode") or ""),
+                "arm_build": str(item.get("arm_build") or ""),
+                "has_approach_joints": bool(item.get("approach_joints_rad")),
+                "approach_offset_m": list(item.get("approach_offset_m") or [0.0, 0.0, 0.0]),
+                "ee_xyz_m": [
+                    round(float(p.get("x", 0.0)), 4),
+                    round(float(p.get("y", 0.0)), 4),
+                    round(float(p.get("z", 0.0)), 4),
+                ],
+                "gripper_open_ratio": round(float(item.get("gripper_open_ratio", 1.0)), 3),
+                "notes": str(item.get("notes") or ""),
+            }
+        )
+    return out
 
 
 def _is_exposed_resource(skill_dir: Path, candidate: Path) -> bool:
@@ -220,6 +278,9 @@ class SkillManager:
         description = str(meta.get("description") or f"Skill '{name}'").strip()
         version = str(meta.get("version") or "0.1.0")
         tags = [str(t) for t in (meta.get("tags") or [])]
+        trigger_phrases = [str(p).strip() for p in (meta.get("trigger_phrases") or []) if str(p).strip()]
+        parameters = dict(meta.get("parameters") or {}) if isinstance(meta.get("parameters"), dict) else {}
+        recorded_mode = str(meta.get("recorded_mode") or "").strip()
         required_tools = [str(t) for t in (meta.get("required_tools") or [])]
         required_hardware = [str(h) for h in (meta.get("required_hardware") or [])]
 
@@ -320,6 +381,8 @@ class SkillManager:
             if _is_exposed_resource(skill_dir, f):
                 resources.append(f.relative_to(skill_dir).as_posix())
 
+        landmarks_summary = _load_skill_landmarks_summary(skill_dir)
+
         return (
             SkillEntry(
                 name=name,
@@ -329,15 +392,20 @@ class SkillManager:
                 execution_type=execution_type,
                 status=status,
                 tags=tags,
+                trigger_phrases=trigger_phrases,
+                parameters=parameters,
+                recorded_mode=recorded_mode,
                 required_tools=required_tools,
                 required_hardware=required_hardware,
                 has_workflow=workflow is not None,
+                landmarks_count=len(landmarks_summary),
                 backed_tool_name=backed_tool_name,
                 backed_skill_id=backed_skill_id,
                 editable=(origin in ("custom", "learned")),
                 body=body,
                 path=str(skill_dir),
                 workflow=workflow,
+                landmarks=landmarks_summary,
                 resources=resources,
             ),
             backed_record,
@@ -478,6 +546,90 @@ class SkillManager:
             )
         return candidate.read_text(encoding="utf-8")
 
+    def load_learned_trajectory(self, skill_name: str) -> tuple[SkillEntry, dict[str, Any]]:
+        """Load the `trajectory.json` asset for a learned trajectory skill."""
+        entry = self.load_skill(skill_name)
+        if entry is None or not entry.path:
+            raise KeyError(f"Learned skill '{skill_name}' not found.")
+        traj_path = Path(entry.path) / "trajectory.json"
+        if not traj_path.is_file():
+            raise FileNotFoundError(f"Skill '{skill_name}' does not contain a trajectory.json file.")
+        raw = json.loads(traj_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Invalid trajectory.json format in skill '{skill_name}'.")
+        return entry, raw
+
+    def save_learned_trajectory(
+        self,
+        skill_name: str,
+        traj_payload: dict[str, Any],
+        *,
+        workflow_payload: dict[str, Any] | None = None,
+        skill_md_text: str | None = None,
+        notify: bool = True,
+    ) -> Path:
+        """Atomically persist updated learned skill assets (`trajectory.json`, `workflow.json`, `SKILL.md`)."""
+        entry = self.load_skill(skill_name)
+        if entry is None or not entry.path:
+            raise KeyError(f"Learned skill '{skill_name}' not found.")
+        base = Path(entry.path)
+        if not base.is_dir():
+            raise FileNotFoundError(f"Learned skill directory missing: {base}")
+
+        def _atomic_write(path: Path, text: str) -> None:
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            tmp.replace(path)
+
+        traj_path = base / "trajectory.json"
+        _atomic_write(traj_path, json.dumps(traj_payload, ensure_ascii=False, indent=2))
+        if workflow_payload is not None:
+            _atomic_write(base / "workflow.json", json.dumps(workflow_payload, ensure_ascii=False, indent=2))
+        if skill_md_text is not None:
+            _atomic_write(base / "SKILL.md", skill_md_text)
+
+        self.refresh(notify=notify)
+        return traj_path
+
+    def list_learned_revisions(self, skill_name: str) -> list[dict[str, Any]]:
+        """List saved rollback revision records for a learned trajectory skill."""
+        _entry, raw = self.load_learned_trajectory(skill_name)
+        hist = raw.get("refinement_history")
+        return [dict(item) for item in hist if isinstance(item, dict)] if isinstance(hist, list) else []
+
+    def resolve_keyframe_path(self, skill_name: str, filename: str) -> Path:
+        """Safely resolve a JPEG keyframe inside `<skill_dir>/keyframes/` (blocks traversal)."""
+        entry = self.load_skill(skill_name)
+        if entry is None or not entry.path:
+            raise KeyError(f"Skill '{skill_name}' not found.")
+        kf_base = (Path(entry.path) / "keyframes").resolve()
+        candidate = (kf_base / filename).resolve()
+        if kf_base not in candidate.parents or not candidate.is_file():
+            raise FileNotFoundError(f"Keyframe '{filename}' not found in skill '{skill_name}'.")
+        if candidate.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+            raise ValueError(f"Unsupported keyframe image type: '{filename}'.")
+        return candidate
+
+    def match_learned_skill_by_text(self, utterance: str) -> SkillCatalogItem | None:
+        """Match an active learned/custom skill against natural language via trigger phrases or name."""
+        text = (utterance or "").strip().lower()
+        if not text:
+            return None
+        best: tuple[int, SkillCatalogItem] | None = None
+        for item in self.get_catalog(enabled_only=True):
+            if item.origin not in ("learned", "custom") and item.execution_type != "learned_trajectory":
+                continue
+            score = 0
+            if item.name.lower() in text:
+                score = max(score, len(item.name) + 10)
+            for phrase in item.trigger_phrases:
+                p = phrase.strip().lower()
+                if p and len(p) >= 2 and p in text:
+                    score = max(score, len(p) + 6)
+            if score > 0 and (best is None or score > best[0]):
+                best = (score, item)
+        return best[1] if best is not None else None
+
     def save_doc_skill(
         self,
         *,
@@ -486,6 +638,9 @@ class SkillManager:
         body: str,
         version: str = "0.1.0",
         tags: list[str] | None = None,
+        trigger_phrases: list[str] | None = None,
+        parameters: dict[str, Any] | None = None,
+        recorded_mode: str = "",
         required_tools: list[str] | None = None,
         required_hardware: list[str] | None = None,
         workflow: dict[str, Any] | None = None,
@@ -499,7 +654,7 @@ class SkillManager:
         dest = parent / clean
         dest.mkdir(parents=True, exist_ok=True)
 
-        frontmatter = {
+        frontmatter: dict[str, Any] = {
             "name": clean,
             "description": description.strip(),
             "version": version.strip() or "0.1.0",
@@ -509,6 +664,13 @@ class SkillManager:
             "required_hardware": list(required_hardware or []),
             "status": "active",
         }
+        if trigger_phrases:
+            frontmatter["trigger_phrases"] = [str(p).strip() for p in trigger_phrases if str(p).strip()]
+        if parameters:
+            frontmatter["parameters"] = dict(parameters)
+        if recorded_mode:
+            frontmatter["recorded_mode"] = recorded_mode
+
         md_content = (
             "---\n"
             + yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False).strip()
@@ -527,6 +689,134 @@ class SkillManager:
         loaded = self.load_skill(clean)
         assert loaded is not None
         return loaded
+
+    def validate_workflow_draft(
+        self,
+        workflow: dict[str, Any],
+        *,
+        skill_name: str,
+        candidate_landmarks: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Static structural validation for a hybrid workflow draft (Scene D).
+
+        Hard `errors` block saving (cycles, missing step_ids, invalid `$ref`, forbidden meta-tools).
+        Soft `pending_tools` and `missing_landmarks` allow saving so users can register future tools
+        or mark missing landmarks afterwards; `PlanValidator` still fails closed at execution time.
+        """
+        errors: list[str] = []
+        pending_tools: list[str] = []
+        missing_landmarks: list[str] = []
+        required_tools: list[str] = []
+
+        raw_steps = workflow.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            return {
+                "valid": False,
+                "errors": ["workflow.steps 必须是非空步骤列表。"],
+                "pending_tools": [],
+                "missing_landmarks": [],
+                "required_tools": [],
+            }
+
+        step_ids: dict[str, dict[str, Any]] = {}
+        alias_map: dict[str, str] = {}
+        for idx, st in enumerate(raw_steps, start=1):
+            if not isinstance(st, dict):
+                errors.append(f"第 {idx} 步格式无效（必须为 JSON 对象）。")
+                continue
+            sid = str(st.get("step_id") or st.get("id") or f"wf_s{idx}").strip()
+            if not sid:
+                errors.append(f"第 {idx} 步缺少 step_id。")
+                continue
+            if sid in step_ids:
+                errors.append(f"存在重复的 step_id: '{sid}'。")
+            step_ids[sid] = st
+            save_as = str(st.get("save_as") or "").strip()
+            if save_as:
+                alias_map[save_as] = sid
+
+        # Kahn's DAG acyclicity & dependency validation
+        in_degree = {sid: 0 for sid in step_ids}
+        adj: dict[str, list[str]] = {sid: [] for sid in step_ids}
+        for sid, st in step_ids.items():
+            for dep in st.get("depends_on") or []:
+                dep_s = str(dep).strip()
+                if dep_s not in step_ids:
+                    errors.append(f"步骤 '{sid}' 依赖了不存在的前置步骤 '{dep_s}'。")
+                else:
+                    adj[dep_s].append(sid)
+                    in_degree[sid] += 1
+
+        q = deque([sid for sid, deg in in_degree.items() if deg == 0])
+        visited = 0
+        while q:
+            cur = q.popleft()
+            visited += 1
+            for nxt in adj[cur]:
+                in_degree[nxt] -= 1
+                if in_degree[nxt] == 0:
+                    q.append(nxt)
+        if visited != len(step_ids):
+            errors.append("工作流依赖图存在环路（DAG cycle）。")
+
+        # Known landmarks for this skill (existing + candidate draft landmarks to absorb)
+        known_lm_keys: set[str] = {k.strip().lower() for k in (candidate_landmarks or []) if str(k).strip()}
+        existing_entry = self.load_skill(skill_name)
+        if existing_entry is not None:
+            for lm in existing_entry.landmarks:
+                for key_f in (lm.get("landmark_id"), lm.get("name"), *(lm.get("aliases") or [])):
+                    if key_f and str(key_f).strip():
+                        known_lm_keys.add(str(key_f).strip().lower())
+
+        for sid, st in step_ids.items():
+            tool_raw = str(st.get("skill_id") or st.get("tool") or "").strip()
+            if not tool_raw:
+                errors.append(f"步骤 '{sid}' 缺少 skill_id / tool。")
+                continue
+            if tool_raw in _FORBIDDEN_WORKFLOW_TOOLS:
+                errors.append(f"步骤 '{sid}' 禁止在工作流内嵌套调用控制/元工具 '{tool_raw}'。")
+                continue
+
+            reg = self._tool_registry.get(tool_raw)
+            if reg is None:
+                canon = self._tool_registry.resolve_canonical_skill_id(tool_raw)
+                reg = self._tool_registry.get(canon)
+            if reg is None:
+                if tool_raw not in pending_tools:
+                    pending_tools.append(tool_raw)
+                if tool_raw not in required_tools:
+                    required_tools.append(tool_raw)
+            else:
+                if reg.spec.name not in required_tools:
+                    required_tools.append(reg.spec.name)
+
+            params = st.get("params") or st.get("args") or {}
+            if isinstance(params, dict):
+                for ref_expr in collect_references(params):
+                    ok_ref, ref_msg = validate_reference_syntax(ref_expr)
+                    if not ok_ref:
+                        errors.append(f"步骤 '{sid}' 引用语法错误：{ref_msg}")
+                        continue
+                    src = ref_expr.split(".")[1] if ref_expr.startswith("$steps.") else alias_map.get(ref_expr.split(".")[0], ref_expr.split(".")[0])
+                    if src not in step_ids:
+                        errors.append(f"步骤 '{sid}' 引用了未知前置步骤/别名 '{src}'（{ref_expr}）。")
+
+                # Check landmark references for arm.control / arm_control(action="goto_landmark")
+                if tool_raw in ("arm.control", "arm_control") and str(params.get("action") or "") == "goto_landmark":
+                    lm_ref = str(params.get("landmark") or "").strip()
+                    ref_skill = str(params.get("skill_name") or "").strip()
+                    if lm_ref and not (lm_ref.startswith("{{") and lm_ref.endswith("}}")):
+                        if not ref_skill or ref_skill == skill_name:
+                            if lm_ref.lower() not in known_lm_keys and lm_ref not in missing_landmarks:
+                                missing_landmarks.append(lm_ref)
+
+        return {
+            "valid": len(errors) == 0,
+            "errors": errors,
+            "pending_tools": pending_tools,
+            "missing_landmarks": missing_landmarks,
+            "required_tools": required_tools,
+        }
 
     def delete_doc_skill(self, name: str) -> bool:
         entry = self.load_skill(name)
@@ -594,12 +884,21 @@ class SkillManager:
                 on_fail = FailureAction(on_fail_raw)
             except ValueError:
                 on_fail = FailureAction.REPERCEIVE_AND_REPLAN
+            step_skill_id = str(sub.get("skill_id") or sub.get("tool") or "")
+            step_params = dict(sub.get("params") or sub.get("args") or {})
+            # Auto-bind skill-scoped landmarks when a workflow's goto_landmark step omits `skill_name`
+            if (
+                step_skill_id in ("arm.control", "arm_control")
+                and str(step_params.get("action") or "") == "goto_landmark"
+                and not str(step_params.get("skill_name") or "").strip()
+            ):
+                step_params["skill_name"] = entry.name
             steps.append(
                 PlanStep(
                     step_id=str(sub.get("step_id") or sub.get("id") or f"wf_s{idx}"),
                     title=str(sub.get("title") or sub.get("step_id") or f"Step {idx}"),
-                    skill_id=str(sub.get("skill_id") or sub.get("tool") or ""),
-                    params=dict(sub.get("params") or sub.get("args") or {}),
+                    skill_id=step_skill_id,
+                    params=step_params,
                     depends_on=[str(d) for d in (sub.get("depends_on") or [])],
                     save_as=sub.get("save_as"),
                     condition=sub.get("condition"),

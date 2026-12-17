@@ -78,7 +78,7 @@
 | `CalibrationTransform` | `version`, `camera_frame`, `base_frame`, `translation_m[3]`, `rotation_rpy_rad[3]`, `valid: bool` | `transform_to_base(pose)` 强制校验 `valid` 与 `calibration_version` |
 | `PerceivedObject` | `object_id`, `category`, `label`, `pose: Pose3D`, `dimensions_m[3]`, `mass_kg`, `confidence`, `graspable`, `fragile`, `zone: str \| None`, `sampled_at`, `ttl_sec=8.0` | 提供 `is_fresh(now_monotonic, max_age_sec)` |
 | `ArmState` | `joint_positions_rad[6]`, `joint_velocities_rad_s[6]`, `joint_torques_nm[6]`, `ee_pose: Pose3D`, `gripper_open_ratio`, `is_moving`, `controller_stopped`, `mode`, `sampled_at` | `SafetySupervisor` 停稳确认和碰撞力矩检测的直接依据 |
-| `GripperFeedback` | `open_ratio`, `contact_force_n`, `is_holding_detected`, `held_object_hint`, `sampled_at`, `source` | 独立于抓取技能回执的夹爪物理传感状态 |
+| `GripperFeedback` | `open_ratio`, `contact_force_n`, `is_holding_detected`, `held_object_hint`, `torque_nm`, `max_torque_nm`, `temperature_c`, `thermal_derated`, `sampled_at`, `source` | 独立于抓取技能回执的夹爪物理传感状态（含实时力矩、限幅上限与温控降额状态） |
 | `ObstacleInfo` | `obstacle_id`, `source`, `distance_m`, `direction_vec[3]`, `severity: "info"\|"warning"\|"critical"`, `sampled_at`, `ttl_sec=1.0` | 障碍物距离（≤0.30m 预警减速，≤0.15m 触发急停/故障停机） |
 | `HumanState` | `detected`, `hand_pose: Pose3D \| None`, `min_distance_m: float \| None`, `sampled_at` | 人手追踪目标与人机最小安全距离输入 |
 | `SensorHealth` | `sensor_id`, `status: "online"\|"degraded"\|"offline"`, `fps`, `last_heartbeat`, `error_message` | 传感器健康态（`offline` 触发安全保护） |
@@ -183,7 +183,7 @@ stateDiagram-v2
 ```
 
 ### 7.2 硬件运动模型 (`src/rebot_agent/hardware/base.py`)
-- **`MotionCommandType`**：`move_pose` | `move_joints` | `set_gripper` | `home` | `emotion` | `track_step`
+- **`MotionCommandType`**：`move_pose` | `move_joints` | `set_gripper` | `home` | `park` | `emotion` | `track_step` | `replay_trajectory`
 - **`MotionCommand`**：`command_type`, `target_pose: Pose3D | None`, `target_joints_rad: list[float] | None`, `gripper_open_ratio: float | None`, `speed_scale=1.0`, `estimated_payload_kg=0.0`, `requires_calibration_check=False`, `metadata`
 - **`MotionResult`**：`ok: bool`, `message`, `sdk_returned_at`, `first_motion_at`, `stopping_distance_mm`, `details`
 
@@ -237,4 +237,30 @@ stateDiagram-v2
 - **`SubagentState` (StrEnum)**：`IDLE | STARTING | RUNNING | STEERING | CANCELLING | SUCCEEDED | FAILED | CANCELLED | TIMED_OUT`
 - **`SubagentStepTrace`**：`seq`, `tool_call_id`, `tool_name`, `args`, `result`, `summary`, `status` (`running | success | failed`), `started_at`, `finished_at`, `duration_ms`
 - **`SubagentJob`**：`job_id`, `parent_session_id`, `worker_session_id`, `harness_id`, `goal`, `channel`, `state: SubagentState`, `current_phase`, `step_count`, `max_steps`, `timeout_sec`, `steps: list[SubagentStepTrace]`, `pending_hints: list[str]`, `active_robot_task_id`, `control_mode`, `needs_confirmation`, `confirmation_prompt`, `needs_clarification`, `final_summary`, `error`, `adapter_meta`, `started_at_wall`, `started_at_mono`, `updated_at_wall`, `finished_at_wall`, `elapsed_sec`
-- **`AgentTurnResult` 增量字段**（向后兼容默认值 `None`）：`subagent_job_id: str | None = None`、`subagent: dict[str, Any] | None = None`、`control_mode` 新增 `"subagent"`。
+- **`AgentTurnResult` 增量字段**（向后兼容默认值 `None`）：`subagent_job_id: str | None = None`、`subagent: dict[str, Any] | None = None`、`control_mode` 新增 `"subagent"` 与 `"teaching"`。
+
+---
+
+## 11. 拖动示教与习得技能数据模型 (`src/rebot_agent/robot_runtime/teaching/models.py`)
+
+- **`TeachSessionState` (StrEnum)**：`IDLE | RECORDING | PAUSED | COMPILING | FAILED`
+- **`TeachSampleFrame`**：`t_sec`（单调相对秒）、`joints_rad[6]`、`ee_pose_xyz[3]`、`ee_pose_rpy[3]`、`gripper_open_ratio`、`gripper_holding`、`joint_torques_nm[6]`
+- **`TeachEvent`**：`t_sec`、`kind`（`gripper | annotation | explicit_wait | keyframe | visual_anchor | landmark_mark | tool_block_start | tool_block_end | tool_step | pause | resume`）、`label`、`payload`
+- **`VisualAnchorSpec`**：L2 前景隔离视觉锚点（`anchor_id`、`role`、`target_segment_ids`、`alignment_strategy`、`target_query`/`target_label`、`ref_bbox_norm`、`ref_fg_polygon_norm`、`ref_hsv_hist`、`ref_image_rel_path`、`ref_joints_rad`、`anchor_quality`、`max_correction_xy_m`/`z_m`/`yaw_deg`、`on_align_failure`）
+- **`PostVerifySpec`**：动作后真实传感闭环验收契约（`check_gripper_holding`、`expected_open_ratio`、`ref_post_image_rel_path`、`verify_prompt`）
+- **`RefinementRecord`**：可回滚优化/微调/单段重教历史条目（`revision_id`、`op_kind`、`summary`、`patch`、`backup_rel_path`）
+- **`KeyframeAnchor`**：`keyframe_id`、`t_sec`、`trigger`、`image_rel_path`（`keyframes/*.jpg`）、`joints_rad`、`ee_pose_base_link`、`gripper_open_ratio`、`calibration_version`、`visual_anchor`（序列化 `VisualAnchorSpec`）
+- **`LearnedSegment`**：`segment_id`、`kind`（`motion | gripper | wait | tool_call | landmark_move`）、`segment_role`（`transit | interaction | gripper | wait | tool_call | landmark`）、`title`、`frame_start`/`frame_end`、`speed_scale_override`、`gripper_action`/`target_open_ratio`、`duration_sec`/`param_name`、`tool_name`/`tool_params`/`param_bindings`/`preserve_gripper_state`、`landmark_id`/`landmark_name`/`landmark_phase`、`anchor_id`、`cartesian_bias_m`、`yaw_bias_deg`、`verify_spec`、`annotation`、`keyframe_ids`
+- **`LearnedTrajectoryV1`**：落盘至 `data/skills/learned/<slug>/trajectory.json`（兼容 v1.0 / v1.1），含 `recorded_mode`、`arm_build`、`teach_mode`（`auto | trajectory | waypoint`）、`fps`、`start_joints_rad`、`end_joints_rad`、`wait_parameters`、`segments`、`frames_encoded`、`keyframes`、`visual_alignment_mode`（`auto | required | off`）、`verify_mode`、`default_speed_scale`、`refinement_history`、`safety_check`
+- **`TeachSessionSnapshot`**：`active`、`session_id`、`state`、`mode`（`new_skill | re_teach_segment`）、`teach_mode`（`auto | trajectory | waypoint`）、`target_skill_name`、`target_segment_id`、`goal`、`suggested_name`、`elapsed_sec`、`sample_count`、`events_count`、`keyframes_count`、`anchors_count`、`landmarks_count`、`tool_steps_count`、`active_tool_block`、`has_staged_approach`、`gripper_open_ratio`、`gripper_compliant`、`arm_control_mode`、`gravity_comp_active`、`last_event`、`recent_annotations`、`last_saved_skill`、`error`
+- **`CompiledLearnedSkill`**：`compiled_style`（`l1_trajectory | hybrid_trajectory_tools | hybrid_waypoint_tools`）、`tool_call_segments`、`landmark_segments`、`landmarks_saved`、`workflow_steps_count`、`pending_tools: list[str]` 等编译回执字段
+
+---
+
+## 12. 技能内空间地标数据模型 (`src/rebot_agent/robot_runtime/landmarks.py`)
+
+- **`SpatialLandmark`**：随对应技能独立存放在 `<skill_dir>/landmarks.json`（或非示教期暂存 `<data_dir>/landmarks_draft.yaml`），严禁跨技能串联覆盖：
+  - 身份与分类：`landmark_id`（ASCII slug）、`name`、`aliases: list[str]`、`kind`（`pose | place_zone | recess_target | press_target | grasp_point | waypoint`）
+  - 精确 6-DoF 目标位姿：`joints_rad: list[float]`、`ee_pose_base_link: {x, y, z, roll, pitch, yaw}`（`base_link` 米/弧度）、`gripper_open_ratio`
+  - 无碰撞安全进出预备位：`approach_joints_rad` / `approach_ee_pose_base_link`（实录双点优先）、`approach_offset_m`（开放桌面类 `place_zone`/`grasp_point` 默认 `[0, 0, 0.08]`，凹槽/按钮类 `recess_target`/`press_target` 默认 `[0, 0, 0]` 防碰撞顶盖）、`retract_offset_m`
+  - Hard Invariant #8 诚实隔离字段：`recorded_mode`（`hardware | simulation`）、`arm_build`（`dm | rs | sim`）、`recorded_adapter`、`calibration_version`、`captured_while_moving`、`notes`、`created_at_wall`、`updated_at_wall`

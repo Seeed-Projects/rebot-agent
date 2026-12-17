@@ -29,6 +29,7 @@ class MotionGuard:
         motion_blocked: bool,
         motion_block_reason: str = "",
         is_simulation: bool = True,
+        teach_mode: bool = False,
     ) -> SafetyVerdict:
         # 1. Fail-closed on unknown/fault/estop/booting state
         if safety_state not in (SafetyState.SAFE_IDLE, SafetyState.SAFE_ACTIVE, SafetyState.WARNING):
@@ -45,6 +46,22 @@ class MotionGuard:
                 state=safety_state,
                 reason=motion_block_reason or "Motion resource is blocked pending settling/recovery.",
             )
+
+        # 2.5 Kinesthetic teaching mode gate: block ALL autonomous arm motion; allow explicit teach gripper toggle
+        if teach_mode:
+            allow_teach_gripper = (
+                cmd.command_type == MotionCommandType.SET_GRIPPER
+                and bool((cmd.metadata or {}).get("allow_in_teach_mode", False))
+            )
+            if not allow_teach_gripper:
+                return SafetyVerdict(
+                    allowed=False,
+                    state=safety_state,
+                    reason=(
+                        "Robot is in kinesthetic teaching mode; autonomous arm motion is blocked "
+                        "until teaching finishes or is cancelled."
+                    ),
+                )
 
         # 3. Safety monitor liveness check
         if monitor_heartbeat_age_sec > self._config.safety.watchdog_timeout_sec:
@@ -169,6 +186,21 @@ class MotionGuard:
                             f"[{limits.joint_min_rad[idx]}, {limits.joint_max_rad[idx]}]."
                         ),
                     )
+
+        # 9.5 Gripper torque safety ceiling check
+        if cmd.command_type == MotionCommandType.SET_GRIPPER and cmd.gripper_max_torque_nm is not None:
+            raw_ceil = (self._config.hardware.transport or {}).get("gripper_max_safe_torque_nm", 2.20)
+            max_safe_grip = max(0.15, float(raw_ceil))
+            req_torque = float(cmd.gripper_max_torque_nm)
+            if not math.isfinite(req_torque) or req_torque < 0.10 or req_torque > max_safe_grip + 1e-6:
+                return SafetyVerdict(
+                    allowed=False,
+                    state=safety_state,
+                    reason=(
+                        f"Gripper max torque {req_torque:.2f}Nm outside safe range "
+                        f"[0.10, {max_safe_grip:.2f}]Nm."
+                    ),
+                )
 
         # 10. Human minimum safety clearance check (skip for pure gripper open)
         if (

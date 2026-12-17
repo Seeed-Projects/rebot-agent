@@ -425,3 +425,94 @@ async def test_interaction_get_sound_direction_and_turn_to_speaker_look_forward(
         assert arm.joint_positions_rad[2] == pytest.approx(-1.00, abs=0.05)
     finally:
         await rt.stop()
+
+
+def test_ibvs_speed_scale_gain_scheduling_and_j1_free_nullspace() -> None:
+    """Verify speed-tier gain scheduling matches camera_holder presets and J1-free nullspace
+    prevents azimuth drift after DoA turns while actively unwinding twisted wrist J5.
+    """
+    p_slow = IBVSParams.for_speed_scale(0.30, distance_keeping=True)
+    assert p_slow.k_yaw == pytest.approx(0.90)
+    assert p_slow.k_pitch == pytest.approx(0.90)
+    assert p_slow.k_scale == pytest.approx(0.45)
+    assert p_slow.ff_gain == pytest.approx(0.0)
+    assert p_slow.pred_s == pytest.approx(0.0)
+    assert p_slow.cmd_tau_s == pytest.approx(0.14)
+
+    p_med = IBVSParams.for_speed_scale(0.55, distance_keeping=True)
+    assert p_med.k_yaw == pytest.approx(1.30)
+    assert p_med.ff_gain == pytest.approx(0.20)
+    assert p_med.pred_s == pytest.approx(0.01)
+    assert p_med.cmd_tau_s == pytest.approx(0.10)
+
+    p_fast = IBVSParams.for_speed_scale(1.00, distance_keeping=False)
+    assert p_fast.distance_keeping is False
+    assert p_fast.k_yaw == pytest.approx(2.00)
+    assert p_fast.ff_gain == pytest.approx(0.45)
+    assert p_fast.pred_s == pytest.approx(0.02)
+    assert p_fast.cmd_tau_s == pytest.approx(0.07)
+
+    chain, profile = build_urdf_chain("Seeed-reBot-Arm-B601-DM")
+    intr = CameraIntrinsics.from_hfov(640, 480, 78.0)
+    ibvs = IBVSServoController(
+        chain,
+        IBVSParams.for_speed_scale(0.30, distance_keeping=True),
+        ready_pose=profile.ready_pose,
+        servo_joint_indices=profile.servo_joint_indices,
+    )
+    ibvs.apply_speed_scale(0.80)
+    assert ibvs.params.k_yaw > 1.5
+    assert ibvs.params.ff_gain > 0.25
+
+    centered_box = (0.375, 0.375, 0.625, 0.625)
+    ibvs.set_reference(centered_box, anchor_uv=(0.5, 0.5))
+
+    # 1. At J1=+60 deg (e.g. after DoA turn_to_speaker) with neutral wrist J5=0 and centered target:
+    # J1-free nullspace must NOT pull J1 back toward 0 or twist J5 away from 0!
+    q_doa = np.array(profile.ready_pose, dtype=np.float64)
+    q_doa[0] = math.radians(60.0)
+    out_doa = ibvs.compute(centered_box, intr, q_doa, dt=0.01, new_measurement=True, measurement_dt=0.033)
+    assert abs(float(out_doa.qdot_full[0])) < 1e-4
+    assert abs(float(out_doa.qdot_full[4])) < 1e-4
+
+    # 2. When wrist J5 is twisted (+0.35 rad) with centered target, nullspace unwinds J5 back toward 0
+    # while counter-rotating J1 in the nullspace to preserve camera aim!
+    ibvs.reset_filters()
+    q_twisted = q_doa.copy()
+    q_twisted[4] = 0.35
+    out_unwind = ibvs.compute(centered_box, intr, q_twisted, dt=0.01, new_measurement=True, measurement_dt=0.033)
+    assert float(out_unwind.qdot_full[4]) < -1e-3  # J5 unwinds back toward 0
+
+
+def test_detector_frame_cache_matches_bbox_and_expires(tmp_path: Path) -> None:
+    from rebot_agent.vision.models import DetectionItem, DetectionResponse
+
+    det = UnifiedObjectDetector(tmp_path / "models")
+    frame, box_px = _make_colored_target_frame(center=(150, 120), box_wh=(60, 60))
+    box_norm = (box_px[0] / 320.0, box_px[1] / 240.0, box_px[2] / 320.0, box_px[3] / 240.0)
+    item = DetectionItem(
+        index=0,
+        label="cube",
+        label_zh="魔方",
+        confidence=0.92,
+        bbox_norm=box_norm,
+        bbox_px=(int(box_px[0]), int(box_px[1]), int(box_px[2]), int(box_px[3])),
+        center_norm=(150 / 320.0, 120 / 240.0),
+        size_norm=(60 / 320.0, 60 / 240.0),
+        area_ratio=(60 * 60) / (320 * 240),
+        detector="vlm",
+    )
+    resp = DetectionResponse(ok=True, query="魔方", detections=[item], best_match=item)
+    det.cache_detection_frame(frame, {"live": True, "source": "usb_mono"}, resp)
+
+    hit = det.get_cached_detection_for_bbox(box_norm, max_age_sec=5.0)
+    assert hit is not None
+    cached_img, cached_meta, age = hit
+    assert cached_img.shape == frame.shape
+    assert cached_meta["source"] == "usb_mono"
+    assert age < 1.0
+
+    # Unrelated bbox does not hit cache
+    assert det.get_cached_detection_for_bbox((0.05, 0.05, 0.15, 0.15), max_age_sec=5.0) is None
+    # Expired cache returns None
+    assert det.get_cached_detection_for_bbox(box_norm, max_age_sec=0.0) is None

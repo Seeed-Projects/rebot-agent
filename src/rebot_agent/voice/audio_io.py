@@ -384,8 +384,28 @@ class HardwareAudioController:
         self._last_wake_at: float | None = None
         self._last_wake_doa_deg: int | None = None
         self._last_wake_reply: str = ""
+        self._keep_awake_for_teaching: bool = False
         self._wake_reply_cache: dict[tuple[str, str, str, str, str], tuple[bytes, str]] = {}
         self._wake_reply_lock: asyncio.Lock | None = None
+        self._teach_event_unsubs: list[Any] = [
+            self._event_bus.subscribe("teaching.started", self._on_teaching_started_event),
+            self._event_bus.subscribe("teaching.skill_saved", self._on_teaching_ended_event),
+            self._event_bus.subscribe("teaching.cancelled", self._on_teaching_ended_event),
+            self._event_bus.subscribe("safety.estop", self._on_teaching_ended_event),
+            self._event_bus.subscribe("safety.fault_stop", self._on_teaching_ended_event),
+        ]
+
+    def _on_teaching_started_event(self, event: Any) -> None:
+        payload = getattr(event, "payload", None) or {}
+        if payload.get("keep_voice_awake", True):
+            self._keep_awake_for_teaching = True
+            self._awake_until_mono = max(self._awake_until_mono, time.monotonic() + 30.0)
+
+    def _on_teaching_ended_event(self, _event: Any) -> None:
+        if self._keep_awake_for_teaching:
+            self._keep_awake_for_teaching = False
+            # Leave a short natural follow-up window after teaching finishes so user can immediately test the skill
+            self._awake_until_mono = max(self._awake_until_mono, time.monotonic() + 10.0)
 
     async def _prepare_wake_reply_audio(self, voice_pipeline: Any) -> tuple[bytes, str, str]:
         """Return (audio_bytes, mime_type, reply_label) for wake confirmation, cached for instant playback."""
@@ -460,6 +480,10 @@ class HardwareAudioController:
 
     def close(self) -> None:
         """Release ReSpeaker USB DoA handle and stop any playback."""
+        for unsub in self._teach_event_unsubs:
+            with contextlib.suppress(Exception):
+                unsub()
+        self._teach_event_unsubs.clear()
         self.stop_playback()
         self._doa_reader.close()
 
@@ -513,7 +537,8 @@ class HardwareAudioController:
             "doa": self._last_doa.model_dump(),
             "wake_word": {
                 "mode": self._wake_mode,
-                "awake": awake_remaining > 0.0 or self._state == "woken",
+                "awake": awake_remaining > 0.0 or self._state == "woken" or self._keep_awake_for_teaching,
+                "keep_awake_for_teaching": self._keep_awake_for_teaching,
                 "awake_remaining_sec": round(awake_remaining, 1),
                 "wake_count": self._wake_count,
                 "peak_score": round(self._peak_wake_score, 4),
@@ -790,7 +815,7 @@ class HardwareAudioController:
             )
 
         def idle_listen_state() -> str:
-            if is_oww_active() and time.monotonic() >= self._awake_until_mono:
+            if is_oww_active() and not self._keep_awake_for_teaching and time.monotonic() >= self._awake_until_mono:
                 return "awaiting_wake"
             return "listening"
 
@@ -1278,6 +1303,7 @@ class HardwareAudioController:
                     classify_stop_intent(
                         text,
                         extra_soft_stop_keywords=cfg.soft_stop_keywords,
+                        teach_mode=self._keep_awake_for_teaching,
                     )
                     if text
                     else None
@@ -1603,9 +1629,12 @@ class HardwareAudioController:
                         continue
 
                     now_mono = time.monotonic()
+                    if self._keep_awake_for_teaching:
+                        # Keep voice continuously responsive during kinesthetic drag-teaching
+                        self._awake_until_mono = max(self._awake_until_mono, now_mono + 5.0)
                     # Strict openWakeWord gating: once awake window expires, ALWAYS require wake word
                     # (including "Hey Jarvis" before saying "停止" during a running background task).
-                    if not in_speech and not playing:
+                    if not in_speech and not playing and not self._keep_awake_for_teaching:
                         if now_mono >= self._awake_until_mono:
                             if self._awake_until_mono > 0.0:
                                 self._awake_until_mono = 0.0

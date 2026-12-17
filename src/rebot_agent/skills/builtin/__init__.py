@@ -23,6 +23,12 @@ from rebot_agent.skills.builtin.interaction import (
     InteractionControlOutput,
     InteractionControlSkill,
 )
+from rebot_agent.skills.builtin.learned_replay import (
+    LearnedReplayInput,
+    LearnedReplayOutput,
+    LearnedTrajectoryReplaySkill,
+)
+from rebot_agent.skills.builtin.timing import WaitForInput, WaitForOutput, WaitForSkill
 from rebot_agent.skills.builtin.tracking.skill import NanoTrackSkill, TrackInput, TrackOutput
 from rebot_agent.skills.builtin.vision import (
     VisionInspectInput,
@@ -40,10 +46,16 @@ __all__ = [
     "InteractionControlInput",
     "InteractionControlOutput",
     "InteractionControlSkill",
+    "LearnedReplayInput",
+    "LearnedReplayOutput",
+    "LearnedTrajectoryReplaySkill",
     "NanoTrackSkill",
     "TrackInput",
     "TrackOutput",
     "VisionInspectInput",
     "VisionInspectOutput",
     "VisionInspectSkill",
+    "WaitForInput",
+    "WaitForOutput",
+    "WaitForSkill",
 ]

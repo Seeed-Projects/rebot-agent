@@ -14,6 +14,7 @@ ContextBuilder, ToolRuntime, PlanValidator, and SkillManager.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -447,6 +448,40 @@ class HardwareProfileManager:
             self._custom_file.unlink(missing_ok=True)
         return self._notify_changed("reset", list(self._peripherals.keys()))
 
+    def report_peripheral_status(
+        self,
+        peripheral_id: str,
+        *,
+        online: bool,
+        source: str = "runtime_signal",
+        reason: str = "",
+        details: dict[str, Any] | None = None,
+    ) -> HardwareStatusSnapshot | None:
+        """Sync live runtime health signal (e.g., successful ReSpeaker DoA read) into probe state.
+
+        Skips emitting change events when the peripheral is uninstalled or its online status is unchanged.
+        """
+        pid = peripheral_id.strip()
+        now_m = time.monotonic()
+        with self._lock:
+            cfg = self._peripherals.get(pid)
+            if cfg is None or not cfg.installed:
+                return None
+            prev = self._probe_results.get(pid)
+            prev_online = bool(prev.get("online")) if prev is not None and "online" in prev else True
+            target_online = bool(online)
+            self._probe_results[pid] = {
+                "online": target_online,
+                "source": source,
+                "reason": "" if target_online else (reason or f"{cfg.label or pid}当前离线"),
+                "details": dict(details or {}),
+                "probed_at": now_m,
+            }
+            changed = prev_online != target_online
+        if changed:
+            return self._notify_changed("runtime_signal", [pid])
+        return self.refresh_world_snapshot()
+
     def probe_peripherals(
         self,
         *,
@@ -513,20 +548,54 @@ class HardwareProfileManager:
                     }
                     continue
                 found_dev = None
+                probe_error = ""
+                eff_voice_cfg = (
+                    voice_config
+                    if voice_config is not None
+                    else getattr(self._config, "voice", None)
+                )
+                vid = (
+                    int(getattr(eff_voice_cfg, "doa_usb_vid", 0x2886))
+                    if eff_voice_cfg is not None
+                    else 0x2886
+                )
+                pid = getattr(eff_voice_cfg, "doa_usb_pid", None) if eff_voice_cfg is not None else None
+                probe_details: dict[str, Any] = {"found": False}
                 try:
-                    from rebot_agent.voice.respeaker_doa import find_respeaker_device
+                    from rebot_agent.voice.respeaker_doa import find_respeaker
 
-                    vid = getattr(voice_config, "doa_usb_vid", 0x2886)
-                    pid = getattr(voice_config, "doa_usb_pid", None)
-                    found_dev = find_respeaker_device(vid=vid, pid=pid)
+                    found_dev = find_respeaker(vid=vid, pid=pid)
+                    if found_dev is not None:
+                        probe_details["found"] = True
+                        raw_dev = getattr(found_dev, "dev", None)
+                        raw_vid = getattr(raw_dev, "idVendor", None)
+                        raw_pid = getattr(raw_dev, "idProduct", None)
+                        if raw_vid is not None:
+                            probe_details["vendor_id"] = f"0x{int(raw_vid):04x}"
+                        if raw_pid is not None:
+                            probe_details["product_id"] = f"0x{int(raw_pid):04x}"
                 except Exception as exc:
-                    logger.debug("ReSpeaker USB probe skipped/failed: %s", exc)
+                    probe_error = str(exc) or type(exc).__name__
+                    probe_details["error"] = probe_error
+                    logger.warning("ReSpeaker USB probe failed: %s", exc)
+                finally:
+                    if found_dev is not None:
+                        with contextlib.suppress(Exception):
+                            found_dev.close()
                 online = found_dev is not None
                 probe_info = {
                     "online": online,
                     "source": "usb_respeaker_probe",
-                    "reason": "" if online else "未通过 USB 探测到 ReSpeaker XVF3800 麦阵设备",
-                    "details": {"found": online},
+                    "reason": (
+                        ""
+                        if online
+                        else (
+                            f"ReSpeaker USB 探测失败：{probe_error}"
+                            if probe_error
+                            else "未通过 USB 探测到 ReSpeaker XVF3800 麦阵设备"
+                        )
+                    ),
+                    "details": probe_details,
                     "probed_at": now_m,
                 }
                 with self._lock:

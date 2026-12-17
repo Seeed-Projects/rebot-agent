@@ -6,7 +6,8 @@
 
 | 文档 | 内容与用途 |
 |---|---|
-| [docs/architecture.md](./docs/architecture.md) | 系统整体分层架构（Mermaid + ASCII）、五大运行通路与模块依赖方向约束 |
+| [docs/architecture.md](./docs/architecture.md) | 系统整体分层架构（Mermaid + ASCII）、六大运行通路与模块依赖方向约束 |
+| [docs/skill_self_learning.md](./docs/skill_self_learning.md) | **技能自学习系统指南**：四场景自动分流、技能内 `landmarks.json`、方式 2 Tool 占位裁剪、防掉臂原理与全通道使用手册 |
 | [docs/directory_layout.md](./docs/directory_layout.md) | 完整代码目录划分、配置/运行时数据边界及 **9 大多 Agent 并行归属域（Ownership Map）** |
 | [docs/data_structures.md](./docs/data_structures.md) | 全部公共 Pydantic 模型、枚举、坐标系精确换算公式、双时间口径与状态机图 |
 | [docs/module_interfaces.md](./docs/module_interfaces.md) | 模块间 Python ABC / Facade 签名、线程/异步边界、EventBus Topic 表与契约演进流程 |

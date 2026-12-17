@@ -25,8 +25,10 @@ from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
 from rebot_agent.hardware.ros2_bridge import Ros2RobotAdapter
 from rebot_agent.memory.store import MemoryStore
 from rebot_agent.robot_runtime.hardware_profile import HardwareProfileManager
+from rebot_agent.robot_runtime.landmarks import SkillLandmarkManager
 from rebot_agent.robot_runtime.lease import CallerContext, ControlLeaseManager
 from rebot_agent.robot_runtime.skills.manager import SkillManager
+from rebot_agent.robot_runtime.teaching.manager import TeachSessionManager
 from rebot_agent.robot_runtime.tools.builtin_tools import register_builtin_runtime_tools
 from rebot_agent.robot_runtime.tools.models import ToolCallResult
 from rebot_agent.robot_runtime.tools.registry import ToolRegistry
@@ -36,13 +38,16 @@ from rebot_agent.skills.builtin import (
     ArmControlSkill,
     GripperControlSkill,
     InteractionControlSkill,
+    LearnedTrajectoryReplaySkill,
     NanoTrackSkill,
     VisionInspectSkill,
+    WaitForSkill,
 )
 from rebot_agent.skills.observation import ObservationAdapter
 from rebot_agent.skills.package_manager import SkillPackageManager
 from rebot_agent.skills.registry import SkillRegistry
 from rebot_agent.skills.remote_registry import RemoteSkillRegistryClient
+from rebot_agent.skills.sdk import SkillErrorCode, SkillResult
 from rebot_agent.vision.detectors import UnifiedObjectDetector, VlmGrounder
 from rebot_agent.vision.fastsam import FastSamSegmenter
 from rebot_agent.vision.models import resolve_vision_models_dir
@@ -50,6 +55,11 @@ from rebot_agent.vision.tracking_session import TrackingSessionController
 from rebot_agent.world.state_store import WorldStateStore
 
 logger = logging.getLogger("rebot_agent.robot_runtime")
+
+# Read-only / perception native tools safely callable as DAG steps inside `workflow.json`
+_WORKFLOW_SAFE_NATIVE_TOOLS = frozenset(
+    {"vision_detect", "vision_segment", "camera_capture", "landmark_manage", "robot_state"}
+)
 
 
 class RobotRuntime:
@@ -70,6 +80,7 @@ class RobotRuntime:
         replan_callback: ReplanCallback | None = None,
         vision_inspector: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None,
         vision_grounder: VlmGrounder | None = None,
+        vision_verifier: Callable[[Any, str, Any | None], Awaitable[dict[str, Any] | None]] | None = None,
     ) -> None:
         self.config = config or load_config(config_path=config_path, root_dir=root_dir)
         self._root_dir = Path(root_dir) if root_dir is not None else Path.cwd()
@@ -130,6 +141,12 @@ class RobotRuntime:
         )
         self.tracking_session = TrackingSessionController(self.event_bus)
 
+        # Skill-Scoped Spatial Landmark Store (`<skill_dir>/landmarks.json` + optional draft)
+        self.landmarks = SkillLandmarkManager(
+            data_dir=self._data_dir,
+            event_bus=self.event_bus,
+        )
+
         # Executable Skill SDK Registry + Dynamic .zip Package Manager + Remote Skill Hub
         self.skills = SkillRegistry()
         self._register_default_skills()
@@ -174,6 +191,21 @@ class RobotRuntime:
             data_dir=self._data_dir,
             hardware_profile=self.hardware_profile,
         )
+        self.landmarks.set_skill_manager(self.skill_manager)
+        # Register guarded learned-trajectory replay skill (`learned.replay` -> `replay_learned_skill`)
+        self.skills.register(
+            LearnedTrajectoryReplaySkill(
+                self.skill_manager,
+                calibration=self.calibration,
+                model_name=self.config.hardware.model_name,
+                detector=self.object_detector,
+                vision_verifier=vision_verifier,
+                default_hfov_deg=self.config.vision.default_hfov_deg,
+                allow_nominal_urdf_fallback=self.config.vision.allow_nominal_urdf_fallback,
+            ),
+            overwrite=True,
+        )
+        self.tool_registry.sync_from_skill_registry(notify=False)
 
         # Deterministic DAG Executor (Plan-and-Execute)
         self.executor = TaskExecutor(
@@ -190,6 +222,27 @@ class RobotRuntime:
         )
         self.executor.set_skill_alias_resolver(self.tool_registry.resolve_canonical_skill_id)
         self.executor.set_hardware_profile_refresher(self.hardware_profile.refresh_world_snapshot)
+        self.executor.set_native_tool_bridge(
+            spec_resolver=self._resolve_workflow_native_tool_spec,
+            invoker=self._invoke_workflow_native_tool,
+        )
+
+        # Kinesthetic Teaching & Demo-to-Skill Session Controller (headless, zero Web/Agent dependency)
+        self.teaching = TeachSessionManager(
+            config=self.config,
+            robot=self.robot,
+            safety=self.safety,
+            world=self.world,
+            skill_manager=self.skill_manager,
+            event_bus=self.event_bus,
+            data_dir=self._data_dir,
+            calibration=self.calibration,
+            executor=self.executor,
+            detector=self.object_detector,
+            segmenter=self.segmenter,
+            landmark_manager=self.landmarks,
+            tool_registry=self.tool_registry,
+        )
 
         # Shared ToolRuntime (Direct Tool Calling + Plan-and-Execute unified safety & verification kernel)
         self.tool_runtime = ToolRuntime(self, self.tool_registry, self.leases)
@@ -209,6 +262,45 @@ class RobotRuntime:
     @property
     def started(self) -> bool:
         return self._started
+
+    def _resolve_workflow_native_tool_spec(self, tool_name: str) -> dict[str, Any] | None:
+        """Expose allowlisted read-only/perception native tools to PlanValidator without reverse imports."""
+        entry = self.tool_registry.get(tool_name)
+        if entry is None or entry.backed_by_skill_id is not None:
+            return None
+        allowed = entry.spec.name in _WORKFLOW_SAFE_NATIVE_TOOLS
+        return {
+            "name": entry.spec.name,
+            "allowed_in_workflow": allowed,
+            "required_hardware": list(entry.spec.required_hardware),
+            "timeout_sec": 30.0,
+            "validate_params": lambda raw, e=entry: self.tool_registry.validate_native_args(e, raw),
+        }
+
+    async def _invoke_workflow_native_tool(
+        self, tool_name: str, params: dict[str, Any]
+    ) -> SkillResult:
+        """Invoke an allowlisted read-only/perception native tool from a workflow DAG step."""
+        import time as _time
+
+        t0 = _time.monotonic()
+        res = await self.call_tool(
+            tool_name,
+            params,
+            caller=CallerContext(
+                caller_id="workflow_executor",
+                caller_type="system",
+                trusted_internal=True,
+            ),
+        )
+        return SkillResult(
+            ok=res.ok,
+            error_code=SkillErrorCode.OK if res.ok else SkillErrorCode.INTERNAL_ERROR,
+            message=res.message,
+            output=dict(res.data) if isinstance(res.data, dict) else {"value": res.data},
+            started_at=t0,
+            finished_at=_time.monotonic(),
+        )
 
     def _build_robot_adapter(self, motion_step_delay_sec: float) -> RobotAdapter:
         kind = self.config.hardware.adapter
@@ -232,8 +324,9 @@ class RobotRuntime:
         # 1. Core built-in primitive skills (real B601 hardware + desktop simulation).
         #    Self-contained vertical skill packages (e.g. `skills/builtin/b601-emotion/` declaring
         #    `entry_point` in SKILL.md) are auto-discovered, AST-audited, and registered by SkillManager.
-        self.skills.register(ArmControlSkill())
+        self.skills.register(ArmControlSkill(landmark_manager=self.landmarks))
         self.skills.register(GripperControlSkill())
+        self.skills.register(WaitForSkill())
         self.skills.register(InteractionControlSkill())
         self.skills.register(VisionInspectSkill())
         self.skills.register(
@@ -316,6 +409,11 @@ class RobotRuntime:
     async def stop(self) -> None:
         if not self._started:
             return
+        try:
+            if self.teaching.is_active:
+                await self.teaching.cancel_session(reason="RobotRuntime shutting down")
+        except Exception:
+            pass
         try:
             await self.executor.soft_stop_all(reason="RobotRuntime shutting down")
         except Exception:

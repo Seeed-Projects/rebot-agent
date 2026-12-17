@@ -117,6 +117,10 @@ class GripperFeedback(BaseModel):
     contact_force_n: float = 0.0
     is_holding_detected: bool = False
     held_object_hint: str | None = None
+    torque_nm: float | None = None
+    max_torque_nm: float | None = None
+    temperature_c: float | None = None
+    thermal_derated: bool = False
     sampled_at: float = Field(default_factory=time.monotonic)
     wall_time: float = Field(default_factory=time.time)
     source: str = "gripper_encoder"

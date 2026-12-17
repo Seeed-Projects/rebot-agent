@@ -249,9 +249,10 @@ def test_b601_dm_stream_joint_target_respects_layer1_limits_and_soft_stop(tmp_pa
     import threading
 
     class _FakeGroup:
-        def __init__(self, sdk: Any) -> None:
+        def __init__(self, sdk: Any, *, is_gripper: bool = False) -> None:
             self.enabled = False
             self._sdk = sdk
+            self._is_gripper = is_gripper
 
         def mode_pos_vel(self, vlim: Any = None) -> bool:
             return True
@@ -270,9 +271,15 @@ def test_b601_dm_stream_joint_target_respects_layer1_limits_and_soft_stop(tmp_pa
                 self._sdk.q[:6] = pos[:6].copy()
                 self._sdk.qd[:6] = np.zeros(6)
 
-        def send_mit(self, pos: np.ndarray, **_kw: Any) -> None:
+        def send_mit(self, pos: np.ndarray, **kw: Any) -> None:
             if self.enabled and not self._sdk.estopped:
-                self._sdk.q[6] = float(pos[0])
+                if self._is_gripper:
+                    self._sdk.q[6] = float(pos[0])
+                else:
+                    kp = kw.get("kp")
+                    if kp is None or float(np.max(np.asarray(kp, dtype=np.float64))) > 10.0:
+                        self._sdk.q[:6] = pos[:6].copy()
+                        self._sdk.qd[:6] = np.zeros(6)
 
     class _FakeSdk:
         def __init__(self, initial_joints: list[float]) -> None:
@@ -280,8 +287,8 @@ def test_b601_dm_stream_joint_target_respects_layer1_limits_and_soft_stop(tmp_pa
             self.qd = np.zeros(7, dtype=np.float64)
             self.tau = np.zeros(7, dtype=np.float64)
             self.has_gripper = True
-            self.arm = _FakeGroup(self)
-            self.gripper = _FakeGroup(self)
+            self.arm = _FakeGroup(self, is_gripper=False)
+            self.gripper = _FakeGroup(self, is_gripper=True)
             self.estopped = False
             self._running = False
             self._thread: threading.Thread | None = None
@@ -343,7 +350,9 @@ def test_b601_dm_stream_joint_target_respects_layer1_limits_and_soft_stop(tmp_pa
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         assert res.ok is True
         assert elapsed_ms < 50.0
-        time.sleep(0.05)
+        # Default B601-DM normal motion runs in POS_VEL mode, sending velocity-bounded targets cleanly
+        assert adapter.arm_control_mode == "posvel"
+        time.sleep(0.08)
         st = adapter.read_arm_state()
         assert st.joint_positions_rad[0] == pytest.approx(0.12, abs=0.02)
 
@@ -380,3 +389,297 @@ def test_sync_vision_models_copy_in_tmp_dir(tmp_path: Path) -> None:
     assert len(copied) == 2
     assert (dst / "yolo" / "yolov8n_320.onnx").read_bytes() == b"fake-yolo"
     assert (dst / "nanotrack" / "head.rknn").read_bytes() == b"fake-rknn"
+
+
+def test_b601_dm_stream_joint_target_per_joint_vlim_and_mit_feedforward(tmp_path: Path) -> None:
+    """Verify B601-DM stream_joint_target forwards per-joint synchronized vlim in POS_VEL mode
+    and direct signed velocity feedforward `vel` in MIT mode.
+    """
+    import threading
+
+    class _RecordingGroup:
+        def __init__(self, sdk: Any, *, is_gripper: bool = False) -> None:
+            self.enabled = False
+            self._sdk = sdk
+            self._is_gripper = is_gripper
+            self.posvel_vlims: list[np.ndarray] = []
+            self.mit_vels: list[np.ndarray] = []
+
+        def mode_pos_vel(self, vlim: Any = None) -> bool:
+            return True
+
+        def mode_mit(self) -> bool:
+            return True
+
+        def enable(self) -> None:
+            self.enabled = True
+
+        def disable(self) -> None:
+            self.enabled = False
+
+        def send_pos_vel(self, pos: np.ndarray, vlim: Any = None) -> None:
+            if self.enabled and not self._sdk.estopped:
+                if vlim is not None:
+                    self.posvel_vlims.append(np.asarray(vlim, dtype=np.float64).copy())
+                self._sdk.q[:6] = pos[:6].copy()
+
+        def send_mit(self, pos: np.ndarray, **kw: Any) -> None:
+            if self.enabled and not self._sdk.estopped:
+                if self._is_gripper:
+                    self._sdk.q[6] = float(pos[0])
+                else:
+                    vel = kw.get("vel")
+                    if vel is not None:
+                        self.mit_vels.append(np.asarray(vel, dtype=np.float64).copy())
+                    self._sdk.q[:6] = pos[:6].copy()
+
+    class _FakeSdk:
+        def __init__(self, init_q: list[float]) -> None:
+            self.q = np.array([*init_q, 0.8], dtype=np.float64)
+            self.qd = np.zeros(7, dtype=np.float64)
+            self.tau = np.zeros(7, dtype=np.float64)
+            self.has_gripper = True
+            self.arm = _RecordingGroup(self, is_gripper=False)
+            self.gripper = _RecordingGroup(self, is_gripper=True)
+            self.estopped = False
+            self._running = False
+            self._thread: threading.Thread | None = None
+
+        def connect(self) -> None:
+            pass
+
+        def get_state(self, request_feedback: bool = True):
+            return self.q.copy(), self.qd.copy(), self.tau.copy()
+
+        def start_control_loop(self, fn: Any, rate: float = 100.0) -> None:
+            self._running = True
+
+            def _worker() -> None:
+                dt = 1.0 / max(20.0, rate)
+                while self._running:
+                    fn(self, dt)
+                    time.sleep(dt)
+
+            self._thread = threading.Thread(target=_worker, daemon=True)
+            self._thread.start()
+
+        def stop_control_loop(self) -> None:
+            self._running = False
+            if self._thread is not None and self._thread.is_alive():
+                self._thread.join(timeout=2.0)
+
+        def disable_all(self) -> None:
+            self.arm.disable()
+            self.gripper.disable()
+
+        def estop(self) -> None:
+            self.estopped = True
+            self.disable_all()
+
+        def disconnect(self) -> None:
+            self.stop_control_loop()
+            self.disable_all()
+
+    init_q = [0.0, -0.70, -1.00, 0.30, 0.0, 0.0]
+    target_q = [0.004, -0.701, -1.001, 0.301, 0.0005, 0.0]
+    qd_req = [0.40, -0.10, -0.12, 0.08, 0.04, 0.0]
+
+    # 1. POS_VEL mode: per-joint vlim scales proportionally instead of uniform scalar
+    cfg_pv = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg_pv.system.data_dir = str(tmp_path / "pv_mode")
+    cfg_pv.hardware.layer1_safety_record.verified = True
+    cfg_pv.hardware.transport["arm_control_mode"] = "posvel"
+    cfg_pv.hardware.transport["default_joint_velocity_rad_s"] = 0.60
+    cfg_pv.hardware.transport["control_rate_hz"] = 100.0
+
+    sdk_pv = _FakeSdk(init_q)
+    ad_pv = ReBotB601Adapter(cfg_pv, root_dir=REPO_ROOT, sdk_arm_factory=lambda _hw: sdk_pv)
+    ad_pv.connect()
+    try:
+        res = ad_pv.stream_joint_target(target_q, speed_scale=1.0, joint_velocities_rad_s=qd_req)
+        assert res.ok is True
+        time.sleep(0.06)
+        assert sdk_pv.arm.posvel_vlims
+        vlim_sent = sdk_pv.arm.posvel_vlims[-1]
+        assert vlim_sent[0] > 0.35
+        assert vlim_sent[1] < 0.20
+        assert vlim_sent[0] > vlim_sent[1] * 2.0
+    finally:
+        ad_pv.disconnect(park_first=False)
+
+    # 2. MIT mode: direct signed velocity feedforward `vel` reaches send_mit()
+    cfg_mit = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg_mit.system.data_dir = str(tmp_path / "mit_mode")
+    cfg_mit.hardware.layer1_safety_record.verified = True
+    cfg_mit.hardware.transport["arm_control_mode"] = "mit"
+    cfg_mit.hardware.transport["default_joint_velocity_rad_s"] = 0.60
+    cfg_mit.hardware.transport["control_rate_hz"] = 100.0
+
+    sdk_mit = _FakeSdk(init_q)
+    ad_mit = ReBotB601Adapter(cfg_mit, root_dir=REPO_ROOT, sdk_arm_factory=lambda _hw: sdk_mit)
+    ad_mit.connect()
+    try:
+        res_m = ad_mit.stream_joint_target(target_q, speed_scale=1.0, joint_velocities_rad_s=qd_req)
+        assert res_m.ok is True
+        time.sleep(0.06)
+        assert any(
+            float(v[0]) > 0.30 and float(v[1]) < -0.05 for v in sdk_mit.arm.mit_vels
+        ), f"Expected signed MIT qd_ff in {sdk_mit.arm.mit_vels[-3:]}"
+    finally:
+        ad_mit.disconnect(park_first=False)
+
+
+@pytest.mark.asyncio
+async def test_decoupled_100hz_servo_interpolates_slow_camera_and_smooth_brakes_on_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify decoupled Vision + 100 Hz Servo runs multiple smooth interpolated servo updates
+    between slow camera frames, forwards per-joint velocities, and smoothly decays on target loss.
+    """
+    cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "dual_thread.db")
+    cfg.skills.installed_dir = str(tmp_path / "data" / "installed_skills")
+    rt = RobotRuntime(config=cfg, root_dir=REPO_ROOT, motion_step_delay_sec=0.001)
+    await rt.start()
+    try:
+        frame_ok = _make_textured_scene_frame(center=(215, 115))
+        # Blank low-texture frame triggers NanoTrack HSV anti-drift LOST cleanly
+        rng = np.random.default_rng(99)
+        frame_lost = np.repeat(rng.integers(150, 185, (240, 320, 1), dtype=np.uint8), 3, axis=2)
+
+        state = {"lost": False, "reads": 0}
+        meta = {"live": True, "source": "mock_mono", "hand_eye_mode": "eye_in_hand"}
+
+        def _slow_camera():
+            state["reads"] += 1
+            if state["reads"] > 2:
+                time.sleep(0.065)  # Simulate 15 FPS camera
+            img = frame_lost if state["lost"] else frame_ok
+            return img.copy(), None, {**meta, "seq": state["reads"], "timestamp_monotonic": time.monotonic()}
+
+        monkeypatch.setattr(rt.calibration.camera, "capture_frames", _slow_camera)
+
+        recorded_qd: list[list[float]] = []
+        orig_stream = rt.robot.stream_joint_target
+
+        def _spy_stream(joints_rad, **kw):
+            qd = kw.get("joint_velocities_rad_s")
+            if qd is not None:
+                recorded_qd.append(list(qd))
+            return orig_stream(joints_rad, **kw)
+
+        monkeypatch.setattr(rt.robot, "stream_joint_target", _spy_stream)
+
+        res_start = await rt.call_tool(
+            "track_visual_target",
+            {
+                "bbox": [183 / 320, 83 / 240, 247 / 320, 147 / 240],
+                "duration_sec": 8.0,
+                "speed_scale": 0.55,
+                "lost_timeout_sec": 3.0,
+            },
+        )
+        assert res_start.status == "running"
+        task_id = res_start.task_id
+        assert task_id is not None
+
+        # Let slow 15 FPS camera run for ~0.35s (~5 vision frames) while 100 Hz servo interpolates
+        await asyncio.sleep(0.35)
+        snap = rt.tracking_session.snapshot()
+        assert snap["state"] == "tracking"
+        vision_frames = snap["frames_tracked"]
+        servo_dispatches = len(recorded_qd)
+        assert vision_frames >= 2
+        # 100 Hz servo must dispatch significantly more smooth steps than 15 FPS vision frames!
+        assert servo_dispatches >= vision_frames * 2, (
+            f"Expected 100Hz servo interpolation > 2x vision frames, got {servo_dispatches} vs {vision_frames}"
+        )
+
+        # Now occlude target -> servo must transition to 'lost' AND dispatch smooth braking steps!
+        pre_loss_dispatches = len(recorded_qd)
+        state["lost"] = True
+        async with asyncio.timeout(2.0):
+            while rt.tracking_session.snapshot()["state"] != "lost":
+                await asyncio.sleep(0.02)
+        await asyncio.sleep(0.18)
+        post_loss_dispatches = len(recorded_qd)
+        assert post_loss_dispatches > pre_loss_dispatches, "Expected smooth braking dispatches while LOST"
+        # Velocity magnitude decays smoothly toward zero during LOST braking
+        peak_before = max(abs(v) for v in recorded_qd[pre_loss_dispatches - 1])
+        peak_after = max(abs(v) for v in recorded_qd[-1])
+        assert peak_after < peak_before
+
+        await rt.call_tool("task_control", {"action": "cancel", "task_id": task_id})
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_stale_bbox_uses_cached_detection_frame_for_pure_template(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When vision_detect detects an object in Frame A and track_visual_target(bbox=...) is called
+    after LLM delay on Frame B (where the target shifted), NanoTrack initializes its template from
+    cached Frame A instead of polluting it with Frame B background, and tracks Frame B cleanly.
+    """
+    cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "stale_bbox.db")
+    cfg.skills.installed_dir = str(tmp_path / "data" / "installed_skills")
+    rt = RobotRuntime(config=cfg, root_dir=REPO_ROOT, motion_step_delay_sec=0.001)
+    await rt.start()
+    try:
+        frame_a = _make_textured_scene_frame(center=(110, 120))
+        frame_b = _make_textured_scene_frame(center=(135, 124))  # Target moved 25px during LLM latency
+        active_frame = {"img": frame_a}
+        meta = {"live": True, "source": "mock_mono", "hand_eye_mode": "eye_in_hand"}
+        monkeypatch.setattr(rt.calibration.camera, "capture_frames", lambda: (active_frame["img"].copy(), None, meta))
+
+        box_a = (78 / 320, 88 / 240, 142 / 320, 152 / 240)
+
+        async def _fake_vlm_detect(img, *, query="", detector="auto", conf_thresh=None, max_results=10):
+            item = DetectionItem(
+                index=0,
+                label="red_cube",
+                label_zh="红色魔方",
+                confidence=0.95,
+                bbox_norm=box_a,
+                bbox_px=(78, 88, 142, 152),
+                center_norm=(110 / 320, 120 / 240),
+                size_norm=(64 / 320, 64 / 240),
+                area_ratio=(64 * 64) / (320 * 240),
+                detector="vlm_grounding",
+            )
+            return DetectionResponse(
+                ok=True,
+                query=query,
+                detector_requested=detector,
+                detector_used="vlm_grounding",
+                detections=[item],
+                best_match=item,
+                message="ok",
+            )
+
+        monkeypatch.setattr(rt.object_detector, "detect_async", _fake_vlm_detect)
+
+        # Step 1: vision_detect runs on Frame A and caches Frame A
+        det_res = await rt.call_tool("vision_detect", {"query": "红色魔方", "save_annotated": False})
+        assert det_res.ok is True
+
+        # Step 2: Target moves to Frame B during LLM roundtrip, then track_visual_target receives box_a
+        active_frame["img"] = frame_b
+        track_res = await rt.call_tool(
+            "track_visual_target",
+            {
+                "bbox": list(box_a),
+                "target_query": "红色魔方",
+                "duration_sec": 0.35,
+            },
+            wait=True,
+            auto_confirm=True,
+        )
+        assert track_res.ok is True, track_res
+        assert track_res.data["frames"] >= 1
+    finally:
+        await rt.stop()

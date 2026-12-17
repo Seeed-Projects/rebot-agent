@@ -115,7 +115,9 @@ class Ros2RobotAdapter(RobotAdapter):
         open_ratio: float,
         *,
         target_object_id: str | None = None,
+        max_torque_nm: float | None = None,
     ) -> MotionResult:
+        _ = (open_ratio, target_object_id, max_torque_nm)
         raise NotImplementedError("Invoke ROS 2 GripperCommand action.")
 
     def home(

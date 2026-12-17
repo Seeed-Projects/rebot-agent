@@ -127,6 +127,7 @@ async def test_all_skills_registered_and_mcp_readonly_boundary(rt: AgentRuntime)
             "interaction.control",
             "vision.inspect",
             "tracking.nanotrack",
+            "learned.replay",
             "sim.locate_object",
             "sim.pick_object",
             "sim.place_object",

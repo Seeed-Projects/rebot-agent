@@ -220,6 +220,132 @@ def _extract_tool_return_dict(content: Any) -> dict[str, Any]:
     return {"value": str(content)}
 
 
+def _normalize_match_text(text: str) -> str:
+    s = re.sub(r"[\s。，、！？!?,.;:：；'\"“”‘’]+", "", (text or "").strip().lower())
+    return re.sub(r"(?:一个|一杯|一下|一次|个|杯|张)", "", s)
+
+
+def _match_learned_skill_in_catalog(
+    user_text: str,
+    catalog: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Match an active learned skill in `context.skill_catalog` via name or trigger phrases."""
+    raw_low = (user_text or "").strip().lower()
+    norm_text = _normalize_match_text(user_text)
+    if not raw_low:
+        return None
+    best: tuple[int, dict[str, Any]] | None = None
+    for item in catalog:
+        if not isinstance(item, dict):
+            continue
+        if item.get("origin") != "learned" and item.get("execution_type") != "learned_trajectory":
+            continue
+        if item.get("available") is False:
+            continue
+        score = 0
+        sname = str(item.get("name") or "").strip().lower()
+        if sname and sname in raw_low:
+            score = max(score, len(sname) + 10)
+        for p in item.get("trigger_phrases") or []:
+            p_raw = str(p or "").strip().lower()
+            p_norm = _normalize_match_text(p_raw)
+            if p_raw and len(p_raw) >= 2 and p_raw in raw_low:
+                score = max(score, len(p_raw) + 8)
+            elif p_norm and len(p_norm) >= 2 and p_norm in norm_text:
+                score = max(score, len(p_norm) + 6)
+        if score > 0 and (best is None or score > best[0]):
+            best = (score, item)
+    return best[1] if best is not None else None
+
+
+_TEACH_START_TRIGGERS = (
+    "打开示教",
+    "开启示教",
+    "进入示教",
+    "开始示教",
+    "打开教学",
+    "开启教学",
+    "我来教你",
+    "我教你",
+    "教你做",
+    "教你一次",
+    "教一下你",
+    "start teaching",
+    "open teaching",
+    "teach you",
+)
+
+_UNKNOWN_CUSTOM_TASK_KWS = (
+    "泡咖啡",
+    "泡个咖啡",
+    "泡杯咖啡",
+    "冲咖啡",
+    "做咖啡",
+    "煮咖啡",
+    "泡茶",
+    "冲茶",
+    "倒水",
+    "倒杯水",
+    "接水",
+    "递纸巾",
+    "拿纸巾",
+    "抽纸巾",
+    "按开关",
+    "按按钮",
+    "按下开关",
+    "按下按钮",
+    "开灯",
+    "关灯",
+    "开咖啡机",
+    "削苹果",
+    "开瓶盖",
+    "擦桌子",
+    "make coffee",
+    "brew coffee",
+    "pour water",
+    "press button",
+    "press switch",
+    "hand tissue",
+)
+
+
+def _extract_teach_goal_for_sim(user_text: str, pending: dict[str, Any] | None) -> str:
+    m = re.search(
+        r"(?:教你|教一下你|示教|学习)(?:做|一下|怎么)?([^\s，,。！？!?.]{2,18})",
+        user_text,
+    )
+    if m:
+        cand = m.group(1).strip("的吧啊呢咯了")
+        if cand and not any(k in cand for k in ("功能", "模式", "一次", "好了")):
+            return cand
+    if isinstance(pending, dict) and pending.get("missing_slot") == "teach_offer":
+        partial = pending.get("partial_intent") or {}
+        if isinstance(partial, dict) and partial.get("goal"):
+            return str(partial["goal"])
+        if pending.get("original_text"):
+            cleaned = re.sub(r"^(?:请|帮我|给我|麻烦|你能|可以)+", "", str(pending["original_text"]).strip())
+            cleaned = re.sub(r"[。！？!?.,，\s]+$", "", cleaned)
+            if cleaned:
+                return cleaned
+    return "自定义示教动作"
+
+
+def _extract_replay_params_for_sim(user_text: str) -> dict[str, Any]:
+    low = (user_text or "").lower()
+    params: dict[str, Any] = {}
+    if any(k in low for k in ("慢一点", "慢点", "轻一点", "稳一点", "slower")):
+        params["speed_scale"] = 0.45
+    elif any(k in low for k in ("快一点", "快点", "faster")):
+        params["speed_scale"] = 0.85
+    m_wait = re.search(r"(?:多等|等|等待)\s*([0-9]+(?:\.[0-9]+)?)\s*秒", user_text)
+    if m_wait:
+        try:
+            params["wait_overrides"] = {"wait_1_sec": float(m_wait.group(1))}
+        except ValueError:
+            pass
+    return params
+
+
 def _build_simulation_mcp_model(
     context: AgentContextBundle,
     *,
@@ -486,13 +612,21 @@ def _build_simulation_mcp_model(
                     )
                 return ModelResponse(parts=[TextPart(content=msg_text or "已更新持久化记忆 MEMORY.md。")])
 
+            if tname == "teach_skill":
+                if payload.get("ok") and "session_id" in data:
+                    return ModelResponse(parts=[TextPart(content="请开始。")])
+                return ModelResponse(parts=[TextPart(content=msg_text or "示教状态已更新。")])
+
+            if tname == "replay_learned_skill":
+                return ModelResponse(parts=[TextPart(content=msg_text or f"已完成已学习的动作「{user_text}」。")])
+
             if tname in ("plan_execute", "skill_manage"):
                 task_id = payload.get("task_id", "")
                 if status == "accepted":
                     return ModelResponse(parts=[TextPart(content=f"已规划并启动任务（{task_id}）：{user_text}。")])
                 if task_id:
                     return ModelResponse(
-                        parts=[TextPart(content=f"任务“{user_text}”已执行完成并通过传感后置核验。")]
+                        parts=[TextPart(content=msg_text or f"任务“{user_text}”已执行完成并通过传感后置核验。")]
                     )
                 return ModelResponse(parts=[TextPart(content=msg_text or f"已完成 {tname}。")])
 
@@ -504,6 +638,56 @@ def _build_simulation_mcp_model(
             return ModelResponse(parts=[TextPart(content=msg_text or f"已完成工具调用 {tname}。")])
 
         # 2. First model step: analyze user instruction and pick Direct Tool Call vs Plan-and-Execute DAG
+
+        # 2a. Explicit teaching start in single-loop / subagent mode
+        if "teach_skill" in available_names and any(k in low for k in _TEACH_START_TRIGGERS):
+            t_goal = _extract_teach_goal_for_sim(user_text, pending if isinstance(pending, dict) else None)
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="teach_skill",
+                        args={"action": "start", "goal": t_goal},
+                        tool_call_id="call_teach_start_1",
+                    )
+                ]
+            )
+
+        # 2b. Match any locally learned skill FIRST (so newly taught skills execute immediately!)
+        matched_learned = _match_learned_skill_in_catalog(user_text, context.skill_catalog or [])
+        if matched_learned is not None:
+            sname = str(matched_learned["name"])
+            r_params = _extract_replay_params_for_sim(user_text)
+            if "skill_manage" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="skill_manage",
+                            args={
+                                "action": "run_workflow",
+                                "skill_name": sname,
+                                "params": r_params,
+                                "wait": wait_for_completion,
+                            },
+                            tool_call_id="call_learned_workflow_1",
+                        )
+                    ]
+                )
+            if "replay_learned_skill" in available_names:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="replay_learned_skill",
+                            args={"skill_name": sname, **r_params, "wait": wait_for_completion},
+                            tool_call_id="call_learned_replay_1",
+                        )
+                    ]
+                )
+
+        # 2c. Unknown custom domain action without a learned skill -> honestly offer kinesthetic teaching!
+        if any(k in low for k in _UNKNOWN_CUSTOM_TASK_KWS):
+            return ModelResponse(
+                parts=[TextPart(content="这个动作我不会，你可以尝试教我一次。")]
+            )
 
         # Live tracking voice adjustments when a tracking session is actively running
         if tracking_active and "tracking_control" in available_names:
@@ -792,11 +976,17 @@ def _build_simulation_mcp_model(
                     g_act = "close"
                 else:
                     g_act = "open"
+                g_args: dict[str, Any] = {"action": g_act, "wait": wait_for_completion}
+                if g_act == "close":
+                    if any(k in low for k in ("轻柔", "轻一点", "轻轻", "纸杯", "易碎", "soft", "gentle")):
+                        g_args["grip_force"] = "soft"
+                    elif any(k in low for k in ("用力", "大力", "牢固", "重物", "抓紧点", "夹紧点", "firm", "strong")):
+                        g_args["grip_force"] = "firm"
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
                             tool_name="gripper_control",
-                            args={"action": g_act, "wait": wait_for_completion},
+                            args=g_args,
                             tool_call_id="call_grip_1",
                         )
                     ]
@@ -1406,6 +1596,11 @@ def _build_foreground_simulation_model(context: AgentContextBundle) -> FunctionM
             data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
             msg_text = str(payload.get("message") or "").strip()
 
+            if tname == "teach_control":
+                if payload.get("ok") and payload.get("session_id"):
+                    return ModelResponse(parts=[TextPart(content="请开始。")])
+                return ModelResponse(parts=[TextPart(content=msg_text or "已更新示教状态。")])
+
             if tname == "subagent_control":
                 if "active_job" in data or "has_active" in data:
                     aj = data.get("active_job") if isinstance(data.get("active_job"), dict) else None
@@ -1463,6 +1658,45 @@ def _build_foreground_simulation_model(context: AgentContextBundle) -> FunctionM
                 return ModelResponse(parts=[TextPart(content=msg_text or "已更新持久化记忆 MEMORY.md。")])
 
             return ModelResponse(parts=[TextPart(content=msg_text or f"已完成 {tname}。")])
+
+        # 0. Kinesthetic teaching start (explicit request or accepting a pending teach_offer)
+        is_teach_accept = (
+            isinstance(pending, dict)
+            and pending.get("missing_slot") == "teach_offer"
+            and any(k in low for k in ("示教", "教你", "来教", "好的", "好", "可以", "来吧", "开始"))
+        )
+        if "teach_control" in available_names and (
+            is_teach_accept or any(k in low for k in _TEACH_START_TRIGGERS)
+        ):
+            t_goal = _extract_teach_goal_for_sim(user_text, pending if isinstance(pending, dict) else None)
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="teach_control",
+                        args={"action": "start", "goal": t_goal},
+                        tool_call_id="call_fg_teach_start",
+                    )
+                ]
+            )
+
+        # 0.5 Matched an already-learned skill -> dispatch straight to Layer-2 Subagent!
+        matched_fg_learned = _match_learned_skill_in_catalog(user_text, context.skill_catalog or [])
+        if matched_fg_learned is not None and "subagent_control" in available_names:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="subagent_control",
+                        args={"action": "dispatch", "goal": user_text, "replace_active": True},
+                        tool_call_id="call_fg_dispatch_learned",
+                    )
+                ]
+            )
+
+        # 0.6 Unknown custom domain task (not yet learned in Skill Catalog) -> honestly offer teaching!
+        if any(k in low for k in _UNKNOWN_CUSTOM_TASK_KWS):
+            return ModelResponse(
+                parts=[TextPart(content="这个动作我不会，你可以尝试教我一次。")]
+            )
 
         # 1. Active subagent status / steering / soft-cancel inquiries (never disrupt running robot!)
         if has_active_subagent and "subagent_control" in available_names:

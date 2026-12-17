@@ -47,6 +47,10 @@
 - **双模控制（Direct Tool Calling + 确定性 DAG Plan-and-Execute）**：单步原子调用与多步 DAG（`submit_plan` / `run_skill_workflow`，支持 `$ref` / `$steps.<id>.output.<k>`、环路静态检查、`PHYSICAL_STATE_CHANGE` 禁盲重、资源互斥锁、乐观锁部分重规划 `replace_remaining_plan` 及 `SkillReceipt`/`ObservationAdapter` 分离后置核验）全部共用同一条安全执行链路。
 - **显式 6 段式 Context Builder 与 `MEMORY.md` 持久化记忆**：按轮装配带 Token 预算估算的 6 段上下文（`LocalRobotStateSource` 与远程 `McpRobotStateSource` 快照完全等价），并从人类可直接编辑热重载的 `data/memory/MEMORY.md` 中按中英文相关性自动召回用户偏好、物体习惯与操作教训（通过 `read_memory` / `save_memory` / `delete_memory` MCP 工具与 `robot://memory` 跨 Pydantic AI / Claude Code / Codex / BYOA 共享，内置近似去重与密钥脱敏，绝不替代实时传感坐标）。
 - **独立 Voice Channel 与 ReSpeaker 硬件音频管线**：支持 ReSpeaker XVF3800 USB 声源定位（DoA）、本地 `openWakeWord` ONNX 唤醒词、VAD、流式 STT/TTS（OpenAI 兼容 / 火山引擎豆包语音 / Edge TTS / Mock）、播报打断（Barge-in）及本地零 LLM 停止/急停直达旁路。
+- **技能自学习、技能内空间地标、混合工作流编排与 200Hz 夹爪力控**（详见 [docs/skill_self_learning.md](./docs/skill_self_learning.md)）：
+  - **四场景统一自学习与方式 2 占位自动裁剪（`teach_skill` + `landmark_manage` + `skill_manage`）**：默认 `teach_mode="auto"` 统一入口——简单拖动自动编译为纯 L1 单步回放（`visual_alignment="off"`）；途中说出「准备调用某 Tool … 夹好了继续」自动裁剪占位手拖帧并编译为「分片 `learned.replay` + Tool」混合 DAG；显式「开启打点示教」（`teach_mode="waypoint"`）零废轨迹直接编译为 `goto_landmark + gripper + wait_for + Tool` 多步 DAG；亦支持对话直接 `save_workflow` 编排并兼容未实装未来 Tool（`pending_tools` 提示 + `PlanValidator` 运行期 Fail-Closed 保护）。
+  - **技能内 6-DoF 空间地标（`<skill_dir>/landmarks.json`）与持续优化**：零运动随时采点，地标随技能独立隔离存储（不同技能同名互不冲突、删技能连带清理），支持 `stage_approach` 双点无碰撞进出（防撞咖啡机顶盖/按钮面板）与仿真/真机及 DM/RS 严格隔离；已学技能支持一键 RDP+Minimum-Jerk 轨迹净化、免重录微调、安全局部单段重教与 `revisions/` 版本回滚。
+  - **B601-DM 防掉臂混合控、不限时重物拖拽与 200Hz 夹爪力控**：正常自主运动默认 `POS_VEL`；进出示教/拖拽强制先回 `park` 再原子切 `POS_VEL ↔ MIT + Pinocchio g(q)` 并保活 2.0s 看门狗；不限时 `drag_mode` 支持手动 `payload_kg` 或 0.5s 静止自动称重，松爪自动清零防上飘；`gripper_control` 支持 `soft/normal/firm` 三档力控（硬上限 `2.20 Nm`）与温升线性降额保护。
 - **渐进式技能库与 AST 安全审计 `.zip` 插件生态**：统一管理 `SKILL.md` + 声明式 `workflow.json`（自动传递推导所需硬件）与 `.zip` 动态技能插件（Zip-Slip 检查、AST 静态安全审计、SHA-256 远端 Skill Hub 安装发布、热覆盖恢复）及 AI 技能开发 Skill（`.agents/skills/develop-rebot-skill/SKILL.md`）。
 - **可选 8 页面 React Web 控制台与单/双目相机标定**：
   1. **系统概览**：2D 等比例交互桌面态势图 + **实际硬件装配与能力档案**交互面板（外设开关、USB 探测、增删自定义外设）
@@ -211,6 +215,7 @@ vibe_rebot/
 
 - [AI Agent 开发入口指引 (AGENTS.md)](./AGENTS.md)
 - [系统架构设计文档](./docs/architecture.md) · [交互式双语架构框图](./docs/architecture_diagram.html)
+- [技能自学习系统指南（框架 · 原理 · 使用）](./docs/skill_self_learning.md)
 - [代码目录划分与多 Agent 模块归属](./docs/directory_layout.md)
 - [公共数据结构定义规范](./docs/data_structures.md)
 - [模块间接口定义与调用契约](./docs/module_interfaces.md)

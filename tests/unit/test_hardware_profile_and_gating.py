@@ -277,3 +277,96 @@ async def test_skill_manager_context_builder_and_pydantic_ai_no_camera_honesty(
         assert home_resp["task"]["state"] == "SUCCEEDED"
     finally:
         await rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_respeaker_usb_probe_uses_find_respeaker_closes_handle_and_self_heals_on_live_doa(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for ReSpeaker DoA hardware_profile probe & live self-healing:
+    1. Non-simulation probe calls `rebot_agent.voice.respeaker_doa.find_respeaker` (not typo'd name),
+       uses configured VID/PID from `config.voice`, closes the returned handle, and marks `mic_array_doa` online.
+    2. When probe finds no device, `mic_array_doa` becomes offline; a subsequent valid `voice.doa_updated`
+       event automatically recovers `mic_array` / `mic_array_doa` to online without overriding `installed=False`.
+    """
+    from types import SimpleNamespace
+
+    import rebot_agent.voice.respeaker_doa as respeaker_doa
+
+    rt = _make_agent_runtime(tmp_path)
+    await rt.start()
+    try:
+        # Force non-simulation probe path without touching real hardware
+        monkeypatch.setattr(type(rt.robot), "is_simulation", property(lambda self: False))
+        rt.config.voice.doa_usb_vid = 0x2886
+        rt.config.voice.doa_usb_pid = 0x0024
+
+        calls: list[tuple[int, int | None]] = []
+        closed_handles: list[bool] = []
+
+        class _FakeReSpeakerDevice:
+            def __init__(self) -> None:
+                self.dev = SimpleNamespace(idVendor=0x2886, idProduct=0x0024)
+
+            def close(self) -> None:
+                closed_handles.append(True)
+
+        def _fake_find_online(vid: int = 0x2886, pid: int | None = None, **_: object) -> _FakeReSpeakerDevice:
+            calls.append((vid, pid))
+            return _FakeReSpeakerDevice()
+
+        monkeypatch.setattr(respeaker_doa, "find_respeaker", _fake_find_online)
+
+        probe_res = rt.hardware_profile.probe_peripherals()
+        assert probe_res["ok"] is True
+        assert calls == [(0x2886, 0x0024)]
+        assert closed_handles == [True]
+        assert probe_res["probe_results"]["mic_array"]["online"] is True
+        assert probe_res["probe_results"]["mic_array"]["details"]["vendor_id"] == "0x2886"
+        assert probe_res["probe_results"]["mic_array"]["details"]["product_id"] == "0x0024"
+        snap_online = rt.hardware_profile.snapshot()
+        assert snap_online.peripherals["mic_array"].status == "online"
+        assert "mic_array_doa" in snap_online.available_capabilities
+        assert "mic_array_doa" not in snap_online.unavailable_capabilities
+
+        # Simulate temporary unplug during probe -> offline
+        monkeypatch.setattr(respeaker_doa, "find_respeaker", lambda vid=0x2886, pid=None, **_: None)
+        probe_off = rt.hardware_profile.probe_peripherals()
+        assert probe_off["probe_results"]["mic_array"]["online"] is False
+        snap_off = rt.hardware_profile.snapshot()
+        assert snap_off.peripherals["mic_array"].status == "offline"
+        assert "mic_array_doa" in snap_off.unavailable_capabilities
+
+        # Subsequent live ReSpeaker DoA event self-heals hardware_profile back to online
+        await rt.event_bus.publish(
+            "voice.doa_updated",
+            {
+                "available": True,
+                "doa_deg": 215,
+                "adjusted_doa_deg": 215,
+                "speech_detected": True,
+                "vendor_id": "0x2886",
+                "product_id": "0x0024",
+                "firmware_version": "1.0.0",
+            },
+            source="respeaker_doa",
+        )
+        snap_healed = rt.hardware_profile.snapshot()
+        assert snap_healed.peripherals["mic_array"].status == "online"
+        assert "mic_array_doa" in snap_healed.available_capabilities
+        assert "mic_array_doa" not in snap_healed.unavailable_capabilities
+        assert snap_healed.peripherals["mic_array"].details.get("firmware_version") == "1.0.0"
+
+        # Explicitly uninstalled mic_array must remain not_installed even if DoA events arrive
+        rt.hardware_profile.set_peripheral_installed("mic_array", False)
+        await rt.event_bus.publish(
+            "voice.doa_updated",
+            {"available": True, "doa_deg": 180, "adjusted_doa_deg": 180, "speech_detected": False},
+            source="respeaker_doa",
+        )
+        snap_uninstalled = rt.hardware_profile.snapshot()
+        assert snap_uninstalled.peripherals["mic_array"].status == "not_installed"
+        assert "mic_array_doa" not in snap_uninstalled.available_capabilities
+    finally:
+        await rt.stop()

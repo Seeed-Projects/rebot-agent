@@ -160,6 +160,8 @@ class TaskExecutor:
 
         self._validator = PlanValidator(config)
         self._hardware_refresher: Callable[[], Any] | None = None
+        self._native_tool_spec_resolver: Callable[[str], dict[str, Any] | None] | None = None
+        self._native_tool_invoker: Callable[[str, dict[str, Any]], Awaitable[SkillResult]] | None = None
         self._locks = ResourceLockManager()
         self._verifier = PostConditionVerifier()
 
@@ -178,6 +180,17 @@ class TaskExecutor:
 
     def set_skill_alias_resolver(self, resolver: Callable[[str], str] | None) -> None:
         self._validator.set_skill_alias_resolver(resolver)
+
+    def set_native_tool_bridge(
+        self,
+        *,
+        spec_resolver: Callable[[str], dict[str, Any] | None] | None,
+        invoker: Callable[[str, dict[str, Any]], Awaitable[SkillResult]] | None,
+    ) -> None:
+        """Optionally bridge allowlisted read-only/perception native tools into DAG workflows."""
+        self._native_tool_spec_resolver = spec_resolver
+        self._native_tool_invoker = invoker
+        self._validator.set_native_tool_spec_resolver(spec_resolver)
 
     def resource_locks_snapshot(self) -> dict[str, str | None]:
         return self._locks.snapshot()
@@ -682,6 +695,86 @@ class TaskExecutor:
 
         skill = self._registry.get(step.skill_id)
         if skill is None:
+            # Allowlisted read-only/perception native tool bridge (no reverse import into robot_runtime)
+            native_spec = (
+                self._native_tool_spec_resolver(step.skill_id)
+                if self._native_tool_spec_resolver is not None
+                else None
+            )
+            if (
+                native_spec is not None
+                and native_spec.get("allowed_in_workflow", False)
+                and self._native_tool_invoker is not None
+            ):
+                resolved_params = self._resolve_params(step.params, step_outputs, record.blackboard)
+                validate_fn = native_spec.get("validate_params")
+                if callable(validate_fn):
+                    ok_np, err_np = validate_fn(resolved_params)
+                    if not ok_np:
+                        step_rec.state = StepState.FAILED
+                        step_rec.error_code = SkillErrorCode.INVALID_PARAMS.value
+                        step_rec.message = str(err_np)
+                        return "failed", step_rec.message, None
+                step_rec.attempts = 1
+                step_rec.state = StepState.EXECUTING
+                step_rec.started_at = time.time()
+                exec_start_mono = time.monotonic()
+                await self._publish_task_event("task.step_started", record, step_id=step.step_id)
+                timeout_sec = step.timeout_sec or float(native_spec.get("timeout_sec") or 30.0)
+                try:
+                    n_res = await asyncio.wait_for(
+                        self._native_tool_invoker(step.skill_id, resolved_params),
+                        timeout=timeout_sec,
+                    )
+                except TimeoutError:
+                    n_res = SkillResult(
+                        ok=False,
+                        error_code=SkillErrorCode.TIMEOUT,
+                        message=f"Native tool '{step.skill_id}' timed out after {timeout_sec}s.",
+                        started_at=exec_start_mono,
+                        finished_at=time.monotonic(),
+                    )
+                except Exception as exc:
+                    n_res = SkillResult(
+                        ok=False,
+                        error_code=SkillErrorCode.INTERNAL_ERROR,
+                        message=f"Native tool '{step.skill_id}' error: {exc}",
+                        started_at=exec_start_mono,
+                        finished_at=time.monotonic(),
+                    )
+                step_rec.finished_at = time.time()
+                step_rec.duration_ms = round((time.monotonic() - exec_start_mono) * 1000.0, 2)
+                if ctrl.safety_preempted:
+                    step_rec.state = StepState.ABORTED
+                    step_rec.message = ctrl.safety_preempt_reason
+                    return "safety_preempted", ctrl.safety_preempt_reason, None
+                if ctrl.cancel_event.is_set():
+                    step_rec.state = StepState.CANCELLED
+                    step_rec.error_code = SkillErrorCode.CANCELLED.value
+                    step_rec.message = "Cancelled"
+                    return "cancelled", "Cancelled", None
+                if n_res.ok:
+                    step_rec.state = StepState.SUCCEEDED
+                    step_rec.error_code = SkillErrorCode.OK.value
+                    step_rec.message = n_res.message
+                    step_rec.output = dict(n_res.output)
+                    step_outputs[step.step_id] = dict(n_res.output)
+                    record.blackboard[step.step_id] = {
+                        "status": "success",
+                        "message": n_res.message,
+                        "data": dict(n_res.output),
+                        **dict(n_res.output),
+                    }
+                    if step.save_as:
+                        record.blackboard[step.save_as] = record.blackboard[step.step_id]
+                    await self._publish_task_event("task.step_succeeded", record, step_id=step.step_id)
+                    return "succeeded", "OK", None
+                step_rec.state = StepState.FAILED
+                step_rec.error_code = n_res.error_code.value
+                step_rec.message = n_res.message
+                await self._publish_task_event("task.step_failed", record, step_id=step.step_id)
+                return "failed", n_res.message, None
+
             step_rec.state = StepState.FAILED
             step_rec.message = f"Skill '{step.skill_id}' not found."
             return "failed", step_rec.message, None

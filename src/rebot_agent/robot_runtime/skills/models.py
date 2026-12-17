@@ -25,21 +25,26 @@ class SkillCatalogItem(BaseModel):
     execution_type: str = "knowledge"  # knowledge | workflow | tool_plugin | learned_trajectory
     status: SkillLifecycleStatus = SkillLifecycleStatus.ACTIVE
     tags: list[str] = Field(default_factory=list)
+    trigger_phrases: list[str] = Field(default_factory=list)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    recorded_mode: str = ""  # "" | hardware | simulation
     required_tools: list[str] = Field(default_factory=list)
     required_hardware: list[str] = Field(default_factory=list)
     available: bool = True
     missing_hardware: list[str] = Field(default_factory=list)
     unavailable_reason: str = ""
     has_workflow: bool = False
+    landmarks_count: int = 0
     backed_tool_name: str | None = None
     backed_skill_id: str | None = None
     editable: bool = False
 
 
 class SkillEntry(SkillCatalogItem):
-    """Full Skill record including SKILL.md body, optional workflow JSON, and resource files."""
+    """Full Skill record including SKILL.md body, optional workflow JSON, landmarks, and resource files."""
 
     body: str = ""
     path: str = ""
     workflow: dict[str, Any] | None = None
+    landmarks: list[dict[str, Any]] = Field(default_factory=list)
     resources: list[str] = Field(default_factory=list)

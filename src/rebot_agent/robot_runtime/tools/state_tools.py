@@ -52,6 +52,7 @@ def register_state_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
                 "state": safety["state"],
                 "reason": safety["reason"],
                 "motion_blocked": safety["motion_blocked"],
+                "teach_mode": safety.get("teach_mode", False),
                 "estop_latched": safety["estop_latched"],
                 "hardware_estop_active": safety["hardware_estop_active"],
                 "simulation_mode": safety["simulation_mode"],
@@ -65,6 +66,7 @@ def register_state_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
             "control_lease": rt.leases.snapshot(),
             "active_task": world.active_task.model_dump() if world.active_task else None,
             "tracking": rt.tracking_session.snapshot(),
+            "teaching": rt.teaching.status_snapshot(),
         }
 
     def _build_world() -> dict[str, Any]:

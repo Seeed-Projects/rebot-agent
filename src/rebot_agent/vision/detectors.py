@@ -730,6 +730,68 @@ class UnifiedObjectDetector:
             conf_thresh=face_conf_thresh,
         )
         self._vlm_grounder = vlm_grounder
+        self._cache_lock = threading.Lock()
+        self._cached_frame_bgr: np.ndarray | None = None
+        self._cached_meta: dict[str, Any] = {}
+        self._cached_boxes: list[tuple[float, float, float, float]] = []
+        self._cached_at: float = 0.0
+
+    def cache_detection_frame(
+        self,
+        frame_bgr: np.ndarray,
+        meta: dict[str, Any],
+        response: DetectionResponse,
+    ) -> None:
+        """Cache the latest detection frame so `track_visual_target(bbox=...)` can initialize
+        NanoTrack's exemplar template & HSV signature from the EXACT frame that produced `bbox`,
+        eliminating background contamination caused by 1-4s LLM roundtrip latency.
+        """
+        boxes = [d.bbox_norm for d in response.detections]
+        if response.best_match is not None and response.best_match.bbox_norm not in boxes:
+            boxes.insert(0, response.best_match.bbox_norm)
+        with self._cache_lock:
+            self._cached_frame_bgr = frame_bgr.copy()
+            self._cached_meta = dict(meta)
+            self._cached_boxes = boxes
+            self._cached_at = time.monotonic()
+
+    def get_cached_detection_for_bbox(
+        self,
+        bbox_norm: tuple[float, float, float, float],
+        *,
+        max_age_sec: float = 10.0,
+        tol: float = 0.03,
+    ) -> tuple[np.ndarray, dict[str, Any], float] | None:
+        """Return `(frame_bgr, meta, age_sec)` if a recent `vision_detect` call produced `bbox_norm`."""
+        with self._cache_lock:
+            if self._cached_frame_bgr is None or self._cached_at <= 0.0:
+                return None
+            age = time.monotonic() - self._cached_at
+            if age > max_age_sec:
+                return None
+            matched = any(
+                max(abs(a - b) for a, b in zip(bbox_norm, cbox, strict=True)) <= tol
+                for cbox in self._cached_boxes
+            )
+            if not matched:
+                return None
+            return self._cached_frame_bgr.copy(), dict(self._cached_meta), age
+
+    def supports_fast_local_query(self, query: str, detector: str = "auto") -> bool:
+        """Return True if `(query, detector)` can be refreshed locally without slow remote VLM calls."""
+        mode = (detector or "auto").strip().lower()
+        q = (query or "").strip()
+        if mode == "vlm":
+            return False
+        if mode == "face":
+            return self.face.available or self.yolo.available
+        if mode == "yolo":
+            return self.yolo.available
+        if is_face_query(q):
+            return self.face.available or self.yolo.available
+        if q and match_coco_classes(q):
+            return self.yolo.available
+        return False
 
     def set_vlm_grounder(self, grounder: VlmGrounder | None) -> None:
         self._vlm_grounder = grounder
