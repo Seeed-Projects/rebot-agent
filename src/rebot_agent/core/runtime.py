@@ -184,6 +184,19 @@ class AgentRuntime:
                     source="respeaker_live_poll",
                 )
             )
+            doa_details: dict[str, Any] = {"found": True}
+            if payload.get("vendor_id"):
+                doa_details["vendor_id"] = str(payload["vendor_id"])
+            if payload.get("product_id"):
+                doa_details["product_id"] = str(payload["product_id"])
+            if payload.get("firmware_version"):
+                doa_details["firmware_version"] = str(payload["firmware_version"])
+            self.robot_runtime.hardware_profile.report_peripheral_status(
+                "mic_array",
+                online=True,
+                source="respeaker_live_doa",
+                details=doa_details,
+            )
 
         self.event_bus.subscribe("voice.doa_updated", _on_voice_doa_updated)
 
@@ -204,6 +217,7 @@ class AgentRuntime:
         self.load_persisted_models()
         persisted_voice = self.load_persisted_voice_config()
         if persisted_voice is not None:
+            self.config.voice = persisted_voice.model_copy(deep=True)
             self.voice_channel.update_config(persisted_voice.model_dump())
         if start_mcp_http and self.config.mcp.enabled:
             await self.mcp_server.start_background_http()
@@ -283,6 +297,7 @@ class AgentRuntime:
     def save_voice_config(self, voice_cfg: VoiceConfig) -> None:
         import yaml
 
+        self.config.voice = voice_cfg.model_copy(deep=True)
         self._custom_voice_file.parent.mkdir(parents=True, exist_ok=True)
         self._custom_voice_file.write_text(
             yaml.safe_dump(voice_cfg.model_dump(), allow_unicode=True, sort_keys=False),

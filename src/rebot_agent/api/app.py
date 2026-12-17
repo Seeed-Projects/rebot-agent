@@ -1536,7 +1536,10 @@ def create_app(
             cfg = rt.calibration.update_camera_config(updates)
             if hasattr(rt.robot, "_usb_cam_cache_at"):
                 rt.robot._usb_cam_cache_at = 0.0  # type: ignore[attr-defined]
-            rt.hardware_profile.probe_peripherals(camera_manager=rt.calibration.camera)
+            rt.hardware_profile.probe_peripherals(
+                camera_manager=rt.calibration.camera,
+                voice_config=voice.config,
+            )
             hw_snap = rt.hardware_profile.refresh_world_snapshot()
             cam_p = hw_snap.peripherals.get("camera")
             usb_devices = await asyncio.to_thread(list_usb_video_devices)
