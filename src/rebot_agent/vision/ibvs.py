@@ -74,7 +74,39 @@ class IBVSParams:
     cmd_tau_s: float = 0.14
     dls_lambda: float = 0.10
     nullspace_gain: float = 0.15
+    nullspace_free_j1: bool = True
     integrator_leak_hz: float = 0.5
+
+    @classmethod
+    def for_speed_scale(
+        cls,
+        speed_scale: float,
+        *,
+        distance_keeping: bool = True,
+    ) -> IBVSParams:
+        """Build speed-scheduled IBVS parameters matching camera_holder's verified 3-tier presets.
+
+        At `speed_scale=0.30` (default bring-up), matches exact conservative defaults
+        (`k_yaw=0.90, k_pitch=0.90, k_scale=0.45, ff_gain=0.0, pred_s=0.0, cmd_tau_s=0.14`).
+        Raising `speed_scale` smoothly increases gains, enables velocity feedforward & prediction,
+        and shortens `cmd_tau_s` (at 0.55: k=1.30/ff=0.20/pred=0.01/tau=0.10; at 1.0: k=2.0/ff=0.45/pred=0.02/tau=0.07).
+        """
+        s = float(np.clip(speed_scale, 0.05, 1.0))
+        knots = (0.10, 0.30, 0.55, 1.00)
+        k_ang = float(np.interp(s, knots, (0.65, 0.90, 1.30, 2.00)))
+        k_sc = float(np.interp(s, knots, (0.35, 0.45, 0.60, 0.80)))
+        ff = float(np.interp(s, knots, (0.00, 0.00, 0.20, 0.45)))
+        pred = float(np.interp(s, knots, (0.00, 0.00, 0.01, 0.02)))
+        tau = float(np.interp(s, knots, (0.16, 0.14, 0.10, 0.07)))
+        return cls(
+            distance_keeping=bool(distance_keeping),
+            k_yaw=round(k_ang, 3),
+            k_pitch=round(k_ang, 3),
+            k_scale=round(k_sc, 3),
+            pred_s=round(pred, 4),
+            ff_gain=round(ff, 3),
+            cmd_tau_s=round(tau, 4),
+        )
 
 
 @dataclass
@@ -156,6 +188,23 @@ class IBVSServoController:
         self._ff_beta_u = 0.0
         self._ff_beta_v = 0.0
         self._ff_z_dot = 0.0
+
+    def apply_speed_scale(self, speed_scale: float) -> IBVSParams:
+        """Live-update IBVS gains, feedforward, prediction, and smoothing tau for a new speed tier."""
+        scheduled = IBVSParams.for_speed_scale(
+            speed_scale, distance_keeping=self.params.distance_keeping
+        )
+        self.params.k_yaw = scheduled.k_yaw
+        self.params.k_pitch = scheduled.k_pitch
+        self.params.k_scale = scheduled.k_scale
+        self.params.pred_s = scheduled.pred_s
+        self.params.ff_gain = scheduled.ff_gain
+        self.params.cmd_tau_s = scheduled.cmd_tau_s
+        if self.params.ff_gain <= 1e-4:
+            self._ff_beta_u = 0.0
+            self._ff_beta_v = 0.0
+            self._ff_z_dot = 0.0
+        return self.params
 
     def set_reference(
         self,
@@ -366,6 +415,12 @@ class IBVSServoController:
 
         q_ready_sub = np.array([self.ready_pose[j] for j in self.servo_joints], dtype=np.float64)
         qdot_null = self.params.nullspace_gain * (q_ready_sub - q_sub)
+        if self.params.nullspace_free_j1:
+            # Keep base pan J1 free to face any azimuth (e.g. after DoA turn_to_speaker):
+            # nullspace projection then unwinds wrist J5 toward 0 while naturally rotating J1 to hold aim!
+            for idx, j in enumerate(self.servo_joints):
+                if j == 0:
+                    qdot_null[idx] = 0.0
         qdot_sub = self.kin.dls_solve(J, task, lam=self.params.dls_lambda, qdot_null=qdot_null)
 
         tau = self.params.cmd_tau_s

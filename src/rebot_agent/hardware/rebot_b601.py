@@ -769,6 +769,11 @@ class ReBotB601Adapter(RobotAdapter):
         # Thread-shared target command read by the dedicated control/heartbeat loop
         self._q_target = np.zeros(self._dof, dtype=np.float64)
         self._vlim_target = np.full(self._dof, self._default_safe_joint_vel(), dtype=np.float64)
+        self._qd_ff_target = np.zeros(self._dof, dtype=np.float64)
+        self._qd_ff_active: bool = False
+        self._qd_ff_updated_at: float = 0.0
+        self._fk_cache_q: tuple[float, ...] | None = None
+        self._fk_cache_val: tuple[list[float], list[float]] | None = None
         self._gripper_target_rad: float = 0.0
         self._gripper_cmd_rad: float = 0.0
         self._gripper_last_cmd_at: float = 0.0
@@ -1540,6 +1545,8 @@ class ReBotB601Adapter(RobotAdapter):
                         else max(0.0005, min(0.02, float(_dt or 0.005)))
                     )
                     q_cmd_prev = self._q_cmd.copy()
+                    qd_ff_active = self._qd_ff_active and (now_tick - self._qd_ff_updated_at) <= 0.25
+                    qd_ff_req = self._qd_ff_target.copy() if qd_ff_active else None
                     max_step = np.maximum(0.05, vlim) * dt_tick
                     step = np.clip(q_tgt - q_cmd_prev, -max_step, max_step)
                     q_cmd_next = q_cmd_prev + step
@@ -1548,9 +1555,12 @@ class ReBotB601Adapter(RobotAdapter):
                     q_cmd_next = np.clip(q_cmd_next, q_live - max_lead, q_live + max_lead)
                     q_cmd_next = np.clip(q_cmd_next, jmin, jmax)
                     self._q_cmd = q_cmd_next.copy()
-                    qd_ff = np.clip((q_cmd_next - q_cmd_prev) / dt_tick, -vlim, vlim)
-                    if float(np.max(np.abs(q_tgt - q_cmd_next))) < 1e-4:
-                        qd_ff = np.zeros(self._dof, dtype=np.float64)
+                    if qd_ff_req is not None:
+                        qd_ff = np.clip(qd_ff_req, -vlim, vlim)
+                    else:
+                        qd_ff = np.clip((q_cmd_next - q_cmd_prev) / dt_tick, -vlim, vlim)
+                        if float(np.max(np.abs(q_tgt - q_cmd_next))) < 1e-4:
+                            qd_ff = np.zeros(self._dof, dtype=np.float64)
 
                     hold_kp = self._gc_hold_kp.copy()
                     hold_kd = self._gc_hold_kd.copy()
@@ -1571,13 +1581,19 @@ class ReBotB601Adapter(RobotAdapter):
                     else:
                         kp_cmd = hold_kp
                         kd_cmd = hold_kd
-                        # Bounded anti-friction integral to remove residual steady-state droop
-                        self._mit_integral = np.clip(
-                            self._mit_integral + self._mit_ki * (q_cmd_next - q_live) * dt_tick,
-                            -self._mit_i_cap,
-                            self._mit_i_cap,
-                        )
-                        tau_i = self._mit_integral.copy()
+                        if qd_ff_req is not None:
+                            # Gently leak integral term during active high-rate velocity servoing
+                            # so direction reversals stay crisp without phase lag (tau_g handles gravity).
+                            self._mit_integral *= max(0.0, 1.0 - 2.5 * dt_tick)
+                            tau_i = self._mit_integral.copy()
+                        else:
+                            # Bounded anti-friction integral to remove residual steady-state droop
+                            self._mit_integral = np.clip(
+                                self._mit_integral + self._mit_ki * (q_cmd_next - q_live) * dt_tick,
+                                -self._mit_i_cap,
+                                self._mit_i_cap,
+                            )
+                            tau_i = self._mit_integral.copy()
 
                 tau_g = self._compute_gravity_comp_tau(q_live, qd_live, include_soft_wall=False)
                 tau_total = np.clip(tau_g + tau_i, -(tau_cap + self._mit_i_cap), tau_cap + self._mit_i_cap)
@@ -1661,9 +1677,10 @@ class ReBotB601Adapter(RobotAdapter):
                         kd=np.array([kd_val], dtype=np.float64),
                     )
 
-            # Refresh cached telemetry at ~50Hz without triggering slow explicit bus stalls
+            # Drain non-blocking CAN RX feedback at full control rate (~200 Hz, ~5 ms freshness)
+            # without issuing explicit TX feedback requests (mirrors camera_holder MotorBridge bus loop).
             now = time.monotonic()
-            if now - self._last_fb_poll_at >= 0.02:
+            if now - self._last_fb_poll_at >= 0.004:
                 self._last_fb_poll_at = now
                 try:
                     q_all, qd_all, tau_all = arm_sdk.get_state(request_feedback=False)
@@ -1796,10 +1813,19 @@ class ReBotB601Adapter(RobotAdapter):
 
         xyz, rpy = [0.26, 0.0, 0.19], [0.0, 0.0, 0.0]
         if kin is not None:
-            try:
-                xyz, rpy = kin.fk(q_list)
-            except Exception as exc:
-                logger.debug("Pinocchio FK error: %s", exc)
+            q_key = tuple(round(v, 5) for v in q_list)
+            with self._lock:
+                cached_fk = self._fk_cache_val if self._fk_cache_q == q_key else None
+            if cached_fk is not None:
+                xyz, rpy = cached_fk
+            else:
+                try:
+                    xyz, rpy = kin.fk(q_list)
+                    with self._lock:
+                        self._fk_cache_q = q_key
+                        self._fk_cache_val = (list(xyz), list(rpy))
+                except Exception as exc:
+                    logger.debug("Pinocchio FK error: %s", exc)
 
         max_vel = max((abs(v) for v in qd_list), default=0.0)
         thresh = self._config.hardware.settling.velocity_threshold_rad_s
@@ -2045,6 +2071,8 @@ class ReBotB601Adapter(RobotAdapter):
                 self._is_moving = True
                 self._controller_stopped = False
                 self._vlim_target = vlim_arr
+                self._qd_ff_active = False
+                self._qd_ff_target = np.zeros(self._dof, dtype=np.float64)
 
             cancelled = False
             try:
@@ -2184,6 +2212,7 @@ class ReBotB601Adapter(RobotAdapter):
         joints_rad: list[float],
         *,
         speed_scale: float = 1.0,
+        joint_velocities_rad_s: list[float] | None = None,
         gripper_open_ratio: float | None = None,
         cancel_event: threading.Event | None = None,
     ) -> MotionResult:
@@ -2200,7 +2229,11 @@ class ReBotB601Adapter(RobotAdapter):
 
         q_end = np.asarray(joints_rad, dtype=np.float64)
         eff_vel = self._effective_joint_vel(speed_scale)
-        vlim_arr = np.full(self._dof, eff_vel, dtype=np.float64)
+        qd_ff_arr: np.ndarray | None = None
+        if joint_velocities_rad_s is not None:
+            raw_qd = np.asarray(joint_velocities_rad_s[: self._dof], dtype=np.float64)
+            if raw_qd.shape == (self._dof,) and np.isfinite(raw_qd).all():
+                qd_ff_arr = np.clip(raw_qd, -eff_vel, eff_vel)
         first_motion_at = time.monotonic()
 
         gripper_target_rad: float | None = None
@@ -2225,6 +2258,20 @@ class ReBotB601Adapter(RobotAdapter):
                     ok=False,
                     message="B601 is in gravity-compensation teaching mode; autonomous motion rejected.",
                 )
+            if qd_ff_arr is not None:
+                # Synchronized per-joint velocity limits (POS_VEL) & direct velocity feedforward (MIT):
+                # keeps all servo joints moving in exact Jacobian ratio while preserving stiff hold floor.
+                vlim_floor = min(eff_vel, 0.10)
+                pos_catchup = np.abs(q_end - self._q_meas) * 4.0
+                vlim_arr = np.clip(np.maximum(np.abs(qd_ff_arr) * 1.15, pos_catchup), vlim_floor, eff_vel)
+                self._qd_ff_target = qd_ff_arr.copy()
+                self._qd_ff_active = True
+                self._qd_ff_updated_at = first_motion_at
+            else:
+                vlim_arr = np.full(self._dof, eff_vel, dtype=np.float64)
+                self._qd_ff_target = np.zeros(self._dof, dtype=np.float64)
+                self._qd_ff_active = False
+
             self._soft_stop_event.clear()
             self._dispatch_count += 1
             self._q_target = q_end.copy()
@@ -2239,7 +2286,10 @@ class ReBotB601Adapter(RobotAdapter):
             "action": "stream_joint_target",
             "target_joints_rad": [round(float(x), 4) for x in q_end],
             "effective_vel_rad_s": round(eff_vel, 3),
+            "vlim_per_joint_rad_s": [round(float(x), 3) for x in vlim_arr],
         }
+        if qd_ff_arr is not None:
+            details["joint_velocities_rad_s"] = [round(float(x), 4) for x in qd_ff_arr]
         if gripper_target_rad is not None:
             details["gripper_target_rad"] = round(gripper_target_rad, 4)
         return MotionResult(
@@ -2599,6 +2649,8 @@ class ReBotB601Adapter(RobotAdapter):
             # and clear streaming motion latch so read_arm_state() reflects real motor velocity settling.
             self._q_target = self._q_meas.copy()
             self._q_cmd = self._q_meas.copy()
+            self._qd_ff_target = np.zeros(self._dof, dtype=np.float64)
+            self._qd_ff_active = False
             self._mit_integral = np.zeros(self._dof, dtype=np.float64)
             self._is_moving = False
             self._controller_stopped = True
@@ -2615,6 +2667,8 @@ class ReBotB601Adapter(RobotAdapter):
             self._gc_payload_from_kg = 0.0
             self._gc_payload_target_kg = 0.0
             self._gc_payload_ramp_started_at = 0.0
+            self._qd_ff_target = np.zeros(self._dof, dtype=np.float64)
+            self._qd_ff_active = False
             self._is_moving = False
             self._controller_stopped = True
             arm_sdk = self._arm_sdk

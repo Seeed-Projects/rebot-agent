@@ -15,6 +15,7 @@ import math
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,18 @@ from rebot_agent.calibration.models import (
 from rebot_agent.hardware.base import RobotAdapter
 
 logger = logging.getLogger("rebot_agent.calibration.camera")
+
+
+@dataclass
+class CameraFramePacket:
+    """Latest captured frame bundle from the dedicated background USB grabber thread."""
+
+    left_bgr: np.ndarray
+    right_bgr: np.ndarray | None
+    meta: dict[str, Any]
+    seq: int
+    timestamp_monotonic: float
+    config_gen: int
 
 
 def euler_rpy_to_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
@@ -205,10 +218,22 @@ class StereoCameraManager:
         self._config = config or CameraStreamConfig()
         self._hand_eye_mode: HandEyeMode = HandEyeMode.EYE_IN_HAND
         self._lock = threading.RLock()
+        self._cap_lock = threading.Lock()
         self._cap_left: cv2.VideoCapture | None = None
         self._cap_right: cv2.VideoCapture | None = None
         self._usb_fail_cooldown_until: float = 0.0
         self._usb_last_error: str = ""
+        # Dedicated background USB grabber (drains V4L2 queue with zero contention across tracking & Web MJPEG)
+        self._usb_frame_lock = threading.Lock()
+        self._usb_frame_cond = threading.Condition(self._usb_frame_lock)
+        self._latest_usb_packet: CameraFramePacket | None = None
+        self._usb_seq: int = 0
+        self._usb_config_gen: int = 0
+        self._usb_grab_stop = threading.Event()
+        self._usb_grab_thread: threading.Thread | None = None
+        self._last_usb_consumer_at: float = 0.0
+        self._usb_idle_timeout_sec: float = 8.0
+        self._mock_seq: int = 0
         self._override_ee_pose: tuple[float, float, float, float, float, float] | None = None
         # Cached synthetic ChArUco texture and supersampled undistorted camera rays
         self._tex_cache_key: tuple[Any, ...] | None = None
@@ -325,6 +350,7 @@ class StereoCameraManager:
             self._override_ee_pose = pose_6d
 
     def update_config(self, updates: dict[str, Any]) -> CameraStreamConfig:
+        old_thread: threading.Thread | None = None
         with self._lock:
             merged = {**self._config.model_dump(), **updates}
             has_mode = "camera_mode" in updates and updates["camera_mode"] is not None
@@ -361,11 +387,18 @@ class StereoCameraManager:
             )
             self._config = new_cfg
             if need_reopen:
-                self._release_captures_locked()
+                self._usb_config_gen += 1
+                self._usb_grab_stop.set()
+                old_thread = self._usb_grab_thread
+                self._usb_grab_thread = None
                 self._reset_live_stats_locked()
                 self._usb_fail_cooldown_until = 0.0
                 self._usb_last_error = ""
-            return self._config.model_copy(deep=True)
+            cfg_copy = self._config.model_copy(deep=True)
+
+        if need_reopen:
+            self._teardown_usb_grabber_and_captures(old_thread)
+        return cfg_copy
 
     def discover_devices(self) -> list[dict[str, Any]]:
         """Discover available local USB `/dev/video*` devices."""
@@ -373,18 +406,46 @@ class StereoCameraManager:
 
     def close(self) -> None:
         with self._lock:
-            self._release_captures_locked()
+            self._usb_config_gen += 1
+            self._usb_grab_stop.set()
+            old_thread = self._usb_grab_thread
+            self._usb_grab_thread = None
+        self._teardown_usb_grabber_and_captures(old_thread)
 
-    def _release_captures_locked(self) -> None:
+    def _teardown_usb_grabber_and_captures(self, old_thread: threading.Thread | None) -> None:
+        if (
+            old_thread is not None
+            and old_thread.is_alive()
+            and old_thread is not threading.current_thread()
+        ):
+            old_thread.join(timeout=1.5)
+        with self._cap_lock:
+            self._release_captures_cap_locked()
+        with self._usb_frame_cond:
+            self._latest_usb_packet = None
+            self._usb_frame_cond.notify_all()
+
+    def _release_captures_cap_locked(self) -> None:
         if self._cap_left is not None:
-            self._cap_left.release()
+            try:
+                self._cap_left.release()
+            except Exception:
+                pass
             self._cap_left = None
         if self._cap_right is not None:
-            self._cap_right.release()
+            try:
+                self._cap_right.release()
+            except Exception:
+                pass
             self._cap_right = None
 
-    def _ensure_usb_open_locked(self, *, width_override: int | None = None, height_override: int | None = None) -> tuple[bool, str]:
-        cfg = self._config
+    def _ensure_usb_open_cap_locked(
+        self,
+        cfg: CameraStreamConfig,
+        *,
+        width_override: int | None = None,
+        height_override: int | None = None,
+    ) -> tuple[bool, str]:
         req_w = width_override or cfg.width
         req_h = height_override or cfg.height
 
@@ -433,43 +494,48 @@ class StereoCameraManager:
             if self._cap_right is None or not self._cap_right.isOpened():
                 cap_r = _open_usb_capture(cfg.right_device, req_w, req_h, cfg.fps)
                 if cap_r is None:
-                    self._release_captures_locked()
+                    self._release_captures_cap_locked()
                     return False, f"无法打开右目 USB 摄像头 /dev/video{cfg.right_device}。"
                 self._cap_right = cap_r
             return True, ""
         return False, "未知 USB 摄像头数据源"
 
-    def capture_frames(self) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
-        """Capture frame(s): `(primary_bgr, None, meta)` for monocular or `(left_bgr, right_bgr, meta)` for stereo."""
-        with self._lock:
-            cfg = self._config
-            mode = self._hand_eye_mode
-            now = time.monotonic()
-
-            if cfg.source_type == StereoCameraSourceType.USB_MONO:
-                if now < self._usb_fail_cooldown_until:
-                    return self._error_frame_single(
-                        self._usb_last_error or f"USB /dev/video{cfg.left_device} 读取超时，冷却重试中", cfg
-                    )
-                opened, open_err = self._ensure_usb_open_locked()
-                if opened and self._cap_left is not None:
-                    ok, frame = self._cap_left.read()
-                    if ok and frame is not None and frame.size > 0:
+    def _read_usb_once_cap_locked(
+        self,
+        cfg: CameraStreamConfig,
+        *,
+        allow_fallback: bool,
+        fallback_tag: str | None = None,
+    ) -> tuple[bool, np.ndarray | None, np.ndarray | None, dict[str, Any], str, str | None]:
+        """Perform a single V4L2 read while holding `_cap_lock` (never holds `_lock` during `cap.read()`)."""
+        if cfg.source_type == StereoCameraSourceType.USB_MONO:
+            opened, open_err = self._ensure_usb_open_cap_locked(cfg)
+            if opened and self._cap_left is not None:
+                ok, frame = self._cap_left.read()
+                if ok and frame is not None and frame.size > 0:
+                    ts = time.monotonic()
+                    with self._lock:
                         self._usb_last_error = ""
                         stats_meta = self._record_frame_stats_locked(
-                            frame.shape[1], frame.shape[0], cap=self._cap_left
+                            frame.shape[1], frame.shape[0], cap=self._cap_left, now=ts
                         )
-                        return frame.copy(), None, {
-                            "source": "usb_mono",
-                            "camera_mode": CameraMode.MONOCULAR.value,
-                            "live": True,
-                            "device": cfg.left_device,
-                            **stats_meta,
-                        }
-                    # Release stuck V4L2 fd immediately; if HD/FHD timed out, fallback once to 640x480
-                    self._release_captures_locked()
+                    meta: dict[str, Any] = {
+                        "source": "usb_mono",
+                        "camera_mode": CameraMode.MONOCULAR.value,
+                        "live": True,
+                        "device": cfg.left_device,
+                        **stats_meta,
+                    }
+                    if fallback_tag:
+                        meta["resolution_fallback"] = fallback_tag
+                    return True, frame.copy(), None, meta, "", fallback_tag
+
+                if allow_fallback:
+                    self._release_captures_cap_locked()
                     if cfg.width > 640:
-                        fb_open, _ = self._ensure_usb_open_locked(width_override=640, height_override=480)
+                        fb_open, _ = self._ensure_usb_open_cap_locked(
+                            cfg, width_override=640, height_override=480
+                        )
                         if fb_open and self._cap_left is not None:
                             ok_fb, frame_fb = self._cap_left.read()
                             if ok_fb and frame_fb is not None and frame_fb.size > 0:
@@ -479,11 +545,16 @@ class StereoCameraManager:
                                     cfg.width,
                                     cfg.height,
                                 )
-                                self._usb_last_error = ""
-                                stats_meta = self._record_frame_stats_locked(
-                                    frame_fb.shape[1], frame_fb.shape[0], cap=self._cap_left
-                                )
-                                return frame_fb.copy(), None, {
+                                ts = time.monotonic()
+                                with self._lock:
+                                    self._usb_last_error = ""
+                                    stats_meta = self._record_frame_stats_locked(
+                                        frame_fb.shape[1],
+                                        frame_fb.shape[0],
+                                        cap=self._cap_left,
+                                        now=ts,
+                                    )
+                                meta_fb: dict[str, Any] = {
                                     "source": "usb_mono",
                                     "camera_mode": CameraMode.MONOCULAR.value,
                                     "live": True,
@@ -491,97 +562,352 @@ class StereoCameraManager:
                                     "resolution_fallback": "640x480",
                                     **stats_meta,
                                 }
-                        self._release_captures_locked()
-                    open_err = (
-                        f"USB 摄像头 /dev/video{cfg.left_device} 读取超时（select timeout），"
-                        "请检查是否被其他进程占用、更换分辨率为 640×480 或切换其他 /dev/videoN 设备号。"
-                    )
-                self._usb_last_error = open_err or f"USB 单目摄像头 /dev/video{cfg.left_device} 打开/读取失败"
-                self._usb_fail_cooldown_until = time.monotonic() + 2.0
-                return self._error_frame_single(self._usb_last_error, cfg)
+                                return True, frame_fb.copy(), None, meta_fb, "", "640x480"
+                        self._release_captures_cap_locked()
+                open_err = (
+                    f"USB 摄像头 /dev/video{cfg.left_device} 读取超时（select timeout），"
+                    "请检查是否被其他进程占用、更换分辨率为 640×480 或切换其他 /dev/videoN 设备号。"
+                )
+            err = open_err or f"USB 单目摄像头 /dev/video{cfg.left_device} 打开/读取失败"
+            return False, None, None, {}, err, fallback_tag
 
-            if cfg.source_type == StereoCameraSourceType.USB_SBS:
-                if now < self._usb_fail_cooldown_until:
-                    return self._error_frame_pair(
-                        self._usb_last_error or f"USB 双目 /dev/video{cfg.left_device} 读取超时，冷却重试中", cfg
-                    )
-                opened, open_err = self._ensure_usb_open_locked()
-                if opened and self._cap_left is not None:
-                    ok, frame = self._cap_left.read()
-                    if ok and frame is not None and frame.shape[1] >= 4:
+        if cfg.source_type == StereoCameraSourceType.USB_SBS:
+            opened, open_err = self._ensure_usb_open_cap_locked(cfg)
+            if opened and self._cap_left is not None:
+                ok, frame = self._cap_left.read()
+                if ok and frame is not None and frame.shape[1] >= 4:
+                    ts = time.monotonic()
+                    mid = frame.shape[1] // 2
+                    left = frame[:, :mid].copy()
+                    right = frame[:, mid : mid * 2].copy()
+                    with self._lock:
                         self._usb_last_error = ""
-                        mid = frame.shape[1] // 2
-                        left = frame[:, :mid].copy()
-                        right = frame[:, mid : mid * 2].copy()
                         stats_meta = self._record_frame_stats_locked(
-                            left.shape[1], left.shape[0], cap=self._cap_left
+                            left.shape[1], left.shape[0], cap=self._cap_left, now=ts
                         )
-                        return left, right, {
+                    return (
+                        True,
+                        left,
+                        right,
+                        {
                             "source": "usb_sbs",
                             "camera_mode": CameraMode.STEREO.value,
                             "live": True,
                             "device": cfg.left_device,
                             **stats_meta,
-                        }
-                    self._release_captures_locked()
-                    open_err = f"USB 并排双目 /dev/video{cfg.left_device} 读取超时或画面异常。"
-                self._usb_last_error = open_err or f"USB 双目设备 /dev/video{cfg.left_device} 打开/读取失败"
-                self._usb_fail_cooldown_until = time.monotonic() + 2.0
-                return self._error_frame_pair(self._usb_last_error, cfg)
-
-            if cfg.source_type == StereoCameraSourceType.USB_DUAL:
-                if now < self._usb_fail_cooldown_until:
-                    return self._error_frame_pair(
-                        self._usb_last_error or "双 USB 摄像头读取超时，冷却重试中", cfg
+                        },
+                        "",
+                        None,
                     )
-                opened, open_err = self._ensure_usb_open_locked()
-                if (
-                    opened
-                    and self._cap_left is not None
-                    and self._cap_right is not None
-                ):
-                    ok_l, left = self._cap_left.read()
-                    ok_r, right = self._cap_right.read()
-                    if ok_l and ok_r and left is not None and right is not None:
+                if allow_fallback:
+                    self._release_captures_cap_locked()
+                open_err = f"USB 并排双目 /dev/video{cfg.left_device} 读取超时或画面异常。"
+            err = open_err or f"USB 双目设备 /dev/video{cfg.left_device} 打开/读取失败"
+            return False, None, None, {}, err, None
+
+        if cfg.source_type == StereoCameraSourceType.USB_DUAL:
+            opened, open_err = self._ensure_usb_open_cap_locked(cfg)
+            if opened and self._cap_left is not None and self._cap_right is not None:
+                ok_l, left = self._cap_left.read()
+                ok_r, right = self._cap_right.read()
+                if ok_l and ok_r and left is not None and right is not None:
+                    ts = time.monotonic()
+                    with self._lock:
                         self._usb_last_error = ""
                         stats_meta = self._record_frame_stats_locked(
-                            left.shape[1], left.shape[0], cap=self._cap_left
+                            left.shape[1], left.shape[0], cap=self._cap_left, now=ts
                         )
-                        return left, right, {
+                    return (
+                        True,
+                        left.copy(),
+                        right.copy(),
+                        {
                             "source": "usb_dual",
                             "camera_mode": CameraMode.STEREO.value,
                             "live": True,
                             "devices": [cfg.left_device, cfg.right_device],
                             **stats_meta,
-                        }
-                    self._release_captures_locked()
-                    open_err = f"双 USB 摄像头 (/dev/video{cfg.left_device}, /dev/video{cfg.right_device}) 读取超时。"
-                self._usb_last_error = open_err or "双 USB 摄像头打开/读取失败"
-                self._usb_fail_cooldown_until = time.monotonic() + 2.0
-                return self._error_frame_pair(self._usb_last_error, cfg)
+                        },
+                        "",
+                        None,
+                    )
+                if allow_fallback:
+                    self._release_captures_cap_locked()
+                open_err = f"双 USB 摄像头 (/dev/video{cfg.left_device}, /dev/video{cfg.right_device}) 读取超时。"
+            err = open_err or "双 USB 摄像头打开/读取失败"
+            return False, None, None, {}, err, None
 
-            # High-fidelity synthetic 3D-projected ChArUco camera (monocular or stereo)
+        return False, None, None, {}, "未知 USB 摄像头数据源", None
+
+    def _publish_usb_packet(
+        self,
+        left: np.ndarray,
+        right: np.ndarray | None,
+        meta: dict[str, Any],
+        *,
+        config_gen: int,
+        ts: float,
+    ) -> CameraFramePacket:
+        with self._usb_frame_cond:
+            self._usb_seq += 1
+            pkt_meta = {**meta, "seq": self._usb_seq, "timestamp_monotonic": ts}
+            pkt = CameraFramePacket(
+                left_bgr=left,
+                right_bgr=right,
+                meta=pkt_meta,
+                seq=self._usb_seq,
+                timestamp_monotonic=ts,
+                config_gen=config_gen,
+            )
+            self._latest_usb_packet = pkt
+            self._usb_frame_cond.notify_all()
+            return pkt
+
+    def _start_usb_grabber(
+        self,
+        cfg: CameraStreamConfig,
+        *,
+        config_gen: int,
+        fallback_tag: str | None,
+    ) -> None:
+        with self._lock:
+            if self._usb_config_gen != config_gen:
+                return
+            if self._usb_grab_thread is not None and self._usb_grab_thread.is_alive():
+                return
+            self._usb_grab_stop.clear()
+            th = threading.Thread(
+                target=self._usb_grab_loop,
+                args=(config_gen, cfg.model_copy(deep=True), fallback_tag),
+                name="rebot-usb-camera-grabber",
+                daemon=True,
+            )
+            self._usb_grab_thread = th
+            th.start()
+
+    def _usb_grab_loop(
+        self,
+        config_gen: int,
+        cfg: CameraStreamConfig,
+        fallback_tag: str | None,
+    ) -> None:
+        consecutive_failures = 0
+        while not self._usb_grab_stop.is_set():
+            now = time.monotonic()
+            with self._lock:
+                if self._usb_config_gen != config_gen:
+                    return
+                if (now - self._last_usb_consumer_at) > self._usb_idle_timeout_sec:
+                    self._usb_grab_thread = None
+                    return
+
+            t0 = time.monotonic()
+            with self._cap_lock:
+                ok, left, right, meta, err, fallback_tag = self._read_usb_once_cap_locked(
+                    cfg, allow_fallback=False, fallback_tag=fallback_tag
+                )
+            read_dt = time.monotonic() - t0
+
+            if ok and left is not None:
+                consecutive_failures = 0
+                ts = time.monotonic()
+                with self._lock:
+                    if self._usb_config_gen != config_gen:
+                        return
+                self._publish_usb_packet(left, right, meta, config_gen=config_gen, ts=ts)
+                # Pace synthetic zero-delay fake VideoCaptures in tests without slowing real V4L2 streams
+                if read_dt < 0.002:
+                    self._usb_grab_stop.wait(0.005)
+                continue
+
+            consecutive_failures += 1
+            if consecutive_failures < 8:
+                self._usb_grab_stop.wait(0.015)
+                continue
+
+            with self._cap_lock:
+                self._release_captures_cap_locked()
+            with self._lock:
+                if self._usb_config_gen == config_gen:
+                    self._usb_last_error = err or "USB 摄像头连续采帧失败"
+                    self._usb_fail_cooldown_until = time.monotonic() + 2.0
+                    self._usb_grab_thread = None
+            with self._usb_frame_cond:
+                self._latest_usb_packet = None
+                self._usb_frame_cond.notify_all()
+            return
+
+    def _packet_to_tuple(
+        self, pkt: CameraFramePacket
+    ) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
+        return (
+            pkt.left_bgr.copy(),
+            pkt.right_bgr.copy() if pkt.right_bgr is not None else None,
+            dict(pkt.meta),
+        )
+
+    def _capture_frames_is_overridden(self) -> bool:
+        return (
+            "capture_frames" in self.__dict__
+            or type(self).capture_frames is not StereoCameraManager.capture_frames
+        )
+
+    def wait_latest_frame(
+        self,
+        *,
+        last_seq: int = -1,
+        timeout: float = 0.05,
+    ) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]] | None:
+        """Wait for a newer camera frame than `last_seq` (zero-contention on USB background grabber).
+
+        Falls back transparently to `capture_frames()` in simulation modes or when tests monkeypatch
+        `capture_frames`. Returns `None` if `timeout` expires before a newer USB frame arrives.
+        """
+        if self._capture_frames_is_overridden():
+            return self.capture_frames()
+
+        with self._lock:
+            cfg = self._config
+            gen = self._usb_config_gen
+            is_usb = cfg.source_type in (
+                StereoCameraSourceType.USB_MONO,
+                StereoCameraSourceType.USB_SBS,
+                StereoCameraSourceType.USB_DUAL,
+            )
+            if is_usb:
+                self._last_usb_consumer_at = time.monotonic()
+            grabber_alive = self._usb_grab_thread is not None and self._usb_grab_thread.is_alive()
+
+        if not is_usb:
+            return self.capture_frames()
+
+        if not grabber_alive:
+            return self.capture_frames()
+
+        deadline = time.monotonic() + max(0.001, float(timeout))
+        with self._usb_frame_cond:
+            while True:
+                pkt = self._latest_usb_packet
+                if pkt is not None and pkt.config_gen == gen and pkt.seq != last_seq:
+                    return self._packet_to_tuple(pkt)
+                if pkt is None:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return None
+                self._usb_frame_cond.wait(timeout=remaining)
+
+        return self.capture_frames()
+
+    def capture_frames(self) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
+        """Capture frame(s): `(primary_bgr, None, meta)` for monocular or `(left_bgr, right_bgr, meta)` for stereo."""
+        with self._lock:
+            cfg = self._config
+            mode = self._hand_eye_mode
+            gen = self._usb_config_gen
+            now = time.monotonic()
+            is_usb = cfg.source_type in (
+                StereoCameraSourceType.USB_MONO,
+                StereoCameraSourceType.USB_SBS,
+                StereoCameraSourceType.USB_DUAL,
+            )
+            if is_usb:
+                self._last_usb_consumer_at = now
+                grabber_alive = self._usb_grab_thread is not None and self._usb_grab_thread.is_alive()
+            else:
+                grabber_alive = False
+
+        if is_usb:
+            # Fast non-blocking path: read latest frame from dedicated background USB grabber
+            if grabber_alive:
+                with self._usb_frame_lock:
+                    pkt = self._latest_usb_packet
+                    if (
+                        pkt is not None
+                        and pkt.config_gen == gen
+                        and (now - pkt.timestamp_monotonic) <= 1.5
+                    ):
+                        return self._packet_to_tuple(pkt)
+
+            # Cold-start or recovery path (runs under _cap_lock so concurrent callers never double-open)
+            with self._cap_lock:
+                with self._lock:
+                    cfg = self._config
+                    gen = self._usb_config_gen
+                    now = time.monotonic()
+                    self._last_usb_consumer_at = now
+                    grabber_alive = (
+                        self._usb_grab_thread is not None and self._usb_grab_thread.is_alive()
+                    )
+                    cooldown_active = now < self._usb_fail_cooldown_until
+                    last_err = self._usb_last_error
+
+                if grabber_alive:
+                    with self._usb_frame_lock:
+                        pkt = self._latest_usb_packet
+                        if (
+                            pkt is not None
+                            and pkt.config_gen == gen
+                            and (now - pkt.timestamp_monotonic) <= 1.5
+                        ):
+                            return self._packet_to_tuple(pkt)
+
+                if cooldown_active:
+                    if cfg.source_type == StereoCameraSourceType.USB_MONO:
+                        return self._error_frame_single(
+                            last_err or f"USB /dev/video{cfg.left_device} 读取超时，冷却重试中", cfg
+                        )
+                    return self._error_frame_pair(
+                        last_err or f"USB /dev/video{cfg.left_device} 读取超时，冷却重试中", cfg
+                    )
+
+                ok, left, right, meta, err, fb_tag = self._read_usb_once_cap_locked(
+                    cfg, allow_fallback=True
+                )
+                if ok and left is not None:
+                    ts = time.monotonic()
+                    pkt = self._publish_usb_packet(left, right, meta, config_gen=gen, ts=ts)
+                    self._start_usb_grabber(cfg, config_gen=gen, fallback_tag=fb_tag)
+                    return self._packet_to_tuple(pkt)
+
+                self._release_captures_cap_locked()
+                with self._lock:
+                    self._usb_last_error = err
+                    self._usb_fail_cooldown_until = time.monotonic() + 2.0
+                if cfg.source_type == StereoCameraSourceType.USB_MONO:
+                    return self._error_frame_single(err, cfg)
+                return self._error_frame_pair(err, cfg)
+
+        # High-fidelity synthetic 3D-projected ChArUco camera (monocular or stereo)
+        with self._lock:
             ee_6d = self._current_ee_pose_6d_locked()
+            self._mock_seq += 1
+            seq = self._mock_seq
+            ts = time.monotonic()
             if cfg.source_type == StereoCameraSourceType.MOCK_MONO:
                 frame = self._render_synthetic_charuco_mono(cfg, ee_6d, mode)
-                stats_meta = self._record_frame_stats_locked(frame.shape[1], frame.shape[0])
+                stats_meta = self._record_frame_stats_locked(frame.shape[1], frame.shape[0], now=ts)
                 return frame, None, {
                     "source": "mock_mono",
                     "camera_mode": CameraMode.MONOCULAR.value,
                     "live": True,
                     "hand_eye_mode": mode.value,
                     "ee_pose": ee_6d,
+                    "seq": seq,
+                    "timestamp_monotonic": ts,
                     **stats_meta,
                 }
 
             left, right = self._render_synthetic_charuco_stereo(cfg, ee_6d, mode)
-            stats_meta = self._record_frame_stats_locked(left.shape[1], left.shape[0])
+            stats_meta = self._record_frame_stats_locked(left.shape[1], left.shape[0], now=ts)
             return left, right, {
                 "source": "mock_stereo",
                 "camera_mode": CameraMode.STEREO.value,
                 "live": True,
                 "hand_eye_mode": mode.value,
                 "ee_pose": ee_6d,
+                "seq": seq,
+                "timestamp_monotonic": ts,
                 **stats_meta,
             }
 
@@ -813,65 +1139,64 @@ class StereoCameraManager:
         """
         cfg = self.config
         if device is not None:
-            with self._lock:
-                if (
-                    cfg.source_type in (StereoCameraSourceType.USB_MONO, StereoCameraSourceType.USB_SBS)
-                    and cfg.left_device == device
-                ):
-                    left, right, meta = self.capture_frames()
-                else:
-                    if _is_v4l2_metadata_node(int(device)):
-                        return (
-                            b"",
-                            0,
-                            0,
-                            {
-                                "live": False,
-                                "source": "usb_override",
-                                "camera_mode": CameraMode.MONOCULAR.value,
-                                "device": int(device),
-                                "error": f"/dev/video{int(device)} 是 V4L2 元数据节点（非图像流），请改选视频流设备号。",
-                            },
-                        )
-                    cap = _open_usb_capture(int(device), cfg.width, cfg.height, cfg.fps)
-                    if cap is None:
-                        return (
-                            b"",
-                            0,
-                            0,
-                            {
-                                "live": False,
-                                "source": "usb_override",
-                                "camera_mode": CameraMode.MONOCULAR.value,
-                                "device": int(device),
-                                "error": f"无法打开 USB 摄像头设备 /dev/video{int(device)}（可能被旧进程占用或设备号不对）。",
-                            },
-                        )
-                    try:
-                        ok, frame = cap.read()
-                        if not ok or frame is None or frame.size == 0:
-                            return (
-                                b"",
-                                0,
-                                0,
-                                {
-                                    "live": False,
-                                    "source": "usb_override",
-                                    "camera_mode": CameraMode.MONOCULAR.value,
-                                    "device": int(device),
-                                    "error": f"USB 设备 /dev/video{int(device)} 读取超时，请检查是否被占用或切换分辨率。",
-                                },
-                            )
-                        left = frame.copy()
-                        right = None
-                        meta = {
-                            "live": True,
+            if (
+                cfg.source_type in (StereoCameraSourceType.USB_MONO, StereoCameraSourceType.USB_SBS)
+                and cfg.left_device == device
+            ):
+                left, right, meta = self.capture_frames()
+            else:
+                if _is_v4l2_metadata_node(int(device)):
+                    return (
+                        b"",
+                        0,
+                        0,
+                        {
+                            "live": False,
                             "source": "usb_override",
                             "camera_mode": CameraMode.MONOCULAR.value,
                             "device": int(device),
-                        }
-                    finally:
-                        cap.release()
+                            "error": f"/dev/video{int(device)} 是 V4L2 元数据节点（非图像流），请改选视频流设备号。",
+                        },
+                    )
+                cap = _open_usb_capture(int(device), cfg.width, cfg.height, cfg.fps)
+                if cap is None:
+                    return (
+                        b"",
+                        0,
+                        0,
+                        {
+                            "live": False,
+                            "source": "usb_override",
+                            "camera_mode": CameraMode.MONOCULAR.value,
+                            "device": int(device),
+                            "error": f"无法打开 USB 摄像头设备 /dev/video{int(device)}（可能被旧进程占用或设备号不对）。",
+                        },
+                    )
+                try:
+                    ok, frame = cap.read()
+                    if not ok or frame is None or frame.size == 0:
+                        return (
+                            b"",
+                            0,
+                            0,
+                            {
+                                "live": False,
+                                "source": "usb_override",
+                                "camera_mode": CameraMode.MONOCULAR.value,
+                                "device": int(device),
+                                "error": f"USB 设备 /dev/video{int(device)} 读取超时，请检查是否被占用或切换分辨率。",
+                            },
+                        )
+                    left = frame.copy()
+                    right = None
+                    meta = {
+                        "live": True,
+                        "source": "usb_override",
+                        "camera_mode": CameraMode.MONOCULAR.value,
+                        "device": int(device),
+                    }
+                finally:
+                    cap.release()
         else:
             left, right, meta = self.capture_frames()
 

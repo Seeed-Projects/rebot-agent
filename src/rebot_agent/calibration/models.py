@@ -129,7 +129,7 @@ class CameraStreamConfig(BaseModel):
     right_device: int = 1
     width: int = Field(default=640, ge=160, le=3840)  # Per-eye width (USB_SBS captures 2*width or splits frame in half)
     height: int = Field(default=480, ge=120, le=2160)
-    fps: int = Field(default=15, ge=1, le=60)
+    fps: int = Field(default=30, ge=1, le=60)
     draw_corners_overlay: bool = True
     squares_x: int = Field(default=7, ge=3, le=20, description="ChArUco X方向方格数")
     squares_y: int = Field(default=5, ge=3, le=20, description="ChArUco Y方向方格数")

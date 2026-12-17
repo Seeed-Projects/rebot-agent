@@ -239,6 +239,22 @@ class WorldStateStore:
         with self._lock:
             self._hardware_profile = profile.model_copy(deep=True)
 
+    def motion_guard_snapshot(self) -> WorldSnapshot:
+        """Lightweight snapshot containing only the fields read by `MotionGuard.validate()`.
+
+        Avoids deep-copying objects, receipts, sensors, desk zones, and hardware profile on
+        100 Hz streaming visual-servo ticks while preserving identical safety-gate semantics.
+        """
+        with self._lock:
+            now = time.monotonic()
+            return WorldSnapshot(
+                captured_at=now,
+                calibration_version=self._calibration.version,
+                calibration_valid=self._calibration.valid,
+                arm=self._arm.model_copy(),
+                human=self._human.model_copy(),
+            )
+
     def snapshot(self) -> WorldSnapshot:
         """Return an immutable snapshot safe for concurrent planner/verifier/UI readers."""
         with self._lock:

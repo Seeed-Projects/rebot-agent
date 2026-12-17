@@ -405,5 +405,80 @@ def test_v4l2_metadata_node_fast_reject_and_1080p_timeout_fallback(
     assert meta2["live"] is True
     assert meta2.get("resolution_fallback") == "640x480"
     assert opened_sizes == [(1920, 1080), (640, 480)]
+    mgr_fb.close()
+
+
+def test_usb_background_grabber_shares_frames_without_stealing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify StereoCameraManager's dedicated USB background grabber serves concurrent
+    tracking (`wait_latest_frame`) and Web preview (`capture_frames`) consumers from memory
+    with monotonic `seq` and zero frame stealing.
+    """
+    import numpy as np
+
+    import rebot_agent.calibration.camera as cam_mod
+    from rebot_agent.calibration.models import CameraStreamConfig, StereoCameraSourceType
+    from rebot_agent.hardware.mock_robot import MockRobotAdapter
+
+    cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    robot = MockRobotAdapter(cfg, motion_step_delay_sec=0.001)
+
+    class _PacedFakeCap:
+        def __init__(self) -> None:
+            self.released = False
+            self.reads = 0
+
+        def isOpened(self) -> bool:
+            return not self.released
+
+        def read(self):
+            time.sleep(0.015)  # ~66 FPS simulated hardware stream
+            self.reads += 1
+            frame = np.full((480, 640, 3), self.reads % 250, dtype=np.uint8)
+            return True, frame
+
+        def get(self, _prop: int) -> float:
+            return 30.0
+
+        def release(self) -> None:
+            self.released = True
+
+    fake_cap = _PacedFakeCap()
+    monkeypatch.setattr(cam_mod, "_is_v4l2_metadata_node", lambda _dev: False)
+    monkeypatch.setattr(cam_mod, "_open_usb_capture", lambda *_a, **_kw: fake_cap)
+
+    mgr = cam_mod.StereoCameraManager(
+        robot,
+        CameraStreamConfig(source_type=StereoCameraSourceType.USB_MONO, left_device=2, width=640, height=480, fps=30),
+    )
+    try:
+        # Cold-start grabber
+        f0, _, m0 = mgr.capture_frames()
+        assert m0["live"] is True
+        assert f0.shape == (480, 640, 3)
+        seq0 = int(m0["seq"])
+        assert seq0 >= 1
+
+        # Concurrent preview reads from memory do NOT block or steal frames from wait_latest_frame
+        seqs_tracking: list[int] = []
+        last_seq = seq0
+        for _ in range(4):
+            _pf, _, pm = mgr.capture_frames()  # Simulates Web MJPEG preview reading concurrently
+            assert pm["live"] is True
+            pkt = mgr.wait_latest_frame(last_seq=last_seq, timeout=0.25)
+            assert pkt is not None
+            _tf, _, tm = pkt
+            assert tm["live"] is True
+            cur_seq = int(tm["seq"])
+            assert cur_seq > last_seq
+            seqs_tracking.append(cur_seq)
+            last_seq = cur_seq
+
+        assert len(seqs_tracking) == 4
+        assert mgr.get_live_stream_stats()["measured_fps"] > 0.0
+    finally:
+        mgr.close()
+        assert fake_cap.released is True
 
 

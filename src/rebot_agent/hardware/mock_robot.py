@@ -679,6 +679,7 @@ class MockRobotAdapter(RobotAdapter):
         joints_rad: list[float],
         *,
         speed_scale: float = 1.0,
+        joint_velocities_rad_s: list[float] | None = None,
         gripper_open_ratio: float | None = None,
         cancel_event: threading.Event | None = None,
     ) -> MotionResult:
@@ -704,17 +705,31 @@ class MockRobotAdapter(RobotAdapter):
                 self._gripper_open_ratio = max(0.0, min(1.0, float(gripper_open_ratio)))
             diffs = [abs(self._joints[i] - prev[i]) for i in range(6)]
             moving = max(diffs, default=0.0) > 1e-5
+            if joint_velocities_rad_s is not None and len(joint_velocities_rad_s) >= 6:
+                qd_lim = max(0.05, 1.5 * speed_scale)
+                self._joint_vels = [
+                    max(-qd_lim, min(qd_lim, float(joint_velocities_rad_s[i])))
+                    for i in range(6)
+                ]
+                moving = moving or max((abs(v) for v in self._joint_vels), default=0.0) > 1e-3
+            else:
+                self._joint_vels = [
+                    min(0.6 * speed_scale, d / 0.03) if moving else 0.0 for d in diffs
+                ]
             self._is_moving = moving
             self._controller_stopped = not moving
-            self._joint_vels = [
-                min(0.6 * speed_scale, d / 0.03) if moving else 0.0 for d in diffs
-            ]
             self._last_state_sampled_at = first_motion_at
+        details: dict[str, Any] = {
+            "joints": list(self._joints),
+            "gripper_open_ratio": self._gripper_open_ratio,
+        }
+        if joint_velocities_rad_s is not None:
+            details["joint_velocities_rad_s"] = [round(float(v), 4) for v in self._joint_vels]
         return MotionResult(
             ok=True,
             message="Streaming joint target applied",
             first_motion_at=first_motion_at,
-            details={"joints": list(self._joints), "gripper_open_ratio": self._gripper_open_ratio},
+            details=details,
         )
 
     def set_gripper(

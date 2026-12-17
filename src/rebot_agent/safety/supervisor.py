@@ -22,7 +22,7 @@ from typing import Any
 from rebot_agent.core.config import AppConfig
 from rebot_agent.core.event_bus import EventBus
 from rebot_agent.core.metrics import MetricsCollector
-from rebot_agent.hardware.base import MotionCommand, MotionResult, RobotAdapter
+from rebot_agent.hardware.base import MotionCommand, MotionCommandType, MotionResult, RobotAdapter
 from rebot_agent.safety.motion_guard import MotionGuard
 from rebot_agent.safety.states import (
     SafetyIncident,
@@ -76,6 +76,7 @@ class SafetySupervisor:
         self._monitor_thread: threading.Thread | None = None
         self._last_monitor_tick: float = time.monotonic()
         self._last_monitor_interval_ms: float = 0.0
+        self._last_track_world_sync_at: float = 0.0
         self._collision_over_ticks: int = 0
         self._last_stop_metrics: dict[str, float | None] = {
             "event_to_stop_cmd_ms": None,
@@ -812,7 +813,7 @@ class SafetySupervisor:
             block_reason = self._motion_block_reason
             in_teach = self._teach_mode
             hb_age = time.monotonic() - self._last_monitor_tick
-        world = self._world.snapshot()
+        world = self._world.motion_guard_snapshot()
         return self._guard.validate(
             cmd,
             safety_state=state,
@@ -830,6 +831,7 @@ class SafetySupervisor:
         dispatch_fn: Callable[[float], MotionResult],
     ) -> tuple[SafetyVerdict, MotionResult | None]:
         """Atomically validate via MotionGuard and execute a robot motion primitive."""
+        is_track_step = cmd.command_type == MotionCommandType.TRACK_STEP
         with self._motion_exec_lock:
             verdict = self.validate_motion(cmd)
             if not verdict.allowed:
@@ -844,14 +846,25 @@ class SafetySupervisor:
 
             try:
                 result = dispatch_fn(verdict.effective_speed_scale)
-                # Refresh arm & gripper telemetry immediately after dispatch returns
-                self._world.update_arm_state(self._robot.read_arm_state())
-                self._world.update_gripper_feedback(self._robot.read_gripper_feedback())
+                # Refresh arm & gripper telemetry immediately after dispatch returns;
+                # for 100 Hz streaming TRACK_STEP, throttle redundant world-store writes to ~20 Hz
+                # (the 60 Hz supervision loop + skill loop already keep telemetry fresh).
+                now = time.monotonic()
+                if not is_track_step:
+                    self._world.update_arm_state(self._robot.read_arm_state())
+                    self._world.update_gripper_feedback(self._robot.read_gripper_feedback())
+                elif (now - self._last_track_world_sync_at) >= 0.05:
+                    self._last_track_world_sync_at = now
+                    self._world.update_arm_state(self._robot.read_arm_state())
                 return verdict, result
             finally:
                 with self._lock:
                     self._active_motion_count = max(0, self._active_motion_count - 1)
-                    if self._active_motion_count == 0 and self._state == SafetyState.SAFE_ACTIVE:
+                    if (
+                        not is_track_step
+                        and self._active_motion_count == 0
+                        and self._state == SafetyState.SAFE_ACTIVE
+                    ):
                         arm = self._robot.read_arm_state()
                         if arm.controller_stopped and not arm.is_moving:
                             self._transition_locked(SafetyState.SAFE_IDLE, "motion_guard", "Motion finished")
