@@ -47,6 +47,7 @@ from rebot_agent.robot_runtime.runtime import RobotRuntime
 from rebot_agent.skills.package_manager import SkillPackageManager
 from rebot_agent.skills.registry import SkillRegistry
 from rebot_agent.voice.respeaker_doa import DEFAULT_VID, ReSpeakerDoaReader
+from rebot_agent.voice.sherpa_kws import download_sherpa_kws_model
 from rebot_agent.voice.wakeword import download_openwakeword_models
 
 
@@ -211,6 +212,18 @@ def _handle_voice_cmd(args: argparse.Namespace) -> int:
         )
         if res["unknown"]:
             print(f"Unknown built-in model names ignored: {res['unknown']}", file=sys.stderr)
+        return 0
+
+    if args.voice_cmd == "download-sherpa-kws":
+        data_dir = Path(cfg.system.data_dir)
+        if not data_dir.is_absolute():
+            data_dir = root / data_dir
+        mdir = data_dir / "models" / "sherpa_kws"
+        res = download_sherpa_kws_model(mdir, force=bool(args.force))
+        print(
+            f"Sherpa-ONNX KWS model ready in {res['model_dir']}: "
+            f"downloaded={res['downloaded']}, bytes={res['size_bytes']}"
+        )
         return 0
 
     return 1
@@ -519,6 +532,12 @@ def cli() -> None:
 
     dl_p = voice_sub.add_parser("download-wakewords", help="Download openWakeWord ONNX feature & wake-word models")
     dl_p.add_argument("models", nargs="*", help="Model names (e.g. hey_jarvis alexa)")
+
+    sherpa_p = voice_sub.add_parser(
+        "download-sherpa-kws",
+        help="Download Sherpa-ONNX bilingual (zh/en) streaming KWS model",
+    )
+    sherpa_p.add_argument("--force", action="store_true", help="Re-download even if model exists")
 
     args = parser.parse_args()
     if args.command == "serve":

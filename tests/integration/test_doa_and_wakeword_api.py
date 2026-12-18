@@ -392,3 +392,80 @@ async def test_live_doa_poll_syncs_world_without_clobbering_utterance_doa(tmp_pa
         assert rt.robot_runtime.world.lookup_utterance_doa("utt_speak_1") is not None
     finally:
         await rt.stop()
+
+
+def test_sherpa_kws_config_persistence_and_api_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rebot_agent.voice.sherpa_kws as sk_mod
+
+    app = _make_app(tmp_path)
+    wav_loud = pcm_to_wav_bytes(np.full(4800, 4500, dtype=np.int16).tobytes())
+    wav_quiet = pcm_to_wav_bytes(np.full(4800, 100, dtype=np.int16).tobytes())
+
+    def fake_detect_clip(self, audio_bytes: bytes) -> WakeWordMatch:
+        pcm = audio_bytes[44:] if audio_bytes[:4] == b"RIFF" else audio_bytes
+        arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+        rms = float(np.sqrt(np.mean(arr**2))) if len(arr) else 0.0
+        hit = rms > 1500.0
+        return WakeWordMatch(
+            detected=hit,
+            model_name="你好MOSS" if hit else "",
+            score=1.0 if hit else 0.0,
+            threshold=self._keywords_threshold,
+            scores={"你好MOSS": 1.0} if hit else {},
+        )
+
+    monkeypatch.setattr(sk_mod.SherpaKwsWakeWordProvider, "detect_audio_clip", fake_detect_clip)
+
+    with TestClient(app) as client:
+        upd = client.put(
+            "/api/v1/voice/config",
+            json={
+                "wake_word_enabled": True,
+                "wake_word_provider": "sherpa_kws",
+                "sherpa_kws_keywords": ["你好MOSS", "Hello MOSS", "Hey MOSS"],
+                "sherpa_kws_score": 2.0,
+                "sherpa_kws_threshold": 0.2,
+                "audio_input_channel": "left",
+            },
+        )
+        assert upd.status_code == 200
+        body = upd.json()
+        assert body["config"]["wake_word_provider"] == "sherpa_kws"
+        assert body["config"]["sherpa_kws_keywords"] == ["你好MOSS", "Hello MOSS", "Hey MOSS"]
+        assert body["config"]["audio_input_channel"] == "left"
+        assert "sherpa_kws_status" in body
+
+        # /api/v1/voice/test reports sherpa_kws health
+        health = client.get("/api/v1/voice/test").json()
+        assert health["wake_word"]["provider"] == "sherpa_kws"
+        assert health["wake_word"]["keywords"] == ["你好MOSS", "Hello MOSS", "Hey MOSS"]
+
+        # /api/v1/voice/wakeword/test works with sherpa_kws
+        t_no = client.post(
+            "/api/v1/voice/wakeword/test",
+            json={"audio_b64": base64.b64encode(wav_quiet).decode("ascii")},
+        ).json()
+        assert t_no["ok"] is True
+        assert t_no["provider"] == "sherpa_kws"
+        assert t_no["detected"] is False
+
+        t_yes = client.post(
+            "/api/v1/voice/wakeword/test",
+            json={"audio_b64": base64.b64encode(wav_loud).decode("ascii")},
+        ).json()
+        assert t_yes["ok"] is True
+        assert t_yes["provider"] == "sherpa_kws"
+        assert t_yes["detected"] is True
+        assert t_yes["model_name"] == "你好MOSS"
+
+    # Restart app and verify sherpa_kws config persists from data/voice_custom.yaml
+    app2 = _make_app(tmp_path)
+    with TestClient(app2) as client2:
+        reloaded = client2.get("/api/v1/voice/config").json()["config"]
+        assert reloaded["wake_word_provider"] == "sherpa_kws"
+        assert reloaded["sherpa_kws_keywords"] == ["你好MOSS", "Hello MOSS", "Hey MOSS"]
+        assert reloaded["sherpa_kws_score"] == pytest.approx(2.0)
+        assert reloaded["sherpa_kws_threshold"] == pytest.approx(0.2)
+        assert reloaded["audio_input_channel"] == "left"

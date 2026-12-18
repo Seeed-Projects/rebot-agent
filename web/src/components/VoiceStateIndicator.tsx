@@ -27,7 +27,7 @@ export function getVoiceStateMeta(
 ): VoiceStateMeta {
   const rawState = !hw || !hw.listening ? "idle" : hw.state || "listening";
   const wake = hw?.wake_word;
-  const isOww = wake?.mode === "openwakeword";
+  const isOww = wake?.mode === "openwakeword" || wake?.mode === "sherpa_kws";
   const awakeSec = wake?.awake_remaining_sec ?? 0;
   const modelsText =
     wakeModelsHint && wakeModelsHint.length > 0
@@ -188,9 +188,10 @@ export const VoiceStateIndicator: React.FC<Props> = ({
     );
   }
 
+  const isAcousticWake = hw?.wake_word?.mode === "openwakeword" || hw?.wake_word?.mode === "sherpa_kws";
   const awakeSec = hw?.wake_word?.awake_remaining_sec ?? 0;
   const showAwakeBar =
-    meta.key === "listening" && hw?.wake_word?.mode === "openwakeword" && awakeSec > 0 && sessionTimeoutSec > 0;
+    meta.key === "listening" && isAcousticWake && awakeSec > 0 && sessionTimeoutSec > 0;
   const awakePct = Math.min(100, Math.max(0, Math.round((awakeSec / sessionTimeoutSec) * 100)));
 
   return (
@@ -217,7 +218,7 @@ export const VoiceStateIndicator: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center gap-2 text-[11px] font-mono opacity-90">
-          {hw?.wake_word?.mode === "openwakeword" && (
+          {isAcousticWake && (
             <span className="rounded-md bg-slate-950/40 px-2 py-1">
               模式: {meta.key === "awaiting_wake" ? "待唤醒" : meta.key === "listening" ? "已唤醒聆听" : meta.shortLabel}
             </span>

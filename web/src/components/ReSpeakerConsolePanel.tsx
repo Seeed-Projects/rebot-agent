@@ -114,6 +114,7 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
     try {
       const res = await api.updateVoiceConfig({
         audio_input_device: String(cfg.audio_input_device || "auto"),
+        audio_input_channel: String(cfg.audio_input_channel || "mono"),
         audio_output_device: String(cfg.audio_output_device || "auto"),
       });
       setCfg(res.config);
@@ -136,6 +137,7 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
       } else {
         await api.updateVoiceConfig({
           audio_input_device: String(cfg.audio_input_device || "auto"),
+          audio_input_channel: String(cfg.audio_input_channel || "mono"),
           audio_output_device: String(cfg.audio_output_device || "auto"),
         });
         const r = await api.startVoiceHardware("respeaker_live");
@@ -180,13 +182,21 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
   const activeDoa = hwStatus?.doa?.available ? hwStatus.doa : doaReading;
   const doaAngle = activeDoa?.available ? (activeDoa.adjusted_doa_deg ?? activeDoa.doa_deg ?? null) : null;
   const wakeStatus = hwStatus?.wake_word ?? null;
-  const wakeThresholdVal = Number(cfg.wake_word_threshold ?? 0.5);
+  const isAcousticWake = wakeStatus?.mode === "openwakeword" || wakeStatus?.mode === "sherpa_kws";
+  const wakeThresholdVal = Number(
+    wakeStatus?.mode === "sherpa_kws" ? (cfg.sherpa_kws_threshold ?? 0.22) : (cfg.wake_word_threshold ?? 0.5)
+  );
   const wakePeakVal = Number(wakeStatus?.peak_score ?? 0);
   const wakePeakPct = Math.min(100, Math.round(wakePeakVal * 100));
   const wakeThresholdPct = Math.min(100, Math.round(wakeThresholdVal * 100));
-  const selectedWakeModels = Array.isArray(cfg.wake_word_models)
-    ? cfg.wake_word_models.map(String)
-    : ["hey_jarvis"];
+  const selectedWakeModels =
+    String(cfg.wake_word_provider || "") === "sherpa_kws"
+      ? (Array.isArray(cfg.sherpa_kws_keywords)
+          ? cfg.sherpa_kws_keywords.map(String)
+          : ["你好MOSS", "Hello MOSS", "Hey MOSS"])
+      : Array.isArray(cfg.wake_word_models)
+        ? cfg.wake_word_models.map(String)
+        : ["hey_jarvis"];
 
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 text-xs space-y-3.5">
@@ -272,7 +282,7 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
       />
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-12 items-end">
-        <label className="md:col-span-5 space-y-1">
+        <label className="md:col-span-4 space-y-1">
           <span className="text-slate-400">麦克风输入设备</span>
           <select
             value={String(cfg.audio_input_device || "auto")}
@@ -288,7 +298,19 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
             ))}
           </select>
         </label>
-        <label className="md:col-span-5 space-y-1">
+        <label className="md:col-span-2 space-y-1">
+          <span className="text-slate-400">采集声道</span>
+          <select
+            value={String(cfg.audio_input_channel || "mono")}
+            onChange={(e) => setCfg({ ...cfg, audio_input_channel: e.target.value })}
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+          >
+            <option value="mono">默认单声道</option>
+            <option value="left">左声道 (非线性+AGC)</option>
+            <option value="right">右声道 (线性波束)</option>
+          </select>
+        </label>
+        <label className="md:col-span-4 space-y-1">
           <span className="text-slate-400">扬声器输出设备</span>
           <select
             value={String(cfg.audio_output_device || "auto")}
@@ -406,7 +428,7 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
             </div>
           </div>
 
-          {wakeStatus && wakeStatus.mode === "openwakeword" && (
+          {wakeStatus && isAcousticWake && (
             <div
               className={`rounded border px-2.5 py-1.5 text-[10px] space-y-1.5 ${
                 wakeStatus.awake || hwStatus?.state === "woken"
@@ -423,7 +445,9 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
                       ? `已唤醒 (${wakeStatus.last_wake_word})，请说指令 · 剩余 ${wakeStatus.awake_remaining_sec}s`
                       : wakeStatus.last_wake_word
                         ? `待唤醒 · 上次 ${wakeStatus.last_wake_word} (${wakeStatus.last_wake_score.toFixed(2)})`
-                        : "本地 openWakeWord 待唤醒"}
+                        : wakeStatus.mode === "sherpa_kws"
+                          ? "本地 Sherpa-ONNX 中英多词待唤醒"
+                          : "本地 openWakeWord 待唤醒"}
                 </span>
                 <span className="font-mono text-[10px] opacity-85">
                   累计 {wakeStatus.wake_count ?? 0} 次
