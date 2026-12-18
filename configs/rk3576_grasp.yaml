@@ -7,9 +7,19 @@ grasp:
   enabled: true
   backend: "student6d"
   inference_backend: "rknn"
-  # 示例路径，部署时请替换为本机已核验的模型和标定文件。相对路径基于项目根目录。
-  model_dir: "/opt/student6d/model"
-  tracker_dir: "/opt/student6d/tracker"
+  # 通用模型支持从 GitHub Release 自动下载并校验 SHA-256（默认落盘至 data/models/student6d/<tag>/）。
+  # 离线部署请改为 false，并提前执行：
+  #   uv run python scripts/sync_vision_models.py --download-student6d --student6d-backend rknn
+  auto_download: true
+  model_repo: "mjq2020/reBot-arm"
+  model_release_tag: "models-v0.1.0"
+  model_variant: "student6d_clutter"
+  tracker_variant: "fastsam" # fastsam | mobilesam | none
+  download_mirror_url: "" # 可选国内加速镜像，如 "https://ghproxy.net/{url}"
+  # 留空时自动使用 data/models/student6d/<tag>/ 下对应目录；也可手动指定本地目录。
+  model_dir: ""
+  tracker_dir: ""
+  # 以下为单台机械臂专属标定文件，不可自动下载，部署时请替换为本机实测文件。
   profile_path: "/opt/student6d/encoder-profile.json"
   urdf_path: "/opt/student6d/B601_DM.urdf"
   z_cal_file: "/opt/student6d/z_cal.json"

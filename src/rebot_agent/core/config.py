@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -486,6 +487,14 @@ class GraspConfig(BaseModel):
     enabled: bool = False
     backend: str = "student6d"
     inference_backend: Literal["auto", "rknn", "onnx"] = "auto"
+    auto_download: bool = False
+    models_dir: str = ""
+    model_repo: str = "mjq2020/reBot-arm"
+    model_release_tag: str = "models-v0.1.0"
+    model_variant: Literal["student6d_clutter"] = "student6d_clutter"
+    tracker_variant: Literal["fastsam", "mobilesam", "none"] = "fastsam"
+    download_mirror_url: str = ""
+    download_timeout_sec: float = Field(default=300.0, ge=10.0, le=3600.0)
     model_dir: str = ""
     tracker_dir: str = ""
     tracker_backend: str = "auto"
@@ -527,6 +536,14 @@ class GraspConfig(BaseModel):
     trace_dir: str = ""
     post_verify_mode: Literal["proprioception", "proprioception_plus_vision"] = "proprioception"
     dry_run_steps: int = Field(default=5, ge=1, le=100)
+
+    @field_validator("model_repo", "model_release_tag")
+    @classmethod
+    def validate_release_field(cls, value: str, info) -> str:
+        pattern = r"[\w.-]+/[\w.-]+" if info.field_name == "model_repo" else r"[\w.+-]+"
+        if not re.fullmatch(pattern, value) or ".." in value or "." in value.split("/"):
+            raise ValueError(f"Invalid {info.field_name}")
+        return value
 
 
 class AppConfig(BaseModel):

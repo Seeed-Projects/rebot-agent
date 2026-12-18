@@ -25,6 +25,14 @@ from rebot_agent.manipulation.models import (
     GraspTarget,
 )
 
+from .downloader import (
+    DownloadCancelledError,
+    default_policy_dir,
+    default_tracker_dir,
+    ensure_student6d_assets,
+    is_policy_dir_ready,
+    is_tracker_dir_ready,
+)
 from .heuristics import (
     YAW_MIN_DEPTH_M,
     GripperContactGuard,
@@ -137,6 +145,7 @@ class Student6DGraspRunner:
         tracker: Any = None, cfg: dict[str, Any] | None = None, profile: dict[str, Any] | None = None,
         urdf_path: str | Path | None = None, step_dt_override: float | None = None,
     ):
+        self._vision_models_dir = config.vision.models_dir if isinstance(config, AppConfig) else ""
         if isinstance(config, AppConfig):
             transport = config.hardware.transport
             config = config.grasp
@@ -156,16 +165,46 @@ class Student6DGraspRunner:
             raise ValueError("Student6D asset path missing")
         return self.root / path
 
-    def _initialize(self) -> None:
+    def _models_root(self) -> Path:
+        return self._path(self.config.models_dir or self._vision_models_dir or "data/models")
+
+    def _initialize(self, *, cancel_event: threading.Event | None = None) -> None:
         if self._initialized:
             return
         c = self.config
+        runtime = resolve_inference_backend(c.inference_backend)
+        model_dir = self._path(c.model_dir) if c.model_dir else None
+        directory = self._path(c.tracker_dir) if c.tracker_dir else None
+        needs_tracker = self.tracker is None and c.tracker_backend != "fallback" and c.tracker_variant != "none"
+        if c.auto_download and (self.policy is None or needs_tracker):
+            model_dir, directory, _ = ensure_student6d_assets(
+                models_root=self._models_root(), runtime=runtime, include_policy=self.policy is None,
+                model_dir=model_dir, tracker_dir=directory, model_variant=c.model_variant,
+                tracker_variant=c.tracker_variant if needs_tracker else "none",
+                repo=c.model_repo, tag=c.model_release_tag, mirror_base_url=c.download_mirror_url,
+                skip_self_test=c.skip_policy_self_test, timeout_sec=c.download_timeout_sec,
+                cancel_event=cancel_event,
+            )
+        elif not c.auto_download:
+            if self.policy is None and model_dir is None:
+                model_dir = default_policy_dir(
+                    self._models_root(), tag=c.model_release_tag, variant=c.model_variant, runtime=runtime,
+                )
+                if not is_policy_dir_ready(model_dir, runtime, skip_self_test=c.skip_policy_self_test):
+                    raise ValueError(
+                        "Student6D model directory missing; run `uv run python scripts/sync_vision_models.py "
+                        "--download-student6d` or set `grasp.model_dir`."
+                    )
+            if needs_tracker and directory is None and not c.trackers_root:
+                candidate = default_tracker_dir(
+                    self._models_root(), tag=c.model_release_tag, variant=c.tracker_variant, runtime=runtime,
+                )
+                if is_tracker_dir_ready(candidate, runtime):
+                    directory = candidate
         profile = self._profile
         if profile is None:
             profile = json.loads(self._path(c.profile_path).read_text(encoding="utf-8"))
-        runtime = resolve_inference_backend(c.inference_backend)
         if self.tracker is None:
-            directory = self._path(c.tracker_dir) if c.tracker_dir else None
             if directory is None and c.trackers_root:
                 bundles = discover_trackers(self._path(c.trackers_root))
                 directory = next((b["dir"] for b in bundles if b["dir"]), None)
@@ -176,7 +215,7 @@ class Student6DGraspRunner:
             backend = getattr(self.tracker, "backend", "")
             local = backend == "rknn" or (backend == "rk1820" and not self.tracker.endpoint)
             self.policy = RKNNStudent6DPolicy(
-                self._path(c.model_dir), runtime, core_mask="core0" if local else "auto",
+                model_dir, runtime, core_mask="core0" if local else "auto",
                 skip_self_test=c.skip_policy_self_test,
             )
         cfg = self.cfg = dict(self._manifest if self._manifest is not None else self.policy.manifest)
@@ -220,9 +259,11 @@ class Student6DGraspRunner:
                     episode.validate_target()
                 if self._worker is not None and self._worker.is_alive():
                     raise _Abort("RESOURCE_BUSY", "tracker_still_running")
-                self._initialize()
+                self._initialize(cancel_event=cancel_event)
                 episode.check_cancel()
                 return episode.run()
+            except DownloadCancelledError:
+                return episode.outcome("cancelled", "CANCELLED")
             except _Abort as exc:
                 return episode.outcome(exc.reason, exc.code, str(exc))
             except MotionLimitError as exc:
