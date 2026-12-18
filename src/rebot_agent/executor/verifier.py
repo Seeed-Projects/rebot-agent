@@ -9,7 +9,7 @@ import math
 from pydantic import BaseModel
 
 from rebot_agent.planner.plan_schema import PlanStep
-from rebot_agent.skills.sdk import SkillManifest, SkillResult
+from rebot_agent.skills.sdk import SkillErrorCode, SkillManifest, SkillResult
 from rebot_agent.world.models import Pose3D, WorldSnapshot
 
 
@@ -39,7 +39,14 @@ class PostConditionVerifier:
                 outcome="skill_failed",
                 reason=result.message or f"Skill returned {result.error_code.value}",
                 should_reperceive=True,
-                allow_replan=True,
+                allow_replan=not ("grasp" in manifest.tags and result.error_code == SkillErrorCode.GRASP_EMPTY),
+            )
+
+        if result.metadata.get("dry_run") is True:
+            return VerificationResult(
+                passed=True,
+                outcome="verified",
+                reason="Dry-run completed without physical motion.",
             )
 
         action_end = result.finished_at

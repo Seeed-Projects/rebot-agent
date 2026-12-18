@@ -681,6 +681,7 @@ class MockRobotAdapter(RobotAdapter):
         speed_scale: float = 1.0,
         joint_velocities_rad_s: list[float] | None = None,
         gripper_open_ratio: float | None = None,
+        gripper_max_torque_nm: float | None = None,
         cancel_event: threading.Event | None = None,
     ) -> MotionResult:
         """Non-blocking single-step joint target update for simulated servoing & emotion playback."""
@@ -701,6 +702,10 @@ class MockRobotAdapter(RobotAdapter):
             self._soft_stop_requested = False
             prev = list(self._joints)
             self._joints = [float(v) for v in joints_rad[:6]]
+            if gripper_max_torque_nm is not None:
+                self._gripper_max_torque_nm, _ = resolve_gripper_torque_limit_nm(
+                    self._config.hardware.transport, max_torque_nm=gripper_max_torque_nm, clamp_to_safe=True
+                )
             if gripper_open_ratio is not None and self.is_peripheral_installed("gripper"):
                 self._gripper_open_ratio = max(0.0, min(1.0, float(gripper_open_ratio)))
             diffs = [abs(self._joints[i] - prev[i]) for i in range(6)]

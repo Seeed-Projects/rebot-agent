@@ -114,6 +114,7 @@ class GripperFeedback(BaseModel):
     """Physical gripper observation independent from skill return receipt."""
 
     open_ratio: float = 1.0  # 1.0 = fully open, 0.0 = fully closed
+    position_rad: float | None = None
     contact_force_n: float = 0.0
     is_holding_detected: bool = False
     held_object_hint: str | None = None

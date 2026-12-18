@@ -482,7 +482,55 @@ class TeachingConfig(BaseModel):
     vlm_enrich_keyframes: bool = True
 
 
+class GraspConfig(BaseModel):
+    enabled: bool = False
+    backend: str = "student6d"
+    inference_backend: Literal["auto", "rknn", "onnx"] = "auto"
+    model_dir: str = ""
+    tracker_dir: str = ""
+    tracker_backend: str = "auto"
+    trackers_root: str = ""
+    profile_path: str = ""
+    urdf_path: str = ""
+    z_cal_file: str = ""
+    hfov_deg: float = Field(default=60.0, ge=38.0, le=86.0)
+    crop_zoom: float = Field(default=1.0, ge=1.0, le=4.0)
+    crop_y_bias: float = Field(default=0.0, ge=-1.0, le=1.0)
+    rotate_180: bool = False
+    move_speed: float = Field(default=0.22, ge=0.05, le=0.55)
+    default_speed_scale: float = Field(default=0.5, ge=0.05, le=1.0)
+    default_grip_force: Literal["soft", "normal", "firm"] = "normal"
+    trip_torque_nm: float = Field(default=0.28, ge=0.10, le=2.20)
+    hold_min_torque_ratio: float = Field(default=0.25, ge=0.05, le=1.0)
+    min_object_width_m: float = Field(default=0.0048, ge=0.0, le=0.04)
+    max_jaw_opening_mm: float = Field(default=80.0, ge=25.0, le=80.0)
+    jaw_close_speed: float = Field(default=2.0, ge=0.2, le=4.0)
+    auto_jaw_width: bool = True
+    auto_jaw_yaw: bool = True
+    reach_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    enable_threshold: float | None = Field(default=None, ge=-1.0, le=1.0)
+    max_reproj_jump_px: float = Field(default=48.0, ge=1.0, le=160.0)
+    max_lost_steps: int = Field(default=15, ge=0, le=60)
+    max_reproj_jumps: int = Field(default=3, ge=1, le=20)
+    default_lift_height_m: float = Field(default=0.14, ge=0.02, le=0.25)
+    pinch_confirm_ticks: int = Field(default=2, ge=1, le=20)
+    hold_confirm_ticks: int = Field(default=5, ge=1, le=30)
+    slip_confirm_ticks: int = Field(default=3, ge=1, le=20)
+    empty_close_confirm_ticks: int = Field(default=10, ge=2, le=50)
+    max_hold_opening_drop_m: float = Field(default=0.002, ge=0.0005, le=0.02)
+    stalled_timeout_sec: float = Field(default=3.0, ge=0.5, le=30.0)
+    default_timeout_sec: float = Field(default=25.0, ge=3.0, le=120.0)
+    max_frame_age_sec: float = Field(default=0.35, ge=0.05, le=2.0)
+    max_telemetry_age_ms: float = Field(default=150.0, ge=20.0, le=1000.0)
+    sync_tracker: bool = False
+    skip_policy_self_test: bool = False
+    trace_dir: str = ""
+    post_verify_mode: Literal["proprioception", "proprioception_plus_vision"] = "proprioception"
+    dry_run_steps: int = Field(default=5, ge=1, le=100)
+
+
 class AppConfig(BaseModel):
+    grasp: GraspConfig = Field(default_factory=GraspConfig)
     system: SystemConfig = Field(default_factory=SystemConfig)
     workspace_config: str = "configs/workspace_desk.yaml"
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)

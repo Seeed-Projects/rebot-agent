@@ -13,6 +13,7 @@ Architecture boundary ("Core Primitives + Self-Contained Vertical Skill Packages
 """
 
 from rebot_agent.skills.builtin.arm import ArmControlInput, ArmControlOutput, ArmControlSkill
+from rebot_agent.skills.builtin.grasp import PickObjectInput, PickObjectOutput, PickObjectSkill
 from rebot_agent.skills.builtin.gripper import (
     GripperControlInput,
     GripperControlOutput,
@@ -50,6 +51,9 @@ __all__ = [
     "LearnedReplayOutput",
     "LearnedTrajectoryReplaySkill",
     "NanoTrackSkill",
+    "PickObjectInput",
+    "PickObjectOutput",
+    "PickObjectSkill",
     "TrackInput",
     "TrackOutput",
     "VisionInspectInput",

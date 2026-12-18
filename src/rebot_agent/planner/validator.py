@@ -276,7 +276,7 @@ class PlanValidator:
             # High-risk / fragile confirmation checks
             if manifest.requires_confirmation or manifest.safety_level == SafetyLevel.HIGH_RISK or step.requires_confirmation:
                 confirm_reasons.append(f"步骤 '{step.title}' 涉及高风险操作 ({step.skill_id})")
-            if step.skill_id == "sim.pick_object" and self._config.safety.require_confirmation_for_fragile:
+            if (step.skill_id == "sim.pick_object" or "grasp" in manifest.tags) and self._config.safety.require_confirmation_for_fragile:
                 obj_q = str(step.params.get("object_id", ""))
                 obj = world.find_object(obj_q) if obj_q else None
                 if obj is not None and obj.fragile:

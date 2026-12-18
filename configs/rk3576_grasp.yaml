@@ -1,0 +1,15 @@
+extends: "configs/hardware_b601_dm.yaml"
+
+system:
+  target_platform: "rk3576_edge"
+
+grasp:
+  enabled: true
+  backend: "student6d"
+  inference_backend: "rknn"
+  # 示例路径，部署时请替换为本机已核验的模型和标定文件。相对路径基于项目根目录。
+  model_dir: "/opt/student6d/model"
+  tracker_dir: "/opt/student6d/tracker"
+  profile_path: "/opt/student6d/encoder-profile.json"
+  urdf_path: "/opt/student6d/B601_DM.urdf"
+  z_cal_file: "/opt/student6d/z_cal.json"

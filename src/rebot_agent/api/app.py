@@ -471,6 +471,13 @@ class TeachMockDragBody(BaseModel):
     step_label: str = ""
 
 
+class ToolInvokeBody(BaseModel):
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    wait: bool = False
+    auto_confirm: bool = False
+    caller_id: str = "api_client"
+
+
 class ToolTestBody(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
     wait: bool = True
@@ -1778,6 +1785,22 @@ def create_app(
             return {"ok": True, "tool": spec.model_dump()}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/tools/{tool_name}/invoke")
+    async def invoke_tool(tool_name: str, body: ToolInvokeBody) -> dict[str, Any]:
+        res = await rt.robot_runtime.call_tool(
+            tool_name,
+            body.arguments,
+            caller=CallerContext(
+                caller_id=body.caller_id,
+                caller_type="api",
+                scope=LeaseScope.FULL_MOTION,
+                trusted_internal=True,
+            ),
+            wait=body.wait,
+            auto_confirm=body.auto_confirm,
+        )
+        return res.model_dump()
 
     @app.post("/api/v1/tools/{tool_name}/test")
     async def test_tool(tool_name: str, body: ToolTestBody) -> dict[str, Any]:

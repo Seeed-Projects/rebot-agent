@@ -186,6 +186,7 @@ class RobotAdapter(ABC):
         speed_scale: float = 1.0,
         joint_velocities_rad_s: list[float] | None = None,
         gripper_open_ratio: float | None = None,
+        gripper_max_torque_nm: float | None = None,
         cancel_event: threading.Event | None = None,
     ) -> MotionResult:
         """Non-blocking continuous joint-target update for high-rate servoing & baked emotion playback.

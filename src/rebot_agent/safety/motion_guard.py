@@ -188,11 +188,11 @@ class MotionGuard:
                     )
 
         # 9.5 Gripper torque safety ceiling check
-        if cmd.command_type == MotionCommandType.SET_GRIPPER and cmd.gripper_max_torque_nm is not None:
+        if cmd.gripper_max_torque_nm is not None:
             raw_ceil = (self._config.hardware.transport or {}).get("gripper_max_safe_torque_nm", 2.20)
             max_safe_grip = max(0.15, float(raw_ceil))
             req_torque = float(cmd.gripper_max_torque_nm)
-            if not math.isfinite(req_torque) or req_torque < 0.10 or req_torque > max_safe_grip + 1e-6:
+            if not math.isfinite(req_torque) or not 0.10 <= req_torque <= max_safe_grip:
                 return SafetyVerdict(
                     allowed=False,
                     state=safety_state,

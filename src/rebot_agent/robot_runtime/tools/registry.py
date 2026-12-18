@@ -36,6 +36,7 @@ BUILTIN_SKILL_MCP_NAMES: dict[str, str] = {
     "tracking.nanotrack": "track_visual_target",
     "learned.replay": "replay_learned_skill",
     "timing.wait": "wait_for",
+    "manipulation.pick_object": "pick_object",
     # Simulation-only 3D pick-and-place skills (`skills/simulation/`, never registered on real hardware)
     "sim.locate_object": "locate_object",
     "sim.pick_object": "pick_object",

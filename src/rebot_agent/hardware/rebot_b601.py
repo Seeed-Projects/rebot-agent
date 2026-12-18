@@ -1866,9 +1866,15 @@ class ReBotB601Adapter(RobotAdapter):
         ratio = self._compute_gripper_open_ratio(pos_rad)
         # Heuristic contact force & holding estimate from gripper motor torque and partial closure
         contact_n = abs(torq_nm) * 10.0
-        holding = (0.06 < ratio < 0.90) and (abs(torq_nm) > 0.15)
+        transport = self._transport()
+        holding = (
+            float(transport.get("gripper_hold_min_ratio", 0.06))
+            < ratio < float(transport.get("gripper_hold_max_ratio", 0.90))
+            and abs(torq_nm) > float(transport.get("gripper_hold_min_torque_nm", 0.15))
+        )
         return GripperFeedback(
             open_ratio=round(ratio, 3),
+            position_rad=round(float(pos_rad), 5),
             contact_force_n=round(contact_n, 3),
             is_holding_detected=holding,
             held_object_hint=None,
@@ -2214,6 +2220,7 @@ class ReBotB601Adapter(RobotAdapter):
         speed_scale: float = 1.0,
         joint_velocities_rad_s: list[float] | None = None,
         gripper_open_ratio: float | None = None,
+        gripper_max_torque_nm: float | None = None,
         cancel_event: threading.Event | None = None,
     ) -> MotionResult:
         """Atomically update 200Hz motor heartbeat target without blocking/settling per servo frame."""
@@ -2243,6 +2250,12 @@ class ReBotB601Adapter(RobotAdapter):
             opened = self._gripper_open_rad()
             gripper_target_rad = closed + clamped_g * (opened - closed)
 
+        req_torque_nm = None
+        if gripper_max_torque_nm is not None:
+            req_torque_nm, _ = resolve_gripper_torque_limit_nm(
+                self._transport(), max_torque_nm=gripper_max_torque_nm, clamp_to_safe=True
+            )
+
         with self._lock:
             if not self._online or self._arm_sdk is None:
                 return MotionResult(ok=False, message="B601 hardware adapter is not connected.")
@@ -2258,6 +2271,10 @@ class ReBotB601Adapter(RobotAdapter):
                     ok=False,
                     message="B601 is in gravity-compensation teaching mode; autonomous motion rejected.",
                 )
+            if req_torque_nm is not None:
+                self._gripper_torque_limit_nm = req_torque_nm
+                eff_torque_nm, _, _ = self._effective_gripper_torque_limit_locked(0.0)
+                self._gripper_effective_torque_nm = eff_torque_nm
             if qd_ff_arr is not None:
                 # Synchronized per-joint velocity limits (POS_VEL) & direct velocity feedforward (MIT):
                 # keeps all servo joints moving in exact Jacobian ratio while preserving stiff hold floor.
