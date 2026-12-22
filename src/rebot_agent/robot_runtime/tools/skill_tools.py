@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, Field
 
 from rebot_agent.robot_runtime.lease import CallerContext
+from rebot_agent.robot_runtime.services.plans import submit_and_format_plan
 from rebot_agent.robot_runtime.teaching.compiler import build_trigger_phrases, slugify_skill_name
 from rebot_agent.robot_runtime.tools.models import ToolCallResult, ToolExecutionMode, ToolSpec
-from rebot_agent.robot_runtime.tools.plan_tools import submit_and_format_plan
 from rebot_agent.robot_runtime.tools.registry import ToolRegistry
 from rebot_agent.skills.sdk import SafetyLevel, SideEffectLevel
 

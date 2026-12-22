@@ -12,8 +12,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
-import uuid
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
@@ -31,7 +29,7 @@ from rebot_agent.skills.sdk import HardwareResource, SafetyLevel, SideEffectLeve
 if TYPE_CHECKING:
     from rebot_agent.robot_runtime.runtime import RobotRuntime
 
-MAX_SAVED_CAPTURES = 20
+from rebot_agent.robot_runtime.services.captures import _save_snapshot_jpeg, resolve_captures_dir
 
 
 class CameraCaptureInput(BaseModel):
@@ -69,32 +67,6 @@ class CameraCaptureInput(BaseModel):
         default=False,
         description="是否在画面上叠加 ChArUco 标定角点检测标注。",
     )
-
-
-def resolve_captures_dir(rt: RobotRuntime) -> Path:
-    """Resolve isolated captures directory under the active runtime data_dir."""
-    data_dir = Path(rt.config.system.data_dir)
-    if not data_dir.is_absolute():
-        data_dir = rt.root_dir / data_dir
-    captures_dir = data_dir / "captures"
-    captures_dir.mkdir(parents=True, exist_ok=True)
-    return captures_dir
-
-
-def _save_snapshot_jpeg(captures_dir: Path, jpeg_bytes: bytes) -> tuple[Path, str]:
-    ts = time.strftime("%Y%m%d_%H%M%S")
-    fname = f"cam_{ts}_{uuid.uuid4().hex[:6]}.jpg"
-    out_path = captures_dir / fname
-    out_path.write_bytes(jpeg_bytes)
-
-    # Auto-prune oldest snapshots to avoid unbounded disk growth
-    existing = sorted(captures_dir.glob("cam_*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for stale in existing[MAX_SAVED_CAPTURES:]:
-        try:
-            stale.unlink(missing_ok=True)
-        except OSError:
-            pass
-    return out_path, fname
 
 
 def register_camera_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:

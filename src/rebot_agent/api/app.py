@@ -41,7 +41,7 @@ from rebot_agent.core.runtime import AgentRuntime
 from rebot_agent.hardware.mock_robot import MockRobotAdapter
 from rebot_agent.models.presets import LLM_VENDOR_PRESETS, STT_VENDOR_PRESETS, TTS_VENDOR_PRESETS
 from rebot_agent.robot_runtime.lease import CallerContext, LeaseScope
-from rebot_agent.robot_runtime.tools.camera_tools import resolve_captures_dir
+from rebot_agent.robot_runtime.services.captures import resolve_captures_dir
 from rebot_agent.voice.audio_io import list_audio_devices
 from rebot_agent.voice.providers import pcm16_rms
 from rebot_agent.voice.sherpa_kws import (
