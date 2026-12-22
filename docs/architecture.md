@@ -152,7 +152,7 @@ flowchart TB
 | 统一设备运行时 | `robot_runtime/{runtime,lease,hardware_profile,landmarks}.py`、`robot_runtime/{tools,skills,teaching}/*` | 无前端 `RobotRuntime`、`ControlLeaseManager`、`HardwareProfileManager`、`SkillLandmarkManager`、`ToolRegistry`/`ToolRuntime`、`SkillManager`（含 `save_workflow`）、`TeachSessionManager`、`DemoSegmenter`、`DemoToSkillCompiler`、`SkillOptimizer`、`teach_tools`/`drag_tools`/`landmark_tools` |
 | 设备视觉与伺服 | `vision/{detectors,fastsam,nanotrack,ibvs,tracking_session,kinematics,visual_anchor}.py` | YuNet/YOLO/VLM 检测、FastSAM 实例分割、NanoTrack 跟拍、可选免标定 L2 视觉锚点前景匹配与眼在手上 IBVS 伺服 |
 | 规划与执行底座 | `planner/{plan_schema,reference_resolver,condition_eval,validator,planner}.py`、`executor/*` | 结构化 DAG、`save_as`+`$ref`、只读/感知原生工具安全桥接、乐观锁重规划、资源互斥锁、后置传感核验 |
-| 语音、模型与技能底座 | `voice/`、`models/`、`skills/builtin/{arm,gripper,timing,interaction,vision,tracking,learned_replay}.py`、`world/`、`calibration/` | ReSpeaker 音频管线、BYOM 多厂商 LLM 路由、7 大内置底座技能（含 `goto_landmark`、`timing.wait`、力控夹爪与分片习得回放）、`.zip` AST 审计、世界状态与相机标定 |
+| 语音、模型与技能底座 | `voice/`、`models/`、`tools/builtin/*/tool.py`、`world/`、`calibration/` | ReSpeaker 音频管线、BYOM 多厂商 LLM 路由、内置原子能力（含 `goto_landmark`、`timing.wait`、力控夹爪与分片习得回放）、`.zip` AST 审计、世界状态与相机标定 |
 | 硬件抽象层 | `hardware/{base,mock_robot,rebot_b601,ros2_bridge}.py` | `RobotAdapter` 抽象、Mock 仿真、Seeed B601-DM/RS 真机驱动（`POS_VEL` 默认 + 停靠位切 `MIT+Pinocchio g(q)` + 切模式看门狗保活 + 重物称重补偿 + 200Hz 夹爪实时力控与温升保护） |
 | 独立安全监督层 | `safety/{supervisor,motion_guard,watchdog,states}.py` | 60Hz 独立安全线程、同步运动门禁（含示教/拖拽阻断与夹爪安全力矩上限）、急停旁路抢占、停稳确认与人工授权复位（区分 `not_installed` 与 `offline`） |
 | 可选 Web 控制台 | `api/{app,ws_hub,storage}.py`、`web/src/` | FastAPI REST/SSE/WS、SQLite WAL、8 大 Web 管理页面（含 `auto/waypoint` 示教、打点与 Tool 占位控件、技能内 `landmarks.json` 面板、混合 DAG 步骤链及轨迹优化工作台） |
@@ -166,3 +166,12 @@ flowchart TB
 3. **`robot_runtime/` 与 `mcp_server/` 严禁导入** `api/`、`agent/`、`channels/` —— 保证设备侧运行时与 MCP Server 可完全无前端、无 Agent 独立启动。
 4. **所有机械臂运动原语必须经 `SafetySupervisor.execute_guarded_motion()`**；`reset_safety` / `clear_estop_latch` 严禁注册为 Agent 可调用 MCP 工具。
 5. **非 `api/` 层不得依赖 FastAPI / Web UI**；所有密钥严禁明文落盘或出现在日志/响应中。
+
+
+## 能力发现与生命周期
+
+`RobotRuntime` 先建立安全监督、硬件适配器、共享服务、执行器和注册表，再通过 `CapabilityLoader` 按目录名扫描受信任的 Provider。仿真适配器额外扫描 `tools/simulation/`。启用条件先于冲突检查生效，因此两个 `pick_object` 可以共享公开名称。生产版本使用 `manipulation.pick_object`，仿真版本使用 `sim.pick_object`。
+
+重复 ID 或名称会阻止启动。依赖缺失或成环时跳过受影响的 Provider 并记录原因，其他能力仍可使用。关闭时先停止任务，再按注册顺序的逆序释放 Provider 资源。状态快照、任务取消、安全停机和计划提交由运行时服务与执行器持有，公开工具可以单独移除。
+
+技能库随后扫描 `SKILL.md`，根据工具注册、启用状态与硬件快照标记可用性。自包含 Python 技能和上传包经过 AST 审计后进入 SkillRegistry。ToolRegistry 同步其参数和公开名称，供 MCP、Agent 上下文及 Web 使用。外部数据目录不参与 Provider 发现。详见[开发指南](skill_sdk_guide.md)。

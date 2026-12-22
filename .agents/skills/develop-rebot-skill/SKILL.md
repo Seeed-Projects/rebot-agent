@@ -7,6 +7,14 @@ description: Guide AI coding agents and developers to design, implement, safety-
 
 Follow this end-to-end workflow whenever building a new skill package for **ReBot Agent (Seeed Studio reBot Arm B601)**. The resulting `.zip` skill package can be uploaded directly via the Web UI (**技能管理 → 上传安装**), installed via CLI, or published to a remote Skill Hub server, and becomes immediately usable via natural language without restarting the server.
 
+## Choose the capability boundary
+
+- For knowledge or orchestration, create only `skills/builtin/<slug>/SKILL.md`. Give it YAML front matter with `name`, `description`, `required_tools` (prefer canonical IDs), and `required_hardware`. Put optional `workflow.json`, references and tests in that directory. Verify missing dependencies in the Skill catalog.
+- For trusted atomic tools run `uv run rebot-agent tool init my_tool`. Edit only `src/rebot_agent/tools/builtin/my_tool/`. Keep the generated `provider.py` entry point. Set `Provider.requires` to canonical IDs, use `enabled` for configuration or mode selection and `close` for cleanup. Simulation-only code goes in `tools/simulation/`.
+- Declare Pydantic input and output models, hardware and resource requirements, side effects, safety level, MCP visibility, guidance and triggers. Optional `intent.py` exports `canonical_id`, numeric `priority` (lower wins) and `match(ctx)`. Never import a sibling tool. Use runtime services or a declared dependency through ToolRuntime. Route physical work through BaseSkill and the guarded executor. Restart to rediscover trusted code.
+- Test with temporary data, SQLite and installation paths. Check schema validation, missing hardware, cancellation, conflicts and deletion. Run `uv run pytest tests/test_capabilities.py tests/integration/test_capability_directories.py` and the new unit tests.
+- For distributable executable skills follow the audited package steps below. Never copy third-party code into the trusted provider tree.
+
 ## 1. Standard Skill Package Layout
 
 Every installable skill package MUST contain at least `skill.yaml` and `skill.py`:
@@ -81,7 +89,7 @@ uv run rebot-agent skill init community.my_action \
 - Define typed Pydantic `Input` and `Output` models with sensible defaults (so zero-arg natural language calls work smoothly!).
 - Implement `build_manifest()`, optional `check_preconditions()`, and `execute()`.
 - Wrap all motion primitives in `ctx.safety.execute_guarded_motion(...)`.
-- Reference `skill_templates/starter_skill/skill.py` for a minimal working implementation.
+- Reference `src/rebot_agent/skills/sdk/templates/skill/skill.py.tpl` for a minimal working implementation.
 
 ### Step 3: Validate statically (Manifest + AST Audit + Import Check)
 ```bash
@@ -107,7 +115,7 @@ This outputs `<skill_id>-<version>.zip` and its SHA-256 checksum.
 
 ## 4. Overriding a Built-In Mock Skill with a Real Hardware Plugin
 
-To replace a built-in mock skill (such as `arm.pick_object` or `perception.detect_objects`) with a real hardware plugin without editing framework core code:
-1. Set `skill_id: arm.pick_object` and `implementation_mode: hardware` in `skill.yaml`.
+To replace a built-in mock skill (such as `sim.pick_object` or `sim.locate_object`) with a real hardware plugin without editing framework core code:
+1. Set `skill_id: sim.pick_object` and `implementation_mode: hardware` in `skill.yaml`.
 2. Ensure the input/output schemas stay compatible with `TaskPlanner` & `PostConditionVerifier` (do NOT forge sensor truth; let `ObservationAdapter` sample post-action hardware sensors!).
 3. Upload with `allow_override=true`. Uninstalling later automatically restores the original built-in mock skill.

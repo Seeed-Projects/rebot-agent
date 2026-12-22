@@ -221,5 +221,3 @@ class PickObjectSkill(BaseSkill[PickObjectInput, PickObjectOutput]):
             finished_at=time.monotonic(),
             first_motion_at=first_motion_at,
         )
-
-

@@ -202,7 +202,7 @@ class ObservationAdapter:  # src/rebot_agent/skills/observation.py
 
 ### 3.5 技能插件、注册中心与动态包管理接口 (`src/rebot_agent/skills/`)
 ```python
-class BaseSkill(ABC, Generic[InputT, OutputT]):  # sdk.py
+class BaseSkill(ABC, Generic[InputT, OutputT]):  # sdk/base.py
     input_model: type[InputT]
     output_model: type[OutputT]
     def build_manifest(self) -> SkillManifest: ...

@@ -160,10 +160,10 @@ uv run rebot-agent chat --gateway-url http://127.0.0.1:8002
 
 ```bash
 # Python 静态代码检查
-uv run ruff check src tests scripts skill_templates examples
+uv run ruff check src tests scripts examples
 
 # 全量自动化测试（单元 + 集成 + 2A/S1–S9 场景 + 动态硬件门控 + 技能模板）
-uv run pytest tests skill_templates/starter_skill/test_skill.py -v
+uv run pytest tests -v
 
 # 采集 10 项单调时钟核心性能指标基线（输出 data/benchmark_report.json）
 uv run python scripts/run_benchmarks.py
@@ -227,3 +227,15 @@ vibe_rebot/
 - [模型 Provider 开发指南](./docs/model_provider_guide.md)
 - [真实机械臂接入与安全验证指南](./docs/real_hardware_integration.md)
 - [已知限制与后续演进计划](./docs/limitations_and_roadmap.md)
+
+
+## 新增能力
+
+内置 Tool 通过命令创建独立目录，增删后重启。知识或工作流技能在 `skills/builtin/<slug>/SKILL.md` 中声明 `required_tools`。外部插件审计和热安装见[开发指南](docs/skill_sdk_guide.md)。
+
+```bash
+uv run rebot-agent tool init my_tool
+uv run rebot-agent skill init community.my_skill
+uv run rebot-agent skill validate my_skills/community_my_skill
+uv run rebot-agent skill pack my_skills/community_my_skill
+```

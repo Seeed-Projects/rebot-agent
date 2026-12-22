@@ -35,6 +35,7 @@ class CapabilityLoader:
                     self.providers.append(provider)
 
     def register_all(self) -> None:
+        self.unavailable.clear()
         pending = {}
         identifiers = set()
         for p in self.providers:
@@ -46,6 +47,7 @@ class CapabilityLoader:
                 identifiers.add(key)
             pending[p.canonical_id] = p
 
+        aliases = {p.tool_name: p.canonical_id for p in self.providers}
         try:
             while pending:
                 for key, p in list(pending.items()):
@@ -54,7 +56,7 @@ class CapabilityLoader:
                         for dep in p.requires
                         if not ((entry := self.context.registry.get(dep)) and entry.spec.enabled)
                     ]
-                    if any(dep in pending for dep in missing):
+                    if any(aliases.get(dep, dep) in pending for dep in missing):
                         continue
                     if missing:
                         self.unavailable[key] = f"Missing dependencies: {missing}"
@@ -77,6 +79,10 @@ def extensions(kind: str):
     """Agent-only hooks come from trusted provider siblings, never from remote metadata."""
     for path in sorted(_ROOT.glob(f"*/*/{kind}.py")):
         group, package = path.parent.parts[-2:]
-        if (group in {"builtin", "simulation"} and package.isidentifier()
-                and path.resolve() == path and path.with_name("provider.py").is_file()):
+        if (
+            group in {"builtin", "simulation"}
+            and package.isidentifier()
+            and path.resolve() == path
+            and path.with_name("provider.py").is_file()
+        ):
             yield import_module(f"rebot_agent.tools.{group}.{package}.{kind}")

@@ -70,6 +70,9 @@ class ContextBuilder:
         # 2. Tool Definitions (hardware-aware & role-scoped)
         all_tool_defs: list[dict[str, Any]] = list(inputs.get("tool_definitions") or [])
         unavailable_tools: list[dict[str, Any]] = list(inputs.get("unavailable_tools") or [])
+        if role == "foreground":
+            trusted = {t["name"] for t in all_tool_defs if t.get("foreground_allowed")}
+            allowed_tool_names = trusted if allowed_tool_names is None else trusted & allowed_tool_names
         if allowed_tool_names is not None:
             tool_defs = [t for t in all_tool_defs if str(t.get("name") or "") in allowed_tool_names]
             if role == "foreground":

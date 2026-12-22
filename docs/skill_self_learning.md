@@ -90,17 +90,17 @@ flowchart TB
 | 模块路径 | 核心职责 |
 |---|---|
 | `src/rebot_agent/robot_runtime/landmarks.py` | `SpatialLandmark` 模型与 `SkillLandmarkManager`：管理技能内 `<skill_dir>/landmarks.json`、临时草稿 `<data_dir>/landmarks_draft.yaml`、零运动瞬时采点、双点预备位配对及草稿吸收 |
-| `src/rebot_agent/robot_runtime/tools/landmark_tools.py` | 原生零运动 MCP 工具 `landmark_manage`（`mark / stage_approach / set_approach / list / get / delete`） |
+| `src/rebot_agent/tools/builtin/landmark_manage/tool.py` | 原生零运动 MCP 工具 `landmark_manage`（`mark / stage_approach / set_approach / list / get / delete`） |
 | `src/rebot_agent/robot_runtime/teaching/models.py` | `TeachSampleFrame`、`TeachEvent`、`LearnedSegment`（含 `tool_call` / `landmark_move`）、`LearnedTrajectoryV1`、`TeachSessionSnapshot`、`CompiledLearnedSkill` |
 | `src/rebot_agent/robot_runtime/teaching/manager.py` | `TeachSessionManager`：重力补偿示教全生命周期、25Hz 采样、会话地标缓存、方式 2 占位起止与单段重教 |
 | `src/rebot_agent/robot_runtime/teaching/segmenter.py` | `DemoSegmenter`：占位区间自动裁剪、手掰/指令夹爪提取、显式/隐式驻留等待提取、`waypoint` 零轨迹分段与软限位预检 |
 | `src/rebot_agent/robot_runtime/teaching/compiler.py` | `DemoToSkillCompiler`：按 `l1_trajectory` / `hybrid_trajectory_tools` / `hybrid_waypoint_tools` 三态生成 `workflow.json`、`SKILL.md`、`trajectory.json`、`landmarks.json` 与 `pending_tools` 告警 |
 | `src/rebot_agent/robot_runtime/teaching/optimizer.py` | `SkillOptimizer`：RDP 保形抽稀 + Minimum-Jerk 转移段重规划、免重录微调、局部单段重教与 `revisions/` 版本回滚 |
 | `src/rebot_agent/robot_runtime/teaching/anchor_extractor.py` | （可选显式启用）L2 前景视觉锚点提取与 2Hz 环形相机回溯 |
-| `src/rebot_agent/skills/builtin/arm.py` | `arm.control` 扩展 `action="goto_landmark"`（双点无碰撞进出、撤离与仿真/真机隔离校验） |
-| `src/rebot_agent/skills/builtin/timing.py` | `timing.wait`（MCP `wait_for`）50ms 轮询可取消标准等待原语 |
-| `src/rebot_agent/skills/builtin/learned_replay.py` | `learned.replay`（MCP `replay_learned_skill`）：支持全量或 `segment_ids` 分片回放、`preserve_gripper_state` 保夹持、`handover_clearance_z_m` 交接净空与温升保护 |
-| `src/rebot_agent/robot_runtime/skills/manager.py` & `tools/skill_tools.py` | `skill_manage(save_workflow / delete / load / run_workflow)`：场景 D 对话直接编排、静态 DAG/地标校验、草稿地标吸收及 `landmarks` 摘要透出 |
+| `src/rebot_agent/tools/builtin/arm_control/tool.py` | `arm.control` 扩展 `action="goto_landmark"`（双点无碰撞进出、撤离与仿真/真机隔离校验） |
+| `src/rebot_agent/tools/builtin/wait_for/tool.py` | `timing.wait`（MCP `wait_for`）50ms 轮询可取消标准等待原语 |
+| `src/rebot_agent/tools/builtin/replay_learned_skill/tool.py` | `learned.replay`（MCP `replay_learned_skill`）：支持全量或 `segment_ids` 分片回放、`preserve_gripper_state` 保夹持、`handover_clearance_z_m` 交接净空与温升保护 |
+| `src/rebot_agent/robot_runtime/skills/manager.py` & `src/rebot_agent/tools/builtin/skill_manage/tool.py` | `skill_manage(save_workflow / delete / load / run_workflow)`：场景 D 对话直接编排、静态 DAG/地标校验、草稿地标吸收及 `landmarks` 摘要透出 |
 | `src/rebot_agent/planner/validator.py` & `executor/engine.py` | `TaskExecutor.set_native_tool_bridge()`：无反向导入地将只读/感知原生工具安全桥接至 `workflow.json` DAG，并阻断控制/元工具嵌套 |
 | `src/rebot_agent/agent/gateway.py` & `subagent.py` | Layer 1 前台工具白名单（含 `landmark_manage`）与 `<50ms` 中文语音直通快路径 |
 | `src/rebot_agent/hardware/rebot_b601.py` | B601-DM 停靠位安全切 `POS_VEL ↔ MIT+Pinocchio g(q)`、200Hz 夹爪实时力控、重物 0.5s 静止称重与切模式看门狗保活 |

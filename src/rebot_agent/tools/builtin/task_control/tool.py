@@ -52,6 +52,7 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            foreground_allowed=True,
             guidance='- `task_control(action="status|list|pause|resume|cancel|confirm|soft_stop", ...)`：任务查询、授权确认与软停',
             read_only_actions=('status', 'list'),
             name="task_control",

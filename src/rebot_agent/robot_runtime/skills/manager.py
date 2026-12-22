@@ -434,11 +434,18 @@ class SkillManager:
     def _annotate_hardware_status(self, entry: SkillEntry, hw_snap: Any | None = None) -> SkillEntry:
         eff_hw = self._effective_skill_hardware(entry)
         updates: dict[str, Any] = {"required_hardware": eff_hw}
-        missing_tools = [t for t in entry.required_tools if not ((dep := self._tool_registry.get(t)) and dep.spec.enabled)]
+        dependencies = list(entry.required_tools)
+        for step in (entry.workflow or {}).get("steps", []):
+            if isinstance(step, dict) and (ref := step.get("skill_id") or step.get("tool")):
+                dependencies.append(str(ref))
+        missing_tools = [
+            t for t in dict.fromkeys(dependencies)
+            if not ((dep := self._tool_registry.get(t)) and dep.spec.enabled)
+        ]
         if missing_tools:
             updates["available"] = False
             updates["missing_hardware"] = []
-            updates["unavailable_reason"] = f"依赖未注册工具 {missing_tools}（当前模式不可用）"
+            updates["unavailable_reason"] = f"依赖未注册工具 {missing_tools}（当前模式不可用或已禁用）"
             return entry.model_copy(update=updates)
         if self._hardware_profile is not None and eff_hw:
             chk = self._hardware_profile.evaluate_requirements(eff_hw, snap=hw_snap)

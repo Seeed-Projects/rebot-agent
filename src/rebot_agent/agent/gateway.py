@@ -46,11 +46,6 @@ from rebot_agent.robot_runtime.runtime import RobotRuntime
 
 logger = logging.getLogger("rebot_agent.agent.gateway")
 
-# Strict Layer-1 read-only MCP tool whitelist (NO physical motion / vision write tools!)
-FOREGROUND_READONLY_MCP_TOOLS: frozenset[str] = frozenset(
-    {"robot_state", "task_control", "memory_manage", "landmark_manage"}
-)
-
 _CONFIRM_YES = ("确认", "好的", "可以", "执行", "是的", "行", "ok", "yes", "confirm")
 _CONFIRM_NO = ("不要", "算了", "拒绝", "不执行", "取消", "no", "deny")
 
@@ -424,7 +419,6 @@ class AgentGateway:
             exclude_latest_user_turn=False,
             role="foreground" if use_dual else "default",
             subagent_snapshot=self.subagents.context_snapshot() if use_dual else None,
-            allowed_tool_names=FOREGROUND_READONLY_MCP_TOOLS if use_dual else None,
         )
         return bundle.to_preview_dict()
 
@@ -815,7 +809,6 @@ class AgentGateway:
                     exclude_latest_user_turn=True,
                     role="foreground",
                     subagent_snapshot=self.subagents.context_snapshot(),
-                    allowed_tool_names=FOREGROUND_READONLY_MCP_TOOLS,
                 )
                 stream_iter = adapter.stream_turn(
                     session_id=session_id,
@@ -827,7 +820,9 @@ class AgentGateway:
                     auto_confirm=auto_confirm,
                     max_steps=self._config.foreground_max_steps,
                     timeout_sec=self._config.foreground_timeout_sec,
-                    allowed_tools=FOREGROUND_READONLY_MCP_TOOLS,
+                    allowed_tools={
+                        spec["name"] for spec in context.tool_definitions if spec.get("foreground_allowed")
+                    },
                     extra_toolsets=[fg_toolset, *[
                         hook.Toolset(self, session_id=session_id, tracker=fg_tracker)
                         for hook in extensions("foreground")

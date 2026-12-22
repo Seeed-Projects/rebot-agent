@@ -321,6 +321,7 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            foreground_allowed=True,
             stationary_actions=("*",),
             guidance='- `landmark_manage(action="mark|stage_approach|set_approach|list|get|delete", name=..., skill_name=..., kind=...)`：零运动瞬时记录 6-DoF 空间地标（示教中自动归属当前技能 `<skill_dir>/landmarks.json`，非示教态可指定 `skill_name` 或暂存草稿区；凹槽/按钮推荐先 `stage_approach` 记外侧双点预备位）',
             workflow_allowed=True,

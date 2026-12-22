@@ -28,8 +28,10 @@ def match(ctx: IntentContext) -> ModelResponse | None:
                 g_act = "half"
             elif any(k in low for k in ("闭", "合", "夹紧", "关", "close")):
                 g_act = "close"
-            else:
+            elif any(k in low for k in ("开", "松", "释放", "open", "release")):
                 g_act = "open"
+            else:
+                return None
             g_args: dict[str, Any] = {"action": g_act, "wait": wait_for_completion}
             if g_act == "close":
                 if any(k in low for k in ("轻柔", "轻一点", "轻轻", "纸杯", "易碎", "soft", "gentle")):

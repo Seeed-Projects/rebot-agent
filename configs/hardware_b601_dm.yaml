@@ -65,7 +65,7 @@ hardware:
     gripper_idle_relax_sec: 45.0            # 无新指令连续高力矩夹持兜底降额时间（秒）
   simulation_only_unless_layer1_verified: true
   layer1_safety_record:
-    verified: true
+    verified: false
     estop_wiring: "UNVERIFIED - 需接入串联 24V 主供电回路急停开关并核验"
     sto_verified: false
     driver_torque_protection_verified: false

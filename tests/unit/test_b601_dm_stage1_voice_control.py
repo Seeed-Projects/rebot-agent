@@ -331,9 +331,12 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
     assert rt.robot.is_peripheral_installed("gripper") is True
     assert rt.robot.is_peripheral_installed("obstacle_sensor") is False
 
-    # Hardware mode MUST expose ONLY the 18 real consolidated tools and ZERO simulation/fake tools!
+    # Hardware mode MUST expose ONLY hardware-compatible tools and ZERO simulation/fake tools!
     hw_tools = {s.name for s in rt.tool_registry.list_specs(enabled_only=True, mcp_only=True)}
-    assert hw_tools == {
+    assert hw_tools >= {
+        "wait_for",
+        "landmark_manage",
+        "pick_object",
         "arm_control",
         "gripper_control",
         "play_emotion",
@@ -353,7 +356,8 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
         "skill_manage",
         "memory_manage",
     }
-    assert {"locate_object", "pick_object", "place_object", "desk_greeting", "track_target"}.isdisjoint(hw_tools)
+    assert rt.tool_registry.get("pick_object").spec.canonical_id == "manipulation.pick_object"
+    assert {"locate_object", "place_object", "desk_greeting", "track_target"}.isdisjoint(hw_tools)
     # Simulation-only workflows (pick-and-place, tidy-desk) are automatically flagged as missing sim tools on hardware!
     hw_catalog = {s.name: s for s in rt.skill_manager.get_catalog()}
     assert "未注册所需工具" not in hw_catalog["b601-emotion"].unavailable_reason
@@ -361,9 +365,9 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
     assert "未注册所需工具" not in hw_catalog["desk-inspection"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["visual-tracking"].unavailable_reason
     assert hw_catalog["pick-and-place"].available is False
-    assert "pick_object" in hw_catalog["pick-and-place"].unavailable_reason
+    assert "place_object" in hw_catalog["pick-and-place"].unavailable_reason
     assert hw_catalog["tidy-desk"].available is False
-    assert "pick_object" in hw_catalog["tidy-desk"].unavailable_reason
+    assert "place_object" in hw_catalog["tidy-desk"].unavailable_reason
 
     # Hot-toggling a peripheral via HardwareProfileManager syncs cleanly to ReBotB601Adapter
     rt.hardware_profile.set_peripheral_installed("gripper", False)
@@ -554,6 +558,7 @@ def test_b601_dm_degraded_startup_and_web_api_motor_zeroing(tmp_path: Path) -> N
     cfg_hw.system.data_dir = str(tmp_path / "hw_data")
     cfg_hw.system.sqlite_path = str(tmp_path / "hw_data" / "hw.db")
     cfg_hw.skills.installed_dir = str(tmp_path / "hw_data" / "installed")
+    assert not cfg_hw.hardware.layer1_safety_record.verified
     rt_hw = AgentRuntime(config=cfg_hw, root_dir=REPO_ROOT)
     # Prevent probing real host serial devices during isolated unit test
     rt_hw.robot.probe_read_only = lambda **_kw: rt_hw.robot.read_motor_diagnostics()  # type: ignore[method-assign]

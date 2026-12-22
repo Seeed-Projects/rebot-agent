@@ -159,4 +159,3 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
         _vision_detect,
         input_model=VisionDetectInput,
     )
-

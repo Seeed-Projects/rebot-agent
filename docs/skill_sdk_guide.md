@@ -4,6 +4,26 @@
 
 ---
 
+## 目录式能力开发
+
+在仓库根目录运行 `uv run rebot-agent tool init my_tool`。命令只创建 `src/rebot_agent/tools/builtin/my_tool/`，拒绝覆盖已有目录。示例通过 Pydantic 生成参数 Schema，默认是只读问候工具。
+
+1. 在 `tool.py` 实现参数、输出模型与处理函数。在 `provider.py` 导出 `provider = Provider("runtime.my_tool", "my_tool", register)`。注册时设置 ToolSpec 的资源、硬件、安全等级、副作用、执行模式与 MCP 策略。物理动作采用 BaseSkill、执行器与同步运动门禁。
+2. `requires` 使用规范 ID 元组，`enabled(ctx)` 处理模式与配置，`close(ctx)` 释放资源。共享能力通过 `ctx.runtime` 获取，禁止导入其他工具实现。调用其他工具须经 ToolRuntime。
+3. `guidance` 提供调用说明，`trigger_keywords` 声明触发词，`intent_examples` 将语句映射到参数。复杂匹配可添加 `intent.py`，导出 `canonical_id`、整数 `priority` 和 `match(ctx)`，可选 `respond(ctx, tname, payload, call_id)`。数字小的规则优先，同优先级冲突时追问。
+4. 新增知识或工作流技能只需创建 `skills/builtin/<slug>/SKILL.md`，可同目录添加 `workflow.json`、资源及测试。示例见下方。使用规范 ID 可区分硬件和仿真工具。删除目录后重启，检查 MCP 与 Web 列表以及关联技能的缺失原因。
+
+```yaml
+---
+name: greet
+description: 使用问候工具
+required_tools: [runtime.my_tool]
+required_hardware: []
+---
+```
+
+受信任的内置工具在启动时发现。第三方插件走下方独立的安装流程。旧插件未声明 `SkillManifest.tool_name` 时仍由点分 ID 生成名称。AST 审计不能替代对插件来源和代码的人工审查。
+
 ## 1. 接入形态选择指南
 
 | 能力特征 | 推荐接入方式 | 说明 |
@@ -19,7 +39,7 @@
 
 仓库已内置标准 Agent Skill 与模板：
 - AI 编程 Agent 指南：`.agents/skills/develop-rebot-skill/SKILL.md`
-- 可拷贝参考模板：`skill_templates/starter_skill/`
+- 可拷贝参考模板：`src/rebot_agent/skills/sdk/templates/skill/`
 
 ### 操作步骤
 

@@ -37,6 +37,7 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            foreground_allowed=True,
             guidance='- `robot_state(scope="robot|world|safety|hardware|capabilities|all")`：统一只读状态与外设查询',
             workflow_allowed=True,
             name="robot_state",

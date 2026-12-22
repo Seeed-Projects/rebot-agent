@@ -121,5 +121,3 @@ class LocateObjectSkill(BaseSkill[LocateObjectInput, LocateObjectOutput]):
                 started_at=started,
                 finished_at=time.monotonic(),
             )
-
-

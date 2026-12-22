@@ -143,7 +143,7 @@ stateDiagram-v2
 
 ---
 
-## 6. 技能插件 SDK 模型 (`src/rebot_agent/skills/sdk.py`)
+## 6. 技能插件 SDK 模型 (`src/rebot_agent/skills/sdk/`)
 
 - **`SafetyLevel`**：`read_only` | `low_risk` | `medium_risk` | `high_risk`
 - **`SideEffectLevel`**：`none` | `reversible` | `physical_state_change`（**禁止自动盲目重试**） | `critical`

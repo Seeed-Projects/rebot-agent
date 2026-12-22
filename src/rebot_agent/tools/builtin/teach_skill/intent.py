@@ -44,3 +44,40 @@ def respond(ctx: IntentContext, tname: str, payload: dict[str, Any], call_id: st
         if payload.get("ok") and "session_id" in data:
             return ModelResponse(parts=[TextPart(content="请开始。")])
         return ModelResponse(parts=[TextPart(content=msg_text or "示教状态已更新。")])
+
+
+foreground_name = "teach_control"
+before_dispatch = True
+
+
+def match_foreground(ctx: IntentContext) -> ModelResponse | None:
+    low = ctx.low
+    available_names = ctx.available_names
+    user_text = ctx.user_text
+    pending = ctx.pending
+    # 0. Kinesthetic teaching start (explicit request or accepting a pending teach_offer)
+    is_teach_accept = (
+        isinstance(pending, dict)
+        and pending.get("missing_slot") == "teach_offer"
+        and any(k in low for k in ("示教", "教你", "来教", "好的", "好", "可以", "来吧", "开始"))
+    )
+    if "teach_control" in available_names and (
+        is_teach_accept or any(k in low for k in _TEACH_START_TRIGGERS)
+    ):
+        t_goal = _extract_teach_goal_for_sim(user_text, pending if isinstance(pending, dict) else None)
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="teach_control",
+                    args={"action": "start", "goal": t_goal},
+                    tool_call_id="call_fg_teach_start",
+                )
+            ]
+        )
+
+
+def respond_foreground(payload: dict[str, Any]) -> ModelResponse:
+    msg_text = str(payload.get("message") or "").strip()
+    if payload.get("ok") and payload.get("session_id"):
+        return ModelResponse(parts=[TextPart(content="请开始。")])
+    return ModelResponse(parts=[TextPart(content=msg_text or "已更新示教状态。")])

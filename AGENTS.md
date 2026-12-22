@@ -19,6 +19,8 @@
 
 > 如需开发新的机械臂技能插件，请优先阅读项目内置 Agent Skill：[.agents/skills/develop-rebot-skill/SKILL.md](./.agents/skills/develop-rebot-skill/SKILL.md)。
 
+普通 Tool 用 `uv run rebot-agent tool init my_tool` 创建。仅修改 `src/rebot_agent/tools/{builtin,simulation}/<name>/`，声明 Provider、依赖与安全属性。业务 Skill 放在 `skills/builtin/<slug>/`，通过 `required_tools` 声明依赖。外部可安装包用 `uv run rebot-agent skill init community.my_skill` 创建，模板位于 `src/rebot_agent/skills/sdk/templates/`。禁止新增集中注册清单或跨 Tool 实现导入。
+
 ## 2. 不可违背的 8 条红线（Hard Invariants）
 
 1. **安全独立最高优**：`safety/` 严禁导入 `models/`、`intent/`、`planner/`、`executor/`、`voice/`、`api/`。
@@ -37,10 +39,10 @@
 uv run rebot-agent serve --config configs/default.yaml
 
 # Python 静态检查
-uv run ruff check src skills tests scripts skill_templates examples
+uv run ruff check src skills tests scripts examples
 
 # 全量自动化测试（单元 + 集成 + 2A/S1-S9 场景 + 技能模板）
-uv run pytest tests skill_templates/starter_skill/test_skill.py -v
+uv run pytest tests -v
 
 # 10 项单调时钟核心性能指标基线
 uv run python scripts/run_benchmarks.py

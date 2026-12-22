@@ -160,10 +160,10 @@ Runtime user overrides (`data/hardware_profile_custom.yaml`, `data/agent_custom.
 
 ```bash
 # Static lint check
-uv run ruff check src tests scripts skill_templates examples
+uv run ruff check src tests scripts examples
 
 # Full automated test suite (unit + integration + 2A / S1–S9 scenarios + hardware gating + starter skill)
-uv run pytest tests skill_templates/starter_skill/test_skill.py -v
+uv run pytest tests -v
 
 # 10-metric monotonic-clock benchmark baseline (outputs data/benchmark_report.json)
 uv run python scripts/run_benchmarks.py
@@ -227,3 +227,15 @@ vibe_rebot/
 - [Model Provider Integration Guide](./docs/model_provider_guide.md)
 - [Real Hardware Integration & Layer-1 Safety Checklist](./docs/real_hardware_integration.md)
 - [Known Limitations & Roadmap](./docs/limitations_and_roadmap.md)
+
+
+## Adding a capability
+
+Create one trusted tool directory with the CLI below. Restart the runtime after adding or deleting a tool. Knowledge and workflow skills live in `skills/builtin/<slug>/SKILL.md` and declare canonical IDs in `required_tools`. See the [SDK guide](docs/skill_sdk_guide.md) for audited installable packages and dependency rules.
+
+```bash
+uv run rebot-agent tool init my_tool
+uv run rebot-agent skill init community.my_skill
+uv run rebot-agent skill validate my_skills/community_my_skill
+uv run rebot-agent skill pack my_skills/community_my_skill
+```

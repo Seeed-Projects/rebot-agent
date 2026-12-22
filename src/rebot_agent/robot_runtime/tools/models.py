@@ -46,6 +46,7 @@ class ToolSpec(BaseModel):
     enabled: bool = True
     origin: str = "builtin"  # builtin | skill_plugin | custom
     tags: list[str] = Field(default_factory=list)
+    foreground_allowed: bool = False
     foreground_alias: str = ""
     control_mode: str = ""
     action_modes: dict[str, str] = Field(default_factory=dict)

@@ -37,7 +37,7 @@ from rebot_agent.core.event_bus import Event
 from rebot_agent.mcp_server.auth import CURRENT_CALLER, McpTokenManager
 from rebot_agent.robot_runtime.lease import CallerContext, LeaseScope
 from rebot_agent.robot_runtime.runtime import RobotRuntime
-from rebot_agent.robot_runtime.tools.models import ToolSpec
+from rebot_agent.robot_runtime.tools.models import ToolCallResult, ToolSpec
 from rebot_agent.skills.sdk import SafetyLevel, SideEffectLevel
 from rebot_agent.world.models import UtteranceDoaRecord
 
@@ -210,11 +210,16 @@ class RobotMcpServer:
                 caller_type="external_mcp",
                 scope=LeaseScope.FULL_MOTION,
             )
-            result = await self._rt.call_tool(
-                params.name,
-                dict(params.arguments or {}),
-                caller=caller,
-            )
+            entry = self._rt.tool_registry.get(params.name)
+            if entry and (not entry.spec.mcp_exposed or entry.spec.category == "safety_sim"):
+                result = ToolCallResult(
+                    ok=False, status="rejected", error_code="TOOL_UNAVAILABLE",
+                    message="Tool unavailable over MCP.", tool_name=params.name,
+                )
+            else:
+                result = await self._rt.call_tool(
+                    params.name, dict(params.arguments or {}), caller=caller,
+                )
             payload = result.model_dump()
             content_blocks: list[mcp_types.ContentBlock] = [
                 mcp_types.TextContent(

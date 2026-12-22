@@ -16,10 +16,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
 from rebot_agent.agent.intent_context import (
-    _TEACH_START_TRIGGERS,
     _UNKNOWN_CUSTOM_TASK_KWS,
     IntentContext,
-    _extract_teach_goal_for_sim,
     _extract_tool_return_dict,
     _match_learned_skill_in_catalog,
 )
@@ -169,6 +167,19 @@ def _build_foreground_simulation_model(context: AgentContextBundle) -> FunctionM
     has_active_subagent = bool(subagent_ctx.get("has_active"))
     active_sub = subagent_ctx.get("active_job") if isinstance(subagent_ctx.get("active_job"), dict) else None
 
+    hooks = {
+        hook.foreground_name: hook
+        for hook in extensions("intent")
+        if hasattr(hook, "foreground_name") and context.tool_metadata(hook.foreground_name)
+    }
+
+    def route(ctx: IntentContext, *, before_dispatch: bool) -> ModelResponse | None:
+        for hook in sorted(hooks.values(), key=lambda h: h.priority):
+            if getattr(hook, "before_dispatch", False) == before_dispatch:
+                if response := hook.match_foreground(ctx):
+                    return response
+        return None
+
     def _find_tool_return(messages: list[ModelMessage]) -> tuple[str, dict[str, Any]] | None:
         for msg in reversed(messages):
             if isinstance(msg, ModelRequest):
@@ -187,11 +198,8 @@ def _build_foreground_simulation_model(context: AgentContextBundle) -> FunctionM
             data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
             msg_text = str(payload.get("message") or "").strip()
 
-            if tname == "teach_control":
-                if payload.get("ok") and payload.get("session_id"):
-                    return ModelResponse(parts=[TextPart(content="请开始。")])
-                return ModelResponse(parts=[TextPart(content=msg_text or "已更新示教状态。")])
-
+            if tname in hooks:
+                return hooks[tname].respond_foreground(payload)
             if tname == "subagent_control":
                 if "active_job" in data or "has_active" in data:
                     aj = data.get("active_job") if isinstance(data.get("active_job"), dict) else None
@@ -221,59 +229,11 @@ def _build_foreground_simulation_model(context: AgentContextBundle) -> FunctionM
                     return ModelResponse(parts=[TextPart(content="机械臂现在空闲待机，有需要随时吩咐。")])
                 return ModelResponse(parts=[TextPart(content=msg_text or f"好的，这就去{user_text}。")])
 
-            if tname == "robot_state":
-                safety_st = (data.get("safety") or {}).get("state", "UNKNOWN")
-                pose = (data.get("arm") or {}).get("ee_pose") or {}
-                if pose:
-                    return ModelResponse(
-                        parts=[
-                            TextPart(
-                                content=(
-                                    f"机械臂当前安全状态为 {safety_st}，"
-                                    f"末端位置 ({pose.get('x', 0):.2f}, {pose.get('y', 0):.2f}, {pose.get('z', 0):.2f})m。"
-                                )
-                            )
-                        ]
-                    )
-                return ModelResponse(parts=[TextPart(content=msg_text or f"当前安全状态为 {safety_st}。")])
-
-            if tname == "memory_manage":
-                if "entries" in data:
-                    entries = data.get("entries") or []
-                    if not entries:
-                        return ModelResponse(
-                            parts=[TextPart(content="当前 MEMORY.md 中还没有保存长期记忆。")]
-                        )
-                    lines = [
-                        f"- [{e.get('memory_id')}] ({e.get('category')}) {e.get('content')}"
-                        for e in entries[:10]
-                    ]
-                    return ModelResponse(
-                        parts=[TextPart(content="已从 MEMORY.md 读取到持久化记忆：\n" + "\n".join(lines))]
-                    )
-                return ModelResponse(parts=[TextPart(content=msg_text or "已更新持久化记忆 MEMORY.md。")])
-
             return ModelResponse(parts=[TextPart(content=msg_text or f"已完成 {tname}。")])
 
-        # 0. Kinesthetic teaching start (explicit request or accepting a pending teach_offer)
-        is_teach_accept = (
-            isinstance(pending, dict)
-            and pending.get("missing_slot") == "teach_offer"
-            and any(k in low for k in ("示教", "教你", "来教", "好的", "好", "可以", "来吧", "开始"))
-        )
-        if "teach_control" in available_names and (
-            is_teach_accept or any(k in low for k in _TEACH_START_TRIGGERS)
-        ):
-            t_goal = _extract_teach_goal_for_sim(user_text, pending if isinstance(pending, dict) else None)
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="teach_control",
-                        args={"action": "start", "goal": t_goal},
-                        tool_call_id="call_fg_teach_start",
-                    )
-                ]
-            )
+        ctx = IntentContext(context, available_names, False, user_text)
+        if response := route(ctx, before_dispatch=True):
+            return response
 
         # 0.5 Matched an already-learned skill -> dispatch straight to Layer-2 Subagent!
         matched_fg_learned = _match_learned_skill_in_catalog(user_text, context.skill_catalog or [])
@@ -343,68 +303,8 @@ def _build_foreground_simulation_model(context: AgentContextBundle) -> FunctionM
                     ]
                 )
 
-        # 2. Persistent memory operations (read/save/delete MEMORY.md directly on Layer 1)
-        if "memory_manage" in available_names:
-            if any(k in low for k in ("记住", "记一下", "别忘了", "remember")):
-                content = re.sub(
-                    r"^(?:请)?(?:帮我)?(?:记住|记一下|别忘了|remember)\s*[:：,，]?\s*",
-                    "",
-                    user_text,
-                    flags=re.IGNORECASE,
-                ).strip()
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            tool_name="memory_manage",
-                            args={
-                                "action": "save",
-                                "content": content or user_text,
-                                "category": "preferences",
-                            },
-                            tool_call_id="call_fg_mem_save",
-                        )
-                    ]
-                )
-            if any(k in low for k in ("查看记忆", "你记得什么", "长期记忆", "memory", "有什么记忆")):
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            tool_name="memory_manage",
-                            args={"action": "read"},
-                            tool_call_id="call_fg_mem_read",
-                        )
-                    ]
-                )
-            if any(k in low for k in ("忘掉", "忘记", "删除记忆", "清除记忆", "forget")):
-                q = re.sub(
-                    r"^(?:请)?(?:帮我)?(?:忘掉|忘记|删除记忆|清除记忆|forget)\s*",
-                    "",
-                    user_text,
-                    flags=re.IGNORECASE,
-                ).strip()
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            tool_name="memory_manage",
-                            args={"action": "delete", "query": q or user_text},
-                            tool_call_id="call_fg_mem_del",
-                        )
-                    ]
-                )
-
-        # 3. Pure read-only robot/safety state queries
-        if "robot_state" in available_names and any(
-            k in low for k in ("当前状态", "安全状态", "机械臂状态", "状态如何", "硬件状态", "有哪些硬件")
-        ):
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="robot_state",
-                        args={"scope": "robot"},
-                        tool_call_id="call_fg_robot_state",
-                    )
-                ]
-            )
+        if response := route(ctx, before_dispatch=False):
+            return response
 
         # 4. Clarification answer -> combine original instruction + clarified slot & dispatch to Subagent!
         if isinstance(pending, dict) and pending.get("missing_slot") == "target_object":
