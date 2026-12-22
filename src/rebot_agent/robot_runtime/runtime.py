@@ -26,6 +26,8 @@ from rebot_agent.hardware.ros2_bridge import Ros2RobotAdapter
 from rebot_agent.manipulation import GraspBackendRegistry
 from rebot_agent.manipulation.student6d import Student6DGraspRunner
 from rebot_agent.memory.store import MemoryStore
+from rebot_agent.robot_runtime.capabilities.context import CapabilityContext
+from rebot_agent.robot_runtime.capabilities.discovery import CapabilityLoader
 from rebot_agent.robot_runtime.hardware_profile import HardwareProfileManager
 from rebot_agent.robot_runtime.landmarks import SkillLandmarkManager
 from rebot_agent.robot_runtime.lease import CallerContext, ControlLeaseManager
@@ -252,6 +254,9 @@ class RobotRuntime:
         # Shared ToolRuntime (Direct Tool Calling + Plan-and-Execute unified safety & verification kernel)
         self.tool_runtime = ToolRuntime(self, self.tool_registry, self.leases)
         register_builtin_runtime_tools(self, self.tool_registry)
+        self.capabilities = CapabilityLoader(CapabilityContext(self))
+        self.capabilities.discover()
+        self.capabilities.register_all()
 
         self._started = False
         self.robot_connect_error: str | None = None
@@ -421,6 +426,10 @@ class RobotRuntime:
         )
 
     async def _close_grasp_backends(self) -> None:
+        try:
+            self.capabilities.lifecycle.close()
+        except Exception:
+            logger.exception("Error closing capability providers")
         try:
             await asyncio.to_thread(self.grasp_backends.close_all)
         except Exception:
