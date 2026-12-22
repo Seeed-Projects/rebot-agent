@@ -336,7 +336,7 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
     assert hw_tools >= {
         "wait_for",
         "landmark_manage",
-        "pick_object",
+        "grasp_wrist_rgb",
         "arm_control",
         "gripper_control",
         "play_emotion",
@@ -356,7 +356,7 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
         "skill_manage",
         "memory_manage",
     }
-    assert rt.tool_registry.get("pick_object").spec.canonical_id == "manipulation.pick_object"
+    assert rt.tool_registry.get("grasp_wrist_rgb").spec.canonical_id == "manipulation.grasp_wrist_rgb"
     assert {"locate_object", "place_object", "desk_greeting", "track_target"}.isdisjoint(hw_tools)
     # Simulation-only workflows (pick-and-place, tidy-desk) are automatically flagged as missing sim tools on hardware!
     hw_catalog = {s.name: s for s in rt.skill_manager.get_catalog()}

@@ -153,6 +153,16 @@ def build_tool_usage_guide(
         "完整工具参数 JSON Schema 已通过 MCP 协议提供；以下为当前硬件允许的能力分类与使用条件速览：",
         *direct_lines,
     ]
+    grasp_tools = [t for t in tool_definitions if "grasp" in (t.get("tags") or [])]
+    if len(grasp_tools) >= 2:
+        lines.extend(
+            [
+                "",
+                "### 多抓取能力选择原则",
+                "当前同时存在多个可用抓取工具：若用户未指定摄像头或抓取方式，优先使用 Skill Catalog 中标为 `[默认首选]` 的抓取技能；"
+                "若用户明确指定腕部单目或深度/桌面 RGB-D，或首选方式受标定/视野遮挡限制，再切换对应抓取工具。",
+            ]
+        )
     if unavailable_tools:
         lines.extend(["", "### 因当前机械臂硬件未装配/离线/未标定而不可用的能力（禁止调用或编排）"])
         for u in unavailable_tools:

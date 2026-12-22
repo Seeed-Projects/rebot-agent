@@ -146,6 +146,8 @@ class ContextBuilder:
                     "description": str(s.get("description") or "")[:120],
                     "origin": s.get("origin"),
                     "execution_type": s.get("execution_type"),
+                    "capability_group": s.get("capability_group", ""),
+                    "preferred": bool(s.get("preferred", False)),
                     "trigger_phrases": list(s.get("trigger_phrases") or [])[:5],
                     "available": s.get("available", True),
                     "unavailable_reason": s.get("unavailable_reason", ""),

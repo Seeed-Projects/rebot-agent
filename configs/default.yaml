@@ -61,7 +61,7 @@ hardware:
       label: "RGB / 深度摄像头"
       installed: true
       safety_critical: true
-      capabilities: ["camera", "rgb_camera", "depth_camera"]
+      capabilities: ["camera", "rgb_camera", "depth_camera", "wrist_camera", "fixed_camera"]
       sensor_id: "rgbd_camera"
       driver: "usb_camera"
       auto_probe: true

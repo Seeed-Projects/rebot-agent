@@ -40,6 +40,7 @@ class CalibrationTransform(BaseModel):
     translation_m: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
     rotation_rpy_rad: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
     valid: bool = True
+    hand_eye_mode: str = ""  # "" | "eye_in_hand" | "eye_to_hand"
 
     def transform_to_base(self, pose: Pose3D) -> Pose3D:
         """Transform a camera-frame pose into base_link, enforcing calibration integrity."""

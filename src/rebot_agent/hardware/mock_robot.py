@@ -477,6 +477,36 @@ class MockRobotAdapter(RobotAdapter):
                         fps=fps,
                         last_heartbeat=now,
                     )
+            for periph in self._peripherals:
+                sid = getattr(periph, "sensor_id", None)
+                if not sid or sid in sensors:
+                    continue
+                if not periph.installed:
+                    sensors[sid] = SensorHealth(
+                        sensor_id=sid,
+                        status="not_installed",
+                        safety_critical=False,
+                        fps=0.0,
+                        last_heartbeat=now,
+                        error_message=f"Peripheral '{sid}' is not installed on this robot",
+                    )
+                elif sid in self._offline_sensors or not self._online:
+                    sensors[sid] = SensorHealth(
+                        sensor_id=sid,
+                        status="offline",
+                        safety_critical=bool(periph.safety_critical),
+                        fps=0.0,
+                        last_heartbeat=0.0,
+                        error_message="Sensor offline or disconnected",
+                    )
+                else:
+                    sensors[sid] = SensorHealth(
+                        sensor_id=sid,
+                        status="online",
+                        safety_critical=bool(periph.safety_critical),
+                        fps=30.0,
+                        last_heartbeat=now,
+                    )
             return sensors
 
     def capture_camera_objects(self) -> list[PerceivedObject]:

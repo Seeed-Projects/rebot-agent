@@ -39,7 +39,12 @@ CAPABILITY_LABELS: dict[str, str] = {
     "camera": "视觉摄像头",
     "rgb_camera": "RGB 摄像头",
     "depth_camera": "深度/双目摄像头",
+    "wrist_camera": "腕部摄像头 (Eye-in-Hand)",
+    "fixed_camera": "桌面固定摄像头 (Eye-to-Hand)",
+    "stereo_camera": "双目摄像头",
     "camera_calibrated": "相机-机械臂标定",
+    "eye_in_hand_calibrated": "腕部眼在手上标定",
+    "eye_to_hand_calibrated": "外部眼在手外标定",
     "mic_array": "麦克风阵列",
     "mic_array_doa": "声源方位 (DoA)",
     "obstacle_sensor": "近场避障传感器",
@@ -153,6 +158,12 @@ class HardwareProfileManager:
 
         for cfg in periph_configs:
             caps = list(cfg.capabilities) if cfg.capabilities else [cfg.peripheral_id]
+            if cfg.kind == "camera":
+                mount = str(cfg.metadata.get("mount") or "").strip().lower()
+                if mount == "wrist" and "wrist_camera" not in caps:
+                    caps.append("wrist_camera")
+                elif mount in ("fixed", "overhead", "desk") and "fixed_camera" not in caps:
+                    caps.append("fixed_camera")
             label = cfg.label or CAPABILITY_LABELS.get(cfg.peripheral_id, cfg.peripheral_id)
             details = dict(cfg.metadata)
             source = "config"
@@ -260,6 +271,50 @@ class HardwareProfileManager:
                 "peripheral_id": "camera",
                 "label": CAPABILITY_LABELS["camera_calibrated"],
             }
+
+        # Synthesize mount-scoped hand-eye calibration capabilities (`eye_in_hand_calibrated`, `eye_to_hand_calibrated`)
+        for cal_cap, cam_cap, mode_expected, mode_label in (
+            ("eye_in_hand_calibrated", "wrist_camera", "eye_in_hand", "腕部眼在手上"),
+            ("eye_to_hand_calibrated", "fixed_camera", "eye_to_hand", "外部眼在手外"),
+        ):
+            if cam_cap in installed_caps:
+                installed_caps.add(cal_cap)
+                if cam_cap not in available_caps:
+                    cam_info = unavailable_caps.get(cam_cap) or {}
+                    unavailable_caps[cal_cap] = {
+                        "status": cam_info.get("status", "offline"),
+                        "reason": cam_info.get("reason", f"{mode_label}对应摄像头不可用"),
+                        "peripheral_id": cam_info.get("peripheral_id", cam_cap),
+                        "label": CAPABILITY_LABELS[cal_cap],
+                    }
+                elif calib.valid and calib.hand_eye_mode in ("", mode_expected):
+                    available_caps.add(cal_cap)
+                else:
+                    if calib.valid and calib.hand_eye_mode and calib.hand_eye_mode != mode_expected:
+                        cal_reason = f"当前仅完成 {calib.hand_eye_mode} 标定，缺少{mode_label}标定"
+                    else:
+                        cal_reason = f"摄像头在线，但尚未完成{mode_label}标定"
+                    owner_pid = next(
+                        (
+                            p.peripheral_id
+                            for p in peripherals_out.values()
+                            if p.installed and cam_cap in p.capabilities
+                        ),
+                        cam_cap,
+                    )
+                    unavailable_caps[cal_cap] = {
+                        "status": "uncalibrated",
+                        "reason": cal_reason,
+                        "peripheral_id": owner_pid,
+                        "label": CAPABILITY_LABELS[cal_cap],
+                    }
+            else:
+                unavailable_caps[cal_cap] = {
+                    "status": "not_installed",
+                    "reason": f"当前机械臂未装配{mode_label}摄像头",
+                    "peripheral_id": cam_cap,
+                    "label": CAPABILITY_LABELS[cal_cap],
+                }
 
         installed_sorted = sorted(installed_caps)
         available_sorted = sorted(available_caps)

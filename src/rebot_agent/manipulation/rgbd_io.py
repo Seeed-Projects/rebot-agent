@@ -1,0 +1,164 @@
+"""Safety-guarded synchronous IO adapter for RGB-D 3D grasping backends."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+
+import numpy as np
+
+from rebot_agent.hardware.base import MotionCommand, MotionCommandType, MotionResult
+from rebot_agent.manipulation.base import MotionReply, RgbdCameraSource
+from rebot_agent.manipulation.models import ArmTelemetrySnapshot, RgbdFramePacket
+from rebot_agent.skills.sdk import SkillContext
+from rebot_agent.world.models import CalibrationTransform, Pose3D
+
+
+class GuardedRgbdGraspIO:
+    """Routes every RGB-D grasp motion strictly through SafetySupervisor.execute_guarded_motion()."""
+
+    def __init__(
+        self,
+        ctx: SkillContext,
+        *,
+        camera_source: RgbdCameraSource | None = None,
+        max_torque_nm: float | None = None,
+        dry_run: bool = False,
+        source_tag: str = "rgbd_grasp",
+    ) -> None:
+        self.ctx = ctx
+        self.camera_source = camera_source
+        self.max_torque_nm = max_torque_nm
+        self.dry_run = dry_run
+        self.source_tag = source_tag
+        transport = ctx.robot.transport_config()
+        self.closed = float(transport.get("gripper_closed_rad", 0.0))
+        self.span = float(transport.get("gripper_open_rad", 1.0)) - self.closed
+
+    def read_rgbd(self, timeout_s: float = 0.10) -> RgbdFramePacket | None:
+        if self.camera_source is None:
+            return None
+        return self.camera_source.read_rgbd(timeout_s=timeout_s)
+
+    def calibration_transform(self) -> CalibrationTransform:
+        return self.ctx.world.calibration
+
+    def read_telemetry(self) -> ArmTelemetrySnapshot:
+        arm = self.ctx.robot.read_arm_state()
+        grip = self.ctx.robot.read_gripper_feedback()
+        now = time.monotonic()
+        j7 = grip.position_rad
+        if j7 is None:
+            j7 = self.closed + self.span * grip.open_ratio
+        return ArmTelemetrySnapshot(
+            positions_hw=np.asarray([*arm.joint_positions_rad, j7], dtype=np.float64),
+            velocities_hw=np.asarray([*arm.joint_velocities_rad_s, 0.0], dtype=np.float64),
+            torques_nm=np.asarray([*arm.joint_torques_nm, grip.torque_nm or 0.0], dtype=np.float64),
+            opening_m=grip.open_ratio * 0.08,
+            open_ratio=grip.open_ratio,
+            max_age_ms=max(now - arm.sampled_at, now - grip.sampled_at) * 1000.0,
+            sampled_at=min(arm.sampled_at, grip.sampled_at),
+            is_holding_detected=grip.is_holding_detected,
+        )
+
+    def _dispatch(self, cmd: MotionCommand, send: Callable[[float], MotionResult]) -> MotionReply:
+        if self.dry_run:
+            return False, "SAFETY_BLOCKED", "Motion disabled during dry run", None
+        if self.ctx.cancel_event.is_set():
+            return False, "CANCELLED", "Cancelled", None
+
+        def dispatch(speed: float) -> MotionResult:
+            if self.ctx.cancel_event.is_set():
+                return MotionResult(ok=False, message="Cancelled", details={"cancelled": True})
+            return send(speed)
+
+        verdict, result = self.ctx.safety.execute_guarded_motion(cmd, dispatch)
+        if not verdict.allowed:
+            return False, "SAFETY_BLOCKED", verdict.reason, None
+        if result is None:
+            return False, "HARDWARE_ERROR", "Missing motion result", None
+        if result.details.get("cancelled") or self.ctx.cancel_event.is_set():
+            return False, "CANCELLED", result.message, result.first_motion_at
+        return result.ok, "OK" if result.ok else "HARDWARE_ERROR", result.message, result.first_motion_at
+
+    def move_to_pose(
+        self,
+        target_pose: Pose3D,
+        *,
+        speed_scale: float,
+        estimated_payload_kg: float = 0.0,
+        requires_calibration_check: bool = True,
+    ) -> MotionReply:
+        cmd = MotionCommand(
+            command_type=MotionCommandType.MOVE_POSE,
+            target_pose=target_pose,
+            speed_scale=speed_scale,
+            estimated_payload_kg=estimated_payload_kg,
+            requires_calibration_check=requires_calibration_check,
+            metadata={"source": self.source_tag},
+        )
+        return self._dispatch(
+            cmd,
+            lambda speed: self.ctx.robot.move_pose(
+                target_pose, speed_scale=speed, cancel_event=self.ctx.cancel_event
+            ),
+        )
+
+    def move_to_joints(
+        self,
+        joints_hw6: list[float],
+        *,
+        speed_scale: float,
+        gripper_open_ratio: float | None = None,
+    ) -> MotionReply:
+        joints = [float(v) for v in joints_hw6]
+        cmd = MotionCommand(
+            command_type=MotionCommandType.MOVE_JOINTS,
+            target_joints_rad=joints,
+            speed_scale=speed_scale,
+            gripper_max_torque_nm=self.max_torque_nm,
+            metadata={"source": self.source_tag},
+        )
+        reply = self._dispatch(
+            cmd,
+            lambda speed: self.ctx.robot.move_joints(
+                joints, speed_scale=speed, cancel_event=self.ctx.cancel_event
+            ),
+        )
+        if not reply[0] or gripper_open_ratio is None:
+            return reply
+        g_reply = self.set_gripper(gripper_open_ratio, max_torque_nm=self.max_torque_nm)
+        return g_reply[0], g_reply[1], g_reply[2], reply[3] or g_reply[3]
+
+    def set_gripper(
+        self,
+        open_ratio: float,
+        *,
+        max_torque_nm: float | None = None,
+        estimated_payload_kg: float = 0.0,
+        target_object_id: str | None = None,
+    ) -> MotionReply:
+        torque = self.max_torque_nm if max_torque_nm is None else max_torque_nm
+        cmd = MotionCommand(
+            command_type=MotionCommandType.SET_GRIPPER,
+            gripper_open_ratio=float(open_ratio),
+            gripper_max_torque_nm=torque,
+            estimated_payload_kg=estimated_payload_kg,
+            metadata={"source": self.source_tag},
+        )
+        return self._dispatch(
+            cmd,
+            lambda _spd: self.ctx.robot.set_gripper(
+                float(open_ratio),
+                target_object_id=target_object_id,
+                max_torque_nm=torque,
+            ),
+        )
+
+    def home_joints(self) -> list[float] | None:
+        joints = self.ctx.robot.transport_config().get("home_joints_rad")
+        return [float(v) for v in joints] if joints is not None else None
+
+    def close(self) -> None:
+        if self.camera_source is not None:
+            self.camera_source.close()

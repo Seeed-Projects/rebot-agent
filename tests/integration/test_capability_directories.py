@@ -80,6 +80,7 @@ async def check(mock):
     if not mock:
         config.hardware.adapter = "rebot_b601_dm"
         config.grasp.enabled = True
+        config.grasp.rgbd.enabled = True
         assert not config.hardware.layer1_safety_record.verified
     rt = runtime.RobotRuntime(config, root_dir=root)
     try:
@@ -120,15 +121,18 @@ async def check(mock):
                 for skill in rt.skill_manager.get_catalog():
                     if set(skill.required_tools) & {removed, canonical}:
                         assert not skill.available and skill.unavailable_reason, skill
-                if canonical == "manipulation.pick_object":
-                    assert "target_query=物体描述" not in build_tool_usage_guide(rows)
-                    assert canonical in rt.skill_manager.load_skill("visual-grasp").unavailable_reason
+                if canonical == "manipulation.grasp_wrist_rgb":
+                    assert "grasp_wrist_rgb(target_query=物体描述" not in build_tool_usage_guide(rows)
+                    assert canonical in rt.skill_manager.load_skill("grasp-wrist-rgb").unavailable_reason
+                if canonical == "manipulation.grasp_rgbd":
+                    assert "grasp_rgbd(target_query=物体描述" not in build_tool_usage_guide(rows)
+                    assert canonical in rt.skill_manager.load_skill("grasp-rgbd").unavailable_reason
             assert names == expected, (args, names, expected)
     finally:
         await rt.stop()
 
-if not removed or args[0] == "simulation" or removed != "pick_object":
+if not removed or args[0] == "simulation" or removed not in ("grasp_wrist_rgb", "grasp_rgbd"):
     asyncio.run(check(True))
-if not removed or args == ["builtin","pick_object"]:
+if not removed or args in (["builtin", "grasp_wrist_rgb"], ["builtin", "grasp_rgbd"]):
     asyncio.run(check(False))
 """

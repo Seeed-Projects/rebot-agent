@@ -318,18 +318,19 @@
       true,
       "b1356a2e164d7ae3b93667315fab17e4962e1dab1183ab51dd790c242e1cc71b"
     ],
-    "manipulation.pick_object": [
-      "pick_object",
+    "manipulation.grasp_wrist_rgb": [
+      "grasp_wrist_rgb",
       "async_job",
       "medium_risk",
       "physical_state_change",
       [
         "arm",
         "gripper",
-        "camera"
+        "wrist_camera",
+        "rgb_camera"
       ],
       true,
-      "d4b0e394c2775f2defdac5f8855e8530706ac00c4980f848f2cd555fb9f6a647"
+      "d47a47604b08052bb4dd5633067c611c285e63aef11e25a0992bab83c5cd98bf"
     ],
     "runtime.memory_manage": [
       "memory_manage",

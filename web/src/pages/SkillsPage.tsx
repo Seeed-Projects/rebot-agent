@@ -987,6 +987,14 @@ export const SkillsPage: React.FC = () => {
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono font-semibold text-slate-100">{d.name}</span>
                     <div className="flex items-center gap-1">
+                      {d.preferred && d.available !== false && (
+                        <span
+                          className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] text-emerald-200"
+                          title={`同能力族 (${d.capability_group || "default"}) 默认首选`}
+                        >
+                          默认首选
+                        </span>
+                      )}
                       {d.available === false && (
                         <span
                           className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-200"

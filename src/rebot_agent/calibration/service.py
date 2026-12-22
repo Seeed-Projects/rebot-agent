@@ -232,11 +232,13 @@ class CalibrationService:
             valid=bundle.is_calibrated,
             translation_m=trans,
             rotation_rpy_rad=rpy,
+            hand_eye_mode=bundle.hand_eye_mode.value,
         )
         self._config.calibration.camera_to_base_version = bundle.calibration_version
         self._config.calibration.translation_m = trans
         self._config.calibration.rotation_rpy_rad = rpy
         self._config.calibration.valid = bundle.is_calibrated
+        self._config.calibration.hand_eye_mode = bundle.hand_eye_mode.value
 
     def close(self) -> None:
         self._capture_cancel_event.set()

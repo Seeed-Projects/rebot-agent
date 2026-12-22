@@ -109,13 +109,26 @@ hardware:
       driver: "b601_gripper"
     - peripheral_id: "camera"
       kind: "camera"
-      label: "USB 摄像头"
+      label: "腕部 USB RGB 摄像头"
       installed: true
       safety_critical: false
-      capabilities: ["camera", "rgb_camera"]
+      capabilities: ["camera", "rgb_camera", "wrist_camera"]
       sensor_id: "rgbd_camera"
       driver: "usb_camera"
       auto_probe: true
+      metadata:
+        mount: "wrist"
+    - peripheral_id: "desk_rgbd_camera"
+      kind: "camera"
+      label: "桌面固定 RGB-D 摄像头"
+      installed: false
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "depth_camera", "fixed_camera"]
+      sensor_id: "desk_rgbd_camera"
+      driver: "rgbd_camera"
+      auto_probe: false
+      metadata:
+        mount: "fixed"
     - peripheral_id: "mic_array"
       kind: "mic_array"
       label: "ReSpeaker 麦阵 (DoA)"

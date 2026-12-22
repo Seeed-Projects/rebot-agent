@@ -123,6 +123,10 @@ class LocalRobotStateSource:
             "control_lease": self._rt.leases.snapshot().get("active_lease"),
             "tracking": self._rt.tracking_session.snapshot(),
             "teaching": self._rt.teaching.status_snapshot(),
+            "grasp_policy": {
+                "preferred_strategy": self._rt.config.grasp.preferred_strategy,
+                "strategy_priority": list(self._rt.config.grasp.strategy_priority),
+            },
         }
         draft_lms = self._rt.landmarks.load_draft_landmarks()
         if draft_lms:

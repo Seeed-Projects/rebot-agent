@@ -25,6 +25,8 @@ class SkillCatalogItem(BaseModel):
     execution_type: str = "knowledge"  # knowledge | workflow | tool_plugin | learned_trajectory
     status: SkillLifecycleStatus = SkillLifecycleStatus.ACTIVE
     tags: list[str] = Field(default_factory=list)
+    capability_group: str = ""
+    preferred: bool = False
     trigger_phrases: list[str] = Field(default_factory=list)
     parameters: dict[str, Any] = Field(default_factory=dict)
     recorded_mode: str = ""  # "" | hardware | simulation

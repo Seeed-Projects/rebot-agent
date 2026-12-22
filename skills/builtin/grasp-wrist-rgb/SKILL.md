@@ -1,0 +1,22 @@
+---
+name: grasp-wrist-rgb
+description: 用腕部单目 RGB 图像免标定抓起单个目标并保持夹持（Eye-in-Hand 闭环），支持无运动试运行。
+version: "0.3.0"
+execution_type: knowledge
+tags: [manipulation, grasp, wrist_rgb]
+capability_group: grasp
+required_tools: [manipulation.grasp_wrist_rgb]
+required_hardware: [arm, gripper, wrist_camera, rgb_camera]
+status: active
+---
+
+# 腕部单目视觉抓取（Eye-in-Hand 免标定）
+
+- 仅用于实机 `manipulation.grasp_wrist_rgb`。单独夹取可直接调用 `grasp_wrist_rgb`，无需 `locate_object`、`place_object` 或相机手眼标定。未提供放置工具时，不要把取放请求拆成单独抓取。
+- 适用边界：仅装配腕部单目 RGB 摄像头，或双相机场景中桌面 RGB-D 尚未完成手眼标定/临时离线/目标被俯视遮挡时使用。若已标定的 `grasp-rgbd` 可用且标记为 `[默认首选]`，除非用户明确指定用腕部单目或遇到上述限制，优先使用 `grasp-rgbd`。
+- PC + B601-DM 可用 `configs/hardware_b601_dm.yaml`。无需相机到基座的外参或额外的编码器、桌面高度文件，使用已有的 URDF、夹爪行程、关节限位及工作区。目标须在腕部画面内。
+- 确认夹爪为空、工作区安全。易碎、盛液或重物须先确认。
+- 调用 `grasp_wrist_rgb` 时，可用 `target_query` 描述物体，如“白色水杯”。也可在裁剪、旋转后的腕部画面中指定 `bbox_norm`（左上角和右下角）或 `point_norm`（物体内部一点），坐标均归一化到 0～1。
+- 首次联调或用户只要求试运行时，用 `grasp_wrist_rgb(target_query="白色水杯", dry_run=true, wait=true)`，只运行跟踪和推理。试运行结束后告知用户未执行夹取，不得自动转为实抓。
+- `post_action` 默认 `hold`，抬升后保持。指定 `obs` 或 `home` 会保持夹持并移动至观察位或待机位。
+- 等待任务结束和传感器核验。遇到 `GRASP_EMPTY`、目标丢失或核验失败，立即告知用户，重新观察并确认现场状态，严禁盲目重试。

@@ -109,7 +109,7 @@ def default_hardware_peripherals() -> list[PeripheralConfig]:
             label="RGB / 深度摄像头",
             installed=True,
             safety_critical=True,
-            capabilities=["camera", "rgb_camera", "depth_camera"],
+            capabilities=["camera", "rgb_camera", "depth_camera", "wrist_camera", "fixed_camera"],
             sensor_id="rgbd_camera",
             driver="usb_camera",
             auto_probe=True,
@@ -165,6 +165,7 @@ class CalibrationConfig(BaseModel):
     translation_m: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
     rotation_rpy_rad: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
     valid: bool = True
+    hand_eye_mode: str = ""  # "" | "eye_in_hand" | "eye_to_hand"
 
 
 class SafetyConfig(BaseModel):
@@ -483,8 +484,47 @@ class TeachingConfig(BaseModel):
     vlm_enrich_keyframes: bool = True
 
 
+class RgbdGraspConfig(BaseModel):
+    """Configuration for RGB-D depth-based 3D grasping (Phase 1 extensible foundation)."""
+
+    enabled: bool = False
+    backend: str = "rgbd_3d"
+    camera_peripheral_id: str = "desk_rgbd_camera"
+    mount_mode: Literal["eye_in_hand", "eye_to_hand"] = "eye_to_hand"
+    require_calibration: bool = True
+    min_depth_m: float = Field(default=0.15, ge=0.05, le=1.0)
+    max_depth_m: float = Field(default=1.50, ge=0.30, le=5.0)
+    approach_offset_z_m: float = Field(default=0.08, ge=0.02, le=0.25)
+    default_speed_scale: float = Field(default=0.45, ge=0.05, le=1.0)
+    default_grip_force: Literal["soft", "normal", "firm"] = "normal"
+    default_lift_height_m: float = Field(default=0.12, ge=0.02, le=0.25)
+    default_timeout_sec: float = Field(default=30.0, ge=5.0, le=120.0)
+    max_telemetry_age_ms: float = Field(default=150.0, ge=20.0, le=1000.0)
+    post_verify_mode: Literal["proprioception", "proprioception_plus_vision"] = "proprioception"
+
+    def required_hardware(self) -> list[str]:
+        mount_cap = "wrist_camera" if self.mount_mode == "eye_in_hand" else "fixed_camera"
+        caps = ["arm", "gripper", mount_cap, "depth_camera"]
+        if self.require_calibration:
+            caps.append(
+                "eye_in_hand_calibrated"
+                if self.mount_mode == "eye_in_hand"
+                else "eye_to_hand_calibrated"
+            )
+        return caps
+
+
 class GraspConfig(BaseModel):
     enabled: bool = False
+    wrist_rgb_enabled: bool | None = None
+    preferred_strategy: str = "auto"  # "auto" | skill name | canonical_id | tool_name
+    strategy_priority: list[str] = Field(
+        default_factory=lambda: [
+            "manipulation.grasp_rgbd",
+            "manipulation.grasp_wrist_rgb",
+        ]
+    )
+    rgbd: RgbdGraspConfig = Field(default_factory=RgbdGraspConfig)
     backend: str = "student6d"
     inference_backend: Literal["auto", "rknn", "onnx"] = "auto"
     auto_download: bool = False
@@ -548,6 +588,12 @@ class GraspConfig(BaseModel):
         if not re.fullmatch(pattern, value) or ".." in value or "." in value.split("/"):
             raise ValueError(f"Invalid {info.field_name}")
         return value
+
+    def is_wrist_rgb_enabled(self) -> bool:
+        return self.enabled if self.wrist_rgb_enabled is None else self.wrist_rgb_enabled
+
+    def is_rgbd_enabled(self) -> bool:
+        return self.rgbd.enabled
 
 
 class AppConfig(BaseModel):

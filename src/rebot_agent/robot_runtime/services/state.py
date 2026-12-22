@@ -47,6 +47,10 @@ async def robot_state(rt: RobotRuntime, args: dict[str, Any]) -> ToolCallResult:
             "active_task": world.active_task.model_dump() if world.active_task else None,
             "tracking": rt.tracking_session.snapshot(),
             "teaching": rt.teaching.status_snapshot(),
+            "grasp_policy": {
+                "preferred_strategy": rt.config.grasp.preferred_strategy,
+                "strategy_priority": list(rt.config.grasp.strategy_priority),
+            },
         }
 
     def _build_world() -> dict[str, Any]:

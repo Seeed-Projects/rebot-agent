@@ -23,6 +23,7 @@ from rebot_agent.hardware.base import MotionCommand, MotionCommandType
 from rebot_agent.hardware.mock_robot import MockRobotAdapter
 from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
 from rebot_agent.manipulation.base import GraspBackendRegistry
+from rebot_agent.manipulation.intent_helpers import parse_single_grasp_args as _single_grasp_args
 from rebot_agent.manipulation.models import (
     ArmTelemetrySnapshot,
     GraspOutcome,
@@ -53,8 +54,7 @@ from rebot_agent.robot_runtime.runtime import RobotRuntime
 from rebot_agent.safety.motion_guard import MotionGuard
 from rebot_agent.safety.states import SafetyState
 from rebot_agent.skills.sdk import SkillContext, SkillErrorCode
-from rebot_agent.tools.builtin.pick_object.intent import _single_grasp_args
-from rebot_agent.tools.builtin.pick_object.tool import PickObjectInput, PickObjectSkill
+from rebot_agent.tools.builtin.grasp_wrist_rgb.tool import WristRgbGraspInput, WristRgbGraspSkill
 from rebot_agent.world.models import WorldSnapshot
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -302,12 +302,12 @@ class _Backend:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("simulation", "enabled", "canonical"), [
-    (True, True, "sim.pick_object"),
-    (False, False, None),
-    (False, True, "manipulation.pick_object"),
+@pytest.mark.parametrize(("simulation", "enabled", "tool_name", "canonical"), [
+    (True, True, "pick_object", "sim.pick_object"),
+    (False, False, "grasp_wrist_rgb", None),
+    (False, True, "grasp_wrist_rgb", "manipulation.grasp_wrist_rgb"),
 ])
-async def test_runtime_registration(config, tmp_path, simulation, enabled, canonical):
+async def test_runtime_registration(config, tmp_path, simulation, enabled, tool_name, canonical):
     assert not config.grasp.enabled
     config.grasp.enabled = enabled
     if not simulation:
@@ -316,11 +316,11 @@ async def test_runtime_registration(config, tmp_path, simulation, enabled, canon
     runtime = RobotRuntime(config, root_dir=tmp_path)
     backend = _Backend()
     try:
-        entry = runtime.tool_registry.get("pick_object")
+        entry = runtime.tool_registry.get(tool_name)
         assert (entry.spec.canonical_id if entry else None) == canonical
         if not simulation and enabled:
             assert isinstance(runtime.grasp_backends.get("student6d"), Student6DGraspRunner)
-            assert entry.spec.required_hardware == ["arm", "gripper", "camera"]
+            assert entry.spec.required_hardware == ["arm", "gripper", "wrist_camera", "rgb_camera"]
         else:
             assert not runtime.grasp_backends.list_names()
         runtime.grasp_backends.register(backend)
@@ -348,22 +348,22 @@ async def test_plan_and_tool_runtime(config, tmp_path, monkeypatch):
         monkeypatch.setattr(runtime.object_detector, "detect_async", detect)
         monkeypatch.setattr(runtime.calibration.camera, "capture_frames",
                             lambda: (np.zeros((180, 320, 3), np.uint8), None, {}))
-        runtime.skills.register(PickObjectSkill(
+        runtime.skills.register(WristRgbGraspSkill(
             runtime.calibration, config.grasp, backends, detector=runtime.object_detector,
         ))
         snapshot = runtime.world.snapshot()
         snapshot.calibration_valid = False
-        step = PlanStep(step_id="one", skill_id="manipulation.pick_object", params={"object_id": "cup_1"})
+        step = PlanStep(step_id="one", skill_id="manipulation.grasp_wrist_rgb", params={"object_id": "cup_1"})
         validation = PlanValidator(config).validate(
             TaskPlan(goal="pick", steps=[step]), registry=runtime.skills, world=snapshot, safety=runtime.safety,
         )
         assert validation.valid and validation.requires_confirmation, validation
         params = {"target_query": "cup", "dry_run": True}
-        reply = await runtime.call_tool("pick_object", params, wait=True)
+        reply = await runtime.call_tool("grasp_wrist_rgb", params, wait=True)
         assert reply.ok and reply.verification_outcome == "verified", reply
         assert calls == ["cup"] and backend.request.target.bbox_norm == [.2, .3, .4, .5]
         runtime.safety.trigger_estop("test", "test")
-        blocked = await runtime.call_tool("pick_object", {"point_norm": [.3, .5]}, wait=True)
+        blocked = await runtime.call_tool("grasp_wrist_rgb", {"point_norm": [.3, .5]}, wait=True)
         assert blocked.error_code == "SAFETY_BLOCKED"
         assert runtime.robot.motion_dispatch_count == 0
     finally:
@@ -520,9 +520,9 @@ def test_pc_dm_urdf_guarded_transfer(pc_config, tmp_path):
 async def test_pc_dm_registration_without_connecting(pc_config, tmp_path):
     runtime = RobotRuntime(pc_config, root_dir=tmp_path)
     try:
-        tool = runtime.tool_registry.get("pick_object").spec
-        assert tool.canonical_id == "manipulation.pick_object" and tool.mcp_exposed
-        assert tool.required_hardware == ["arm", "gripper", "camera"]
+        tool = runtime.tool_registry.get("grasp_wrist_rgb").spec
+        assert tool.canonical_id == "manipulation.grasp_wrist_rgb" and tool.mcp_exposed
+        assert tool.required_hardware == ["arm", "gripper", "wrist_camera", "rgb_camera"]
         assert "target_query" in tool.input_schema["properties"]
         assert runtime.tool_registry.get("place_object") is None
         assert not runtime.world.snapshot().calibration_valid
@@ -544,7 +544,7 @@ async def test_single_grasp_dialogue_without_place_or_calibration(config, tmp_pa
     await app.start()
     try:
         assert isinstance(rt.robot, MockRobotAdapter)
-        assert not rt.skill_manager.load_skill("visual-grasp").available
+        assert not rt.skill_manager.load_skill("grasp-wrist-rgb").available
         rt.skills.unregister("sim.pick_object")
         rt.skills.unregister("sim.place_object")
         rt.skills.unregister("sim.locate_object")
@@ -560,10 +560,10 @@ async def test_single_grasp_dialogue_without_place_or_calibration(config, tmp_pa
 
         monkeypatch.setattr(rt.calibration.camera, "capture_frames",
                             lambda: (np.zeros((180, 320, 3), np.uint8), None, {}))
-        rt.skills.register(PickObjectSkill(
+        rt.skills.register(WristRgbGraspSkill(
             rt.calibration, config.grasp, rt.grasp_backends, detector=SimpleNamespace(detect_async=detect),
         ))
-        assert rt.skill_manager.load_skill("visual-grasp").available
+        assert rt.skill_manager.load_skill("grasp-wrist-rgb").available
         turn = await app.handle_user_input("试运行抓取白色水杯", wait_for_completion=True)
         assert calls == ["白色水杯"], turn
         assert backend.request.dry_run and backend.request.target.label == "白色水杯"
@@ -572,7 +572,7 @@ async def test_single_grasp_dialogue_without_place_or_calibration(config, tmp_pa
         await app.handle_user_input("抓取杯子再放到左边", wait_for_completion=True)
         assert calls == ["白色水杯"]
         # An unknown class must not drive a pick from an unrelated YOLO detection.
-        unrelated = await rt.call_tool("pick_object", {"target_query": "魔方", "dry_run": True}, wait=True)
+        unrelated = await rt.call_tool("grasp_wrist_rgb", {"target_query": "魔方", "dry_run": True}, wait=True)
         assert not unrelated.ok and unrelated.error_code == "OBJECT_NOT_FOUND"
         assert backend.request.target.label == "白色水杯"
     finally:
@@ -602,7 +602,7 @@ async def test_pc_dm_nominal_without_hand_eye_calibration(pc_config, tmp_path):
     assert pc_config.hardware.layer1_safety_record.verified is False
     runtime = RobotRuntime(pc_config, root_dir=tmp_path)
     try:
-        entry = runtime.tool_registry.get("pick_object")
+        entry = runtime.tool_registry.get("grasp_wrist_rgb")
         assert entry is not None
         assert "camera_calibrated" not in entry.spec.required_hardware
     finally:
@@ -766,8 +766,8 @@ async def test_detect_once_at_observation_pose(config, tmp_path, urdf, monkeypat
         monkeypatch.setattr(GuardedRobotGraspIO, "read_telemetry", samples.read_telemetry)
         monkeypatch.setattr(GuardedRobotGraspIO, "read_frame_rgb", samples.read_frame_rgb)
         detector = None if case == "no_detector" else SimpleNamespace(detect_async=detect)
-        skill = PickObjectSkill(runtime.calibration, runner.config, backends, detector=detector)
-        result = await skill.execute(_skill_context(runtime), PickObjectInput(
+        skill = WristRgbGraspSkill(runtime.calibration, runner.config, backends, detector=detector)
+        result = await skill.execute(_skill_context(runtime), WristRgbGraspInput(
             target_query=" " if case == "no_label" else "cup", move_to_obs_first=True,
             post_action="obs", lift_height_m=.04,
         ))
@@ -844,19 +844,19 @@ async def test_visual_rejection_and_receipt_is_not_proof(config, tmp_path, monke
         monkeypatch.setattr(backend, "execute", report_hold)
         monkeypatch.setattr(runtime.calibration.camera, "capture_frames",
                             lambda: (np.zeros((180, 320, 3), np.uint8), None, {}))
-        skill = PickObjectSkill(runtime.calibration, config.grasp, backends, vision_verifier=reject)
+        skill = WristRgbGraspSkill(runtime.calibration, config.grasp, backends, vision_verifier=reject)
         runtime.skills.register(skill)
-        result = await skill.execute(_skill_context(runtime), PickObjectInput(
+        result = await skill.execute(_skill_context(runtime), WristRgbGraspInput(
             point_norm=[.5, .5], post_verify_mode="proprioception_plus_vision",
         ))
         assert not result.ok and result.error_code == SkillErrorCode.GRASP_EMPTY
         observation = runtime.world.snapshot()
         failed = PostConditionVerifier().verify(
-            PlanStep(step_id="pick", skill_id="manipulation.pick_object"), skill.manifest(), result,
+            PlanStep(step_id="pick", skill_id="manipulation.grasp_wrist_rgb"), skill.manifest(), result,
             pre_obs=observation, post_obs=observation,
         )
         assert not failed.passed and not failed.allow_replan
-        reply = await runtime.call_tool("pick_object", {"point_norm": [.5, .5]}, wait=True)
+        reply = await runtime.call_tool("grasp_wrist_rgb", {"point_norm": [.5, .5]}, wait=True)
         assert not reply.ok and reply.verification_outcome == "empty_grasp_conflict", reply
         assert skill.dispatch_count == 2
     finally:
@@ -939,8 +939,8 @@ async def test_skill_cancellation_waits_for_worker(config, tmp_path):
             )
 
     runtime.grasp_backends.register(WaitingBackend())
-    skill = PickObjectSkill(runtime.calibration, config.grasp, runtime.grasp_backends)
-    task = asyncio.create_task(skill.execute(ctx, PickObjectInput(point_norm=[.4, .6])))
+    skill = WristRgbGraspSkill(runtime.calibration, config.grasp, runtime.grasp_backends)
+    task = asyncio.create_task(skill.execute(ctx, WristRgbGraspInput(point_norm=[.4, .6])))
     try:
         assert await asyncio.to_thread(entered.wait, 1.)
         task.cancel()

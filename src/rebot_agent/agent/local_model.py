@@ -29,7 +29,8 @@ def _route(ctx: IntentContext, hooks) -> ModelResponse | None:
     matches = []
     for hook in hooks:
         if hasattr(hook, "match") and (response := hook.match(ctx)):
-            matches.append((hook.priority, response))
+            rank = hook.effective_priority(ctx) if hasattr(hook, "effective_priority") else hook.priority
+            matches.append((rank, response))
     for tool in ctx.context.tool_definitions:
         name = tool.get("name")
         if name not in ctx.available_names:

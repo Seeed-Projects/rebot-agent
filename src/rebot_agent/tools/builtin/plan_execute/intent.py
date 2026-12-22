@@ -24,6 +24,11 @@ def match(ctx: IntentContext) -> ModelResponse | None:
     low = ctx.low
     pending = ctx.pending
     available_names = ctx.available_names
+    tool_defs = ctx.context.tool_definitions
+    has_any_grasp = "pick_object" in available_names or any(
+        t.get("name") in available_names and "grasp" in (t.get("tags") or [])
+        for t in tool_defs
+    )
     wait_for_completion = ctx.wait_for_completion
     world_objects = ctx.context.world_state.get("objects") or {}
     _zone_label = ctx.zone_label
@@ -33,7 +38,7 @@ def match(ctx: IntentContext) -> ModelResponse | None:
         miss_msg = _hw_missing_reply(["camera", "gripper", "arm"], "整理桌面")
         if miss_msg:
             return ModelResponse(parts=[TextPart(content=miss_msg)])
-        if "pick_object" in available_names and "place_object" not in available_names:
+        if has_any_grasp and "place_object" not in available_names:
             return ModelResponse(parts=[TextPart(content="当前没有放置工具，无法自动整理桌面。")])
         if "pick_object" not in available_names or "place_object" not in available_names:
             return ModelResponse(
@@ -123,7 +128,7 @@ def match(ctx: IntentContext) -> ModelResponse | None:
         miss_msg = _hw_missing_reply(["camera", "gripper", "arm"], "视觉抓取/搬运")
         if miss_msg:
             return ModelResponse(parts=[TextPart(content=miss_msg)])
-        if "pick_object" in available_names and "place_object" not in available_names:
+        if has_any_grasp and "place_object" not in available_names:
             return ModelResponse(
                 parts=[
                     TextPart(
