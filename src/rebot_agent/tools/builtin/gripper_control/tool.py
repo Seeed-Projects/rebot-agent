@@ -71,6 +71,7 @@ class GripperControlSkill(BaseSkill[GripperControlInput, GripperControlOutput]):
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
+            guidance='- `gripper_control(action="open|close|half|set", grip_force="soft|normal|firm", max_torque_nm=..., ...)`：并行夹爪开合与实时力控抓取（`soft` ~0.40 Nm 轻柔防捏扁 / `normal` ~0.90 Nm 标准 / `firm` ~1.80 Nm 牢固抓重物，含真实温度降额保护）',
             skill_id="gripper.control",
             tool_name="gripper_control",
             name="夹爪开合与力控抓取",

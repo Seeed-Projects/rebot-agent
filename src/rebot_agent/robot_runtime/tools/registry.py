@@ -198,6 +198,8 @@ class ToolRegistry:
             enabled=m.enabled,
             origin="builtin" if m.origin == "builtin" else "skill_plugin",
             tags=list(m.tags),
+            guidance=m.guidance,
+            intent_examples=m.intent_examples,
             trigger_keywords=list(m.trigger_keywords),
         )
 

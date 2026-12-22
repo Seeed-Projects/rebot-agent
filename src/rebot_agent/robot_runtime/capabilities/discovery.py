@@ -71,3 +71,12 @@ class CapabilityLoader:
         except Exception:
             self.lifecycle.close()
             raise
+
+
+def extensions(kind: str):
+    """Agent-only hooks come from trusted provider siblings, never from remote metadata."""
+    for path in sorted(_ROOT.glob(f"*/*/{kind}.py")):
+        group, package = path.parent.parts[-2:]
+        if (group in {"builtin", "simulation"} and package.isidentifier()
+                and path.resolve() == path and path.with_name("provider.py").is_file()):
+            yield import_module(f"rebot_agent.tools.{group}.{package}.{kind}")

@@ -171,6 +171,7 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
+            guidance='- `arm_control(action="home|park|look_desk|look_forward|move_relative|move_camera_relative|aim_camera|move_joints|move_to_pose|goto_landmark", ...)`：机械臂复位、折叠停靠、俯视桌面、水平平视、微调、沿相机光轴移动、光学对准、转关节、定姿移动以及安全前往指定技能的 6-DoF 空间地标（`goto_landmark` 支持双点无碰撞预备位与 `skill_name` 隔离）',
             skill_id="arm.control",
             tool_name="arm_control",
             name="机械臂运动控制",

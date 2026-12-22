@@ -94,6 +94,8 @@ class SkillManifest(BaseModel):
     origin: str = "builtin"  # builtin | uploaded | remote | local_dir
     author: str = "rebot-agent"
     tags: list[str] = Field(default_factory=list)
+    guidance: str = ""
+    intent_examples: dict[str, dict[str, Any]] = Field(default_factory=dict)
     trigger_keywords: list[str] = Field(default_factory=list)
     removable: bool = False
     overrides_builtin: bool = False

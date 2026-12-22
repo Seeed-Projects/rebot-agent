@@ -12,7 +12,6 @@ import asyncio
 import contextlib
 import inspect
 import logging
-import re
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
@@ -27,7 +26,8 @@ from rebot_agent.agent.adapters.external_bridge_adapter import ExternalBridgeAda
 from rebot_agent.agent.adapters.pydantic_ai_adapter import PydanticAIAdapter
 from rebot_agent.agent.base_adapter import HarnessRegistry
 from rebot_agent.agent.models import AgentStreamEvent, AgentTurnResult
-from rebot_agent.agent.subagent import ForegroundSubagentToolset, ForegroundTeachToolset, SubagentManager
+from rebot_agent.agent.subagent import ForegroundSubagentToolset, SubagentManager
+from rebot_agent.agent.teaching_language import _infer_teach_goal_from_utterance
 from rebot_agent.context.builder import ContextBuilder
 from rebot_agent.context.models import AgentContextBundle
 from rebot_agent.core.config import AgentConfig, HarnessProfileConfig
@@ -40,6 +40,7 @@ from rebot_agent.intent.schemas import ConversationTurn, PendingClarification
 from rebot_agent.mcp_server.client import RobotMcpClient
 from rebot_agent.mcp_server.server import RobotMcpServer
 from rebot_agent.models.router import ModelRouter
+from rebot_agent.robot_runtime.capabilities.discovery import extensions
 from rebot_agent.robot_runtime.lease import LeaseScope
 from rebot_agent.robot_runtime.runtime import RobotRuntime
 
@@ -52,358 +53,6 @@ FOREGROUND_READONLY_MCP_TOOLS: frozenset[str] = frozenset(
 
 _CONFIRM_YES = ("确认", "好的", "可以", "执行", "是的", "行", "ok", "yes", "confirm")
 _CONFIRM_NO = ("不要", "算了", "拒绝", "不执行", "取消", "no", "deny")
-
-_TEACH_FINISH_PHRASES = (
-    "教完了",
-    "学完了",
-    "录完了",
-    "结束示教",
-    "停止示教",
-    "结束录制",
-    "停止录制",
-    "停止教学",
-    "结束教学",
-    "保存技能",
-    "保存下来",
-    "学会了吗",
-    "教好了",
-    "录好了",
-    "finish teaching",
-    "done teaching",
-    "save skill",
-    "stop teaching",
-)
-_TEACH_FINISH_EXACT = frozenset({"好了", "好啦", "可以了", "完成", "完成了", "搞定", "搞定了", "保存", "done", "finish"})
-_TEACH_CANCEL_PHRASES = ("取消示教", "放弃示教", "不教了", "别教了", "退出示教", "取消录制", "cancel teaching")
-_TEACH_ANCHOR_PHRASES = (
-    "记录锚点",
-    "记个锚点",
-    "视觉锚点",
-    "打锚点",
-    "记锚点",
-    "记住这个位置",
-    "记住目标",
-    "mark anchor",
-    "set anchor",
-)
-_TEACH_RESUME_EXACT = frozenset({"继续", "继续吧", "继续示教", "继续拖动", "恢复示教", "恢复拖动", "resume"})
-_TEACH_GRIPPER_HALF = ("半开", "夹爪半开", "开一半", "半合", "half gripper", "half open")
-_TEACH_GRIPPER_RELEASE = ("释放夹爪", "手掰夹爪", "夹爪手掰", "夹爪零重力", "夹爪松力", "free gripper", "release torque")
-_TEACH_GRIPPER_CLOSE_DIRECT = (
-    "夹紧",
-    "抓紧",
-    "闭合",
-    "合拢",
-    "夹住",
-    "抓住",
-    "捏紧",
-    "捏住",
-    "收紧",
-    "闭爪",
-    "关爪",
-    "合爪",
-    "close gripper",
-    "close claw",
-    "close hand",
-    "grip",
-    "grasp",
-)
-_TEACH_GRIPPER_OPEN_DIRECT = (
-    "松开",
-    "张开",
-    "放开",
-    "松手",
-    "放下",
-    "放手",
-    "开爪",
-    "张爪",
-    "open gripper",
-    "open claw",
-    "open hand",
-    "release",
-    "let go",
-)
-_TEACH_GRIPPER_CLOSE_EXACT = frozenset({"关闭", "关上", "关", "闭上", "闭合", "合上", "合", "夹", "抓", "close", "grip", "grasp"})
-_TEACH_GRIPPER_OPEN_EXACT = frozenset({"打开", "开", "张开", "松开", "放开", "open", "release"})
-_TEACH_GRIPPER_NOUN_RE = re.compile(r"(?:夹爪|爪子|机械爪|手爪|夹子|gripper|claw)", flags=re.IGNORECASE)
-_TEACH_GRIPPER_CLOSE_PAIR_RE = re.compile(
-    r"(?:(?:夹爪|爪子|机械爪|手爪|夹子).{0,5}(?:关|闭|合|夹|抓|收|捏)"
-    r"|(?:关闭|关上|关掉|关一下|关一点|关|闭合|闭上|合上|合拢|合一下|夹紧|夹住|夹一下|抓紧|抓住|收紧|收起|捏紧).{0,5}(?:夹爪|爪子|机械爪|手爪|夹子))",
-    flags=re.IGNORECASE,
-)
-_TEACH_GRIPPER_OPEN_PAIR_RE = re.compile(
-    r"(?:(?:夹爪|爪子|机械爪|手爪|夹子).{0,5}(?:开|松|放|张)"
-    r"|(?:打开|张开|放开|松开|开启|开一下|开一点|张大|松一点|开).{0,5}(?:夹爪|爪子|机械爪|手爪|夹子))",
-    flags=re.IGNORECASE,
-)
-_TEACH_NON_GRIPPER_TARGET_RE = re.compile(
-    r"(?:示教|教学|录制|抽屉|咖啡机|开关|按钮|按键|灯光|台灯|电灯|灯|门|盖子|瓶盖|盒盖|电源|水龙头|冰箱|箱子|盒子)",
-    flags=re.IGNORECASE,
-)
-
-# Unlimited free-drag / zero-gravity mode fast-path phrases (distinct from skill teaching)
-_DRAG_ENTER_PHRASES = (
-    "进入拖拽模式",
-    "开启拖拽模式",
-    "打开拖拽模式",
-    "进入拖动模式",
-    "开启拖动模式",
-    "打开拖动模式",
-    "进入零重力模式",
-    "开启零重力模式",
-    "打开零重力模式",
-    "进入零重力",
-    "开启零重力",
-    "打开零重力",
-    "自由拖拽模式",
-    "自由拖动模式",
-    "开启自由拖拽",
-    "进入自由拖拽",
-    "开启自由拖动",
-    "进入自由拖动",
-    "enter drag mode",
-    "start drag mode",
-    "zero gravity mode",
-)
-_DRAG_EXIT_PHRASES = (
-    "退出拖拽模式",
-    "关闭拖拽模式",
-    "结束拖拽模式",
-    "退出拖拽",
-    "结束拖拽",
-    "退出拖动模式",
-    "关闭拖动模式",
-    "退出零重力模式",
-    "关闭零重力模式",
-    "结束零重力模式",
-    "退出零重力",
-    "关闭零重力",
-    "结束零重力",
-    "exit drag mode",
-    "stop drag mode",
-    "exit zero gravity",
-)
-_DRAG_PAUSE_PHRASES = ("暂停拖拽", "锁定拖拽", "暂停零重力", "先锁住", "锁稳", "pause drag")
-_DRAG_RESUME_PHRASES = ("继续拖拽", "恢复拖拽", "恢复零重力", "继续零重力", "resume drag")
-_DRAG_WEIGH_PHRASES = ("称重", "自动称重", "测重", "测一下重量", "补偿重量", "估重", "weigh payload", "auto weigh")
-_DRAG_CLEAR_PAYLOAD_PHRASES = ("清零负载", "取消负载补偿", "重置负载", "清除负载", "clear payload")
-_DRAG_HEAVY_HINT_RE = re.compile(r"(?:重物|带负载|负载|拿着重|抓着重|挂着重|配重)", flags=re.IGNORECASE)
-_DRAG_WEIGHT_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(kg|千克|公斤|g|克|斤)",
-    flags=re.IGNORECASE,
-)
-
-# Skill-scoped spatial landmark & Mode-2 hybrid Tool placeholder fast-path patterns
-_WAYPOINT_TEACH_START_RE = re.compile(
-    r"(?:开启|打开|进入|开始)(?:打点示教|打点编排示教|编排示教|打点模式)(?:[，,：:\s]*(?:教(?:我)?|做|学)?(.{1,24}))?$",
-    flags=re.IGNORECASE,
-)
-_LANDMARK_STAGE_APPROACH_PHRASES = (
-    "记进出预备点",
-    "记录进出预备点",
-    "记预备点",
-    "记录预备点",
-    "记安全预备点",
-    "打预备点",
-    "记外侧预备点",
-    "设为预备点",
-    "stage approach",
-)
-_LANDMARK_MARK_NAMED_RES = (
-    re.compile(
-        r"(?:记住|记下|记录|把)(?:这里|这儿|当前位置|这个位置|这个点|这点)(?:叫做?|设为|记为|标记为|命名为|为)\s*([^，。！？!?,\s]{1,20})",
-        flags=re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:打个?地?标?点|空间打点|标记地标|记个?地标)(?:叫做?|为|：|:|\s)*([^，。！？!?,\s]{1,20})",
-        flags=re.IGNORECASE,
-    ),
-)
-_TOOL_BLOCK_END_PHRASES = (
-    "工具步骤结束",
-    "结束工具步骤",
-    "结束工具占位",
-    "结束占位",
-    "占位结束",
-    "夹好了",
-    "抓好了",
-    "放好了",
-    "工具好了",
-    "好了继续",
-    "继续下一步",
-    "继续录制",
-    "end tool step",
-    "tool done",
-)
-_TOOL_BLOCK_BEGIN_ASCII_RE = re.compile(
-    r"(?:准备|这一步|接下来|这里|现在)?(?:调用|使用|用)\s*([a-zA-Z][a-zA-Z0-9_.-]{2,40})(?:\s*(?:来|去)?(.{0,24}))?$",
-    flags=re.IGNORECASE,
-)
-_TOOL_BLOCK_BEGIN_ZH_MAP: list[tuple[re.Pattern[str], str]] = [
-    (
-        re.compile(r"(?:准备|这一步|接下来|这里|现在).{0,5}(?:抓取工具|抓物工具|夹取工具|自动抓取|用抓取)(.{0,18})"),
-        "pick_object",
-    ),
-    (
-        re.compile(r"(?:准备|这一步|接下来|这里|现在).{0,5}(?:放置工具|放物工具|自动放置|用放置)(.{0,18})"),
-        "place_object",
-    ),
-    (
-        re.compile(r"(?:准备|这一步|接下来|这里|现在).{0,5}(?:视觉检测|检测工具|识别工具|找物品)(.{0,18})"),
-        "vision_detect",
-    ),
-]
-
-
-def _infer_landmark_kind_from_name(name: str) -> str:
-    s = (name or "").strip().lower()
-    if any(k in s for k in ("出水口", "凹槽", "杯槽", "槽", "洞", "口", "spout", "recess", "slot")):
-        return "recess_target"
-    if any(k in s for k in ("按钮", "按键", "开关", "键", "button", "switch", "press")):
-        return "press_target"
-    if any(k in s for k in ("放置", "上菜", "放杯", "杯垫", "桌面", "区", "place", "serve", "zone")):
-        return "place_zone"
-    if any(k in s for k in ("抓取", "取物", "取杯", "拿", "grasp", "pick")):
-        return "grasp_point"
-    return "pose"
-
-
-def _parse_named_landmark_utterance(clean: str) -> tuple[str, str] | None:
-    """Return `(landmark_name, inferred_kind)` if utterance explicitly names a spatial landmark."""
-    text = (clean or "").strip()
-    if not text or any(k in text for k in ("视觉锚点", "记锚点", "打锚点", "记录锚点", "记个锚点")):
-        return None
-    for pat in _LANDMARK_MARK_NAMED_RES:
-        m = pat.search(text)
-        if m:
-            raw_name = re.sub(r"[。！？!?.,，\s]+$", "", m.group(1).strip())
-            if raw_name and raw_name not in ("锚点", "视觉锚点", "预备点"):
-                return raw_name, _infer_landmark_kind_from_name(raw_name)
-    return None
-
-
-def _parse_begin_tool_step_utterance(clean: str) -> tuple[str, dict[str, Any]] | None:
-    """Parse Mode-2 tool placeholder start phrases during active teaching."""
-    text = (clean or "").strip()
-    if not text:
-        return None
-    m_ascii = _TOOL_BLOCK_BEGIN_ASCII_RE.search(text)
-    if m_ascii:
-        tool_name = m_ascii.group(1).strip()
-        tail = re.sub(r"[。！？!?.,，\s]+$", "", (m_ascii.group(2) or "").strip())
-        params: dict[str, Any] = {}
-        if tail:
-            m_obj = re.search(r"(?:抓|夹|拿|放|找|检测|识别)(?:起|住|一下|取)?(.{1,16})$", tail)
-            target_txt = (m_obj.group(1) if m_obj else tail).strip()
-            if target_txt:
-                params["target"] = target_txt
-        return tool_name, params
-    for pat, tool_name in _TOOL_BLOCK_BEGIN_ZH_MAP:
-        m = pat.search(text)
-        if m:
-            tail = re.sub(r"[。！？!?.,，\s]+$", "", (m.group(1) or "").strip())
-            params = {}
-            if tail:
-                m_obj = re.search(r"(?:抓|夹|拿|放|找|检测|识别)(?:起|住|一下|取)?(.{1,16})$", tail)
-                target_txt = (m_obj.group(1) if m_obj else tail).strip()
-                if target_txt:
-                    params["target"] = target_txt
-            return tool_name, params
-    return None
-
-
-def _extract_payload_kg_from_text(text: str) -> float | None:
-    m = _DRAG_WEIGHT_RE.search(text or "")
-    if not m:
-        return None
-    val = float(m.group(1))
-    unit = m.group(2).lower()
-    if unit in ("g", "克"):
-        kg = val / 1000.0
-    elif unit == "斤":
-        kg = val * 0.5
-    else:
-        kg = val
-    if 0.0 <= kg <= 1.20:
-        return round(kg, 3)
-    return None
-
-
-def _match_teach_kw(kw: str, low: str, compact: str) -> bool:
-    if kw.isascii():
-        return bool(re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", low))
-    return kw in low or kw in compact
-
-
-def _classify_teach_gripper_intent(
-    clean: str,
-    compact: str,
-    compact_trimmed: str,
-) -> str | None:
-    """Classify natural Chinese/English gripper commands during kinesthetic teaching without false triggers."""
-    low = clean.lower()
-    if any(_match_teach_kw(p, low, compact) for p in _TEACH_GRIPPER_RELEASE):
-        return "release"
-    if any(_match_teach_kw(p, low, compact) for p in _TEACH_GRIPPER_HALF):
-        return "half"
-
-    has_gripper_noun = bool(_TEACH_GRIPPER_NOUN_RE.search(compact))
-    has_other_target = bool(_TEACH_NON_GRIPPER_TARGET_RE.search(compact))
-
-    # 1. Explicit noun + verb pairing in either word order ("关闭夹爪", "夹爪关闭", "把夹爪打开", "打开一下夹爪")
-    if has_gripper_noun:
-        if _TEACH_GRIPPER_CLOSE_PAIR_RE.search(compact):
-            return "close"
-        if _TEACH_GRIPPER_OPEN_PAIR_RE.search(compact):
-            return "open"
-
-    # 2. Unambiguous direct gripper/grasp verbs ("夹紧", "夹住抽屉把手", "闭合", "松开", "张开", "close gripper")
-    if any(_match_teach_kw(p, low, compact) for p in _TEACH_GRIPPER_CLOSE_DIRECT):
-        return "close"
-    if any(_match_teach_kw(p, low, compact) for p in _TEACH_GRIPPER_OPEN_DIRECT):
-        return "open"
-
-    # 3. Short standalone open/close commands ("关闭", "打开", "合上", "关上") when no other target is mentioned
-    if not has_other_target:
-        short_cmd = re.sub(r"^(?:请|帮我|给我|把|现在|先|再|去)?(?:一下)?", "", compact_trimmed)
-        short_cmd = re.sub(r"(?:一下|一点|吧|了|呀|啊|哦)+$", "", short_cmd)
-        if compact_trimmed in _TEACH_GRIPPER_CLOSE_EXACT or short_cmd in _TEACH_GRIPPER_CLOSE_EXACT:
-            return "close"
-        if compact_trimmed in _TEACH_GRIPPER_OPEN_EXACT or short_cmd in _TEACH_GRIPPER_OPEN_EXACT:
-            return "open"
-
-    return None
-_TEACH_WAIT_RE = re.compile(
-    r"(?:等|等待|停顿|停一下?|稍等)\s*([0-9]+(?:\.[0-9]+)?|[一二两三四五六七八九十]+)\s*秒",
-    flags=re.IGNORECASE,
-)
-_ZH_DIGIT_MAP = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
-
-
-def _parse_zh_or_num_seconds(raw: str) -> float | None:
-    s = (raw or "").strip()
-    if not s:
-        return None
-    try:
-        return float(s)
-    except ValueError:
-        pass
-    if s in _ZH_DIGIT_MAP:
-        return float(_ZH_DIGIT_MAP[s])
-    if len(s) == 2 and s[0] == "十" and s[1] in _ZH_DIGIT_MAP:
-        return float(10 + _ZH_DIGIT_MAP[s[1]])
-    if len(s) == 2 and s[1] == "十" and s[0] in _ZH_DIGIT_MAP:
-        return float(_ZH_DIGIT_MAP[s[0]] * 10)
-    if len(s) == 3 and s[1] == "十" and s[0] in _ZH_DIGIT_MAP and s[2] in _ZH_DIGIT_MAP:
-        return float(_ZH_DIGIT_MAP[s[0]] * 10 + _ZH_DIGIT_MAP[s[2]])
-    return None
-
-
-def _infer_teach_goal_from_utterance(text: str) -> str:
-    clean = re.sub(r"^(?:请|麻烦|你能|你可以|帮我|给我|我想让你|能不能|可以|现在|再去|去)+", "", (text or "").strip())
-    clean = re.sub(r"[。！？!?.,，\s]+$", "", clean).strip()
-    clean = re.sub(r"^(?:一下|个|一个)", "", clean).strip()
-    return clean or (text or "").strip() or "自定义示教动作"
 
 StreamEventCallback = Callable[[AgentStreamEvent], Awaitable[None] | None]
 
@@ -920,383 +569,6 @@ class AgentGateway:
             return data
         return {"ok": False, "message": "未连接机械臂运行时，无法记录空间地标。"}
 
-    async def _try_handle_landmark_or_waypoint_turn(
-        self,
-        clean: str,
-        *,
-        session_id: str,
-        channel: str,
-        teach_active: bool,
-        started_mono: float,
-        emit_fn: Callable[[AgentStreamEvent], Awaitable[None]],
-    ) -> AgentTurnResult | None:
-        """Zero-LLM fast-path for `stage_approach`, named landmark marking, and waypoint teaching entry."""
-        low = clean.lower()
-        compact = re.sub(r"[\s。，、！？!?,.;:：；'\"“”‘’]+", "", low)
-
-        async def _emit_landmark(payload: dict[str, Any]) -> AgentTurnResult:
-            res = await self.invoke_landmark_action(payload, session_id=session_id)
-            reply_text = str(res.get("message") or ("地标操作完成。" if res.get("ok") else "地标操作失败。"))
-            await emit_fn(
-                AgentStreamEvent(
-                    event_type="text_delta",
-                    harness_id="landmark_fast_path",
-                    session_id=session_id,
-                    text=reply_text,
-                )
-            )
-            return self._finalize_turn(
-                session_id=session_id,
-                channel=channel,
-                user_text=clean,
-                harness_id="landmark_fast_path",
-                reply=reply_text,
-                reply_streamed=True,
-                control_mode="teaching" if teach_active else "landmark",
-                tool_calls=[
-                    {
-                        "tool_call_id": f"lm_fast_{payload.get('action', 'op')}",
-                        "tool_name": "landmark_manage",
-                        "args": payload,
-                        "result": res,
-                    }
-                ],
-                intent={"intent_type": "LANDMARK", "route_source": "landmark_fast_path"},
-                started_mono=started_mono,
-            )
-
-        # 1. Explicit waypoint-mode teaching entry ("开启打点示教，教泡咖啡")
-        if not teach_active:
-            m_wp = _WAYPOINT_TEACH_START_RE.search(clean)
-            if m_wp or "start waypoint teaching" in low:
-                raw_goal = (m_wp.group(1) if m_wp and m_wp.group(1) else "").strip()
-                goal_txt = _infer_teach_goal_from_utterance(raw_goal) if raw_goal else "自定义打点编排"
-                action_payload = {"action": "start", "goal": goal_txt, "teach_mode": "waypoint"}
-                res = await self.invoke_teaching_action(action_payload, session_id=session_id)
-                reply_text = str(res.get("message") or "已进入打点编排示教模式，请开始打点。")
-                await emit_fn(
-                    AgentStreamEvent(
-                        event_type="text_delta",
-                        harness_id="teaching_fast_path",
-                        session_id=session_id,
-                        text=reply_text,
-                    )
-                )
-                return self._finalize_turn(
-                    session_id=session_id,
-                    channel=channel,
-                    user_text=clean,
-                    harness_id="teaching_fast_path",
-                    reply=reply_text,
-                    reply_streamed=True,
-                    control_mode="teaching",
-                    tool_calls=[
-                        {
-                            "tool_call_id": "teach_fast_start_waypoint",
-                            "tool_name": "teach_skill",
-                            "args": action_payload,
-                            "result": res,
-                        }
-                    ],
-                    intent={"intent_type": "TEACHING", "route_source": "teaching_fast_path"},
-                    started_mono=started_mono,
-                )
-
-        # 2. Two-point safe approach staging ("记进出预备点" / "记预备点")
-        if any(_match_teach_kw(p, low, compact) for p in _LANDMARK_STAGE_APPROACH_PHRASES):
-            return await _emit_landmark({"action": "stage_approach"})
-
-        # 3. Named 6-DoF landmark marking ("记住这里叫咖啡机出水口" / "打点美式按钮")
-        parsed_lm = _parse_named_landmark_utterance(clean)
-        if parsed_lm is not None:
-            lm_name, lm_kind = parsed_lm
-            return await _emit_landmark({"action": "mark", "name": lm_name, "kind": lm_kind})
-
-        return None
-
-    async def _try_handle_drag_mode_turn(
-        self,
-        clean: str,
-        *,
-        session_id: str,
-        channel: str,
-        drag_snap: dict[str, Any],
-        started_mono: float,
-        emit_fn: Callable[[AgentStreamEvent], Awaitable[None]],
-    ) -> AgentTurnResult | None:
-        """Zero-LLM fast-path router for unlimited free-drag / zero-gravity voice & text commands."""
-        low = clean.lower()
-        compact = re.sub(r"[\s。，、！？!?,.;:：；'\"“”‘’]+", "", low)
-        compact_trimmed = re.sub(r"(?:啊|呀|吧|啦|呢|嘛|哦|哈|咯)+$", "", compact)
-        drag_active = bool(drag_snap.get("active"))
-        drag_paused = bool(drag_snap.get("paused"))
-
-        async def _finish_drag(action_payload: dict[str, Any]) -> AgentTurnResult:
-            res = await self.invoke_drag_mode_action(action_payload, session_id=session_id)
-            reply_text = str(res.get("message") or ("操作完成。" if res.get("ok") else "拖拽模式操作失败。"))
-            await emit_fn(
-                AgentStreamEvent(
-                    event_type="text_delta",
-                    harness_id="drag_mode_fast_path",
-                    session_id=session_id,
-                    text=reply_text,
-                )
-            )
-            return self._finalize_turn(
-                session_id=session_id,
-                channel=channel,
-                user_text=clean,
-                harness_id="drag_mode_fast_path",
-                reply=reply_text,
-                reply_streamed=True,
-                control_mode="drag_mode",
-                tool_calls=[
-                    {
-                        "tool_call_id": f"drag_fast_{action_payload.get('action', 'op')}",
-                        "tool_name": "drag_mode",
-                        "args": action_payload,
-                        "result": res,
-                    }
-                ],
-                intent={"intent_type": "DRAG_MODE", "route_source": "drag_mode_fast_path"},
-                started_mono=started_mono,
-            )
-
-        # 1. Explicit exit drag / zero-gravity mode
-        if any(_match_teach_kw(p, low, compact) for p in _DRAG_EXIT_PHRASES):
-            return await _finish_drag({"action": "exit"})
-
-        # 2. Explicit enter free-drag / zero-gravity mode (guard against skill-teaching phrases)
-        if not any(k in compact for k in ("示教", "教你", "录制技能")):
-            has_enter_phrase = any(_match_teach_kw(p, low, compact) for p in _DRAG_ENTER_PHRASES) or (
-                bool(_DRAG_HEAVY_HINT_RE.search(clean))
-                and any(k in compact for k in ("进拖拽", "进零重力", "拖拽模式", "零重力模式", "拖拽"))
-            )
-            if has_enter_phrase:
-                enter_payload: dict[str, Any] = {"action": "enter"}
-                parsed_kg = _extract_payload_kg_from_text(clean)
-                if parsed_kg is not None and parsed_kg > 0.0:
-                    enter_payload["payload_kg"] = parsed_kg
-                    enter_payload["keep_gripper_locked"] = True
-                elif _DRAG_HEAVY_HINT_RE.search(clean):
-                    enter_payload["auto_weigh"] = True
-                    enter_payload["keep_gripper_locked"] = True
-                return await _finish_drag(enter_payload)
-
-        if not drag_active:
-            return None
-
-        # 3. Active free-drag controls: weigh / payload / pause / resume / release_gripper
-        if any(_match_teach_kw(p, low, compact) for p in _DRAG_CLEAR_PAYLOAD_PHRASES):
-            return await _finish_drag({"action": "clear_payload"})
-        if any(_match_teach_kw(p, low, compact) for p in _DRAG_WEIGH_PHRASES):
-            return await _finish_drag({"action": "weigh_payload"})
-        parsed_kg_active = _extract_payload_kg_from_text(clean)
-        if parsed_kg_active is not None and any(k in compact for k in ("负载", "重", "配重", "payload", "重量")):
-            return await _finish_drag({"action": "set_payload", "payload_kg": parsed_kg_active})
-        if any(_match_teach_kw(p, low, compact) for p in _DRAG_PAUSE_PHRASES):
-            return await _finish_drag({"action": "pause"})
-        if any(_match_teach_kw(p, low, compact) for p in _DRAG_RESUME_PHRASES) or (
-            drag_paused and (compact_trimmed in _TEACH_RESUME_EXACT or "继续" in compact)
-        ):
-            return await _finish_drag({"action": "resume"})
-        if any(_match_teach_kw(p, low, compact) for p in _TEACH_GRIPPER_RELEASE):
-            return await _finish_drag({"action": "release_gripper"})
-
-        # 4. Motorized gripper open/close/half during free-drag (never misroute "打开夹爪" to release_gripper!)
-        grip_intent = _classify_teach_gripper_intent(clean, compact, compact_trimmed)
-        if grip_intent == "release":
-            return await _finish_drag({"action": "release_gripper"})
-        if grip_intent in ("open", "close", "half"):
-            g_args: dict[str, Any] = {"action": grip_intent}
-            if grip_intent == "close":
-                if any(k in low for k in ("轻柔", "轻一点", "轻轻", "纸杯", "易碎", "soft", "gentle")):
-                    g_args["grip_force"] = "soft"
-                elif any(k in low for k in ("用力", "大力", "牢固", "重物", "抓紧点", "夹紧点", "firm", "strong")):
-                    g_args["grip_force"] = "firm"
-            if self._robot_runtime is not None:
-                t_res = await self._robot_runtime.call_tool("gripper_control", dict(g_args), wait=True)
-                res_dict: dict[str, Any] = dict(t_res.data) if isinstance(t_res.data, dict) else {}
-                res_dict.setdefault("ok", t_res.ok)
-                res_dict.setdefault("message", t_res.message)
-            elif self._mcp_client is not None:
-                out = await self._mcp_client.call_tool("gripper_control", {**g_args, "wait": True})
-                res_dict = dict(out.get("data")) if isinstance(out, dict) and isinstance(out.get("data"), dict) else {}
-                res_dict.setdefault("ok", bool(out.get("ok")) if isinstance(out, dict) else False)
-                res_dict.setdefault("message", str(out.get("message") or "") if isinstance(out, dict) else "")
-            else:
-                res_dict = {"ok": False, "message": "未连接机械臂运行时，无法控制夹爪。"}
-            reply_text = str(res_dict.get("message") or ("夹爪操作完成。" if res_dict.get("ok") else "夹爪操作失败。"))
-            await emit_fn(
-                AgentStreamEvent(
-                    event_type="text_delta",
-                    harness_id="drag_mode_fast_path",
-                    session_id=session_id,
-                    text=reply_text,
-                )
-            )
-            return self._finalize_turn(
-                session_id=session_id,
-                channel=channel,
-                user_text=clean,
-                harness_id="drag_mode_fast_path",
-                reply=reply_text,
-                reply_streamed=True,
-                control_mode="drag_mode",
-                tool_calls=[
-                    {
-                        "tool_call_id": f"drag_grip_{grip_intent}",
-                        "tool_name": "gripper_control",
-                        "args": g_args,
-                        "result": res_dict,
-                    }
-                ],
-                intent={"intent_type": "DRAG_GRIPPER", "route_source": "drag_mode_fast_path"},
-                started_mono=started_mono,
-            )
-        return None
-
-    async def _try_handle_active_teaching_turn(
-        self,
-        clean: str,
-        *,
-        session_id: str,
-        channel: str,
-        teaching_snap: dict[str, Any],
-        started_mono: float,
-        emit_fn: Callable[[AgentStreamEvent], Awaitable[None]],
-    ) -> AgentTurnResult | None:
-        """Zero-LLM fast-path router for natural voice/text commands during active kinesthetic teaching."""
-        low = clean.lower()
-        compact = re.sub(r"[\s。，、！？!?,.;:：；'\"“”‘’]+", "", low)
-        compact_trimmed = re.sub(r"(?:啊|呀|吧|啦|呢|嘛|哦|哈|咯)+$", "", compact)
-        t_state = str(teaching_snap.get("state") or "RECORDING").upper()
-
-        async def _finish_fast(
-            action_payload: dict[str, Any],
-            *,
-            reply_override: str | None = None,
-        ) -> AgentTurnResult:
-            res = await self.invoke_teaching_action(action_payload, session_id=session_id)
-            reply_text = reply_override if (reply_override and res.get("ok")) else str(res.get("message") or "")
-            if not reply_text:
-                reply_text = "操作完成。" if res.get("ok") else "示教操作未成功。"
-            await emit_fn(
-                AgentStreamEvent(
-                    event_type="text_delta",
-                    harness_id="teaching_fast_path",
-                    session_id=session_id,
-                    text=reply_text,
-                )
-            )
-            return self._finalize_turn(
-                session_id=session_id,
-                channel=channel,
-                user_text=clean,
-                harness_id="teaching_fast_path",
-                reply=reply_text,
-                reply_streamed=True,
-                control_mode="teaching",
-                tool_calls=[
-                    {
-                        "tool_call_id": f"teach_fast_{action_payload.get('action', 'op')}",
-                        "tool_name": "teach_skill",
-                        "args": action_payload,
-                        "result": res,
-                    }
-                ],
-                intent={"intent_type": "TEACHING", "route_source": "teaching_fast_path"},
-                started_mono=started_mono,
-            )
-
-        # 1. Cancel teaching
-        if any(p in low or p in compact for p in _TEACH_CANCEL_PHRASES):
-            return await _finish_fast({"action": "cancel"})
-
-        # 1.2 End active Mode-2 Tool placeholder block (MUST precede _TEACH_FINISH_EXACT & gripper!)
-        active_tool_blk = teaching_snap.get("active_tool_block")
-        if active_tool_blk and any(_match_teach_kw(p, low, compact) for p in _TOOL_BLOCK_END_PHRASES):
-            return await _finish_fast({"action": "end_tool_step", "step_label": clean})
-
-        # 1.4 Begin Mode-2 Tool placeholder block ("准备用抓取工具抓杯子" / "准备调用 pick_object 抓白色杯子")
-        parsed_tool = _parse_begin_tool_step_utterance(clean)
-        if parsed_tool is not None:
-            t_name, t_params = parsed_tool
-            return await _finish_fast(
-                {
-                    "action": "begin_tool_step",
-                    "tool_name": t_name,
-                    "tool_params": t_params,
-                    "step_label": clean,
-                }
-            )
-
-        # 1.6 Zero-motion two-point approach staging & named skill-scoped landmark marking
-        if any(_match_teach_kw(p, low, compact) for p in _LANDMARK_STAGE_APPROACH_PHRASES):
-            return await _finish_fast({"action": "stage_approach"})
-        parsed_lm = _parse_named_landmark_utterance(clean)
-        if parsed_lm is not None:
-            lm_name, lm_kind = parsed_lm
-            return await _finish_fast(
-                {
-                    "action": "mark_landmark",
-                    "landmark_name": lm_name,
-                    "landmark_kind": lm_kind,
-                    "step_label": clean,
-                }
-            )
-
-        # 2. Finish & compile into local learned skill
-        if any(p in low or p in compact for p in _TEACH_FINISH_PHRASES) or compact_trimmed in _TEACH_FINISH_EXACT:
-            return await _finish_fast({"action": "finish"})
-
-        # 3. Resume from paused posture lock
-        if t_state == "PAUSED" and (compact_trimmed in _TEACH_RESUME_EXACT or "继续" in compact):
-            return await _finish_fast({"action": "resume"})
-
-        # 4. Live guarded gripper control during drag-teaching (handles "关闭夹爪/打开夹爪/夹爪打开/释放夹爪" etc.)
-        grip_intent = _classify_teach_gripper_intent(clean, compact, compact_trimmed)
-        if grip_intent is not None:
-            reply_map = {
-                "half": "半开了。",
-                "close": "夹紧了。",
-                "open": "松开了。",
-                "release": "夹爪已释放，可以直接用手掰动开合。",
-            }
-            return await _finish_fast(
-                {"action": "gripper", "gripper_action": grip_intent, "step_label": clean},
-                reply_override=reply_map[grip_intent],
-            )
-
-        # 5. Explicit parameterized wait marker ("这里等5秒" / "等待十秒")
-        m_wait = _TEACH_WAIT_RE.search(clean)
-        if m_wait:
-            secs = _parse_zh_or_num_seconds(m_wait.group(1))
-            if secs is not None and secs >= 0.3:
-                return await _finish_fast(
-                    {"action": "add_wait", "wait_sec": secs, "step_label": clean},
-                    reply_override=f"记下了，这里等待 {secs:g} 秒。",
-                )
-
-        # 5.5 Explicit L2 visual anchor snapshot ("记录锚点" / "记个锚点" / "记住这个位置")
-        if any(p in low or p in compact for p in _TEACH_ANCHOR_PHRASES):
-            return await _finish_fast(
-                {"action": "mark_anchor", "step_label": clean},
-                reply_override="好的，已记录这里的视觉锚点，继续示范抓取或按键即可。",
-            )
-
-        # 6. Status question falls through to foreground read-only handling
-        if any(k in low for k in ("状态", "几帧", "进度", "多久", "status")):
-            return None
-
-        # 7. Concise step narration ("现在拿杯子", "这一步按按钮", "端出来") -> attach semantic annotation + keyframe
-        if 2 <= len(clean) <= 28 and not clean.endswith(("?", "？", "吗")):
-            return await _finish_fast(
-                {"action": "mark_step", "step_label": clean},
-                reply_override=f"记下了：{clean}。",
-            )
-        return None
-
     # --- Main Unified Turn Processing (AgentChannelTarget compatible) ---
 
     async def handle_turn(
@@ -1435,44 +707,20 @@ class AgentGateway:
                     started_mono=t0,
                 )
 
-        # 1.5 Active kinesthetic teaching fast-path (tool placeholders / landmarks / gripper / wait / finish / cancel)
-        if teach_active and system_event is None and clean:
-            fast_teach = await self._try_handle_active_teaching_turn(
-                clean,
-                session_id=session_id,
-                channel=channel,
-                teaching_snap=teaching_snap,
-                started_mono=t0,
-                emit_fn=_emit,
-            )
-            if fast_teach is not None:
-                return fast_teach
-
-        # 1.55 Spatial landmark marking / stage_approach / waypoint teaching entry (works in drag_mode or idle)
-        if not teach_active and system_event is None and clean:
-            fast_lm = await self._try_handle_landmark_or_waypoint_turn(
-                clean,
-                session_id=session_id,
-                channel=channel,
-                teach_active=False,
-                started_mono=t0,
-                emit_fn=_emit,
-            )
-            if fast_lm is not None:
-                return fast_lm
-
-        # 1.6 Unlimited free-drag / zero-gravity mode fast-path (enter / pause / resume / exit)
-        if not teach_active and system_event is None and clean:
-            fast_drag = await self._try_handle_drag_mode_turn(
-                clean,
-                session_id=session_id,
-                channel=channel,
-                drag_snap=drag_snap,
-                started_mono=t0,
-                emit_fn=_emit,
-            )
-            if fast_drag is not None:
-                return fast_drag
+        if system_event is None and clean:
+            for hook in sorted(extensions("turn"), key=lambda h: h.priority):
+                if hook.during_teaching != teach_active:
+                    continue
+                if self._robot_runtime:
+                    entry = self._robot_runtime.tool_registry.get(hook.tool_name)
+                    if not entry or not entry.spec.enabled:
+                        continue
+                response = await hook.handle(
+                    self, clean, session_id=session_id, channel=channel, teaching_snap=teaching_snap,
+                    drag_snap=drag_snap, started_mono=t0, emit_fn=_emit,
+                )
+                if response is not None:
+                    return response
 
         # 2. Fast confirmation resolution for pending high-risk task
         if pending is not None and pending.missing_slot == "confirm_task" and pending.task_id and system_event is None:
@@ -1556,11 +804,6 @@ class AgentGateway:
                     wait_for_completion=wait_for_completion,
                     tracker=fg_tracker,
                 )
-                fg_teach_toolset = ForegroundTeachToolset(
-                    self,
-                    session_id=session_id,
-                    tracker=fg_tracker,
-                )
                 context: AgentContextBundle = await self._context_builder.build(
                     session_id=session_id,
                     user_text=clean,
@@ -1585,7 +828,11 @@ class AgentGateway:
                     max_steps=self._config.foreground_max_steps,
                     timeout_sec=self._config.foreground_timeout_sec,
                     allowed_tools=FOREGROUND_READONLY_MCP_TOOLS,
-                    extra_toolsets=[fg_toolset, fg_teach_toolset],
+                    extra_toolsets=[fg_toolset, *[
+                        hook.Toolset(self, session_id=session_id, tracker=fg_tracker)
+                        for hook in extensions("foreground")
+                        if context.tool_metadata(hook.public_name)
+                    ]],
                     capability_preference="chat",
                     model_override=self._config.foreground_model,
                 )
@@ -1652,17 +899,9 @@ class AgentGateway:
                             "result": None,
                         }
                     )
-                    if ev.tool_name == "subagent_control":
-                        control_mode = "subagent"
-                    elif ev.tool_name in ("teach_control", "teach_skill"):
-                        control_mode = "teaching"
-                    elif ev.tool_name == "drag_mode":
-                        control_mode = "drag_mode"
-                    elif ev.tool_name == "plan_execute" or (
-                        ev.tool_name == "skill_manage"
-                        and str((ev.tool_args or {}).get("action") or "") == "run_workflow"
-                    ):
-                        control_mode = "plan_and_execute"
+                    mode = context.control_mode(ev.tool_name, ev.tool_args)
+                    if mode and mode != "load_skill":
+                        control_mode = mode
                     elif control_mode == "chat":
                         control_mode = "direct_tool"
                 elif ev.event_type == "tool_result":
@@ -1674,8 +913,7 @@ class AgentGateway:
                             matched_tc = tc
                             break
                     if (
-                        ev.tool_name == "skill_manage"
-                        and str(((matched_tc or {}).get("args") or {}).get("action") or "") == "load"
+                        context.control_mode(ev.tool_name, (matched_tc or {}).get("args") or {}) == "load_skill"
                         and res_dict.get("ok")
                     ):
                         sname = str((res_dict.get("data") or {}).get("name") or "")

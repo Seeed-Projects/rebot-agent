@@ -15,7 +15,6 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from rebot_agent.agent.adapters.pydantic_ai_adapter import _single_grasp_args
 from rebot_agent.api.app import create_app
 from rebot_agent.core.config import GraspConfig, load_config
 from rebot_agent.core.runtime import AgentRuntime
@@ -54,6 +53,7 @@ from rebot_agent.robot_runtime.runtime import RobotRuntime
 from rebot_agent.safety.motion_guard import MotionGuard
 from rebot_agent.safety.states import SafetyState
 from rebot_agent.skills.sdk import SkillContext, SkillErrorCode
+from rebot_agent.tools.builtin.pick_object.intent import _single_grasp_args
 from rebot_agent.tools.builtin.pick_object.tool import PickObjectInput, PickObjectSkill
 from rebot_agent.world.models import WorldSnapshot
 

@@ -77,6 +77,7 @@ class ContextBuilder:
                     {
                         "name": "subagent_control",
                         "canonical_id": "agent.subagent_control",
+                        "control_mode": "subagent",
                         "execution_mode": "request_response",
                         "safety_level": "low_risk",
                         "side_effect_level": "reversible",
@@ -84,17 +85,9 @@ class ContextBuilder:
                         "can_use_in_plan": False,
                     }
                 )
-                tool_defs.append(
-                    {
-                        "name": "teach_control",
-                        "canonical_id": "agent.teach_control",
-                        "execution_mode": "request_response",
-                        "safety_level": "medium_risk",
-                        "side_effect_level": "reversible",
-                        "description": "开启/控制/结束拖动示教，将人类示范编译并热加载为本地可复现技能。",
-                        "can_use_in_plan": False,
-                    }
-                )
+                for spec in all_tool_defs:
+                    if alias := spec.get("foreground_alias"):
+                        tool_defs.append({**spec, "name": alias, "canonical_id": f"agent.{alias}"})
         else:
             tool_defs = all_tool_defs
         tool_guide = build_tool_usage_guide(tool_defs, unavailable_tools, role=role)

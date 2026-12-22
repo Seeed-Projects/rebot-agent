@@ -315,6 +315,8 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            stationary_actions=("adjust", "pause", "resume", "retarget"),
+            guidance='- `tracking_control(action="status|adjust|retarget|pause|resume|stop", ...)`：视觉跟拍运行中无锁冲突实时调节（沿光轴前进/后退 `forward_m` 并自动重锚距、调整画面位置 `delta_u/delta_v/reset_framing` 与大小 `scale_factor`、在线换目标、暂停/恢复与停稳停止）',
             read_only_actions=('status',),
             name="tracking_control",
             canonical_id="runtime.tracking_control",

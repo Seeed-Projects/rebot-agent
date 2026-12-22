@@ -542,6 +542,10 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            foreground_alias="drag_mode",
+            control_mode="drag_mode",
+            stationary_actions=("status",),
+            guidance='- `drag_mode(action="enter|exit|pause|resume|weigh_payload|set_payload|clear_payload|release_gripper|status", payload_kg=..., auto_weigh=false)`：独立自由拖拽/零重力模式（MIT 重力补偿，不录制技能且**无任何超时时间限制**；支持带重物进入自动锁爪 + 0.5s 静止称重或手动 `payload_kg` 补偿，松爪自动归零防上飘）',
             name="drag_mode",
             canonical_id="runtime.drag_mode",
             title="自由拖拽/零重力模式（无超时限制，支持带重物补偿）",

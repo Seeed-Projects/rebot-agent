@@ -78,6 +78,7 @@ class InteractionControlSkill(BaseSkill[InteractionControlInput, InteractionCont
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
+            guidance='- `interaction_control(action="turn_to_speaker|get_sound_direction", ...)`：ReSpeaker 声源转向（支持 `posture="look_forward"` 抬头平视转向）与只读查询 DoA',
             skill_id="interaction.control",
             tool_name="interaction_control",
             read_only_actions=("get_sound_direction",),

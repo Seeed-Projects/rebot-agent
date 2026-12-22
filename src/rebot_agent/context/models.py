@@ -11,6 +11,13 @@ from pydantic import BaseModel, Field
 
 
 class AgentContextBundle(BaseModel):
+    def tool_metadata(self, name: str) -> dict[str, Any]:
+        return next((tool for tool in self.tool_definitions if tool.get("name") == name), {})
+
+    def control_mode(self, name: str, args: dict[str, Any]) -> str:
+        spec = self.tool_metadata(name)
+        return spec.get("action_modes", {}).get(args.get("action"), spec.get("control_mode", ""))
+
     """Explicit 6-section context bundle for pluggable Agent Harnesses."""
 
     snapshot_id: str = Field(default_factory=lambda: f"ctx_{uuid.uuid4().hex[:10]}")

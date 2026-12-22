@@ -166,6 +166,7 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            guidance='- `camera_capture(view="primary|left|right|stereo", ...)`：直接抓取 USB 摄像头实时画面（通过 MCP ImageContent 原生返回图像）',
             workflow_allowed=True,
             name="camera_capture",
             canonical_id="runtime.camera_capture",

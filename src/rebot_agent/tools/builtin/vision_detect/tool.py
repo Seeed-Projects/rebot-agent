@@ -137,6 +137,7 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            guidance='- `vision_detect(query=..., detector="auto|face|yolo|vlm", ...)`：通用目标与人脸检测（YuNet 人脸 + YOLOv8n 80类 + VLM 开放词表），返回结构化归一化 `bbox_norm`',
             workflow_allowed=True,
             name="vision_detect",
             canonical_id="runtime.vision_detect",

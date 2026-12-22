@@ -342,6 +342,7 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            guidance='- `vision_segment(mode="auto|everything|point|box|text", query=..., points=..., bbox=..., ...)`：FastSAM 本地实例分割（支持全图 Set-of-Mark、点提示、框提示与文本语义分割），返回精确掩码紧致框、像素质心 `centroid_norm`、最小外接旋转框抓取朝向 `rotated_box` 与轮廓多边形 `polygon_norm`',
             workflow_allowed=True,
             name="vision_segment",
             canonical_id="runtime.vision_segment",

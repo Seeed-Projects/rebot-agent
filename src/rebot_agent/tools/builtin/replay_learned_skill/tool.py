@@ -183,6 +183,7 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
+            guidance='- `replay_learned_skill(skill_name=..., speed_scale=0.65, wait_overrides={...}, wait=true)`：安全回放通过拖动示教保存在本地 `data/skills/learned/` 的技能（可在 `plan_execute` DAG 中以 `skill_id: "learned.replay"` 与视觉/情绪/声源转向自由组合！）',
             skill_id="learned.replay",
             tool_name="replay_learned_skill",
             name="习得技能安全回放",

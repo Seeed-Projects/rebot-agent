@@ -50,6 +50,7 @@ class WaitForSkill(BaseSkill[WaitForInput, WaitForOutput]):
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
+            guidance='- `wait_for(seconds=..., reason=...)`：精准可取消等待原语（供混合工作流 DAG 使用，急停/软停毫秒级退出）',
             skill_id="timing.wait",
             tool_name="wait_for",
             name="安全定时等待",

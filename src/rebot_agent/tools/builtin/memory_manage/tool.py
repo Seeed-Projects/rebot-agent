@@ -125,6 +125,8 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            stationary_actions=("*",),
+            guidance='- `memory_manage(action="read|save|delete", ...)`：长期持久化记忆 `MEMORY.md` 管理',
             read_only_actions=('read',),
             name="memory_manage",
             canonical_id="runtime.memory_manage",

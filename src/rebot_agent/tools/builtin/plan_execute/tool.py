@@ -154,6 +154,8 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            control_mode="plan_and_execute",
+            guidance='- **Plan-and-Execute（DAG 计划编排）**：适用于多步骤、存在前后依赖或需要动态引用前序输出的任务，调用 `plan_execute(action="submit", goal=..., steps=[...])` 提交结构化 DAG 计划，由设备侧确定性执行器按依赖、互斥锁和后置传感核验推进；如需动态修订未完成步骤，调用 `plan_execute(action="replace_remaining", ...)`。',
             name="plan_execute",
             canonical_id="runtime.plan_execute",
             title="DAG 多步计划编排与修订 (Plan-and-Execute)",

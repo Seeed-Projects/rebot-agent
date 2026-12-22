@@ -288,16 +288,16 @@ class RobotMcpServer:
             caller = CURRENT_CALLER.get() or default_caller or CallerContext(trusted_internal=True)
             if uri == "robot://state":
                 res = await self._rt.call_tool("robot_state", {"scope": "robot"}, caller=caller)
-                data: Any = res.data
+                data: Any = res.data if res.ok else res.model_dump()
             elif uri == "robot://world":
                 res = await self._rt.call_tool("robot_state", {"scope": "world"}, caller=caller)
-                data = res.data
+                data = res.data if res.ok else res.model_dump()
             elif uri == "robot://skills":
                 res = await self._rt.call_tool("skill_manage", {"action": "list"}, caller=caller)
-                data = res.data
+                data = res.data if res.ok else res.model_dump()
             elif uri == "robot://hardware":
                 res = await self._rt.call_tool("robot_state", {"scope": "hardware"}, caller=caller)
-                data = res.data
+                data = res.data if res.ok else res.model_dump()
             elif uri == "robot://memory":
                 data = self._rt.memory.snapshot().model_dump()
             elif uri == "robot://landmarks":
@@ -323,12 +323,7 @@ class RobotMcpServer:
         return McpLowLevelServer(
             name="rebot-robot-mcp",
             version="0.2.0",
-            instructions=(
-                "Seeed Studio reBot Arm B601 controlled Robot MCP Server. "
-                "Use Direct Tool Calling (`arm_control`, `gripper_control`, `play_emotion`, `interaction_control`, "
-                "`vision_inspect`, `track_visual_target`, `robot_state`, `task_control`, `skill_manage`, `memory_manage`) "
-                "for single-step actions/queries and `plan_execute` for multi-step DAGs."
-            ),
+            instructions="Use the current tools/list schemas. Verify physical results and never blindly retry actions.",
             on_list_tools=_on_list_tools,
             on_call_tool=_on_call_tool,
             on_list_resources=_on_list_resources,
@@ -374,6 +369,9 @@ class RobotMcpServer:
             world_res = await self._rt.call_tool("robot_state", {"scope": "world"}, caller=caller)
             tasks_res = await self._rt.call_tool("task_control", {"action": "list", "limit": 10}, caller=caller)
             skills_res = await self._rt.call_tool("skill_manage", {"action": "list"}, caller=caller)
+            for result in (robot_res, world_res, tasks_res, skills_res):
+                if not result.ok:
+                    return JSONResponse(result.model_dump(), status_code=503)
             tools = [
                 s.model_dump()
                 for s in self._rt.tool_registry.list_specs(

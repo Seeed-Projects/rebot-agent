@@ -468,7 +468,7 @@ def test_teach_voice_gripper_classifier_chinese_variants_and_guards() -> None:
     """Verify natural Chinese/English close/open/half/release commands match without false positives."""
     import re
 
-    from rebot_agent.agent.gateway import _classify_teach_gripper_intent
+    from rebot_agent.agent.teaching_language import _classify_teach_gripper_intent
 
     def _classify(text: str) -> str | None:
         compact = re.sub(r"[\s。，、！？!?,.;:：；'\"“”‘’]+", "", text.strip().lower())

@@ -77,6 +77,7 @@ class PickObjectSkill(BaseSkill[PickObjectInput, PickObjectOutput]):
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
+            guidance='单独夹取并保持时，直接调用 pick_object(target_query=物体描述, wait=true)，无需先做手眼标定。用户要求试运行或仅推理时必须传 dry_run=true，禁止追加实抓。若用户还要求放置而没有放置工具，先说明限制，不要开始抓取。',
             skill_id="manipulation.pick_object",
             tool_name="pick_object", category="manipulation", implementation_mode="hardware",
             name="腕部视觉抓取",

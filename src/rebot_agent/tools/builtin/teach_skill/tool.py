@@ -440,6 +440,9 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            foreground_alias="teach_control",
+            control_mode="teaching",
+            guidance='- `teach_skill(action="start|status|gripper|mark_step|mark_landmark|stage_approach|begin_tool_step|end_tool_step|insert_tool_step|add_wait|pause|resume|finish|cancel", teach_mode="auto|waypoint", ...)`：拖动示教与混合工作流录制（默认 `auto` 统一入口：简单任务编译纯 L1，插 Tool 占位自动裁剪编译为分片轨迹+Tool DAG；`waypoint` 纯打点模式直接编译为地标+Tool DAG）',
             read_only_actions=('status',),
             name="teach_skill",
             canonical_id="runtime.teach_skill",

@@ -382,6 +382,8 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            action_modes={"run_workflow": "plan_and_execute", "load": "load_skill"},
+            guidance='- `skill_manage(action="list|load|read_resource|run_workflow|save_workflow|delete", ...)`：技能库加载、工作流运行，以及通过 `save_workflow` 直接用对话将 Tool + 技能地标（自动吸收草稿地标）+ `wait_for` + 分片 `learned.replay` 编排保存为本地混合工作流技能（允许引用未来待实装 Tool 并提示 `pending_tools`）',
             read_only_actions=('list', 'load', 'read_resource'),
             name="skill_manage",
             canonical_id="runtime.skill_manage",
