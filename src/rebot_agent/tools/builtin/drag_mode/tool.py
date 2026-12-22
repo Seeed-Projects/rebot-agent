@@ -99,7 +99,7 @@ class DragModeInput(BaseModel):
     )
 
 
-def register_drag_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
+def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
     """Register the unlimited free-drag / zero-gravity MCP tool `drag_mode`."""
     state_lock = threading.RLock()
     entered_at_mono: list[float | None] = [None]

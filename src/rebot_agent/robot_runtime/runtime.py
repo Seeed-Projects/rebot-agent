@@ -33,7 +33,6 @@ from rebot_agent.robot_runtime.landmarks import SkillLandmarkManager
 from rebot_agent.robot_runtime.lease import CallerContext, ControlLeaseManager
 from rebot_agent.robot_runtime.skills.manager import SkillManager
 from rebot_agent.robot_runtime.teaching.manager import TeachSessionManager
-from rebot_agent.robot_runtime.tools.builtin_tools import register_builtin_runtime_tools
 from rebot_agent.robot_runtime.tools.models import ToolCallResult
 from rebot_agent.robot_runtime.tools.registry import ToolRegistry
 from rebot_agent.robot_runtime.tools.runtime import ToolRuntime
@@ -60,12 +59,6 @@ from rebot_agent.vision.tracking_session import TrackingSessionController
 from rebot_agent.world.state_store import WorldStateStore
 
 logger = logging.getLogger("rebot_agent.robot_runtime")
-
-# Read-only / perception native tools safely callable as DAG steps inside `workflow.json`
-_WORKFLOW_SAFE_NATIVE_TOOLS = frozenset(
-    {"vision_detect", "vision_segment", "camera_capture", "landmark_manage", "robot_state"}
-)
-
 
 class RobotRuntime:
     """Headless device-side runtime uniting hardware, safety, world state, tools, skills & DAG executor."""
@@ -253,7 +246,6 @@ class RobotRuntime:
 
         # Shared ToolRuntime (Direct Tool Calling + Plan-and-Execute unified safety & verification kernel)
         self.tool_runtime = ToolRuntime(self, self.tool_registry, self.leases)
-        register_builtin_runtime_tools(self, self.tool_registry)
         self.capabilities = CapabilityLoader(CapabilityContext(self))
         self.capabilities.discover()
         self.capabilities.register_all()
@@ -278,7 +270,7 @@ class RobotRuntime:
         entry = self.tool_registry.get(tool_name)
         if entry is None or entry.backed_by_skill_id is not None:
             return None
-        allowed = entry.spec.name in _WORKFLOW_SAFE_NATIVE_TOOLS
+        allowed = entry.spec.workflow_allowed and entry.spec.enabled
         return {
             "name": entry.spec.name,
             "allowed_in_workflow": allowed,

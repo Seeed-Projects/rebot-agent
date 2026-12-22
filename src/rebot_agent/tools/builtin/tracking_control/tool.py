@@ -112,7 +112,7 @@ class TrackingControlInput(BaseModel):
     reason: str = Field(default="", description="[stop] 停止原因说明。")
 
 
-def register_tracking_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
+def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
     """Register `tracking_control` native tool into `ToolRegistry`."""
 
     async def _tracking_control(args: dict[str, Any], _caller: CallerContext) -> ToolCallResult:
@@ -315,6 +315,7 @@ def register_tracking_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            read_only_actions=('status',),
             name="tracking_control",
             canonical_id="runtime.tracking_control",
             title="实时视觉跟拍在线调节与控制",

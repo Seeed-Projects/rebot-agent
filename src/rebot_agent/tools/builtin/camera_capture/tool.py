@@ -69,7 +69,7 @@ class CameraCaptureInput(BaseModel):
     )
 
 
-def register_camera_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
+def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
     """Register `camera_capture` tool into `ToolRegistry`."""
 
     async def _camera_capture(args: dict[str, Any], _caller: Any) -> ToolCallResult:
@@ -166,6 +166,7 @@ def register_camera_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            workflow_allowed=True,
             name="camera_capture",
             canonical_id="runtime.camera_capture",
             title="获取摄像头实时画面",

@@ -78,7 +78,7 @@ def _parse_plan_steps(raw_steps: list[dict[str, Any]]) -> list[PlanStep]:
     return parsed
 
 
-def register_plan_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
+def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
     async def _plan_execute(args: dict[str, Any], caller: CallerContext) -> ToolCallResult:
         action = str(args.get("action") or "submit")
         raw_steps = args.get("steps") or []

@@ -22,17 +22,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("rebot_agent.robot_runtime.tool_runtime")
 
-# Sub-actions on consolidated multi-action tools that are strictly read-only
-_READ_ONLY_ACTIONS: dict[str, set[str]] = {
-    "task_control": {"status", "list"},
-    "skill_manage": {"list", "load", "read_resource"},
-    "memory_manage": {"read"},
-    "interaction_control": {"get_sound_direction"},
-    "tracking_control": {"status"},
-    "teach_skill": {"status"},
-}
-
-
 class ToolRuntime:
     """Single authoritative execution gateway for all atomic Robot Tools."""
 
@@ -85,7 +74,7 @@ class ToolRuntime:
 
         # 1. Control lease & permission enforcement (strictly from verified CallerContext)
         action_val = str(raw_args.get("action") or "")
-        if spec.name in _READ_ONLY_ACTIONS and action_val in _READ_ONLY_ACTIONS[spec.name]:
+        if action_val in spec.read_only_actions:
             requires_mutation = False
         else:
             requires_mutation = spec.safety_level != SafetyLevel.READ_ONLY
@@ -241,7 +230,7 @@ class ToolRuntime:
             # - async_job (motion/manipulation) -> non-blocking accepted + task_id unless wait=True
             # - persistent_service (tracking) -> start and return running + task_id
             action_val = str(params.get("action") or "")
-            is_read_subaction = spec.name in _READ_ONLY_ACTIONS and action_val in _READ_ONLY_ACTIONS[spec.name]
+            is_read_subaction = action_val in spec.read_only_actions
             should_wait = spec.execution_mode == ToolExecutionMode.REQUEST_RESPONSE or is_read_subaction
 
         step_id = f"tc_{spec.name}"

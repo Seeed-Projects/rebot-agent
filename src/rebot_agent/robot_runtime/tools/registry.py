@@ -211,6 +211,7 @@ class ToolRegistry:
             cancellable=m.cancellable,
             requires_confirmation=m.requires_confirmation,
             can_use_in_plan=True,
+            read_only_actions=m.read_only_actions if m.origin == "builtin" else (),
             mcp_exposed=mcp_exposed,
             enabled=m.enabled,
             origin="builtin" if m.origin == "builtin" else "skill_plugin",

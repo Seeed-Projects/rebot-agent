@@ -65,7 +65,7 @@ class LandmarkManageInput(BaseModel):
     overwrite: bool = Field(default=True, description="[mark] 同名地标存在时是否覆盖更新。")
 
 
-def register_landmark_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
+def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
     """Register the zero-motion `landmark_manage` tool into `registry`."""
 
     async def _landmark_manage(args: dict[str, Any], _caller: CallerContext) -> ToolCallResult:
@@ -321,6 +321,7 @@ def register_landmark_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            workflow_allowed=True,
             name="landmark_manage",
             canonical_id="runtime.landmark_manage",
             title="技能空间地标打点与管理",

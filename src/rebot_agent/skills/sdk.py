@@ -69,6 +69,7 @@ _RESOURCE_TO_CAPABILITY: dict[HardwareResource, str] = {
 
 class SkillManifest(BaseModel):
     skill_id: str
+    read_only_actions: tuple[str, ...] = ()
     name: str
     description: str
     version: str = "0.1.0"

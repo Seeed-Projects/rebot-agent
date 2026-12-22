@@ -147,7 +147,7 @@ class TeachSkillInput(BaseModel):
     revision_id: str | None = Field(default=None, description="[rollback_refine] 可选指定回滚的版本号，留空则撤销最近一次。")
 
 
-def register_teach_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
+def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
     async def _teach_skill(args: dict[str, Any], _caller: CallerContext) -> ToolCallResult:
         action = str(args.get("action") or "status")
 
@@ -440,6 +440,7 @@ def register_teach_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            read_only_actions=('status',),
             name="teach_skill",
             canonical_id="runtime.teach_skill",
             title="拖动示教、L2 视觉锚点与技能持续优化",

@@ -60,7 +60,7 @@ class SkillManageInput(BaseModel):
     overwrite: bool = Field(default=True, description="[save_workflow] 若同名自定义技能已存在是否覆盖。")
 
 
-def register_skill_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
+def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
     async def _skill_manage(args: dict[str, Any], caller: CallerContext) -> ToolCallResult:
         action = str(args.get("action") or "list")
 
@@ -382,6 +382,7 @@ def register_skill_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            read_only_actions=('list', 'load', 'read_resource'),
             name="skill_manage",
             canonical_id="runtime.skill_manage",
             title="技能知识库与混合工作流管理",

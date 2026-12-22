@@ -46,12 +46,13 @@ class TaskControlInput(BaseModel):
     limit: int = Field(default=15, ge=1, le=100, description="[list] 最大返回条数。")
 
 
-def register_task_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
+def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
     async def _task_control(args: dict[str, Any], _caller: CallerContext) -> ToolCallResult:
         return await task_control(rt, args)
 
     registry.register_native(
         ToolSpec(
+            read_only_actions=('status', 'list'),
             name="task_control",
             canonical_id="runtime.task_control",
             title="任务查询、控制与软停",

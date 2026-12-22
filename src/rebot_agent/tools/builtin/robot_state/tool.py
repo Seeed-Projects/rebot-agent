@@ -31,12 +31,13 @@ class RobotStateInput(BaseModel):
     )
 
 
-def register_state_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
+def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
     async def _robot_state(args: dict[str, Any], _caller: CallerContext) -> ToolCallResult:
         return await robot_state(rt, args)
 
     registry.register_native(
         ToolSpec(
+            workflow_allowed=True,
             name="robot_state",
             canonical_id="runtime.robot_state",
             title="查询机器人与环境状态",

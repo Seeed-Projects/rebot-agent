@@ -39,6 +39,8 @@ class ToolSpec(BaseModel):
     timeout_sec: float = 15.0
     cancellable: bool = True
     requires_confirmation: bool = False
+    workflow_allowed: bool = False
+    read_only_actions: tuple[str, ...] = ()
     can_use_in_plan: bool = False
     mcp_exposed: bool = True
     enabled: bool = True

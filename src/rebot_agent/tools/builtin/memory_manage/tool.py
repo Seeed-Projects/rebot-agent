@@ -37,7 +37,7 @@ class MemoryManageInput(BaseModel):
     memory_id: str | None = Field(default=None, description="[save / delete] 指定已有 memory_id（如 mem-a1b2c3d4）。")
 
 
-def register_memory_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
+def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
     async def _memory_manage(args: dict[str, Any], caller: CallerContext) -> ToolCallResult:
         action = str(args.get("action") or "read")
 
@@ -125,6 +125,7 @@ def register_memory_tools(rt: RobotRuntime, registry: ToolRegistry) -> None:
 
     registry.register_native(
         ToolSpec(
+            read_only_actions=('read',),
             name="memory_manage",
             canonical_id="runtime.memory_manage",
             title="持久化记忆管理 (MEMORY.md)",
