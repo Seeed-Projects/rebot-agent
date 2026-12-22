@@ -9,9 +9,9 @@ import pytest
 from rebot_agent.core.config import load_config
 from rebot_agent.core.runtime import AgentRuntime
 from rebot_agent.executor.engine import TaskState
+from rebot_agent.skills.package_manager import SkillPackageManager
 
-SKILL_DIR = Path(__file__).resolve().parent
-REPO_ROOT = SKILL_DIR.parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.asyncio
@@ -23,7 +23,10 @@ async def test_starter_skill_install_and_run(tmp_path: Path) -> None:
     rt = AgentRuntime(config=cfg, root_dir=REPO_ROOT, motion_step_delay_sec=0.004)
     await rt.start()
     try:
-        res = rt.skill_packages.install_from_directory(SKILL_DIR, origin="local_dir")
+        package = SkillPackageManager.scaffold_skill(
+            tmp_path / "starter", skill_id="community.starter", name="向访客致意"
+        )
+        res = rt.skill_packages.install_from_directory(package, origin="local_dir")
         assert res["ok"] is True
 
         # Invoke directly via natural language trigger keyword

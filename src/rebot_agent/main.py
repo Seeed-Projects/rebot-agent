@@ -46,6 +46,7 @@ from rebot_agent.models.router import ModelRouter
 from rebot_agent.robot_runtime.runtime import RobotRuntime
 from rebot_agent.skills.package_manager import SkillPackageManager
 from rebot_agent.skills.registry import SkillRegistry
+from rebot_agent.skills.sdk.scaffold import scaffold_tool
 from rebot_agent.voice.respeaker_doa import DEFAULT_VID, ReSpeakerDoaReader
 from rebot_agent.voice.sherpa_kws import download_sherpa_kws_model
 from rebot_agent.voice.wakeword import download_openwakeword_models
@@ -61,7 +62,7 @@ def _handle_skill_cmd(args: argparse.Namespace) -> int:
         created = SkillPackageManager.scaffold_skill(
             out_dir,
             skill_id=args.skill_id,
-            name=args.name,
+            name=args.name or args.skill_id,
             description=args.description,
             author=args.author,
             category=args.category,
@@ -483,13 +484,17 @@ def cli() -> None:
     cmd_p.add_argument("--json", action="store_true", help="Output structured JSON result")
 
     # 7. Skill package developer toolchain
+    tool_p = sub.add_parser("tool", help="Built-in tool development")
+    tool_init = tool_p.add_subparsers(dest="tool_cmd", required=True).add_parser("init")
+    tool_init.add_argument("name")
+
     skill_p = sub.add_parser("skill", help="Skill package developer toolchain (init/validate/pack/install/uninstall)")
     skill_p.add_argument("--config", default="configs/default.yaml", help="Config path")
     skill_sub = skill_p.add_subparsers(dest="skill_cmd", required=True)
 
     init_p = skill_sub.add_parser("init", help="Scaffold a new installable skill package")
     init_p.add_argument("skill_id", help="Dotted skill ID, e.g. community.desk_tap")
-    init_p.add_argument("--name", required=True, help="Human readable skill name")
+    init_p.add_argument("--name", default="", help="Human readable skill name")
     init_p.add_argument("--description", default="自定义机械臂扩展技能")
     init_p.add_argument("--author", default="developer")
     init_p.add_argument("--category", default="manipulation")
@@ -565,6 +570,8 @@ def cli() -> None:
         sys.exit(asyncio.run(_run_chat_or_cmd(args, one_shot_text=None)))
     elif args.command == "cmd":
         sys.exit(asyncio.run(_run_chat_or_cmd(args, one_shot_text=args.instruction)))
+    elif args.command == "tool":
+        print(scaffold_tool(Path.cwd(), args.name))
     elif args.command == "skill":
         sys.exit(_handle_skill_cmd(args))
     elif args.command == "voice":

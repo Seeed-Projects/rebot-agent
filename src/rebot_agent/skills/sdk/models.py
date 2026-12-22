@@ -2,23 +2,11 @@
 
 from __future__ import annotations
 
-import threading
 import time
-from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from typing import Any, TypeVar
 
 from pydantic import BaseModel, Field
-
-if TYPE_CHECKING:
-    from rebot_agent.core.event_bus import EventBus
-    from rebot_agent.core.metrics import MetricsCollector
-    from rebot_agent.hardware.base import RobotAdapter
-    from rebot_agent.safety.supervisor import SafetySupervisor
-    from rebot_agent.skills.observation import ObservationAdapter
-    from rebot_agent.world.state_store import WorldStateStore
 
 
 class SafetyLevel(StrEnum):
@@ -125,71 +113,3 @@ class SkillResult(BaseModel):
     finished_at: float = Field(default_factory=time.monotonic)
     first_motion_at: float | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
-
-
-@dataclass
-class SkillContext:
-    world: WorldStateStore
-    robot: RobotAdapter
-    safety: SafetySupervisor
-    observation: ObservationAdapter
-    event_bus: EventBus
-    cancel_event: threading.Event = field(default_factory=threading.Event)
-    metrics: MetricsCollector | None = None
-    task_id: str = "standalone"
-    step_id: str = "step_0"
-    step_outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
-    vision_inspector: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None
-
-
-class BaseSkill(ABC, Generic[InputT, OutputT]):
-    """Base class for all embodied robotic arm skills."""
-
-    input_model: type[InputT]
-    output_model: type[OutputT]
-
-    def __init__(self) -> None:
-        self._dispatch_count: int = 0
-        self._last_status: str = "idle"
-        self._last_error: str = ""
-
-    @property
-    def dispatch_count(self) -> int:
-        return self._dispatch_count
-
-    def reset_dispatch_count(self) -> None:
-        self._dispatch_count = 0
-
-    @property
-    def runtime_status(self) -> dict[str, Any]:
-        return {
-            "status": self._last_status,
-            "dispatch_count": self._dispatch_count,
-            "last_error": self._last_error,
-        }
-
-    @abstractmethod
-    def build_manifest(self) -> SkillManifest:
-        ...
-
-    def manifest(self) -> SkillManifest:
-        m = self.build_manifest()
-        return m.model_copy(
-            update={
-                "input_schema": self.input_model.model_json_schema(),
-                "output_schema": self.output_model.model_json_schema(),
-            }
-        )
-
-    def validate_params(self, raw_params: dict[str, Any]) -> InputT:
-        return self.input_model.model_validate(raw_params)
-
-    async def check_preconditions(self, ctx: SkillContext, params: InputT) -> tuple[bool, str]:
-        return True, "OK"
-
-    @abstractmethod
-    async def execute(self, ctx: SkillContext, params: InputT) -> SkillResult:
-        ...
-
-    async def on_cancel(self, ctx: SkillContext) -> None:
-        ctx.cancel_event.set()

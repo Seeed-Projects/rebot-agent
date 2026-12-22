@@ -113,12 +113,12 @@ def load_skill_module(
 
 
 def audit_skill_directory_ast(skill_dir: Path) -> tuple[list[str], list[str]]:
-    """Run static AST security & robotics safety audit across all non-test .py files in a skill dir."""
+    """Run static AST security & robotics safety audit across all .py files in a skill dir."""
     errors: list[str] = []
     warnings: list[str] = []
     base = skill_dir.resolve()
     for pyf in sorted(base.rglob("*.py")):
-        if "__pycache__" in pyf.parts or pyf.name.startswith("test_"):
+        if "__pycache__" in pyf.parts:
             continue
         rel = pyf.relative_to(base).as_posix()
         errs, warns = audit_skill_source_ast(pyf.read_text(encoding="utf-8"), rel)
