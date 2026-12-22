@@ -1,0 +1,479 @@
+{
+  "mock": {
+    "arm.control": [
+      "arm_control",
+      "async_job",
+      "medium_risk",
+      "reversible",
+      [
+        "arm"
+      ],
+      true,
+      "6ba463a2a00927af8edcd2636a5330d9bf2b19881e64340147c80b0c29aae68f"
+    ],
+    "runtime.drag_mode": [
+      "drag_mode",
+      "request_response",
+      "medium_risk",
+      "reversible",
+      [
+        "arm"
+      ],
+      true,
+      "3fc83e31bc3242c801e519419d30c291abe720e1dbc2c6c7d4909842d5396580"
+    ],
+    "emotion.play": [
+      "play_emotion",
+      "async_job",
+      "low_risk",
+      "reversible",
+      [
+        "arm"
+      ],
+      true,
+      "c396b5e6ac3b5d07d2657fbf60478fb17715edf06cf0a8a862ada95c00d0dd73"
+    ],
+    "gripper.control": [
+      "gripper_control",
+      "async_job",
+      "low_risk",
+      "reversible",
+      [
+        "arm",
+        "gripper"
+      ],
+      true,
+      "0256662b34c145471b60ac69b4fbf6eb2d484750b6660d7de65311b679b1e518"
+    ],
+    "interaction.control": [
+      "interaction_control",
+      "async_job",
+      "low_risk",
+      "reversible",
+      [
+        "arm"
+      ],
+      true,
+      "7f3084dbb1ef7084824636e0dc0db401d27ebcd1e4a9a61bc38f5caf6d51b880"
+    ],
+    "learned.replay": [
+      "replay_learned_skill",
+      "async_job",
+      "medium_risk",
+      "physical_state_change",
+      [
+        "arm"
+      ],
+      true,
+      "b1356a2e164d7ae3b93667315fab17e4962e1dab1183ab51dd790c242e1cc71b"
+    ],
+    "runtime.memory_manage": [
+      "memory_manage",
+      "request_response",
+      "low_risk",
+      "reversible",
+      [],
+      true,
+      "7aa5e7bc3ef0856c02df4123657a55f5cd6eb086e82dab065556d34bcf65bc7f"
+    ],
+    "runtime.plan_execute": [
+      "plan_execute",
+      "async_job",
+      "medium_risk",
+      "physical_state_change",
+      [],
+      true,
+      "e10ba89d7ac6609d26b1fb0889be161c06ed467adecc524076ded3d766ac2c94"
+    ],
+    "sim.locate_object": [
+      "locate_object",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "camera",
+        "camera_calibrated"
+      ],
+      true,
+      "55fd8075759c18d05c7897c26860c2cfc1f6ed01692ea3aafed95a53eb0b5f4a"
+    ],
+    "sim.pick_object": [
+      "pick_object",
+      "async_job",
+      "medium_risk",
+      "physical_state_change",
+      [
+        "arm",
+        "gripper",
+        "camera",
+        "camera_calibrated"
+      ],
+      true,
+      "868877cd85647d34587eb195896b561cadeb7303a8d45d3561bf690cc4256a07"
+    ],
+    "sim.place_object": [
+      "place_object",
+      "async_job",
+      "medium_risk",
+      "physical_state_change",
+      [
+        "arm",
+        "gripper"
+      ],
+      true,
+      "ac5f3daf124326f0b5ea250b65b0a7b03713be789d35a62348ffb568710885b0"
+    ],
+    "runtime.skill_manage": [
+      "skill_manage",
+      "request_response",
+      "medium_risk",
+      "reversible",
+      [],
+      true,
+      "c5bdd9a0a03ce4e8eaa0423c469666b2889ca6fee482cf9968332ee4960f803c"
+    ],
+    "runtime.robot_state": [
+      "robot_state",
+      "request_response",
+      "read_only",
+      "none",
+      [],
+      true,
+      "976003b39c2eb343807bcd0692954601bc3cac392929c511e33b10b9ee9641c9"
+    ],
+    "runtime.task_control": [
+      "task_control",
+      "request_response",
+      "low_risk",
+      "reversible",
+      [],
+      true,
+      "d35519f42edbebad40efe36e3ba50fd36acebdae54925721f7f2a67e9ee34cd3"
+    ],
+    "runtime.landmark_manage": [
+      "landmark_manage",
+      "request_response",
+      "low_risk",
+      "reversible",
+      [
+        "arm"
+      ],
+      true,
+      "f80c1bfc0a1dbfee4aff12a70f2984fb14cb315fd5198b99ea4626e0d97ffb9e"
+    ],
+    "runtime.teach_skill": [
+      "teach_skill",
+      "request_response",
+      "medium_risk",
+      "reversible",
+      [
+        "arm"
+      ],
+      true,
+      "3571a7d8a4514f573c2efeffa014f6650eb8f4fe7c26edbf3964564a32934d8d"
+    ],
+    "tracking.nanotrack": [
+      "track_visual_target",
+      "persistent_service",
+      "medium_risk",
+      "reversible",
+      [
+        "arm",
+        "camera"
+      ],
+      true,
+      "122a6d614d810e93b00fbaadc34d443dcfe3de0eaa58f429ac97f4bc8dff5db9"
+    ],
+    "runtime.tracking_control": [
+      "tracking_control",
+      "request_response",
+      "low_risk",
+      "reversible",
+      [
+        "arm",
+        "camera"
+      ],
+      true,
+      "d86e887448ef13179da7560a7b9d02a13020e4df586d1bc452854b59ad52cae1"
+    ],
+    "runtime.camera_capture": [
+      "camera_capture",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "camera"
+      ],
+      true,
+      "fa87de53bb324bc3d1d811dc18bba8b5189b7dbcab4c23d76b98fda27af941c5"
+    ],
+    "runtime.vision_detect": [
+      "vision_detect",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "camera"
+      ],
+      true,
+      "88f5af3c812540d9b8969afe59b860edc4e95e0e791a12d1064f2082c583774c"
+    ],
+    "vision.inspect": [
+      "vision_inspect",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "camera"
+      ],
+      true,
+      "ef3199ef4ddf7d537018c4dc22ab0df18ff61f39dca5b8ed0f941c2f7a6ef962"
+    ],
+    "runtime.vision_segment": [
+      "vision_segment",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "camera"
+      ],
+      true,
+      "e48608b546065a6d3fa3ede2b801891154156c4934b9614a29af93c1ae9ed5ab"
+    ],
+    "timing.wait": [
+      "wait_for",
+      "request_response",
+      "read_only",
+      "none",
+      [],
+      true,
+      "7018668ae1095520da2c707bccbd343f80cb3a8c1b73a5c95985f6500d906c24"
+    ]
+  },
+  "offline": {
+    "arm.control": [
+      "arm_control",
+      "async_job",
+      "medium_risk",
+      "reversible",
+      [
+        "arm"
+      ],
+      true,
+      "6ba463a2a00927af8edcd2636a5330d9bf2b19881e64340147c80b0c29aae68f"
+    ],
+    "runtime.drag_mode": [
+      "drag_mode",
+      "request_response",
+      "medium_risk",
+      "reversible",
+      [
+        "arm"
+      ],
+      true,
+      "3fc83e31bc3242c801e519419d30c291abe720e1dbc2c6c7d4909842d5396580"
+    ],
+    "emotion.play": [
+      "play_emotion",
+      "async_job",
+      "low_risk",
+      "reversible",
+      [
+        "arm"
+      ],
+      true,
+      "c396b5e6ac3b5d07d2657fbf60478fb17715edf06cf0a8a862ada95c00d0dd73"
+    ],
+    "gripper.control": [
+      "gripper_control",
+      "async_job",
+      "low_risk",
+      "reversible",
+      [
+        "arm",
+        "gripper"
+      ],
+      true,
+      "0256662b34c145471b60ac69b4fbf6eb2d484750b6660d7de65311b679b1e518"
+    ],
+    "interaction.control": [
+      "interaction_control",
+      "async_job",
+      "low_risk",
+      "reversible",
+      [
+        "arm"
+      ],
+      true,
+      "7f3084dbb1ef7084824636e0dc0db401d27ebcd1e4a9a61bc38f5caf6d51b880"
+    ],
+    "learned.replay": [
+      "replay_learned_skill",
+      "async_job",
+      "medium_risk",
+      "physical_state_change",
+      [
+        "arm"
+      ],
+      true,
+      "b1356a2e164d7ae3b93667315fab17e4962e1dab1183ab51dd790c242e1cc71b"
+    ],
+    "manipulation.pick_object": [
+      "pick_object",
+      "async_job",
+      "medium_risk",
+      "physical_state_change",
+      [
+        "arm",
+        "gripper",
+        "camera"
+      ],
+      true,
+      "d4b0e394c2775f2defdac5f8855e8530706ac00c4980f848f2cd555fb9f6a647"
+    ],
+    "runtime.memory_manage": [
+      "memory_manage",
+      "request_response",
+      "low_risk",
+      "reversible",
+      [],
+      true,
+      "7aa5e7bc3ef0856c02df4123657a55f5cd6eb086e82dab065556d34bcf65bc7f"
+    ],
+    "runtime.plan_execute": [
+      "plan_execute",
+      "async_job",
+      "medium_risk",
+      "physical_state_change",
+      [],
+      true,
+      "e10ba89d7ac6609d26b1fb0889be161c06ed467adecc524076ded3d766ac2c94"
+    ],
+    "runtime.skill_manage": [
+      "skill_manage",
+      "request_response",
+      "medium_risk",
+      "reversible",
+      [],
+      true,
+      "c5bdd9a0a03ce4e8eaa0423c469666b2889ca6fee482cf9968332ee4960f803c"
+    ],
+    "runtime.robot_state": [
+      "robot_state",
+      "request_response",
+      "read_only",
+      "none",
+      [],
+      true,
+      "976003b39c2eb343807bcd0692954601bc3cac392929c511e33b10b9ee9641c9"
+    ],
+    "runtime.task_control": [
+      "task_control",
+      "request_response",
+      "low_risk",
+      "reversible",
+      [],
+      true,
+      "d35519f42edbebad40efe36e3ba50fd36acebdae54925721f7f2a67e9ee34cd3"
+    ],
+    "runtime.landmark_manage": [
+      "landmark_manage",
+      "request_response",
+      "low_risk",
+      "reversible",
+      [
+        "arm"
+      ],
+      true,
+      "f80c1bfc0a1dbfee4aff12a70f2984fb14cb315fd5198b99ea4626e0d97ffb9e"
+    ],
+    "runtime.teach_skill": [
+      "teach_skill",
+      "request_response",
+      "medium_risk",
+      "reversible",
+      [
+        "arm"
+      ],
+      true,
+      "3571a7d8a4514f573c2efeffa014f6650eb8f4fe7c26edbf3964564a32934d8d"
+    ],
+    "tracking.nanotrack": [
+      "track_visual_target",
+      "persistent_service",
+      "medium_risk",
+      "reversible",
+      [
+        "arm",
+        "camera"
+      ],
+      true,
+      "122a6d614d810e93b00fbaadc34d443dcfe3de0eaa58f429ac97f4bc8dff5db9"
+    ],
+    "runtime.tracking_control": [
+      "tracking_control",
+      "request_response",
+      "low_risk",
+      "reversible",
+      [
+        "arm",
+        "camera"
+      ],
+      true,
+      "d86e887448ef13179da7560a7b9d02a13020e4df586d1bc452854b59ad52cae1"
+    ],
+    "runtime.camera_capture": [
+      "camera_capture",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "camera"
+      ],
+      true,
+      "fa87de53bb324bc3d1d811dc18bba8b5189b7dbcab4c23d76b98fda27af941c5"
+    ],
+    "runtime.vision_detect": [
+      "vision_detect",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "camera"
+      ],
+      true,
+      "88f5af3c812540d9b8969afe59b860edc4e95e0e791a12d1064f2082c583774c"
+    ],
+    "vision.inspect": [
+      "vision_inspect",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "camera"
+      ],
+      true,
+      "ef3199ef4ddf7d537018c4dc22ab0df18ff61f39dca5b8ed0f941c2f7a6ef962"
+    ],
+    "runtime.vision_segment": [
+      "vision_segment",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "camera"
+      ],
+      true,
+      "e48608b546065a6d3fa3ede2b801891154156c4934b9614a29af93c1ae9ed5ab"
+    ],
+    "timing.wait": [
+      "wait_for",
+      "request_response",
+      "read_only",
+      "none",
+      [],
+      true,
+      "7018668ae1095520da2c707bccbd343f80cb3a8c1b73a5c95985f6500d906c24"
+    ]
+  }
+}
