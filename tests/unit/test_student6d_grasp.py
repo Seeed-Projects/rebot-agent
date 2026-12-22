@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from rebot_agent.agent.adapters.pydantic_ai_adapter import _single_grasp_args
 from rebot_agent.api.app import create_app
 from rebot_agent.core.config import GraspConfig, load_config
 from rebot_agent.core.runtime import AgentRuntime
@@ -40,6 +41,7 @@ from rebot_agent.manipulation.student6d.io_bridge import (
 from rebot_agent.manipulation.student6d.kinematics import (
     B601KinematicsNP,
     JawCalibration,
+    MotionLimitError,
     default_mock_profile,
     default_policy_config,
 )
@@ -307,8 +309,6 @@ class _Backend:
 ])
 async def test_runtime_registration(config, tmp_path, simulation, enabled, canonical):
     assert not config.grasp.enabled
-    assert not load_config("configs/hardware_b601_dm.yaml", root_dir=ROOT).grasp.enabled
-    assert load_config("configs/rk3576_grasp.yaml", root_dir=ROOT).grasp.enabled
     config.grasp.enabled = enabled
     if not simulation:
         config.hardware.adapter = "rebot_b601_dm"
@@ -367,6 +367,246 @@ async def test_plan_and_tool_runtime(config, tmp_path, monkeypatch):
         assert blocked.error_code == "SAFETY_BLOCKED"
         assert runtime.robot.motion_dispatch_count == 0
     finally:
+        await runtime.stop()
+
+
+def test_rk3576_grasp_config():
+    grasp = load_config("configs/rk3576_grasp.yaml", root_dir=ROOT).grasp
+    assert grasp.enabled and grasp.inference_backend == "rknn" and grasp.auto_download
+    assert grasp.tracker_backend == "auto" and grasp.floor_z_m is None
+    assert grasp.profile_path and grasp.z_cal_file
+
+
+@pytest.fixture
+def pc_config(config):
+    pc = load_config("configs/hardware_b601_dm.yaml", root_dir=ROOT)
+    pc.system.data_dir, pc.system.sqlite_path = config.system.data_dir, config.system.sqlite_path
+    pc.skills.installed_dir = config.skills.installed_dir
+    pc.vision = config.vision
+    pc.hardware.layer1_safety_record.verified = False
+    pc.workspace.safe_workspace_bounds.z_min = .02
+    pc.calibration.valid = False
+    return pc
+
+
+def test_pc_dm_nominal_grasp(pc_config, tmp_path, urdf):
+    pc = pc_config
+    assert pc.grasp.enabled and pc.grasp.inference_backend == pc.grasp.tracker_backend == "onnx"
+    assert pc.grasp.backend == "student6d" and pc.grasp.tracker_variant == "fastsam"
+    assert not pc.grasp.auto_download and not pc.grasp.profile_path and not pc.grasp.z_cal_file
+    t = pc.hardware.transport
+    assert t["urdf_path"].endswith("ReBot_Arm_DM.urdf")
+    runner = Student6DGraspRunner(
+        pc, root_dir=tmp_path, urdf_path=urdf, policy=_Policy(), tracker=_Tracker(), step_dt_override=0.,
+    )
+    req = GraspRequest(target=GraspTarget(bbox_norm=[.25, .25, .75, .75]), dry_run=True)
+    io = _IO([.04], [0.], [0.])
+    try:
+        outcome = runner.execute(req, io, threading.Event())
+        assert outcome.ok and outcome.termination_reason == "dry_run_completed", outcome
+        assert not (io.streams or io.holds or io.moves or outcome.reported_held)
+        np.testing.assert_allclose(runner.kin.hw_to_model(t["home_joints_rad"]), t["home_joints_rad"])
+        assert runner.jaw.opening(t["gripper_open_rad"]) == pytest.approx(.08)
+        assert runner.jaw.opening(t["gripper_closed_rad"]) == 0.
+        assert runner.jaw.position(.04) == pytest.approx(-2.25)
+        np.testing.assert_allclose(runner.motion.lo[:6], pc.hardware.arm_limits.joint_min_rad)
+        np.testing.assert_allclose(runner.motion.hi[:6], pc.hardware.arm_limits.joint_max_rad)
+        assert len(runner.motion.keepouts) == len(pc.workspace.keep_out_zones)
+        assert pc.grasp.floor_z_m == runner.kin.floor == runner.motion.floor == runner.motion.box_lo[2] == 0.
+        assert pc.workspace.safe_workspace_bounds.z_min == .02
+        assert runner.motion.transfer_floor == .04
+        pc.workspace.safe_workspace_bounds.z_min = .05
+        t["gripper_open_rad"] = -4.
+        runner._initialize()
+        assert runner.jaw.position(.04) == pytest.approx(-2.)
+        assert runner.motion.floor == 0. and runner.motion.transfer_floor == .05
+        pc.grasp.floor_z_m = None
+        runner._initialize()
+        assert runner.kin.floor == runner.motion.floor == runner.motion.box_lo[2] == .05
+        pc.workspace.unit = "mm"
+        with pytest.raises(ValueError, match="base_link"):
+            runner._initialize()
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("floor", [-.001, float("inf"), float("nan"), False])
+def test_invalid_grasp_floor(floor):
+    with pytest.raises(ValueError, match="floor_z_m"):
+        GraspConfig(floor_z_m=floor)
+
+
+@pytest.mark.parametrize(("configured", "calibrated"), [(0., .012), (.015, .005)])
+def test_pc_dm_respects_stricter_floor(pc_config, tmp_path, urdf, configured, calibrated):
+    pc_config.grasp.floor_z_m = configured
+    pc_config.grasp.z_cal_file = "height.json"
+    (tmp_path / "height.json").write_text(json.dumps({"table_z_m": 0., "floor_z_m": calibrated}))
+    runner = Student6DGraspRunner(
+        pc_config, root_dir=tmp_path, urdf_path=urdf, policy=_Policy(), tracker=_Tracker(),
+    )
+    try:
+        runner._initialize()
+        assert runner.kin.floor == runner.motion.floor == max(configured, calibrated)
+    finally:
+        runner.close()
+
+
+def test_pc_dm_explicit_files_are_not_ignored(pc_config, tmp_path, urdf):
+    pc_config.grasp.profile_path = "explicit.json"
+    runner = Student6DGraspRunner(
+        pc_config, root_dir=tmp_path, urdf_path=urdf, policy=_Policy(), tracker=_Tracker(),
+    )
+    with pytest.raises(FileNotFoundError, match="explicit.json"):
+        runner._initialize()
+    (tmp_path / "explicit.json").write_text(json.dumps(default_mock_profile()))
+    pc_config.grasp.z_cal_file = "height.json"
+    with pytest.raises(FileNotFoundError, match="height.json"):
+        runner._initialize()
+    pc_config.grasp.z_cal_file = ""
+    runner._initialize()
+    assert runner.jaw.position(.08) == .1
+    assert runner.motion.floor == default_mock_profile()["workspace"]["floor_z_m"]
+    runner.close()
+
+
+def test_pc_dm_urdf_guarded_transfer(pc_config, tmp_path):
+    t = pc_config.hardware.transport
+    urdf = ROOT / t["urdf_path"]
+    if not urdf.is_file():
+        pytest.skip("B601-DM SDK submodule not installed")
+    runner = Student6DGraspRunner(
+        pc_config, root_dir=tmp_path, urdf_path=urdf, policy=_Policy(), tracker=_Tracker(),
+    )
+    runner._initialize()
+    try:
+        # Low wrist pose from the pen grasp. Check the whole tool, not just the TCP.
+        low = np.array([-.0261, -1.60199, -.79587, .40568, .165, -.1505, -2.25])
+        assert 0. < runner.motion.clearance(low) < .02
+        runner.motion.check_path(low, low, policy=True)
+        with pytest.raises(MotionLimitError, match="floor_guard"):
+            runner.motion.check_path(low, np.r_[runner.obs, low[6]], transfer=True)
+        below = low.copy()
+        below[1] = -1.64
+        assert runner.motion.clearance(below) < 0.
+        with pytest.raises(MotionLimitError, match="floor_guard"):
+            runner.motion.check_path(low, below, policy=True)
+        pc_config.grasp.floor_z_m = None
+        runner._initialize()
+        with pytest.raises(MotionLimitError, match="floor_guard"):
+            runner.motion.check_path(low, low, policy=True)
+
+        for jaw, other in ((t["gripper_open_rad"], t["gripper_closed_rad"]),
+                           (t["gripper_closed_rad"], t["gripper_open_rad"])):
+            start = np.r_[t["look_desk_joints_rad"], jaw]
+            runner.motion.check_path(start, np.r_[runner.obs, jaw], transfer=True)
+            with pytest.raises(MotionLimitError, match="encoder_limits"):
+                runner.motion.check_path(start, np.r_[runner.obs, t["gripper_open_rad"] - .1], transfer=True)
+            with pytest.raises(MotionLimitError, match="encoder_limits"):
+                runner.motion.check_path(start, np.r_[runner.obs, other], transfer=True)
+            goal, ok, _ = runner.motion.policy_target(
+                start[:6], runner.jaw.opening(jaw), np.r_[.1, np.zeros(5), 1., 1.],
+                start, start, runner.jaw, False,
+            )
+            assert ok and runner.motion.lo[6] < goal[6] < runner.motion.hi[6]
+        pc_config.workspace.safe_workspace_bounds.x_max = .32
+        runner._initialize()
+        with pytest.raises(MotionLimitError, match="workspace_box"):
+            runner.motion.check_path(start, np.r_[runner.obs, jaw], transfer=True)
+    finally:
+        runner.close()
+
+
+@pytest.mark.asyncio
+async def test_pc_dm_registration_without_connecting(pc_config, tmp_path):
+    runtime = RobotRuntime(pc_config, root_dir=tmp_path)
+    try:
+        tool = runtime.tool_registry.get("pick_object").spec
+        assert tool.canonical_id == "manipulation.pick_object" and tool.mcp_exposed
+        assert tool.required_hardware == ["arm", "gripper", "camera"]
+        assert "target_query" in tool.input_schema["properties"]
+        assert runtime.tool_registry.get("place_object") is None
+        assert not runtime.world.snapshot().calibration_valid
+        assert not runtime.grasp_backends.get("student6d")._initialized
+        verdict = MotionGuard(pc_config).validate(
+            MotionCommand(command_type=MotionCommandType.TRACK_STEP),
+            safety_state=SafetyState.SAFE_IDLE, world=runtime.world.snapshot(),
+            monitor_heartbeat_age_sec=0., motion_blocked=False, is_simulation=False,
+        )
+        assert not verdict.allowed and "Layer-1" in verdict.reason
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_single_grasp_dialogue_without_place_or_calibration(config, tmp_path, monkeypatch):
+    app = AgentRuntime(config, root_dir=tmp_path)
+    rt = app.robot_runtime
+    await app.start()
+    try:
+        assert isinstance(rt.robot, MockRobotAdapter)
+        assert not rt.skill_manager.load_skill("visual-grasp").available
+        rt.skills.unregister("sim.pick_object")
+        rt.skills.unregister("sim.place_object")
+        rt.skills.unregister("sim.locate_object")
+        rt.world.set_calibration(valid=False)
+        backend = _Backend()
+        rt.grasp_backends.register(backend)
+        calls = []
+
+        async def detect(frame, *, query):
+            calls.append(query)
+            match = SimpleNamespace(label="cup", bbox_norm=(.2, .3, .4, .5))
+            return SimpleNamespace(detector_used="yolo", best_match=match, detections=[match])
+
+        monkeypatch.setattr(rt.calibration.camera, "capture_frames",
+                            lambda: (np.zeros((180, 320, 3), np.uint8), None, {}))
+        rt.skills.register(PickObjectSkill(
+            rt.calibration, config.grasp, rt.grasp_backends, detector=SimpleNamespace(detect_async=detect),
+        ))
+        assert rt.skill_manager.load_skill("visual-grasp").available
+        turn = await app.handle_user_input("试运行抓取白色水杯", wait_for_completion=True)
+        assert calls == ["白色水杯"], turn
+        assert backend.request.dry_run and backend.request.target.label == "白色水杯"
+        assert not rt.world.snapshot().calibration_valid
+        assert rt.robot.motion_dispatch_count == 0
+        await app.handle_user_input("抓取杯子再放到左边", wait_for_completion=True)
+        assert calls == ["白色水杯"]
+        # An unknown class must not drive a pick from an unrelated YOLO detection.
+        unrelated = await rt.call_tool("pick_object", {"target_query": "魔方", "dry_run": True}, wait=True)
+        assert not unrelated.ok and unrelated.error_code == "OBJECT_NOT_FOUND"
+        assert backend.request.target.label == "白色水杯"
+    finally:
+        await app.stop()
+
+
+@pytest.mark.parametrize(("text", "target", "dry"), [
+    ("帮我抓起白色水杯", "白色水杯", False),
+    ("请把红色积木夹起来", "红色积木", False),
+    ("夹取蓝色小球，只试运行", "蓝色小球", True),
+    ("dry run pick up a cup", "a cup", True),
+])
+def test_single_grasp_intent(text, target, dry):
+    assert _single_grasp_args(text) == {"target_query": target, "dry_run": dry, "wait": True}
+
+
+@pytest.mark.parametrize("text", [
+    "不要夹起水杯", "抓拍", "抓取", "抓取杯子放在左侧", "夹爪打开", "怎么抓起杯子", "夹紧夹爪", "抓取摄像头画面",
+])
+def test_not_single_grasp(text):
+    assert _single_grasp_args(text) is None
+
+
+@pytest.mark.asyncio
+async def test_pc_dm_nominal_without_hand_eye_calibration(pc_config, tmp_path):
+    assert not pc_config.calibration.valid
+    assert pc_config.hardware.layer1_safety_record.verified is False
+    runtime = RobotRuntime(pc_config, root_dir=tmp_path)
+    try:
+        entry = runtime.tool_registry.get("pick_object")
+        assert entry is not None
+        assert "camera_calibrated" not in entry.spec.required_hardware
+    finally:
+        # Runtime was never started and owns no hardware connection.
         await runtime.stop()
 
 

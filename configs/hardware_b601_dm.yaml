@@ -140,6 +140,23 @@ hardware:
       capabilities: ["force_sensor"]
       driver: "optional_ft_sensor"
 
+# PC + B601-DM 腕部 RGB 闭环抓取
+grasp:
+  enabled: true
+  backend: student6d
+  inference_backend: onnx
+  tracker_backend: onnx
+  tracker_variant: fastsam
+  # 优先读取本机缓存。可提前用 scripts/sync_vision_models.py 下载并校验。
+  auto_download: false
+  # 留空从 B601-DM 的关节、夹爪、URDF 和工作区配置生成名义参数。
+  # 可选实测文件须与本机匹配，指定后若无法读取会拒绝执行。
+  profile_path: ""
+  z_cal_file: ""
+  # 仅限抓取闭环的工具最低点（base_link，米）。0 表示基座零平面，无额外余量。
+  # 删除此项或设为 null 可恢复沿用工作区 z_min。观察位转移仍至少保留 40 mm。
+  floor_z_m: 0.0
+
 safety:
   # 分关节碰撞力矩保护阈值（Nm），可通过配置文件按电机等级调整：
   # - J1-J3 (DM-J4340P, URDF 峰值 27 Nm): 水平抬臂静态重力 ~7.2 Nm + 摄像头与减速箱摩擦 ~3.7 Nm -> 18.0 Nm

@@ -148,7 +148,7 @@ uv run rebot-agent chat --gateway-url http://127.0.0.1:8002
 |---|---|
 | `configs/default.yaml` | Default desktop simulation config (out-of-the-box, zero API keys, declares `hardware.peripherals` and `mcp.tool_visibility_policy: hide_not_installed`) |
 | `configs/workspace_desk.yaml` | Desk geometry, safe workspace envelope, forbidden zones, and non-overlapping functional zones |
-| `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM (24V Damiao motors, 1.5 kg rated payload) |
+| `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM (24V Damiao motors, 1.5 kg rated payload) with Student6D single-object grasping on PC using wrist RGB and ONNX. No hand-eye calibration file required. |
 | `configs/hardware_b601_rs.yaml` | Seeed reBot Arm B601-RS (48V RobStride motors, 2.5 kg rated payload) |
 | `configs/rk3588_edge.yaml` | Low-resource edge profile for RK3588 / Jetson deployments |
 

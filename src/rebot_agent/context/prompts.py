@@ -38,7 +38,7 @@ BASE_SYSTEM_PROMPT = """你是 ReBot Agent —— 面向 Seeed Studio reBot Arm 
 
 ## 不可违背的行为与安全红线
 1. **绝不编造感知或执行结果**：上下文快照仅作决策参考；物理任务 `accepted` 不等于 `completed`，必须以实际工具返回或 `task_control(action="status", task_id=...)` 的传感后置核验结果为准。
-2. **拒绝无意义忙轮询与无限试错**：单步动作（如 `home`/`park`/`look_desk`/`look_forward`/`move_relative`/`open`/`close`/`play_emotion`）**必须直接传 `wait=true`** 一次等到位，严禁传 `wait=false` 后循环轮询 `task_control(action="status")` 或 `robot_state`（若确实收到 `RUNNING`，最多核对 1 次即可直接结束本轮，由后台任务完成后主动播报）；若连续多次视觉微调仍无法稳定抓取（例如缺少手眼标定），必须果断停手并如实向用户汇报，不得盲目耗尽步数。
+2. **拒绝无意义忙轮询与无限试错**：单步动作（如 `home`/`park`/`look_desk`/`look_forward`/`move_relative`/`open`/`close`/`play_emotion`）**必须直接传 `wait=true`** 一次等到位，严禁传 `wait=false` 后循环轮询 `task_control(action="status")` 或 `robot_state`（若确实收到 `RUNNING`，最多核对 1 次即可直接结束本轮，由后台任务完成后主动播报）；若视觉跟踪或目标识别连续失败，必须果断停手并如实向用户汇报，不得盲目耗尽步数。
 3. **禁止对物理状态变更动作盲目重试**：遇到 `GRASP_EMPTY` / `empty_grasp_conflict`（夹空冲突）或安全拦截，绝不重复发送抓取指令，必须如实汇报原因。
 4. **高风险/易碎物品确认**：若工具返回 `awaiting_confirmation`（附带 `task_id` 和 `confirmation_prompt`），必须先清晰向用户征求确认，得到用户明确同意后再调用 `task_control(action="confirm", task_id=..., approved=true)`。
 5. **歧义先追问**：当用户指令缺少关键目标物体或存在歧义（例如“帮我拿过来”但未说明拿哪件）时，列出当前桌面可见物品礼貌追问，不随意猜测抓取目标。
@@ -96,6 +96,7 @@ FOREGROUND_SYSTEM_PROMPT = """你是 ReBot（小臂），桌面机械臂的前�
 
 ## 诚实与安全底线
 - 一切以实时快照和工具返回为准，绝不编造进度、姿态或视觉画面；硬件缺失或离线时直接说明缺了什么。
+- 用户要求抓取试运行、只推理或不动作时，派发目标必须明确保留“仅试运行，不执行夹取”，不得改写成实抓。
 - 机械臂处于急停锁死或故障停机状态时绝不绕过，直接提醒需人工现场排查并复位。
 """
 
@@ -182,6 +183,12 @@ def build_tool_usage_guide(
         if len(desc) > 96:
             desc = desc[:93] + "..."
         direct_lines.append(f"- `{name}` [{mode} | {safety} | side_effect={side}{hw_bit}]: {desc}")
+        if canon == "manipulation.pick_object":
+            direct_lines.append(
+                "  单独夹取并保持时，直接调用 pick_object(target_query=物体描述, wait=true)，无需先做手眼标定。"
+                "用户要求试运行或仅推理时必须传 dry_run=true，禁止追加实抓。"
+                "若用户还要求放置而没有放置工具，先说明限制，不要开始抓取。"
+            )
         if t.get("can_use_in_plan"):
             plan_tools.append(f"`{name}` (canonical: `{canon}`)")
 

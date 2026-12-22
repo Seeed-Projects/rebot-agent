@@ -148,7 +148,7 @@ uv run rebot-agent chat --gateway-url http://127.0.0.1:8002
 |---|---|
 | `configs/default.yaml` | 默认桌面仿真配置（开箱即用、无需 API Key，含 `hardware.peripherals` 与 `mcp.tool_visibility_policy: hide_not_installed`） |
 | `configs/workspace_desk.yaml` | 办公桌面物理尺寸、安全工作空间、禁区与互不重叠功能分区 |
-| `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM（24V 达妙电机，1.5kg 额定负载） |
+| `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM（24V 达妙电机，1.5kg 额定负载），PC 端启用 Student6D ONNX 腕部 RGB 单目标抓取，无需手眼标定文件 |
 | `configs/hardware_b601_rs.yaml` | Seeed reBot Arm B601-RS（48V 灵足电机，2.5kg 额定负载） |
 | `configs/rk3588_edge.yaml` | RK3588 / Jetson 边缘低资源部署配置 |
 

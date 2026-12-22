@@ -39,6 +39,7 @@ _PASSTHROUGH_VALIDATOR = SchemaValidator({"type": "any"})
 _TOOL_LABELS: dict[str, str] = {
     "arm_control": "控制机械臂动作",
     "gripper_control": "控制并行夹爪",
+    "pick_object": "抓取目标",
     "play_emotion": "播放肢体情绪动作",
     "interaction_control": "交互与声源转向",
     "camera_capture": "抓取实时摄像头画面",
@@ -109,7 +110,9 @@ def _summarize_tool_call(tool_name: str, args: dict[str, Any]) -> str:
     elif tool_name == "vision_segment":
         seg_hint = args.get("query") or args.get("mode")
         detail = f"{base} ({seg_hint})" if seg_hint else base
-    elif tool_name == "track_visual_target" and args.get("target_query"):
+    elif tool_name == "pick_object" and args.get("dry_run"):
+        detail = "视觉抓取试运行（无运动）"
+    elif tool_name in ("track_visual_target", "pick_object") and args.get("target_query"):
         detail = f"{base} ({args['target_query']})"
     elif tool_name == "plan_execute" and args.get("goal"):
         detail = f"{base}：{str(args['goal'])[:24]}"

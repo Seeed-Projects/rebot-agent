@@ -23,6 +23,7 @@ from rebot_agent.skills.sdk import (
     SkillManifest,
     SkillResult,
 )
+from rebot_agent.vision.detectors import match_coco_classes
 
 
 class PickObjectInput(BaseModel):
@@ -77,7 +78,9 @@ class PickObjectSkill(BaseSkill[PickObjectInput, PickObjectOutput]):
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
             skill_id="manipulation.pick_object", category="manipulation", implementation_mode="hardware",
-            name="腕部视觉抓取", description="按目标描述、边界框或点击点执行闭环抓取，抬升后核验夹持状态。",
+            name="腕部视觉抓取",
+            description="单独抓起物体并保持夹持。腕部 RGB 闭环，支持 target_query、bbox_norm 或 point_norm，"
+                        "无需相机外参或放置工具。试运行用 dry_run=true，等待结果用 wait=true。",
             required_resources=[HardwareResource.ARM_MOTION, HardwareResource.GRIPPER],
             required_hardware=["arm", "gripper", "camera"],
             preconditions=["safety_ready", "gripper_empty"], expected_postconditions=["holding_object"],
@@ -104,6 +107,14 @@ class PickObjectSkill(BaseSkill[PickObjectInput, PickObjectOutput]):
         match = detection.best_match if detection is not None else None
         if match is None:
             return False
+        # Generic YOLO queries can return an unrelated top detection when the
+        # requested class is unknown. Never use that fallback to drive the arm.
+        if getattr(detection, "detector_used", "") == "yolo":
+            classes = match_coco_classes(target.label)
+            matches = [item for item in detection.detections if item.label in classes]
+            if len(matches) != 1:
+                return False
+            match = matches[0]
         target.bbox_norm = source.policy_box(packet[0], match.bbox_norm)
         target.validate_prompt()
         return True
@@ -137,10 +148,10 @@ class PickObjectSkill(BaseSkill[PickObjectInput, PickObjectOutput]):
             defer_detect = use_detector and params.move_to_obs_first and not params.dry_run
             if defer_detect:
                 if not target.label or self.detector is None:
-                    return failure(SkillErrorCode.OBJECT_NOT_FOUND, "当前画面未检测到指定的抓取目标。")
+                    return failure(SkillErrorCode.OBJECT_NOT_FOUND, "无法定位抓取目标，请提供目标描述或在腕部画面中指定点或框。")
             else:
                 if use_detector and not await self._detect(source, target):
-                    return failure(SkillErrorCode.OBJECT_NOT_FOUND, "当前画面未检测到指定的抓取目标。")
+                    return failure(SkillErrorCode.OBJECT_NOT_FOUND, "未能唯一定位目标，请在腕部画面中指定点或框。")
                 target.validate_prompt()
             torque, _ = resolve_gripper_torque_limit_nm(
                 ctx.robot.transport_config(), grip_force=params.grip_force or c.default_grip_force,

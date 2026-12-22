@@ -15,7 +15,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from rebot_agent.core.config import AppConfig, GraspConfig
+from rebot_agent.core.config import AppConfig, BoundingBox3D, GraspConfig
 from rebot_agent.manipulation.base import MotionReply, RobotGraspIO
 from rebot_agent.manipulation.models import (
     ArmTelemetrySnapshot,
@@ -136,6 +136,53 @@ class _TrackerWorker(threading.Thread):
         self.join(timeout=2.0)
 
 
+def _b601_dm_profile(app: AppConfig) -> dict[str, Any]:
+    """Use the adapter's URDF joint coordinates and linear jaw travel, without a calibration file."""
+    hw, ws = app.hardware, app.workspace
+    if hw.adapter != "rebot_b601_dm" or hw.arm_limits.dof != 6:
+        raise ValueError("A Student6D profile_path is required outside B601-DM")
+    if ws.frame_id != "base_link" or ws.unit != "m":
+        raise ValueError("B601-DM grasp workspace must be in base_link metres")
+
+    def box(bounds: BoundingBox3D) -> dict[str, list[float]]:
+        return {"min_m": [bounds.x_min, bounds.y_min, bounds.z_min],
+                "max_m": [bounds.x_max, bounds.y_max, bounds.z_max]}
+
+    t, arm = hw.transport, hw.arm_limits
+    closed, opened = float(t["gripper_closed_rad"]), float(t["gripper_open_rad"])
+    speed = min(arm.max_joint_velocity_rad_s, float(t["max_safe_joint_velocity_rad_s"]),
+                float(t["default_joint_velocity_rad_s"]))
+    limits = [
+        dict(min_position=lo, max_position=hi, max_velocity=speed)
+        for lo, hi in zip(arm.joint_min_rad, arm.joint_max_rad, strict=True)
+    ]
+    limits.append(dict(min_position=min(closed, opened), max_position=max(closed, opened),
+                       max_velocity=min(float(t["gripper_max_speed_rad_s"]), app.grasp.jaw_close_speed)))
+    bounds = box(ws.safe_workspace_bounds)
+    # The path guard checks both the tool floor and the enclosing box. Only
+    # change the local copy, never the shared workspace or its keep-out boxes.
+    if app.grasp.floor_z_m is not None:
+        bounds["min_m"][2] = app.grasp.floor_z_m
+    return {
+        "model_offsets_rad": [0.] * 6,
+        "home_positions": [*t["home_joints_rad"], opened],
+        "limits": limits,
+        "workspace": {
+            "floor_z_m": bounds["min_m"][2],
+            "transfer_floor_z_m": ws.safe_workspace_bounds.z_min,
+            "box_min_m": bounds["min_m"], "box_max_m": bounds["max_m"],
+            "check_points_end_m": [], "max_reach_m": arm.max_reach_m,
+            "keepout_boxes": [box(zone) for zone in ws.keep_out_zones],
+        },
+        "gripper_policy": {
+            # Same 80 mm nominal full stroke as the B601 telemetry bridge. The configured
+            # max_jaw_opening_mm caps commands independently of the position mapping.
+            "jaw_opening": {"points": [[closed, 0.], [opened, .08]]},
+            "closing_guard": {"trip_torque_nm": app.grasp.trip_torque_nm},
+        },
+    }
+
+
 class Student6DGraspRunner:
     name = "student6d"
 
@@ -145,6 +192,8 @@ class Student6DGraspRunner:
         tracker: Any = None, cfg: dict[str, Any] | None = None, profile: dict[str, Any] | None = None,
         urdf_path: str | Path | None = None, step_dt_override: float | None = None,
     ):
+        self._app = config if isinstance(config, AppConfig) else None
+        self._nominal_profile: dict[str, Any] | None = None
         self._vision_models_dir = config.vision.models_dir if isinstance(config, AppConfig) else ""
         if isinstance(config, AppConfig):
             transport = config.hardware.transport
@@ -169,9 +218,14 @@ class Student6DGraspRunner:
         return self._path(self.config.models_dir or self._vision_models_dir or "data/models")
 
     def _initialize(self, *, cancel_event: threading.Event | None = None) -> None:
-        if self._initialized:
-            return
         c = self.config
+        # Workspace and motor endpoints may have changed between grasp requests.
+        nominal = None
+        if self._profile is None and not c.profile_path and self._app is not None:
+            nominal = _b601_dm_profile(self._app)
+        if self._initialized and nominal == self._nominal_profile:
+            return
+        self._initialized = False
         runtime = resolve_inference_backend(c.inference_backend)
         model_dir = self._path(c.model_dir) if c.model_dir else None
         directory = self._path(c.tracker_dir) if c.tracker_dir else None
@@ -201,7 +255,7 @@ class Student6DGraspRunner:
                 )
                 if is_tracker_dir_ready(candidate, runtime):
                     directory = candidate
-        profile = self._profile
+        profile = self._profile if self._profile is not None else nominal
         if profile is None:
             profile = json.loads(self._path(c.profile_path).read_text(encoding="utf-8"))
         if self.tracker is None:
@@ -241,13 +295,17 @@ class Student6DGraspRunner:
             self.table_z, floor = float(cal["table_z_m"]), float(cal["floor_z_m"])
             if not (-.12 <= self.table_z <= .25 and -.12 <= floor <= .25):
                 raise ValueError("Invalid table or floor calibration")
-            self.motion.floor = self.kin.floor = floor
+            self.motion.floor = max(floor, self.motion.floor) if nominal is not None else floor
+        if nominal is not None or c.z_cal_file:
+            # Use the same lower bound for IK candidates and the sampled path.
+            self.kin.floor = self.motion.floor
         obs = profile.get("observation_model_joints_rad") or cfg["observation_model_joints_rad"]
         self.obs = self.kin.model_to_hw(obs)
         self.camera = WristCameraProjector(
             cfg["width"], cfg["height"], c.hfov_deg, cfg.get("camera_mount_tilt_deg", 34.46),
             cfg.get("optical_center_in_end_m", [-.136, .0018, .110]),
         )
+        self._nominal_profile = nominal
         self._initialized = True
 
     def execute(self, req: GraspRequest, io: RobotGraspIO, cancel_event: threading.Event) -> GraspOutcome:

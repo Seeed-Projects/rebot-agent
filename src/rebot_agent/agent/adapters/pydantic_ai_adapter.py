@@ -346,6 +346,31 @@ def _extract_replay_params_for_sim(user_text: str) -> dict[str, Any]:
     return params
 
 
+_GRASP_TRIAL = re.compile(r"(?:只)?(?:试运行|仅推理|只推理|不动作|不要动机械臂|dry[ _-]?run)", re.I)
+
+
+def _single_grasp_args(text: str) -> dict[str, Any] | None:
+    """Only direct, single-object requests for the hardware wrist RGB tool."""
+    text = text.strip(" 。！!.")
+    dry_run = bool(_GRASP_TRIAL.search(text))
+    text = _GRASP_TRIAL.sub("", text).strip(" ，,：:")
+    text = re.sub(r"^(?:请|帮我|麻烦你|给我|视觉|\s)+", "", text)
+    match = re.fullmatch(
+        r"(?:(?:抓取|抓起|夹取|夹起|拿起|抓住|夹住|抓(?!拍|紧)|夹(?!爪|紧)|pick up |grasp )(?:一下)?(.*)"
+        r"|把(.+?)(?:抓起来|夹起来|拿起来|抓起|夹起|拿起|抓住|夹住))", text, re.I,
+    )
+    if not match:
+        return None
+    query = (match[1] or match[2] or "").strip()
+    if re.search(r"[，,。；;？?！!：:]|然后|放|递|送|移到|再|并|不要|取消|停止|测试|模拟|吗|能否|如何|怎么|"
+                 r"夹爪|画面|照片|视频|拍照|摄像头|镜头|试试|试一下|是否|不动|不执行|先别|不抓|不夹|"
+                 r"\b(?:and|place|move|don't|not|test)\b", query, re.I):
+        return None
+    if query in ("这个", "那个", "物体", "目标", "一下", "工具", "技能") or not query:
+        return None
+    return {"target_query": query, "dry_run": dry_run, "wait": True}
+
+
 def _build_simulation_mcp_model(
     context: AgentContextBundle,
     *,
@@ -457,6 +482,12 @@ def _build_simulation_mcp_model(
                 return ModelResponse(
                     parts=[TextPart(content=f"执行未能完成：{msg_text or payload.get('error_code', 'FAILED')}")]
                 )
+
+            if call_id == "call_visual_grasp" and status == "success":
+                if data.get("termination_reason") == "dry_run_completed":
+                    return ModelResponse(parts=[TextPart(content="视觉抓取试运行完成，仅跟踪和推理，未执行夹取。")])
+                if payload.get("verification_outcome") == "verified" and data.get("reported_held"):
+                    return ModelResponse(parts=[TextPart(content="已抓起目标，抬升后传感器核验通过。")])
 
             # Multi-step visual tracking pipeline:
             # Step 1 (turn_to_speaker / look_forward) -> Step 2 (vision_detect) -> Step 3 (track_visual_target)
@@ -851,6 +882,19 @@ def _build_simulation_mcp_model(
                             )
                         ]
                     )
+
+        # A hardware pick can stand alone. Never send its arguments to sim.pick_object.
+        if "pick_object" in available_names and any(
+            t.get("canonical_id") == "manipulation.pick_object" for t in tool_defs
+        ):
+            grasp_args = _single_grasp_args(user_text)
+            if grasp_args is not None:
+                miss_msg = _hw_missing_reply(["camera", "gripper", "arm"], "视觉抓取")
+                if miss_msg:
+                    return ModelResponse(parts=[TextPart(content=miss_msg)])
+                return ModelResponse(parts=[ToolCallPart(
+                    tool_name="pick_object", args=grasp_args, tool_call_id="call_visual_grasp",
+                )])
 
         # Direct camera frame capture -> camera_capture
         if any(
@@ -1292,6 +1336,8 @@ def _build_simulation_mcp_model(
             miss_msg = _hw_missing_reply(["camera", "gripper", "arm"], "整理桌面")
             if miss_msg:
                 return ModelResponse(parts=[TextPart(content=miss_msg)])
+            if "pick_object" in available_names and "place_object" not in available_names:
+                return ModelResponse(parts=[TextPart(content="当前没有放置工具，无法自动整理桌面。")])
             if "pick_object" not in available_names or "place_object" not in available_names:
                 return ModelResponse(
                     parts=[
@@ -1378,6 +1424,10 @@ def _build_simulation_mcp_model(
             miss_msg = _hw_missing_reply(["camera", "gripper", "arm"], "视觉抓取/搬运")
             if miss_msg:
                 return ModelResponse(parts=[TextPart(content=miss_msg)])
+            if "pick_object" in available_names and "place_object" not in available_names:
+                return ModelResponse(parts=[TextPart(
+                    content="当前支持单独抓起并保持夹持，未启用自动放置。请明确单个目标，例如“试运行抓取白色水杯”。"
+                )])
             if "pick_object" not in available_names or "place_object" not in available_names:
                 return ModelResponse(
                     parts=[

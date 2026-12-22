@@ -502,6 +502,10 @@ class GraspConfig(BaseModel):
     profile_path: str = ""
     urdf_path: str = ""
     z_cal_file: str = ""
+    floor_z_m: float | None = Field(
+        default=None, ge=0.0, allow_inf_nan=False, strict=True,
+        description="B601-DM 名义抓取配置的工具最低点高度（base_link，米）。留空沿用工作区 z_min。",
+    )
     hfov_deg: float = Field(default=60.0, ge=38.0, le=86.0)
     crop_zoom: float = Field(default=1.0, ge=1.0, le=4.0)
     crop_y_bias: float = Field(default=0.0, ge=-1.0, le=1.0)
