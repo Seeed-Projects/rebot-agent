@@ -205,6 +205,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
             skill_id="tracking.nanotrack",
+            tool_name="track_visual_target",
             name="通用目标视觉跟拍 (NanoTrack + IBVS)",
             description=(
                 "使用 NanoTrack（含 HSV 防漂移与全局 Re-ID）与 URDF 光学逆运动学 IBVS 持续实时跟拍人脸或任意物体。"

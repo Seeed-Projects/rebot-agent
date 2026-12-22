@@ -77,7 +77,8 @@ class PickObjectSkill(BaseSkill[PickObjectInput, PickObjectOutput]):
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
-            skill_id="manipulation.pick_object", category="manipulation", implementation_mode="hardware",
+            skill_id="manipulation.pick_object",
+            tool_name="pick_object", category="manipulation", implementation_mode="hardware",
             name="腕部视觉抓取",
             description="单独抓起物体并保持夹持。腕部 RGB 闭环，支持 target_query、bbox_norm 或 point_norm，"
                         "无需相机外参或放置工具。试运行用 dry_run=true，等待结果用 wait=true。",

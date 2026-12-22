@@ -33,8 +33,11 @@ from rebot_agent.robot_runtime.teaching.models import (
     VisualAnchorSpec,
 )
 from rebot_agent.robot_runtime.teaching.optimizer import SkillOptimizer
-from rebot_agent.skills.builtin.learned_replay import LearnedReplayInput, LearnedTrajectoryReplaySkill
 from rebot_agent.skills.sdk import SkillContext, SkillErrorCode
+from rebot_agent.tools.builtin.replay_learned_skill.tool import (
+    LearnedReplayInput,
+    LearnedTrajectoryReplaySkill,
+)
 from rebot_agent.vision.kinematics import build_urdf_chain, effective_joint_limits_from_config
 from rebot_agent.vision.visual_anchor import (
     VisualAnchorAligner,

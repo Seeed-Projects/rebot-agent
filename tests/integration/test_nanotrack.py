@@ -8,8 +8,8 @@ import pytest
 
 from rebot_agent.core.config import AppConfig
 from rebot_agent.robot_runtime.runtime import RobotRuntime
-from rebot_agent.skills.builtin.tracking.servo import joint_step
-from rebot_agent.skills.builtin.tracking.skill import TrackInput
+from rebot_agent.tools.builtin.track_visual_target.tool import TrackInput
+from rebot_agent.vision.tracking.servo import joint_step
 
 
 class IndependentAxes:

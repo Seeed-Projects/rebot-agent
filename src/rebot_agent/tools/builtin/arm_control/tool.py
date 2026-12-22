@@ -172,6 +172,7 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
             skill_id="arm.control",
+            tool_name="arm_control",
             name="机械臂运动控制",
             description=(
                 "统一控制 6 轴机械臂运动：回待机位 (home)、折叠停靠 (park)、"

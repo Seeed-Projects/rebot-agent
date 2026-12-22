@@ -184,6 +184,7 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
             skill_id="learned.replay",
+            tool_name="replay_learned_skill",
             name="习得技能安全回放",
             description=(
                 "安全回放通过人工拖动示教保存在本地 data/skills/learned/ 中的分段技能（含轨迹运动段、夹爪开合动作与可调等待段），"

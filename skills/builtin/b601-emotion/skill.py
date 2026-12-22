@@ -137,6 +137,7 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
             skill_id="emotion.play",
+            tool_name="play_emotion",
             name="B601 情绪肢体表达",
             description=(
                 "基于 Seeed reBot B601-DM/RS 仿真校验的 Format 3 30Hz 烘焙情绪动作库，直播 8 种拟人情绪肢体语言："

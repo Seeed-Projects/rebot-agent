@@ -53,8 +53,8 @@ from rebot_agent.planner.validator import PlanValidator
 from rebot_agent.robot_runtime.runtime import RobotRuntime
 from rebot_agent.safety.motion_guard import MotionGuard
 from rebot_agent.safety.states import SafetyState
-from rebot_agent.skills.builtin import PickObjectInput, PickObjectSkill
 from rebot_agent.skills.sdk import SkillContext, SkillErrorCode
+from rebot_agent.tools.builtin.pick_object.tool import PickObjectInput, PickObjectSkill
 from rebot_agent.world.models import WorldSnapshot
 
 ROOT = Path(__file__).resolve().parents[2]

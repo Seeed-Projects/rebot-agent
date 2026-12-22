@@ -51,6 +51,7 @@ class WaitForSkill(BaseSkill[WaitForInput, WaitForOutput]):
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
             skill_id="timing.wait",
+            tool_name="wait_for",
             name="安全定时等待",
             description=(
                 "在混合工作流中等待指定时长（秒），每 50ms 检查取消与急停状态，支持随时安全中断。"

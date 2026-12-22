@@ -72,6 +72,7 @@ class GripperControlSkill(BaseSkill[GripperControlInput, GripperControlOutput]):
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
             skill_id="gripper.control",
+            tool_name="gripper_control",
             name="夹爪开合与力控抓取",
             description=(
                 "独立控制机械臂末端并行夹爪张开、闭合、半开或按比例调节，"

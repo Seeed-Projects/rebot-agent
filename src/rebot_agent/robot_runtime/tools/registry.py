@@ -25,29 +25,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("rebot_agent.robot_runtime.tools")
 
-# Well-known clean MCP short names for built-in robot skills (MCP-safe ^[a-zA-Z0-9_-]+$)
-BUILTIN_SKILL_MCP_NAMES: dict[str, str] = {
-    # Production / Hybrid built-in skills (`skills/builtin/`)
-    "arm.control": "arm_control",
-    "gripper.control": "gripper_control",
-    "emotion.play": "play_emotion",
-    "interaction.control": "interaction_control",
-    "vision.inspect": "vision_inspect",
-    "tracking.nanotrack": "track_visual_target",
-    "learned.replay": "replay_learned_skill",
-    "timing.wait": "wait_for",
-    "manipulation.pick_object": "pick_object",
-    # Simulation-only 3D pick-and-place skills (`skills/simulation/`, never registered on real hardware)
-    "sim.locate_object": "locate_object",
-    "sim.pick_object": "pick_object",
-    "sim.place_object": "place_object",
-}
-
-
 def canonical_to_mcp_name(skill_id: str) -> str:
     """Convert any dotted skill_id into an MCP-compliant tool name (^[a-zA-Z0-9_-]{1,64}$)."""
-    if skill_id in BUILTIN_SKILL_MCP_NAMES:
-        return BUILTIN_SKILL_MCP_NAMES[skill_id]
     safe = re.sub(r"[^a-zA-Z0-9_-]+", "_", skill_id.strip()).strip("_")
     if not safe:
         safe = "custom_tool"
@@ -121,9 +100,12 @@ class ToolRegistry:
         with self._lock:
             old_names = set(self._skill_tools.keys())
             for m in manifests:
-                mcp_name = canonical_to_mcp_name(m.skill_id)
+                mcp_name = m.tool_name or canonical_to_mcp_name(m.skill_id)
                 if mcp_name in self._native_tools:
                     mcp_name = f"skill_{mcp_name}"[:64]
+                if mcp_name in new_skill_tools or mcp_name in self._native_tools:
+                    logger.error("Duplicate tool name %s for %s", mcp_name, m.skill_id)
+                    continue
                 prev = self._skill_tools.get(mcp_name)
                 spec = self._manifest_to_tool_spec(m, mcp_name)
                 if mcp_name in self._mcp_exposed_overrides:

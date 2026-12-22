@@ -69,6 +69,7 @@ _RESOURCE_TO_CAPABILITY: dict[HardwareResource, str] = {
 
 class SkillManifest(BaseModel):
     skill_id: str
+    tool_name: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     read_only_actions: tuple[str, ...] = ()
     name: str
     description: str

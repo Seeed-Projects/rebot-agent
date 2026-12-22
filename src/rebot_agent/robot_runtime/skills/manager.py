@@ -159,6 +159,7 @@ class SkillManager:
         root_dir: Path | None = None,
         data_dir: Path | None = None,
         hardware_profile: HardwareProfileManager | None = None,
+        defer_refresh: bool = False,
     ) -> None:
         self._config = config
         self._skill_registry = skill_registry
@@ -175,7 +176,8 @@ class SkillManager:
         self._dir_backed_skills: dict[str, tuple[str, Path, float, str]] = {}
         self._load_errors: dict[str, str] = {}
         self._ensure_dirs()
-        self.refresh(notify=False)
+        if not defer_refresh:
+            self.refresh(notify=False)
 
     @property
     def load_errors(self) -> dict[str, str]:
@@ -351,7 +353,7 @@ class SkillManager:
                     )
 
             backed_skill_id = sid
-            backed_tool_name = canonical_to_mcp_name(sid)
+            backed_tool_name = self._skill_registry.get_manifest(sid).tool_name or canonical_to_mcp_name(sid)
             if backed_tool_name not in required_tools:
                 required_tools.append(backed_tool_name)
             backed_record = (sid, resolved_dir, py_mtime, origin)
@@ -432,7 +434,7 @@ class SkillManager:
     def _annotate_hardware_status(self, entry: SkillEntry, hw_snap: Any | None = None) -> SkillEntry:
         eff_hw = self._effective_skill_hardware(entry)
         updates: dict[str, Any] = {"required_hardware": eff_hw}
-        missing_tools = [t for t in entry.required_tools if self._tool_registry.get(t) is None]
+        missing_tools = [t for t in entry.required_tools if not ((dep := self._tool_registry.get(t)) and dep.spec.enabled)]
         if missing_tools:
             updates["available"] = False
             updates["missing_hardware"] = []
@@ -462,7 +464,7 @@ class SkillManager:
             # Self-contained vertical skill packages already have a canonical SKILL.md catalog entry
             if m.skill_id in doc_backed_ids and m.origin in ("builtin", "custom", "learned"):
                 continue
-            tool_name = canonical_to_mcp_name(m.skill_id)
+            tool_name = m.tool_name or canonical_to_mcp_name(m.skill_id)
             kw_line = (
                 f"触发关键词：{', '.join(m.trigger_keywords)}\n"
                 if m.trigger_keywords

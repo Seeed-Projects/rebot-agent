@@ -52,6 +52,7 @@ class VisionInspectSkill(BaseSkill[VisionInspectInput, VisionInspectOutput]):
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
             skill_id="vision.inspect",
+            tool_name="vision_inspect",
             name="视觉画面识别与桌面感知",
             description="读取 USB 摄像头实时画面进行多模态 VLM 场景描述，并同步刷新桌面物体感知状态。",
             version="1.0.0",

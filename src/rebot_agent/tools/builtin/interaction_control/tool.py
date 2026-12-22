@@ -79,6 +79,7 @@ class InteractionControlSkill(BaseSkill[InteractionControlInput, InteractionCont
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
             skill_id="interaction.control",
+            tool_name="interaction_control",
             read_only_actions=("get_sound_direction",),
             name="声源定位与面向说话人",
             description=(
