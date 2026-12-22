@@ -140,6 +140,27 @@ uv run rebot-agent voice-channel --agent-url http://127.0.0.1:8002
 uv run rebot-agent chat --gateway-url http://127.0.0.1:8002
 ```
 
+### Troubleshooting: Cleaning Up Stale / Suspended `rebot-agent` Processes
+
+Suspending `rebot-agent` with `Ctrl+Z` instead of stopping it cleanly with `Ctrl+C` leaves stopped (`T`/`Tl`) background processes holding `/dev/ttyACM*` serial handles or ports `8000`/`8001`, which can cause serial port drift (e.g. `/dev/ttyACM0` → `/dev/ttyACM2`) or bus/port conflicts on reconnect.
+
+```bash
+# 1. Inspect all rebot-agent processes (look for T/Tl suspended states) and serial port holders
+ps -eo pid,stat,etime,args | grep "[r]ebot-agent"
+lsof /dev/ttyACM* /dev/ttyUSB* 2>/dev/null
+
+# 2. Gracefully stop a running instance first (lets a physical arm park before releasing torque)
+pkill -INT -f "[r]ebot-agent"
+
+# 3. Force-kill ONLY Ctrl+Z suspended (state T) stale processes without touching an active instance
+ps -eo pid,stat,args | awk '$2 ~ /^T/ && /[r]ebot-agent/ {print $1}' | xargs -r kill -9
+
+# 4. Or force-kill specific stale PIDs / all rebot-agent processes
+#    (hardware safety: ensure the physical arm is already parked before using kill -9)
+kill -9 <PID1> <PID2> ...
+# pkill -9 -f "[r]ebot-agent"
+```
+
 ---
 
 ## Configuration Templates

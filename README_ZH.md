@@ -140,6 +140,27 @@ uv run rebot-agent voice-channel --agent-url http://127.0.0.1:8002
 uv run rebot-agent chat --gateway-url http://127.0.0.1:8002
 ```
 
+### 常见问题：清理占用串口 / 端口的残留 `rebot-agent` 旧进程
+
+如果之前用 `Ctrl+Z` 挂起（而非 `Ctrl+C` 正常退出）了 `rebot-agent`，残留的挂起进程（状态为 `T`/`Tl`）会继续占住旧的 `/dev/ttyACM*` 串口句柄或 `8000`/`8001` 端口，导致设备号漂移（如 `/dev/ttyACM0` → `/dev/ttyACM2`）或重连机械臂通信失败。
+
+```bash
+# 1. 查看全部 rebot-agent 进程（重点留意状态为 T/Tl 的挂起进程）及串口占用
+ps -eo pid,stat,etime,args | grep "[r]ebot-agent"
+lsof /dev/ttyACM* /dev/ttyUSB* 2>/dev/null
+
+# 2. 优先向正常运行的实例发送 Ctrl+C 信号优雅退出（实机会先平滑回停靠位再断力矩）
+pkill -INT -f "[r]ebot-agent"
+
+# 3. 仅强杀被 Ctrl+Z 挂起（状态 T）的残留旧进程，不影响当前正常运行的实例
+ps -eo pid,stat,args | awk '$2 ~ /^T/ && /[r]ebot-agent/ {print $1}' | xargs -r kill -9
+
+# 4. 或手动按 PID 强杀指定旧进程 / 清理全部 rebot-agent 进程
+#    （实机安全提示：确认机械臂已处于安全停靠位、未悬空后再执行 kill -9）
+kill -9 <PID1> <PID2> ...
+# pkill -9 -f "[r]ebot-agent"
+```
+
 ---
 
 ## 配置模板说明
