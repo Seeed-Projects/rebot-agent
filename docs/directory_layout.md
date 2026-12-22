@@ -34,7 +34,7 @@ vibe_rebot/
 src/rebot_agent/
 ├── __init__.py
 ├── main.py                    # 统一 CLI 入口：
-│                              #   serve | run | chat | cmd | mcp-server | gateway | voice-channel | skill | tool | voice
+│                              #   serve | run | chat | cmd | sim-mujoco | mcp-server | gateway | voice-channel | skill | tool | voice
 │
 ├── core/                      # [底座层] 配置、密钥、日志、事件总线、单调时钟指标、顶层 Facade
 │   ├── config.py              # Pydantic 分层配置（含 AgentConfig / McpServerConfig / ContextConfig）
@@ -46,8 +46,9 @@ src/rebot_agent/
 │   └── runtime.py             # AgentRuntime 一体化组合 Facade（装配 RobotRuntime + MCP + Gateway + Channels）
 │
 ├── tools/
-│   ├── builtin/<name>/        # provider.py、tool.py 及可选意图和交互模块
-│   └── simulation/<name>/     # 仅仿真适配器启用
+│   └── builtin/<name>/        # 统一原子 Tool（实机与仿真共用，含 provider.py、tool.py 及可选意图和交互模块）
+├── sim/                       # [可选 MuJoCo 独立仿真进程 · 仅 --extra sim 按需使用，主流程零导入]
+│   └── mujoco_server.py       # 独立 MuJoCo 500Hz 物理仿真守护进程 + 原生 3D Viewer + 多相机预览页 (:8765)
 ├── robot_runtime/             # [统一设备侧运行时 · 零 Web / 零 Agent 依赖]
 │   ├── runtime.py             # 无前端 RobotRuntime（硬件/安全/世界/标定/HardwareProfile/SkillLandmark/Tool/Skill/DAG 执行器）
 │   ├── capabilities/          # 可信目录发现、依赖排序与资源释放
@@ -105,7 +106,7 @@ src/rebot_agent/
 │   └── web_channel.py         # Web SSE 流式通道适配器
 │
 ├── world/                     # [真相源层] 世界状态、坐标变换与 UtteranceDoaRecord
-├── hardware/                  # [L6 硬件抽象层] Mock / Seeed B601-DM·RS（POS_VEL默认 + 停靠位切换MIT+g(q) + 200Hz夹爪力控）/ 可选 ROS 2
+├── hardware/                  # [L6 硬件抽象层] Mock / MuJoCo HTTP 桥接 (mujoco_b601_dm，零 mujoco 依赖) / Seeed B601-DM·RS / 可选 ROS 2
 ├── safety/                    # [独立安全监督层] 60Hz 独立线程、MotionGuard（含示教门禁与夹爪力矩上限）、Watchdog（严禁导入上层）
 ├── calibration/               # [单目 / 双目与手眼标定层]
 ├── vision/                    # [设备侧视觉检测、实例分割与眼在手上伺服层]

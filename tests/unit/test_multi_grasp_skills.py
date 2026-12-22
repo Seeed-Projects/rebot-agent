@@ -203,9 +203,6 @@ async def test_dual_camera_degrades_to_wrist_then_switches_to_rgbd_and_routes(
     rt = app.robot_runtime
     await app.start()
     try:
-        # Remove sim pick/place so this mock runtime mirrors dual-camera hardware grasp tools.
-        for sid in ("sim.pick_object", "sim.place_object", "sim.locate_object"):
-            rt.skills.unregister(sid)
         wrist_backend = _FakeWristBackend()
         rgbd_backend = _FakeRgbdBackend()
         rt.grasp_backends.register(wrist_backend)
@@ -226,7 +223,8 @@ async def test_dual_camera_degrades_to_wrist_then_switches_to_rgbd_and_routes(
                 cfg.grasp,
                 rt.grasp_backends,
                 detector=SimpleNamespace(detect_async=fake_detect),
-            )
+            ),
+            overwrite=True,
         )
         rt.skills.register(
             RgbdGraspSkill(
@@ -234,7 +232,8 @@ async def test_dual_camera_degrades_to_wrist_then_switches_to_rgbd_and_routes(
                 cfg.grasp.rgbd,
                 rt.grasp_backends,
                 detector=SimpleNamespace(detect_async=fake_detect),
-            )
+            ),
+            overwrite=True,
         )
         rt.skill_manager.refresh(notify=False)
 
@@ -323,7 +322,7 @@ async def test_rgbd_fail_closed_when_unregistered_and_enforces_safety_and_cancel
     try:
         rt.world.set_calibration(valid=True, hand_eye_mode="eye_to_hand")
         rt.hardware_profile.refresh_world_snapshot()
-        rt.skills.register(RgbdGraspSkill(rt.calibration, cfg.grasp.rgbd, rt.grasp_backends))
+        rt.skills.register(RgbdGraspSkill(rt.calibration, cfg.grasp.rgbd, rt.grasp_backends), overwrite=True)
 
         # 1. No Phase 2 backend registered yet -> must fail closed with zero motion!
         res_unreg = await rt.call_tool("grasp_rgbd", {"target_query": "水杯", "dry_run": True}, wait=True)

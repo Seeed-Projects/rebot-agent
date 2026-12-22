@@ -176,114 +176,34 @@ class TaskPlanner:
         g = goal.lower()
         steps: list[PlanStep] = []
 
-        if "积木" in g or "block" in g:
-            target_zone = "left_storage"
+        if any(k in g for k in ("巡检", "整理", "tidy", "演示", "demo")):
             steps = [
-                PlanStep(
-                    step_id="s1_locate_block",
-                    title="定位积木",
-                    skill_id="sim.locate_object",
-                    params={"target": "block_1", "refresh_vision": True},
-                    depends_on=[],
-                ),
-                PlanStep(
-                    step_id="s2_pick_block",
-                    title="夹取积木",
-                    skill_id="sim.pick_object",
-                    params={"object_id": "block_1"},
-                    depends_on=["s1_locate_block"],
-                    expected_postconditions=["holding_object"],
-                    on_failure=FailureAction.REPERCEIVE_AND_REPLAN,
-                ),
-                PlanStep(
-                    step_id="s3_place_block",
-                    title="放到左侧收纳区",
-                    skill_id="sim.place_object",
-                    params={"object_id": "block_1", "target_zone": target_zone},
-                    depends_on=["s2_pick_block"],
-                    expected_postconditions=["object_in_target_zone", "gripper_empty"],
-                    on_failure=FailureAction.ABORT,
-                ),
-            ]
-        elif "水杯" in g or "cup" in g:
-            steps = [
-                PlanStep(
-                    step_id="s1_locate_cup",
-                    title="定位水杯",
-                    skill_id="sim.locate_object",
-                    params={"target": "cup_1", "refresh_vision": True},
-                ),
-                PlanStep(
-                    step_id="s2_pick_cup",
-                    title="平稳夹取水杯",
-                    skill_id="sim.pick_object",
-                    params={"object_id": "cup_1", "speed_scale": 0.45},
-                    depends_on=["s1_locate_cup"],
-                    expected_postconditions=["holding_object"],
-                ),
-                PlanStep(
-                    step_id="s3_place_cup",
-                    title="递送水杯",
-                    skill_id="sim.place_object",
-                    params={"object_id": "cup_1", "target_zone": "user_handover", "speed_scale": 0.45},
-                    depends_on=["s2_pick_cup"],
-                    expected_postconditions=["object_in_target_zone", "gripper_empty"],
-                ),
-            ]
-        elif "整理" in g or "tidy" in g:
-            steps.append(
                 PlanStep(
                     step_id="s1_scan",
                     title="扫描桌面物体",
                     skill_id="vision.inspect",
                     params={},
                     expected_postconditions=["world.objects_fresh"],
-                )
-            )
-            prev = "s1_scan"
-            for oid, zid, name in (
-                ("pen_1", "stationery_zone", "笔"),
-                ("block_1", "left_storage", "积木"),
-                ("cup_1", "drink_zone", "水杯"),
-            ):
-                existing = world.objects.get(oid)
-                if existing and existing.zone == zid:
-                    continue
-                if world.objects and oid not in world.objects:
-                    continue
-                pid = f"pick_{oid}"
-                plid = f"place_{oid}"
-                steps.append(
-                    PlanStep(
-                        step_id=pid,
-                        title=f"夹取{name}",
-                        skill_id="sim.pick_object",
-                        params={"object_id": oid, "speed_scale": 0.55},
-                        depends_on=[prev],
-                        expected_postconditions=["holding_object"],
-                    )
-                )
-                steps.append(
-                    PlanStep(
-                        step_id=plid,
-                        title=f"放置{name}",
-                        skill_id="sim.place_object",
-                        params={"object_id": oid, "target_zone": zid, "speed_scale": 0.55},
-                        depends_on=[pid],
-                        expected_postconditions=["object_in_target_zone", "gripper_empty"],
-                    )
-                )
-                prev = plid
-            steps.append(
+                ),
                 PlanStep(
-                    step_id="s_home",
+                    step_id="s2_home",
+                    title="机械臂复位待机",
+                    skill_id="arm.control",
+                    params={"action": "home", "speed_scale": 0.5},
+                    depends_on=["s1_scan"],
+                    expected_postconditions=["arm_homed"],
+                ),
+            ]
+        elif any(k in g for k in ("复位", "回位", "home")):
+            steps = [
+                PlanStep(
+                    step_id="s1_home",
                     title="机械臂复位",
                     skill_id="arm.control",
                     params={"action": "home"},
-                    depends_on=[prev],
                     expected_postconditions=["arm_homed"],
                 )
-            )
+            ]
         else:
             steps = [
                 PlanStep(
@@ -291,6 +211,7 @@ class TaskPlanner:
                     title="检测桌面环境",
                     skill_id="vision.inspect",
                     params={},
+                    expected_postconditions=["world.objects_fresh"],
                 )
             ]
 

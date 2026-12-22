@@ -79,7 +79,7 @@ class TeachSkillInput(BaseModel):
     )
     tool_name: str | None = Field(
         default=None,
-        description="[begin_tool_step/insert_tool_step] 要替换为的 Tool/Skill 名称（如 'pick_object'、'place_object'、'vision_detect'）。",
+        description="[begin_tool_step/insert_tool_step] 要替换为的 Tool/Skill 名称（如 'grasp_wrist_rgb'、'vision_detect'、'arm_control'）。",
     )
     tool_params: dict[str, Any] = Field(
         default_factory=dict,

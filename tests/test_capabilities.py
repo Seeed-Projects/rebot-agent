@@ -46,8 +46,7 @@ async def test_existing_contracts(tmp_path, simulation):
         baseline = expected["mock" if simulation else "offline"]
         current = contracts(runtime)
         assert {key: current.get(key) for key in baseline} == baseline
-        if not simulation:
-            assert all(not key.startswith("sim.") for key in current)
+        assert all(not key.startswith("sim.") for key in current)
     finally:
         await runtime.stop()
 

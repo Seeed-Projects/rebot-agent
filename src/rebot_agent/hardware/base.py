@@ -115,6 +115,26 @@ class RobotAdapter(ABC):
         ...
 
     @property
+    def uses_realtime_dynamics(self) -> bool:
+        """True for real hardware and physics simulators (e.g. MuJoCo) that run real-time pacing & workspace checks."""
+        return not self.is_simulation
+
+    def render_camera_frame(
+        self,
+        camera_name: str,
+        width: int,
+        height: int,
+        *,
+        include_depth: bool = False,
+    ) -> tuple[Any | None, Any | None, dict[str, Any]]:
+        """Optional simulator camera rendering hook returning `(bgr_frame, depth_m_or_none, meta)`."""
+        _ = (camera_name, width, height, include_depth)
+        return None, None, {
+            "live": False,
+            "error": f"Adapter '{self.adapter_name}' does not provide rendered simulator cameras.",
+        }
+
+    @property
     @abstractmethod
     def motion_dispatch_count(self) -> int:
         ...

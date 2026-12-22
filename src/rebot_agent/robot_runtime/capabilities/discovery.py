@@ -22,17 +22,16 @@ class CapabilityLoader:
 
     def discover(self) -> None:
         self.providers.clear()
-        for group in ("builtin", "simulation") if self.context.simulation else ("builtin",):
-            for path in sorted((_ROOT / group).glob("*/provider.py")):
-                name = path.parent.name
-                if not name.isidentifier() or path.resolve() != path:
-                    continue
-                module = import_module(f"rebot_agent.tools.{group}.{name}.provider")
-                provider = module.provider
-                if not isinstance(provider, Provider):
-                    raise TypeError(f"Invalid provider in {path}")
-                if provider.enabled(self.context):
-                    self.providers.append(provider)
+        for path in sorted((_ROOT / "builtin").glob("*/provider.py")):
+            name = path.parent.name
+            if not name.isidentifier() or path.resolve() != path:
+                continue
+            module = import_module(f"rebot_agent.tools.builtin.{name}.provider")
+            provider = module.provider
+            if not isinstance(provider, Provider):
+                raise TypeError(f"Invalid provider in {path}")
+            if provider.enabled(self.context):
+                self.providers.append(provider)
 
     def register_all(self) -> None:
         self.unavailable.clear()
@@ -77,12 +76,11 @@ class CapabilityLoader:
 
 def extensions(kind: str):
     """Agent-only hooks come from trusted provider siblings, never from remote metadata."""
-    for path in sorted(_ROOT.glob(f"*/*/{kind}.py")):
-        group, package = path.parent.parts[-2:]
+    for path in sorted((_ROOT / "builtin").glob(f"*/{kind}.py")):
+        package = path.parent.name
         if (
-            group in {"builtin", "simulation"}
-            and package.isidentifier()
+            package.isidentifier()
             and path.resolve() == path
             and path.with_name("provider.py").is_file()
         ):
-            yield import_module(f"rebot_agent.tools.{group}.{package}.{kind}")
+            yield import_module(f"rebot_agent.tools.builtin.{package}.{kind}")

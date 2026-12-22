@@ -59,7 +59,7 @@ export const SkillsPage: React.FC = () => {
   const [teachLandmarkKind, setTeachLandmarkKind] = useState<
     "pose" | "place_zone" | "recess_target" | "press_target" | "grasp_point" | "waypoint"
   >("pose");
-  const [teachToolName, setTeachToolName] = useState("pick_object");
+  const [teachToolName, setTeachToolName] = useState("grasp_wrist_rgb");
   const [teachToolTarget, setTeachToolTarget] = useState("白色杯子");
   const [teachBusy, setTeachBusy] = useState(false);
   const [skillLmName, setSkillLmName] = useState("");
@@ -896,7 +896,7 @@ export const SkillsPage: React.FC = () => {
                   <input
                     value={teachToolName}
                     onChange={(e) => setTeachToolName(e.target.value)}
-                    placeholder="Tool名如 pick_object"
+                    placeholder="Tool名如 grasp_wrist_rgb"
                     className="w-28 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-slate-100"
                   />
                   <input

@@ -20,6 +20,7 @@
       .arrow-lbl-teal { font: 600 10.5px "Noto Sans CJK SC", "PingFang SC", "Inter", "Segoe UI", system-ui, sans-serif; fill: #0f766e; }
       .arrow-lbl-purple { font: 600 10.5px "Noto Sans CJK SC", "PingFang SC", "Inter", "Segoe UI", system-ui, sans-serif; fill: #7c3aed; }
       .arrow-lbl-red { font: 600 10.5px "Noto Sans CJK SC", "PingFang SC", "Inter", "Segoe UI", system-ui, sans-serif; fill: #dc2626; }
+      .arrow-lbl-amber { font: 600 10.2px "Noto Sans CJK SC", "PingFang SC", "Inter", "Segoe UI", system-ui, sans-serif; fill: #b45309; }
       .shadow { filter: drop-shadow(0px 2px 4px rgba(15, 23, 42, 0.06)); }
     </style>
 
@@ -36,6 +37,9 @@
     <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#dc2626"/>
     </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#b45309"/>
+    </marker>
   </defs>
 
   <!-- Canvas Background -->
@@ -44,7 +48,7 @@
 
   <!-- ================= HEADER & LEGEND ================= -->
   <text x="44" y="42" class="title">ReBot Agent — Overall Software Architecture</text>
-  <text x="44" y="66" class="subtitle">3-Layer Dual-Loop (L0/1/2) · Pluggable Harnesses · MCP Boundary · L1/L2 Teaching &amp; Free Drag · 60Hz Safety</text>
+  <text x="44" y="66" class="subtitle">3-Layer Dual-Loop (L0/1/2) · Pluggable Harnesses · Unified Tools · Optional Standalone MuJoCo · 60Hz Safety</text>
 
   <!-- 4-Color Flow Legend (fits comfortably inside x=760..1456) -->
   <g transform="translate(768, 36)">
@@ -210,8 +214,8 @@
 
     <!-- Shared ToolRegistry / ToolRuntime / TaskExecutor / Teaching / Landmarks -->
     <rect x="430" y="718" width="608" height="62" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3"/>
-    <text x="444" y="741" class="sub-title">ToolRuntime · Skill Self-Learning, Landmarks &amp; Drag (26+ Native Tools)</text>
-    <text x="444" y="763" class="sub-body">TaskExecutor · TeachSession · SkillLandmark · Native-Tool DAG Bridge · Verifier</text>
+    <text x="444" y="741" class="sub-title">ToolRuntime · Unified Builtin Tools, Self-Learning &amp; Multi-Grasp (builtin/)</text>
+    <text x="444" y="763" class="sub-body">TaskExecutor · grasp_wrist_rgb / grasp_rgbd · TeachSession · SkillLandmark · Verifier</text>
 
     <!-- Internal arrows from Dual Modes -> Shared ToolRuntime -->
     <line x1="578" y1="700" x2="578" y2="716" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)"/>
@@ -222,9 +226,9 @@
   <g class="shadow">
     <rect x="414" y="818" width="640" height="72" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.4"/>
     <text x="432" y="843" class="card-title">Hardware Abstraction, Visual Servoing &amp; Calibration</text>
-    <rect x="802" y="827" width="236" height="22" rx="11" fill="#e2e8f0"/>
-    <text x="920" y="842" text-anchor="middle" class="card-sub">hardware/ · vision/ · calibration/</text>
-    <text x="432" y="871" class="card-body">B601-DM (POS_VEL↔MIT+g(q) · 200Hz Grip Force · Auto-Weigh) · L2 Visual Anchor IBVS · ChArUco</text>
+    <rect x="808" y="827" width="230" height="22" rx="11" fill="#e2e8f0"/>
+    <text x="923" y="842" text-anchor="middle" class="card-sub">hardware/ · vision/ · calibration/</text>
+    <text x="432" y="871" class="card-body">B601-DM/RS Real (MIT+g(q)/200Hz) · MuJoCo HTTP Bridge (Zero Dep) · Student6D/IBVS · ChArUco</text>
   </g>
 
   <!-- Row 7: Modular Physical / Simulated Peripherals -->
@@ -276,6 +280,16 @@
     <text x="1140" y="768" class="sub-body">Zip-Slip Check · AST Safety Audit · Hot Install</text>
   </g>
 
+  <!-- Optional Standalone MuJoCo Simulator (Bottom Right, Zero Real-Robot Dependency) -->
+  <g class="shadow">
+    <rect x="1114" y="900" width="332" height="88" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4" stroke-dasharray="5,3"/>
+    <path d="M 1114 910 A 10 10 0 0 1 1124 900 L 1119 900 L 1119 988 L 1124 988 A 10 10 0 0 1 1114 978 Z" fill="#d97706"/>
+    <text x="1132" y="922" class="card-title" fill="#92400e">Optional Standalone MuJoCo (:8765)</text>
+    <text x="1132" y="939" class="card-sub" fill="#b45309">sim/mujoco_server.py · --extra sim (Zero Dep)</text>
+    <text x="1132" y="959" class="card-body">500Hz C1 Physics · 332000147 v2.0 Mount (34.46°)</text>
+    <text x="1132" y="977" class="card-body">Native 3D Viewer + Isolated Spawn EGL 3-Cam</text>
+  </g>
+
   <!-- ================= CONNECTORS (ZERO CROSSINGS) ================= -->
 
   <!-- 1. Blue Request & Execution Spine -->
@@ -314,7 +328,12 @@
   <text x="1084" y="562" text-anchor="middle" class="arrow-lbl-teal">Replan</text>
   <!-- Hardware Adapter -> EventBus (Far Right Outer Rail x=1472, Zero Crossings) -->
   <path d="M 1056 864 L 1472 864 L 1472 422 L 1448 422" fill="none" stroke="#0f766e" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-teal)"/>
-  <text x="1280" y="882" text-anchor="middle" class="arrow-lbl-teal">Device Telemetry &amp; Sensor Health</text>
+  <text x="1296" y="856" text-anchor="middle" class="arrow-lbl-teal">Device Telemetry &amp; Sensor Health</text>
+
+  <!-- Hardware Adapter <-> Optional Standalone MuJoCo Sim (Zero Crossings) -->
+  <path d="M 1056 882 L 1084 882 L 1084 944 L 1112 944" fill="none" stroke="#b45309" stroke-width="2" stroke-dasharray="5,3" marker-start="url(#arr-amber)" marker-end="url(#arr-amber)"/>
+  <text x="1084" y="960" text-anchor="middle" class="arrow-lbl-amber">HTTP /</text>
+  <text x="1084" y="973" text-anchor="middle" class="arrow-lbl-amber">MJPEG</text>
 
   <!-- 3. Purple Skill & Workflow Flows -->
   <!-- Local Skill Library -> Robot Runtime ToolRegistry -->

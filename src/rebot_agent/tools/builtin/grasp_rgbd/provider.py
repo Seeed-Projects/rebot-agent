@@ -20,5 +20,5 @@ provider = Provider(
     "manipulation.grasp_rgbd",
     "grasp_rgbd",
     register,
-    enabled=lambda ctx: not ctx.simulation and ctx.runtime.config.grasp.is_rgbd_enabled(),
+    enabled=lambda ctx: ctx.runtime.config.grasp.is_rgbd_enabled(),
 )

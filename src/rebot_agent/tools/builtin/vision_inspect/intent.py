@@ -8,11 +8,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
 )
 
-from rebot_agent.agent.intent_context import (
-    _OBJECT_ALIASES,
-    IntentContext,
-    _detect_alias,
-)
+from rebot_agent.agent.intent_context import IntentContext
 
 canonical_id = "vision.inspect"
 priority = 55
@@ -24,7 +20,7 @@ def match(ctx: IntentContext) -> ModelResponse | None:
     available_names = ctx.available_names
     wait_for_completion = ctx.wait_for_completion
     _hw_missing_reply = ctx.hw_missing_reply
-    # Perception: locate specific object (sim) OR inspect desk via camera/VLM -> vision_inspect
+    # Perception: inspect desk via camera/VLM -> vision_inspect
     if any(
         k in low
         for k in (
@@ -42,17 +38,6 @@ def match(ctx: IntentContext) -> ModelResponse | None:
             "桌上有什么",
         )
     ):
-        target = _detect_alias(user_text, _OBJECT_ALIASES)
-        if target and "locate_object" in available_names:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="locate_object",
-                        args={"target": target, "refresh_vision": True},
-                        tool_call_id="call_loc_1",
-                    )
-                ]
-            )
         if "vision_inspect" in available_names:
             return ModelResponse(
                 parts=[

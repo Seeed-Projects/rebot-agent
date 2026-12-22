@@ -449,7 +449,7 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
             )
 
         q_min, q_max = effective_joint_limits_from_config(
-            chain, profile, cfg_ref, is_simulation=ctx.robot.is_simulation
+            chain, profile, cfg_ref, is_simulation=not ctx.robot.uses_realtime_dynamics
         )
         ready_pose = ctx.robot.get_preset_joints("look_forward") or list(profile.ready_pose)
         sol = solve_optical_displacement(
@@ -466,7 +466,7 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
             ready_pose=ready_pose,
             workspace_radius_m=profile.workspace_radius_m,
             workspace_z_min_m=profile.workspace_z_min_m,
-            enforce_workspace=not ctx.robot.is_simulation,
+            enforce_workspace=ctx.robot.uses_realtime_dynamics,
         )
 
         cmd = MotionCommand(
@@ -566,7 +566,7 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
             )
 
         q_min, q_max = effective_joint_limits_from_config(
-            chain, profile, cfg_ref, is_simulation=ctx.robot.is_simulation
+            chain, profile, cfg_ref, is_simulation=not ctx.robot.uses_realtime_dynamics
         )
         ready_pose = ctx.robot.get_preset_joints("look_forward") or list(profile.ready_pose)
         intrinsics = CameraIntrinsics.from_hfov(640, 480, params.hfov_deg)
@@ -582,7 +582,7 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
             ready_pose=ready_pose,
             workspace_radius_m=profile.workspace_radius_m,
             workspace_z_min_m=profile.workspace_z_min_m,
-            enforce_workspace=not ctx.robot.is_simulation,
+            enforce_workspace=ctx.robot.uses_realtime_dynamics,
         )
 
         cmd = MotionCommand(

@@ -13,6 +13,7 @@ from rebot_agent.planner.plan_schema import PlanStep, TaskPlan
 from rebot_agent.planner.reference_resolver import resolve_params
 from rebot_agent.robot_runtime.lease import CallerContext, LeaseScope
 from rebot_agent.robot_runtime.runtime import RobotRuntime
+from tests.fixtures.mock_manipulation_skills import register_test_manipulation_skills
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -39,7 +40,8 @@ async def test_direct_tool_calling_enforces_safety_postcondition_and_no_blind_re
         assert "clear_estop_latch" not in all_names
 
         # 2. Direct tool call on fragile cup triggers confirmation gate (cannot bypass PlanValidator!)
-        res_fragile = await rrt.call_tool("pick_object", {"object_id": "cup_1", "wait": True})
+        _, pick_skill, _ = register_test_manipulation_skills(rrt)
+        res_fragile = await rrt.call_tool("test_pick_object", {"object_id": "cup_1", "wait": True})
         assert res_fragile.ok is True
         assert res_fragile.status == "awaiting_confirmation"
         assert res_fragile.task_id is not None
@@ -48,15 +50,13 @@ async def test_direct_tool_calling_enforces_safety_postcondition_and_no_blind_re
         res_cancel = await rrt.call_tool("task_control", {"action": "cancel", "task_id": res_fragile.task_id})
         assert res_cancel.ok is True
 
-        # 3. Direct pick_object on empty grasp -> PostConditionVerifier fails it AND dispatch_count == 1!
+        # 3. Direct pick on empty grasp -> PostConditionVerifier fails it AND dispatch_count == 1!
         robot = rrt.robot
         assert isinstance(robot, MockRobotAdapter)
-        pick_skill = rrt.skills.get("sim.pick_object")
-        assert pick_skill is not None
         pick_skill.reset_dispatch_count()
 
         robot.inject_empty_grasp("pen_1", enabled=True)
-        res_empty = await rrt.call_tool("pick_object", {"object_id": "pen_1", "wait": True})
+        res_empty = await rrt.call_tool("test_pick_object", {"object_id": "pen_1", "wait": True})
         assert res_empty.ok is False
         assert res_empty.status == "failed"
         assert pick_skill.dispatch_count == 1
@@ -119,17 +119,18 @@ async def test_skill_manager_progressive_disclosure_path_safety_and_workflow(tmp
     try:
         catalog = rrt.skill_manager.get_catalog()
         names = {c.name for c in catalog}
-        assert {"pick-and-place", "tidy-desk", "desk-inspection"}.issubset(names)
+        assert {"desk-inspection", "voice-control-demo", "b601-emotion"}.issubset(names)
+        assert {"pick-and-place", "tidy-desk"}.isdisjoint(names)
 
         # Progressive load full SKILL.md
-        tidy = rrt.skill_manager.load_skill("tidy-desk")
-        assert tidy is not None
-        assert tidy.workflow is not None
-        assert "SKILL.md" in tidy.body or "tidy" in tidy.description.lower() or len(tidy.body) > 20
+        demo = rrt.skill_manager.load_skill("voice-control-demo")
+        assert demo is not None
+        assert demo.workflow is not None
+        assert len(demo.body) > 20
 
         # Path traversal MUST be rejected
         with pytest.raises(ValueError, match="traversal|denied|outside"):
-            rrt.skill_manager.read_resource("tidy-desk", "../../../etc/passwd")
+            rrt.skill_manager.read_resource("voice-control-demo", "../../../etc/passwd")
 
         # Save a custom SKILL.md into isolated tmp data/skills/custom/
         saved = rrt.skill_manager.save_doc_skill(
@@ -168,7 +169,7 @@ async def test_skill_manager_progressive_disclosure_path_safety_and_workflow(tmp
 
         # Built-in SKILL.md cannot be deleted
         with pytest.raises(ValueError):
-            rrt.skill_manager.delete_doc_skill("tidy-desk")
+            rrt.skill_manager.delete_doc_skill("desk-inspection")
     finally:
         await rrt.stop()
 
@@ -194,13 +195,14 @@ async def test_reference_resolver_and_replace_remaining_plan_optimistic_lock(tmp
     rrt = _make_runtime(tmp_path)
     await rrt.start()
     try:
+        register_test_manipulation_skills(rrt)
         plan = TaskPlan(
             goal="定位并移动到积木上方",
             steps=[
                 PlanStep(
                     step_id="s1",
                     title="定位积木",
-                    skill_id="sim.locate_object",
+                    skill_id="test.locate_object",
                     params={"target": "block_1", "refresh_vision": True},
                     save_as="blk",
                 ),
@@ -230,7 +232,7 @@ async def test_reference_resolver_and_replace_remaining_plan_optimistic_lock(tmp
                 PlanStep(
                     step_id="p1",
                     title="夹水杯",
-                    skill_id="sim.pick_object",
+                    skill_id="test.pick_object",
                     params={"object_id": "cup_1"},
                 )
             ],

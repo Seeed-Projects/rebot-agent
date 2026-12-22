@@ -303,7 +303,8 @@ class _Backend:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("simulation", "enabled", "tool_name", "canonical"), [
-    (True, True, "pick_object", "sim.pick_object"),
+    (True, False, "grasp_wrist_rgb", None),
+    (True, True, "grasp_wrist_rgb", "manipulation.grasp_wrist_rgb"),
     (False, False, "grasp_wrist_rgb", None),
     (False, True, "grasp_wrist_rgb", "manipulation.grasp_wrist_rgb"),
 ])
@@ -318,7 +319,8 @@ async def test_runtime_registration(config, tmp_path, simulation, enabled, tool_
     try:
         entry = runtime.tool_registry.get(tool_name)
         assert (entry.spec.canonical_id if entry else None) == canonical
-        if not simulation and enabled:
+        assert runtime.tool_registry.get("pick_object") is None
+        if enabled:
             assert isinstance(runtime.grasp_backends.get("student6d"), Student6DGraspRunner)
             assert entry.spec.required_hardware == ["arm", "gripper", "wrist_camera", "rgb_camera"]
         else:
@@ -335,7 +337,6 @@ async def test_plan_and_tool_runtime(config, tmp_path, monkeypatch):
     await runtime.start()
     try:
         assert isinstance(runtime.robot, MockRobotAdapter)
-        runtime.skills.unregister("sim.pick_object")
         backends = GraspBackendRegistry()
         backend = _Backend()
         backends.register(backend)
@@ -545,9 +546,6 @@ async def test_single_grasp_dialogue_without_place_or_calibration(config, tmp_pa
     try:
         assert isinstance(rt.robot, MockRobotAdapter)
         assert not rt.skill_manager.load_skill("grasp-wrist-rgb").available
-        rt.skills.unregister("sim.pick_object")
-        rt.skills.unregister("sim.place_object")
-        rt.skills.unregister("sim.locate_object")
         rt.world.set_calibration(valid=False)
         backend = _Backend()
         rt.grasp_backends.register(backend)
@@ -828,7 +826,6 @@ async def test_visual_rejection_and_receipt_is_not_proof(config, tmp_path, monke
     runtime = RobotRuntime(config, root_dir=tmp_path)
     await runtime.start()
     try:
-        runtime.skills.unregister("sim.pick_object")
         backends = GraspBackendRegistry()
         backend = _Backend()
         backends.register(backend)

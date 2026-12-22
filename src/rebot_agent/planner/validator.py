@@ -240,23 +240,14 @@ class PlanValidator:
             req_hw = manifest.effective_required_hardware()
             cal_caps = ("camera_calibrated", "eye_in_hand_calibrated", "eye_to_hand_calibrated")
             requires_any_cal = any(c in req_hw for c in cal_caps)
-            if requires_any_cal or step.skill_id in (
-                "sim.pick_object",
-                "vision.inspect",
-                "sim.locate_object",
-            ):
-                if requires_any_cal or (
-                    world.hardware_profile is None
-                    or "camera" in world.hardware_profile.installed_capabilities
-                ):
-                    if step.skill_id != "vision.inspect" or requires_any_cal:
-                        if "camera_calibrated" in req_hw or world.hardware_profile is None or step.skill_id in (
-                            "sim.pick_object",
-                            "sim.locate_object",
-                        ):
-                            needs_calibration = True
-                    elif world.hardware_profile is None:
+            if requires_any_cal:
+                if "camera_calibrated" in req_hw:
+                    if world.hardware_profile is None or "camera" in world.hardware_profile.installed_capabilities:
                         needs_calibration = True
+                else:
+                    needs_calibration = True
+            elif step.skill_id == "vision.inspect" and world.hardware_profile is None:
+                needs_calibration = True
 
             if world.hardware_profile is not None and req_hw:
                 avail_caps = set(world.hardware_profile.available_capabilities)
@@ -291,7 +282,7 @@ class PlanValidator:
             # High-risk / fragile confirmation checks
             if manifest.requires_confirmation or manifest.safety_level == SafetyLevel.HIGH_RISK or step.requires_confirmation:
                 confirm_reasons.append(f"步骤 '{step.title}' 涉及高风险操作 ({step.skill_id})")
-            if (step.skill_id == "sim.pick_object" or "grasp" in manifest.tags) and self._config.safety.require_confirmation_for_fragile:
+            if "grasp" in manifest.tags and self._config.safety.require_confirmation_for_fragile:
                 obj_q = str(step.params.get("object_id", ""))
                 obj = world.find_object(obj_q) if obj_q else None
                 if obj is not None and obj.fragile:

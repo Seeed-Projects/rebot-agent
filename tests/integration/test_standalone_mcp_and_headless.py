@@ -124,37 +124,36 @@ async def test_standalone_mcp_server_direct_tool_and_dag_and_auth(tmp_path: Path
             "plan_execute",
             {
                 "action": "submit",
-                "goal": "定位并移动积木到左侧收纳区",
+                "goal": "扫描桌面并移动到观察位后回待机位",
                 "wait": True,
                 "steps": [
                     {
                         "step_id": "s1",
-                        "title": "定位积木",
-                        "skill_id": "sim.locate_object",
-                        "params": {"target": "block_1", "refresh_vision": True},
+                        "title": "扫描桌面",
+                        "skill_id": "vision.inspect",
+                        "params": {},
+                        "expected_postconditions": ["world.objects_fresh"],
                     },
                     {
                         "step_id": "s2",
-                        "title": "夹取积木",
-                        "skill_id": "sim.pick_object",
-                        "params": {"object_id": "block_1"},
+                        "title": "移动到目标位姿",
+                        "skill_id": "arm.control",
+                        "params": {"action": "move_to_pose", "x": 0.34, "y": 0.12, "z": 0.22},
                         "depends_on": ["s1"],
-                        "expected_postconditions": ["holding_object"],
                     },
                     {
                         "step_id": "s3",
-                        "title": "放置积木",
-                        "skill_id": "sim.place_object",
-                        "params": {"object_id": "block_1", "target_zone": "left_storage"},
+                        "title": "回待机位",
+                        "skill_id": "arm.control",
+                        "params": {"action": "home"},
                         "depends_on": ["s2"],
-                        "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
+                        "expected_postconditions": ["arm_homed"],
                     },
                 ],
             },
         )
         assert plan_res["ok"] is True
         assert plan_res["status"] == "success"
-        assert rrt.world.snapshot().objects["block_1"].zone == "left_storage"
 
         # 5. Revoke token -> subsequent MCP request is immediately rejected
         assert mcp_srv.tokens.revoke_external_token(rec["token_id"]) is True
@@ -215,7 +214,7 @@ async def test_decoupled_gateway_cli_and_voice_channel_without_web_frontend(tmp_
         assert "SAFE_IDLE" in res_state.reply
 
         res_plan = await cli.execute_command(
-            "把桌上的积木放到左侧收纳区",
+            "巡检桌面",
             auto_confirm=True,
             wait_for_completion=True,
             stream_to_stdout=False,
@@ -223,7 +222,7 @@ async def test_decoupled_gateway_cli_and_voice_channel_without_web_frontend(tmp_
         assert res_plan.control_mode == "plan_and_execute"
         assert res_plan.task is not None
         assert res_plan.task["state"] == "SUCCEEDED"
-        assert rrt.world.snapshot().objects["block_1"].zone == "left_storage"
+        assert len(res_plan.task.get("steps") or []) == 3
 
         # Slash command /context works over remote Gateway HTTP
         should_exit, ctx_json = await cli.handle_slash_command("/context 检查状态")

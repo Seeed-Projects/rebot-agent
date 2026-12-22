@@ -23,5 +23,5 @@ provider = Provider(
     "manipulation.grasp_wrist_rgb",
     "grasp_wrist_rgb",
     register,
-    enabled=lambda ctx: not ctx.simulation and ctx.runtime.config.grasp.is_wrist_rgb_enabled(),
+    enabled=lambda ctx: ctx.runtime.config.grasp.is_wrist_rgb_enabled(),
 )

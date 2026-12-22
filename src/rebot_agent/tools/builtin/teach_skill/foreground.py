@@ -111,7 +111,7 @@ class Toolset(AbstractToolset[Any]):
                 },
                 "tool_name": {
                     "type": "string",
-                    "description": "[begin_tool_step/insert_tool_step] Tool/Skill 名（如 'pick_object'）。",
+                    "description": "[begin_tool_step/insert_tool_step] Tool/Skill 名（如 'grasp_wrist_rgb'）。",
                 },
                 "tool_params": {
                     "type": "object",

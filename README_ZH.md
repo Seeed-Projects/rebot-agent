@@ -140,6 +140,20 @@ uv run rebot-agent voice-channel --agent-url http://127.0.0.1:8002
 uv run rebot-agent chat --gateway-url http://127.0.0.1:8002
 ```
 
+### 方式 D：无实机 MuJoCo B601-DM 物理仿真调试（可选 `--extra sim`，真机部署零依赖）
+
+当本机没有真实 B601 机械臂与 USB 摄像头时，可将 MuJoCo 作为**独立仿真进程**启动，通过 Web 控制台（`:8000`）、VLM 与全套实机同款 Tool/Skill 进行端到端测试；部署到真机时无需安装 `mujoco`。
+
+```bash
+# 终端 1 — 安装并启动独立 MuJoCo B601-DM 3D 物理仿真窗口 + 多相机监控页 (http://127.0.0.1:8765)
+uv run --extra sim rebot-agent sim-mujoco
+# 无显示器服务器可加 --headless（仅 EGL 离屏渲染 + 浏览器监控页）：
+# uv run --extra sim rebot-agent sim-mujoco --headless
+
+# 终端 2 — 启动完整 ReBot Agent 框架 + Web 控制台 (http://localhost:8000，主进程零 mujoco 依赖)
+uv run rebot-agent serve --config configs/sim_mujoco_b601_dm.yaml
+```
+
 ### 常见问题：清理占用串口 / 端口的残留 `rebot-agent` 旧进程
 
 如果之前用 `Ctrl+Z` 挂起（而非 `Ctrl+C` 正常退出）了 `rebot-agent`，残留的挂起进程（状态为 `T`/`Tl`）会继续占住旧的 `/dev/ttyACM*` 串口句柄或 `8000`/`8001` 端口，导致设备号漂移（如 `/dev/ttyACM0` → `/dev/ttyACM2`）或重连机械臂通信失败。
@@ -167,7 +181,8 @@ kill -9 <PID1> <PID2> ...
 
 | 配置文件 | 说明 |
 |---|---|
-| `configs/default.yaml` | 默认桌面仿真配置（开箱即用、无需 API Key，含 `hardware.peripherals` 与 `mcp.tool_visibility_policy: hide_not_installed`） |
+| `configs/default.yaml` | 默认轻量模拟配置（开箱即用、无需 API Key，含 `hardware.peripherals` 与 `mcp.tool_visibility_policy: hide_not_installed`） |
+| `configs/sim_mujoco_b601_dm.yaml` | **MuJoCo B601-DM 独立进程物理仿真配置**（对接 `rebot-agent sim-mujoco` HTTP 桥接与腕部/俯视/第三人称仿真相机，主进程零 `mujoco` 依赖） |
 | `configs/workspace_desk.yaml` | 办公桌面物理尺寸、安全工作空间、禁区与互不重叠功能分区 |
 | `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM（24V 达妙电机，1.5kg 额定负载），PC 端启用 Student6D ONNX 腕部 RGB 单目标抓取，无需手眼标定文件 |
 | `configs/hardware_b601_rs.yaml` | Seeed reBot Arm B601-RS（48V 灵足电机，2.5kg 额定负载） |

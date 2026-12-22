@@ -24,6 +24,7 @@ from rebot_agent.calibration.charuco import (
     generate_printable_charuco_png,
 )
 from rebot_agent.calibration.models import (
+    MUJOCO_SOURCE_TYPES,
     SIMULATION_SOURCE_TYPES,
     ArucoDictionaryName,
     CalibrationBundle,
@@ -152,7 +153,31 @@ class CalibrationService:
             data_dir = self._root_dir / data_dir
         self._storage = CalibrationStorage(data_dir / "calibrations")
         saved_cam_cfg = self._storage.load_camera_config()
-        if saved_cam_cfg is None:
+        default_src_raw = str((config.hardware.transport or {}).get("default_camera_source") or "").strip().lower()
+        default_mujoco_src: StereoCameraSourceType | None = None
+        if default_src_raw:
+            try:
+                cand = StereoCameraSourceType(default_src_raw)
+                if cand in MUJOCO_SOURCE_TYPES:
+                    default_mujoco_src = cand
+            except ValueError:
+                default_mujoco_src = None
+
+        if default_mujoco_src is not None:
+            if saved_cam_cfg is None or saved_cam_cfg.source_type not in MUJOCO_SOURCE_TYPES:
+                saved_cam_cfg = CameraStreamConfig(
+                    camera_mode=CameraMode.MONOCULAR,
+                    source_type=default_mujoco_src,
+                )
+        elif not robot.is_simulation and saved_cam_cfg is not None and saved_cam_cfg.source_type in MUJOCO_SOURCE_TYPES:
+            # Switching back from MuJoCo sim to physical hardware: restore USB monocular camera
+            saved_cam_cfg = CameraStreamConfig(
+                camera_mode=CameraMode.MONOCULAR,
+                source_type=StereoCameraSourceType.USB_MONO,
+                left_device=0,
+                right_device=1,
+            )
+        elif saved_cam_cfg is None:
             if not robot.is_simulation:
                 # Real hardware defaults to monocular USB camera instead of synthetic mock ChArUco
                 saved_cam_cfg = CameraStreamConfig(

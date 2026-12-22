@@ -246,7 +246,7 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
 
     @staticmethod
     def _effective_velocity_cap(ctx: SkillContext, effective_speed_scale: float) -> float | None:
-        if ctx.robot.is_simulation:
+        if not ctx.robot.uses_realtime_dynamics:
             return None
         eff_fn = getattr(ctx.robot, "_effective_joint_vel", None)
         if callable(eff_fn):
@@ -671,7 +671,7 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
                             q_max=q_hi,
                             workspace_bounds=getattr(ws_cfg, "safe_workspace_bounds", None),
                             keep_out_zones=getattr(ws_cfg, "keep_out_zones", ()),
-                            enforce_workspace=not ctx.robot.is_simulation,
+                            enforce_workspace=ctx.robot.uses_realtime_dynamics,
                         )
                         if not warp_res.ok:
                             return fail(SkillErrorCode.SAFETY_BLOCKED, warp_res.reason)
@@ -752,7 +752,7 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
                             first_motion_at = res.first_motion_at
                         frames_executed += 1
 
-                        if not ctx.robot.is_simulation:
+                        if ctx.robot.uses_realtime_dynamics:
                             eff_vlim = self._effective_velocity_cap(ctx, verdict.effective_speed_scale)
                             target_dt = compute_replay_frame_dt(
                                 q_prev,

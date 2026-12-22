@@ -139,7 +139,7 @@ class _TrackerWorker(threading.Thread):
 def _b601_dm_profile(app: AppConfig) -> dict[str, Any]:
     """Use the adapter's URDF joint coordinates and linear jaw travel, without a calibration file."""
     hw, ws = app.hardware, app.workspace
-    if hw.adapter != "rebot_b601_dm" or hw.arm_limits.dof != 6:
+    if hw.adapter not in ("rebot_b601_dm", "mujoco_b601_dm") or hw.arm_limits.dof != 6:
         raise ValueError("A Student6D profile_path is required outside B601-DM")
     if ws.frame_id != "base_link" or ws.unit != "m":
         raise ValueError("B601-DM grasp workspace must be in base_link metres")

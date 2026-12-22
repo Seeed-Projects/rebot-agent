@@ -12,7 +12,7 @@ status: active
 
 # 腕部单目视觉抓取（Eye-in-Hand 免标定）
 
-- 仅用于实机 `manipulation.grasp_wrist_rgb`。单独夹取可直接调用 `grasp_wrist_rgb`，无需 `locate_object`、`place_object` 或相机手眼标定。未提供放置工具时，不要把取放请求拆成单独抓取。
+- 对应工具 `manipulation.grasp_wrist_rgb`（实体 B601 与 MuJoCo 仿真统一适用）。单独夹取可直接调用 `grasp_wrist_rgb`，无需相机手眼标定。未提供放置工具时，不要把取放请求拆成单独抓取。
 - 适用边界：仅装配腕部单目 RGB 摄像头，或双相机场景中桌面 RGB-D 尚未完成手眼标定/临时离线/目标被俯视遮挡时使用。若已标定的 `grasp-rgbd` 可用且标记为 `[默认首选]`，除非用户明确指定用腕部单目或遇到上述限制，优先使用 `grasp-rgbd`。
 - PC + B601-DM 可用 `configs/hardware_b601_dm.yaml`。无需相机到基座的外参或额外的编码器、桌面高度文件，使用已有的 URDF、夹爪行程、关节限位及工作区。目标须在腕部画面内。
 - 确认夹爪为空、工作区安全。易碎、盛液或重物须先确认。

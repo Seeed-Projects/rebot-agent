@@ -1,0 +1,275 @@
+<mujoco model="b601_dm_desk">
+  <compiler angle="radian" coordinate="local" eulerseq="xyz" meshdir="../../third_party/reBotArm_control_py/urdf/DM/meshes" autolimits="true"/>
+  <option timestep="0.002" gravity="0 0 -9.81" iterations="80" noslip_iterations="15" integrator="implicitfast"/>
+
+  <visual>
+    <headlight diffuse="0.32 0.32 0.32" ambient="0.16 0.16 0.16" specular="0.15 0.15 0.15"/>
+    <rgba haze="0.12 0.16 0.20 1"/>
+    <global azimuth="135" elevation="-24" offwidth="1280" offheight="720"/>
+  </visual>
+
+  <default>
+    <joint damping="1.2" armature="0.02" limited="true"/>
+    <default class="visual">
+      <geom group="2" contype="0" conaffinity="0" density="0" mass="0"/>
+    </default>
+    <default class="collision">
+      <geom group="3" contype="1" conaffinity="1" condim="6" friction="1.4 0.05 0.01" solref="0.004 1" solimp="0.96 0.99 0.001" rgba="0.25 0.70 0.40 0.45"/>
+    </default>
+  </default>
+
+  <asset>
+    <mesh name="base_link_hardware_black_mesh" file="visual/colored_base_link_hardware_black.stl"/>
+    <mesh name="base_link_matte_black_mesh" file="visual/colored_base_link_matte_black.stl"/>
+    <mesh name="base_link_silver_trim_mesh" file="visual/colored_base_link_silver_trim.stl"/>
+
+    <mesh name="link1_anodized_grey_mesh" file="visual/colored_link1_anodized_grey.stl"/>
+    <mesh name="link1_hardware_black_mesh" file="visual/colored_link1_hardware_black.stl"/>
+    <mesh name="link1_matte_black_mesh" file="visual/colored_link1_matte_black.stl"/>
+
+    <mesh name="link2_anodized_grey_mesh" file="visual/colored_link2_anodized_grey.stl"/>
+    <mesh name="link2_hardware_black_mesh" file="visual/colored_link2_hardware_black.stl"/>
+    <mesh name="link2_matte_black_mesh" file="visual/colored_link2_matte_black.stl"/>
+    <mesh name="link2_seeed_yellow_mesh" file="visual/colored_link2_seeed_yellow.stl"/>
+
+    <mesh name="link3_anodized_grey_mesh" file="visual/colored_link3_anodized_grey.stl"/>
+    <mesh name="link3_hardware_black_mesh" file="visual/colored_link3_hardware_black.stl"/>
+    <mesh name="link3_matte_black_mesh" file="visual/colored_link3_matte_black.stl"/>
+    <mesh name="link3_seeed_yellow_mesh" file="visual/colored_link3_seeed_yellow.stl"/>
+
+    <mesh name="link4_anodized_grey_mesh" file="visual/colored_link4_anodized_grey.stl"/>
+    <mesh name="link4_hardware_black_mesh" file="visual/colored_link4_hardware_black.stl"/>
+    <mesh name="link4_matte_black_mesh" file="visual/colored_link4_matte_black.stl"/>
+    <mesh name="link4_seeed_yellow_mesh" file="visual/colored_link4_seeed_yellow.stl"/>
+
+    <mesh name="link5_anodized_grey_mesh" file="visual/colored_link5_anodized_grey.stl"/>
+    <mesh name="link5_hardware_black_mesh" file="visual/colored_link5_hardware_black.stl"/>
+    <mesh name="link5_matte_black_mesh" file="visual/colored_link5_matte_black.stl"/>
+
+    <mesh name="link6_hardware_black_mesh" file="visual/colored_link6_hardware_black.stl"/>
+    <mesh name="link6_matte_black_mesh" file="visual/colored_link6_matte_black.stl"/>
+
+    <mesh name="gripper_base_hardware_black_mesh" file="visual/colored_gripper_base_hardware_black.stl"/>
+    <mesh name="gripper_base_metal_mesh" file="visual/colored_gripper_base_metal.stl"/>
+    <mesh name="gripper_base_seeed_yellow_mesh" file="visual/colored_gripper_base_seeed_yellow.stl"/>
+    <mesh name="finger_left_body_mesh" file="visual/colored_left_finger_finger_black.stl"/>
+    <mesh name="finger_left_carriage_mesh" file="shared/colored_left_finger_carriage_grey.stl"/>
+    <mesh name="finger_left_travel_stop_mesh" file="shared/colored_left_finger_travel_stop_yellow.stl"/>
+    <mesh name="finger_left_crossed_rack_mesh" file="visual/colored_left_finger_rack_metal.stl"/>
+    <mesh name="finger_right_body_mesh" file="visual/colored_right_finger_finger_black.stl"/>
+    <mesh name="finger_right_carriage_mesh" file="shared/colored_right_finger_carriage_grey.stl"/>
+    <mesh name="finger_right_travel_stop_mesh" file="shared/colored_right_finger_travel_stop_yellow.stl"/>
+    <mesh name="finger_right_crossed_rack_mesh" file="visual/colored_right_finger_rack_metal.stl"/>
+
+    <mesh name="gripper_base_collision_mesh" file="collision/gripper_base.stl"/>
+    <mesh name="finger_left_front_collision_mesh" file="mujoco_collision/left_finger_front.stl"/>
+    <mesh name="finger_left_mid_collision_mesh" file="mujoco_collision/left_finger_mid.stl"/>
+    <mesh name="finger_left_rear_collision_mesh" file="mujoco_collision/left_finger_rear.stl"/>
+    <mesh name="finger_right_front_collision_mesh" file="mujoco_collision/right_finger_front.stl"/>
+    <mesh name="finger_right_mid_collision_mesh" file="mujoco_collision/right_finger_mid.stl"/>
+    <mesh name="finger_right_rear_collision_mesh" file="mujoco_collision/right_finger_rear.stl"/>
+    <mesh name="wrist_camera_bracket_v2_mesh" file="../../../../../assets/mujoco/meshes/wrist_camera_bracket_v2.stl"/>
+
+    <material name="anodized_grey_mat" rgba="0.62 0.65 0.67 1" specular="0.70" shininess="0.88" metallic="0.82" roughness="0.22"/>
+    <material name="hardware_black_mat" rgba="0.10 0.11 0.12 1" specular="0.50" shininess="0.72" metallic="0.75" roughness="0.25"/>
+    <material name="matte_black_mat" rgba="0.15 0.16 0.18 1" specular="0.35" shininess="0.45" metallic="0.35" roughness="0.52"/>
+    <material name="seeed_yellow_mat" rgba="0.93 0.78 0.10 1" specular="0.24" shininess="0.30" metallic="0.15" roughness="0.35"/>
+    <material name="silver_trim_mat" rgba="0.76 0.79 0.81 1" specular="0.72" shininess="0.90" metallic="0.88" roughness="0.18"/>
+    <material name="gripper_finger_black_mat" rgba="0.14 0.15 0.16 1" specular="0.38" shininess="0.45" metallic="0.30" roughness="0.48"/>
+    <material name="gripper_carriage_grey_mat" rgba="0.34 0.37 0.39 1" specular="0.35" shininess="0.38" metallic="0.55" roughness="0.38"/>
+    <material name="gripper_rack_metal_mat" rgba="0.72 0.75 0.78 1" specular="0.72" shininess="0.88" metallic="0.86" roughness="0.20"/>
+    <material name="camera_body_mat" rgba="0.08 0.09 0.10 1" specular="0.22" shininess="0.28" metallic="0.05" roughness="0.62"/>
+    <material name="camera_pcb_mat" rgba="0.06 0.18 0.10 1" specular="0.30" shininess="0.40" metallic="0.15" roughness="0.45"/>
+    <material name="camera_lens_mat" rgba="0.04 0.22 0.38 1" specular="0.9" shininess="0.9"/>
+
+    <texture name="sky_tex" type="skybox" builtin="gradient" rgb1="0.35 0.45 0.58" rgb2="0.08 0.10 0.14" width="256" height="256"/>
+    <texture name="desk_wood_tex" type="2d" builtin="checker" rgb1="0.62 0.56 0.48" rgb2="0.58 0.52 0.44" width="512" height="512"/>
+    <material name="desk_mat" texture="desk_wood_tex" texrepeat="10 6" texuniform="true" specular="0.12" roughness="0.72"/>
+    <texture name="floor_tex" type="2d" builtin="checker" rgb1="0.22 0.26 0.31" rgb2="0.16 0.20 0.24" width="256" height="256"/>
+    <material name="floor_mat" texture="floor_tex" texrepeat="12 12" texuniform="true"/>
+
+    <material name="zone_storage_mat" rgba="0.24 0.56 0.85 0.42"/>
+    <material name="zone_stationery_mat" rgba="0.22 0.66 0.48 0.42"/>
+    <material name="zone_drink_mat" rgba="0.86 0.58 0.20 0.42"/>
+    <material name="zone_center_mat" rgba="0.48 0.52 0.58 0.25"/>
+
+    <material name="obj_blue_mat" rgba="0.12 0.48 0.92 1" specular="0.35" roughness="0.38"/>
+    <material name="obj_red_mat" rgba="0.90 0.20 0.16 1" specular="0.35" roughness="0.38"/>
+    <material name="obj_cup_mat" rgba="0.95 0.80 0.16 1" specular="0.55" roughness="0.22"/>
+    <material name="obj_pen_mat" rgba="0.12 0.14 0.18 1" specular="0.45" roughness="0.30"/>
+    <material name="obj_green_mat" rgba="0.16 0.72 0.42 1" specular="0.35" roughness="0.38"/>
+  </asset>
+
+  <worldbody>
+    <light name="key_light" pos="0.45 -0.55 1.45" dir="-0.25 0.35 -1" diffuse="0.58 0.57 0.54" specular="0.20 0.20 0.20" directional="true"/>
+    <light name="fill_light" pos="0.20 0.70 1.20" dir="0.10 -0.45 -1" diffuse="0.22 0.24 0.28" specular="0.04 0.04 0.04" directional="true"/>
+
+    <!-- Fixed overhead desk camera & third-person observer camera -->
+    <camera name="overhead_rgb" mode="fixed" pos="0.33 0.0 0.86" xyaxes="0 -1 0 1 0 0" fovy="54"/>
+    <camera name="third_person" mode="fixed" pos="0.94 -0.78 0.66" xyaxes="0.64 0.77 0 -0.35 0.29 0.89" fovy="48"/>
+
+    <!-- Ground plane below desk -->
+    <geom name="floor" type="plane" pos="0 0 -0.72" size="2.0 2.0 0.02" material="floor_mat" contype="0" conaffinity="0"/>
+
+    <!-- Office desk aligned 1:1 with configs/workspace_desk.yaml (top surface at z = 0.000m) -->
+    <body name="office_desk" pos="0.295 0.0 -0.015">
+      <geom name="desk_top_visual" class="visual" type="box" size="0.375 0.600 0.015" material="desk_mat"/>
+      <geom name="desk_top_col" class="collision" type="box" size="0.375 0.600 0.015" friction="1.4 0.06 0.01" rgba="0.40 0.42 0.45 0.35"/>
+      <!-- Desk zone markers aligned to workspace_desk.yaml (in base_link: left_storage, stationery_zone, drink_zone, work_center) -->
+      <geom name="zone_left_storage" class="visual" type="box" pos="0.055 0.300 0.0156" size="0.110 0.080 0.0005" material="zone_storage_mat"/>
+      <geom name="zone_stationery" class="visual" type="box" pos="0.145 0.110 0.0156" size="0.060 0.090 0.0005" material="zone_stationery_mat"/>
+      <geom name="zone_drink" class="visual" type="box" pos="0.055 -0.270 0.0156" size="0.110 0.110 0.0005" material="zone_drink_mat"/>
+      <geom name="zone_work_center" class="visual" type="box" pos="0.020 0.000 0.0156" size="0.055 0.140 0.0005" material="zone_center_mat"/>
+    </body>
+
+    <!-- Graspable desktop objects (aligned to workspace_desk.yaml & recognizable by VLM/YOLO/FastSAM) -->
+    <body name="block_1" pos="0.31 0.08 0.021">
+      <freejoint name="block_1_joint"/>
+      <geom name="block_1_visual" class="visual" type="box" size="0.020 0.020 0.020" material="obj_blue_mat"/>
+      <geom name="block_1_col" class="collision" type="box" size="0.020 0.020 0.020" mass="0.065" friction="1.8 0.06 0.01"/>
+    </body>
+
+    <body name="red_cube" pos="0.34 -0.05 0.023">
+      <freejoint name="red_cube_joint"/>
+      <geom name="red_cube_visual" class="visual" type="box" size="0.022 0.022 0.022" material="obj_red_mat"/>
+      <geom name="red_cube_col" class="collision" type="box" size="0.022 0.022 0.022" mass="0.070" friction="1.8 0.06 0.01"/>
+    </body>
+
+    <body name="cup_1" pos="0.33 -0.14 0.041">
+      <freejoint name="cup_1_joint"/>
+      <geom name="cup_1_visual" class="visual" type="cylinder" size="0.026 0.040" material="obj_cup_mat"/>
+      <geom name="cup_1_col" class="collision" type="cylinder" size="0.026 0.040" mass="0.140" friction="1.6 0.05 0.01"/>
+    </body>
+
+    <body name="pen_1" pos="0.29 0.16 0.010">
+      <freejoint name="pen_1_joint"/>
+      <geom name="pen_1_visual" class="visual" type="capsule" fromto="-0.055 0 0 0.055 0 0" size="0.008" material="obj_pen_mat"/>
+      <geom name="pen_1_col" class="collision" type="capsule" fromto="-0.055 0 0 0.055 0 0" size="0.008" mass="0.025" friction="1.5 0.05 0.02"/>
+    </body>
+
+    <body name="green_cylinder" pos="0.41 0.02 0.031">
+      <freejoint name="green_cylinder_joint"/>
+      <geom name="green_cylinder_visual" class="visual" type="cylinder" size="0.020 0.030" material="obj_green_mat"/>
+      <geom name="green_cylinder_col" class="collision" type="cylinder" size="0.020 0.030" mass="0.055" friction="1.8 0.06 0.01"/>
+    </body>
+
+    <!-- Seeed Studio reBot Arm B601-DM (6-DOF + parallel gripper + wrist camera) -->
+    <body name="base_link" pos="0 0 0">
+      <inertial pos="-0.000007849 -0.0000011531 0.029841" mass="0.8366" diaginertia="0.00133040 0.00213119 0.00275877"/>
+      <geom name="base_link_hardware_black_visual" class="visual" type="mesh" mesh="base_link_hardware_black_mesh" material="hardware_black_mat"/>
+      <geom name="base_link_matte_black_visual" class="visual" type="mesh" mesh="base_link_matte_black_mesh" material="matte_black_mat"/>
+      <geom name="base_link_silver_trim_visual" class="visual" type="mesh" mesh="base_link_silver_trim_mesh" material="silver_trim_mat"/>
+
+      <body name="link1" pos="-0.00008416 0 0.08465">
+        <joint name="joint1" type="hinge" axis="0 0 1" range="-2.8 2.8" damping="0.45" armature="0.03"/>
+        <inertial pos="0.0001136146 -0.0006163195 0.0236476373" mass="0.1613" diaginertia="0.00025207 0.00015464 0.00023416"/>
+        <geom name="link1_anodized_grey_visual" class="visual" type="mesh" mesh="link1_anodized_grey_mesh" material="anodized_grey_mat"/>
+        <geom name="link1_hardware_black_visual" class="visual" type="mesh" mesh="link1_hardware_black_mesh" material="hardware_black_mat"/>
+        <geom name="link1_matte_black_visual" class="visual" type="mesh" mesh="link1_matte_black_mesh" material="matte_black_mat"/>
+
+        <body name="link2" pos="0.020084 0.031625 0.05555" quat="0.7071054825 -0.7071080799 0 0">
+          <joint name="joint2" type="hinge" axis="0 0 -1" range="-3.14 0" damping="0.55" armature="0.04"/>
+          <inertial pos="-0.1322562231 -0.0030617036 -0.0308306967" mass="1.3266" diaginertia="0.00073374 0.01255987 0.01281387"/>
+          <geom name="link2_anodized_grey_visual" class="visual" type="mesh" mesh="link2_anodized_grey_mesh" material="anodized_grey_mat"/>
+          <geom name="link2_hardware_black_visual" class="visual" type="mesh" mesh="link2_hardware_black_mesh" material="hardware_black_mat"/>
+          <geom name="link2_matte_black_visual" class="visual" type="mesh" mesh="link2_matte_black_mesh" material="matte_black_mat"/>
+          <geom name="link2_seeed_yellow_visual" class="visual" type="mesh" mesh="link2_seeed_yellow_mesh" material="seeed_yellow_mat"/>
+
+          <body name="link3" pos="-0.264 0 0">
+            <joint name="joint3" type="hinge" axis="0 0 1" range="-3.14 0" damping="0.45" armature="0.03"/>
+            <inertial pos="0.1210400358 -0.0536211077 -0.0310137855" mass="0.8353" diaginertia="0.00046807 0.00632695 0.00648221"/>
+            <geom name="link3_anodized_grey_visual" class="visual" type="mesh" mesh="link3_anodized_grey_mesh" material="anodized_grey_mat"/>
+            <geom name="link3_hardware_black_visual" class="visual" type="mesh" mesh="link3_hardware_black_mesh" material="hardware_black_mat"/>
+            <geom name="link3_matte_black_visual" class="visual" type="mesh" mesh="link3_matte_black_mesh" material="matte_black_mat"/>
+            <geom name="link3_seeed_yellow_visual" class="visual" type="mesh" mesh="link3_seeed_yellow_mesh" material="seeed_yellow_mat"/>
+
+            <body name="link4" pos="0.2426 -0.054 -0.001625">
+              <joint name="joint4" type="hinge" axis="0 0 1" range="-1.87 1.57" damping="0.22" armature="0.02"/>
+              <inertial pos="0.0608200956 -0.0511711907 -0.0302994586" mass="0.52" diaginertia="0.00045986 0.00075258 0.00066742"/>
+              <geom name="link4_anodized_grey_visual" class="visual" type="mesh" mesh="link4_anodized_grey_mesh" material="anodized_grey_mat"/>
+              <geom name="link4_hardware_black_visual" class="visual" type="mesh" mesh="link4_hardware_black_mesh" material="hardware_black_mat"/>
+              <geom name="link4_matte_black_visual" class="visual" type="mesh" mesh="link4_matte_black_mesh" material="matte_black_mat"/>
+              <geom name="link4_seeed_yellow_visual" class="visual" type="mesh" mesh="link4_seeed_yellow_mesh" material="matte_black_mat"/>
+
+              <body name="link5" pos="0.078308 -0.0375 -0.03" quat="0.7071054825 -0.7071080799 0 0">
+                <joint name="joint5" type="hinge" axis="0 0 1" range="-1.57 1.57" damping="0.18" armature="0.015"/>
+                <inertial pos="-0.0050280206 0.0000017387 0.0386233236" mass="0.383" diaginertia="0.00019772 0.00021737 0.00017191"/>
+                <geom name="link5_anodized_grey_visual" class="visual" type="mesh" mesh="link5_anodized_grey_mesh" material="anodized_grey_mat"/>
+                <geom name="link5_hardware_black_visual" class="visual" type="mesh" mesh="link5_hardware_black_mesh" material="hardware_black_mat"/>
+                <geom name="link5_matte_black_visual" class="visual" type="mesh" mesh="link5_matte_black_mesh" material="matte_black_mat"/>
+
+                <body name="link6" pos="0.028008 0 0.04" quat="0.7071054825 0 0.7071080799 0">
+                  <joint name="joint6" type="hinge" axis="0 0 1" range="-3.14 3.14" damping="0.15" armature="0.01"/>
+                  <inertial pos="0.0000037642 -0.0001009088 0.0253308606" mass="0.3663" diaginertia="0.00015554 0.00015554 0.00013966"/>
+                  <geom name="link6_hardware_black_visual" class="visual" type="mesh" mesh="link6_hardware_black_mesh" material="hardware_black_mat"/>
+                  <geom name="link6_matte_black_visual" class="visual" type="mesh" mesh="link6_matte_black_mesh" material="matte_black_mat"/>
+
+                  <body name="end_link" pos="0 0 0.15539" quat="0.0000327579 0.7071080791 -0.0000327581 0.7071054818">
+                    <inertial pos="-0.0737654296 -0.0000095081 0.0000070433" mass="0.50" diaginertia="0.00037354 0.00015830 0.00045353"/>
+                    <geom name="gripper_base_hardware_black_visual" class="visual" type="mesh" mesh="gripper_base_hardware_black_mesh" material="hardware_black_mat"/>
+                    <geom name="gripper_base_metal_visual" class="visual" type="mesh" mesh="gripper_base_metal_mesh" material="gripper_rack_metal_mat"/>
+                    <geom name="gripper_base_seeed_yellow_visual" class="visual" type="mesh" mesh="gripper_base_seeed_yellow_mesh" material="seeed_yellow_mat"/>
+                    <geom name="gripper_palm_collision" class="collision" type="mesh" mesh="gripper_base_collision_mesh" mass="0.02"/>
+
+                    <!-- Real Seeed 332000147 v2.0 FDM PLA wrist camera bracket (UVC32 mount, 55.54°/34.46° tilt) + UVC-32x32 camera -->
+                    <geom name="wrist_camera_bracket_visual" class="visual" type="mesh" mesh="wrist_camera_bracket_v2_mesh" pos="-0.11745 0 0.02310" quat="0.5 0.5 0.5 0.5" material="camera_body_mat"/>
+                    <geom name="wrist_camera_bracket_col" class="collision" type="box" pos="-0.122 0 0.095" quat="0.46592 0 0.88483 0" size="0.020 0.020 0.012" mass="0.045"/>
+                    <geom name="wrist_camera_pcb_visual" class="visual" type="box" pos="-0.1230 0 0.1070" quat="0.46592 0 0.88483 0" size="0.016 0.016 0.0008" material="camera_pcb_mat"/>
+                    <geom name="wrist_camera_barrel_visual" class="visual" type="cylinder" pos="-0.1160 0 0.1022" quat="0.46592 0 0.88483 0" size="0.0075 0.007" material="hardware_black_mat"/>
+                    <geom name="wrist_camera_lens_visual" class="visual" type="cylinder" pos="-0.1098 0 0.0979" quat="0.46592 0 0.88483 0" size="0.0055 0.0012" material="camera_lens_mat"/>
+                    <!-- Optical center just ahead of M12 glass; exact 34.46° downward tilt (Student6D WristCameraProjector) & 60° HFOV @ 4:3 -->
+                    <camera name="wrist_rgb" mode="fixed" pos="-0.107 0 0.096" xyaxes="0 -1 0 0.56583 0 0.82452" fovy="47"/>
+
+                    <site name="tcp" group="4" pos="0 0 0" size="0.006" rgba="0.95 0.30 0.20 0.45"/>
+
+                    <body name="finger_left_link" pos="0 0 0">
+                      <joint name="finger_left" type="slide" axis="0 1 0" range="0 0.042" damping="4.0" armature="0.005"/>
+                      <inertial pos="-0.032 0.015 0" mass="0.035" diaginertia="0.00001 0.00001 0.00001"/>
+                      <geom name="finger_left_body_visual" class="visual" type="mesh" mesh="finger_left_body_mesh" material="gripper_finger_black_mat"/>
+                      <geom name="finger_left_carriage_visual" class="visual" type="mesh" mesh="finger_left_carriage_mesh" material="gripper_carriage_grey_mat"/>
+                      <geom name="finger_left_travel_stop_visual" class="visual" type="mesh" mesh="finger_left_travel_stop_mesh" material="seeed_yellow_mat"/>
+                      <geom name="finger_left_crossed_rack_visual" class="visual" type="mesh" mesh="finger_left_crossed_rack_mesh" material="gripper_rack_metal_mat"/>
+                      <geom name="finger_left_front_collision" class="collision" type="mesh" mesh="finger_left_front_collision_mesh" mass="0.008" friction="2.2 0.08 0.02"/>
+                      <geom name="finger_left_mid_collision" class="collision" type="mesh" mesh="finger_left_mid_collision_mesh" mass="0.008" friction="2.2 0.08 0.02"/>
+                      <geom name="finger_left_rear_collision" class="collision" type="mesh" mesh="finger_left_rear_collision_mesh" mass="0.010" friction="2.2 0.08 0.02"/>
+                    </body>
+
+                    <body name="finger_right_link" pos="0 0 0">
+                      <joint name="finger_right" type="slide" axis="0 1 0" range="-0.042 0" damping="4.0" armature="0.005"/>
+                      <inertial pos="-0.032 -0.015 0" mass="0.035" diaginertia="0.00001 0.00001 0.00001"/>
+                      <geom name="finger_right_body_visual" class="visual" type="mesh" mesh="finger_right_body_mesh" material="gripper_finger_black_mat"/>
+                      <geom name="finger_right_carriage_visual" class="visual" type="mesh" mesh="finger_right_carriage_mesh" material="gripper_carriage_grey_mat"/>
+                      <geom name="finger_right_travel_stop_visual" class="visual" type="mesh" mesh="finger_right_travel_stop_mesh" material="seeed_yellow_mat"/>
+                      <geom name="finger_right_crossed_rack_visual" class="visual" type="mesh" mesh="finger_right_crossed_rack_mesh" material="gripper_rack_metal_mat"/>
+                      <geom name="finger_right_front_collision" class="collision" type="mesh" mesh="finger_right_front_collision_mesh" mass="0.008" friction="2.2 0.08 0.02"/>
+                      <geom name="finger_right_mid_collision" class="collision" type="mesh" mesh="finger_right_mid_collision_mesh" mass="0.008" friction="2.2 0.08 0.02"/>
+                      <geom name="finger_right_rear_collision" class="collision" type="mesh" mesh="finger_right_rear_collision_mesh" mass="0.010" friction="2.2 0.08 0.02"/>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <contact>
+    <exclude body1="finger_left_link" body2="finger_right_link"/>
+    <exclude body1="end_link" body2="finger_left_link"/>
+    <exclude body1="end_link" body2="finger_right_link"/>
+  </contact>
+
+  <actuator>
+    <!-- Torque motors matching B601-DM (J1-J3 DM-J4340P +-27Nm, J4-J6 DM-J4310 +-7Nm) driven by Python PD+gravity loop -->
+    <motor name="joint1_motor" joint="joint1" ctrlrange="-27 27" gear="1"/>
+    <motor name="joint2_motor" joint="joint2" ctrlrange="-27 27" gear="1"/>
+    <motor name="joint3_motor" joint="joint3" ctrlrange="-27 27" gear="1"/>
+    <motor name="joint4_motor" joint="joint4" ctrlrange="-7 7" gear="1"/>
+    <motor name="joint5_motor" joint="joint5" ctrlrange="-7 7" gear="1"/>
+    <motor name="joint6_motor" joint="joint6" ctrlrange="-7 7" gear="1"/>
+    <motor name="finger_left_motor" joint="finger_left" ctrlrange="-40 40" gear="1"/>
+    <motor name="finger_right_motor" joint="finger_right" ctrlrange="-40 40" gear="1"/>
+  </actuator>
+</mujoco>

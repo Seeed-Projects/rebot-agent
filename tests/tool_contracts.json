@@ -85,44 +85,6 @@
       true,
       "e10ba89d7ac6609d26b1fb0889be161c06ed467adecc524076ded3d766ac2c94"
     ],
-    "sim.locate_object": [
-      "locate_object",
-      "request_response",
-      "read_only",
-      "none",
-      [
-        "camera",
-        "camera_calibrated"
-      ],
-      true,
-      "55fd8075759c18d05c7897c26860c2cfc1f6ed01692ea3aafed95a53eb0b5f4a"
-    ],
-    "sim.pick_object": [
-      "pick_object",
-      "async_job",
-      "medium_risk",
-      "physical_state_change",
-      [
-        "arm",
-        "gripper",
-        "camera",
-        "camera_calibrated"
-      ],
-      true,
-      "868877cd85647d34587eb195896b561cadeb7303a8d45d3561bf690cc4256a07"
-    ],
-    "sim.place_object": [
-      "place_object",
-      "async_job",
-      "medium_risk",
-      "physical_state_change",
-      [
-        "arm",
-        "gripper"
-      ],
-      true,
-      "ac5f3daf124326f0b5ea250b65b0a7b03713be789d35a62348ffb568710885b0"
-    ],
     "runtime.skill_manage": [
       "skill_manage",
       "request_response",
@@ -170,7 +132,7 @@
         "arm"
       ],
       true,
-      "3571a7d8a4514f573c2efeffa014f6650eb8f4fe7c26edbf3964564a32934d8d"
+      "d069fd85c9ababb615c5833be38610c33d5efb959aebda6d12885f7dc18e9f8f"
     ],
     "tracking.nanotrack": [
       "track_visual_target",
@@ -397,7 +359,7 @@
         "arm"
       ],
       true,
-      "3571a7d8a4514f573c2efeffa014f6650eb8f4fe7c26edbf3964564a32934d8d"
+      "d069fd85c9ababb615c5833be38610c33d5efb959aebda6d12885f7dc18e9f8f"
     ],
     "tracking.nanotrack": [
       "track_visual_target",

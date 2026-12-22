@@ -264,7 +264,7 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
 
     @staticmethod
     def _effective_velocity_cap(ctx: SkillContext, effective_speed_scale: float) -> float | None:
-        if ctx.robot.is_simulation:
+        if not ctx.robot.uses_realtime_dynamics:
             return None
         eff_fn = getattr(ctx.robot, "_effective_joint_vel", None)
         if callable(eff_fn):
@@ -604,8 +604,8 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
                         first_motion_at = res.first_motion_at
                     frames_executed += 1
 
-                    # Real-hardware velocity-bounded pacing; zero artificial wall-clock sleep in simulation
-                    if not ctx.robot.is_simulation:
+                    # Real-time velocity-bounded pacing (real hardware & physics sims); zero sleep in unit-test mock
+                    if ctx.robot.uses_realtime_dynamics:
                         eff_vlim = self._effective_velocity_cap(ctx, verdict.effective_speed_scale)
                         target_dt = compute_frame_pacing_dt(
                             q_prev,

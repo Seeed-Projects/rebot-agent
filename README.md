@@ -140,6 +140,20 @@ uv run rebot-agent voice-channel --agent-url http://127.0.0.1:8002
 uv run rebot-agent chat --gateway-url http://127.0.0.1:8002
 ```
 
+### Mode D: Hardware-Free MuJoCo B601-DM Physics Simulation (Optional `--extra sim`, Zero Real-Robot Dependency)
+
+Test the full Web console (`:8000`), VLM vision inspection, IK control, and unified production tools/skills without a physical arm or camera. Real-robot deployments do **not** install or import `mujoco`.
+
+```bash
+# Terminal 1 — Launch standalone MuJoCo B601-DM 3D viewer + multi-camera monitor (http://127.0.0.1:8765)
+uv run --extra sim rebot-agent sim-mujoco
+# For headless servers (EGL offscreen rendering + browser monitor only):
+# uv run --extra sim rebot-agent sim-mujoco --headless
+
+# Terminal 2 — Launch full ReBot Agent framework + Web console (http://localhost:8000, zero mujoco import)
+uv run rebot-agent serve --config configs/sim_mujoco_b601_dm.yaml
+```
+
 ### Troubleshooting: Cleaning Up Stale / Suspended `rebot-agent` Processes
 
 Suspending `rebot-agent` with `Ctrl+Z` instead of stopping it cleanly with `Ctrl+C` leaves stopped (`T`/`Tl`) background processes holding `/dev/ttyACM*` serial handles or ports `8000`/`8001`, which can cause serial port drift (e.g. `/dev/ttyACM0` → `/dev/ttyACM2`) or bus/port conflicts on reconnect.
@@ -167,7 +181,8 @@ kill -9 <PID1> <PID2> ...
 
 | File | Description |
 |---|---|
-| `configs/default.yaml` | Default desktop simulation config (out-of-the-box, zero API keys, declares `hardware.peripherals` and `mcp.tool_visibility_policy: hide_not_installed`) |
+| `configs/default.yaml` | Default lightweight mock config (out-of-the-box, zero API keys, declares `hardware.peripherals` and `mcp.tool_visibility_policy: hide_not_installed`) |
+| `configs/sim_mujoco_b601_dm.yaml` | **Standalone MuJoCo B601-DM physics simulation config** (connects over local HTTP bridge to `rebot-agent sim-mujoco` with wrist/overhead/side rendered cameras; zero `mujoco` dependency in main process) |
 | `configs/workspace_desk.yaml` | Desk geometry, safe workspace envelope, forbidden zones, and non-overlapping functional zones |
 | `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM (24V Damiao motors, 1.5 kg rated payload) with Student6D single-object grasping on PC using wrist RGB and ONNX. No hand-eye calibration file required. |
 | `configs/hardware_b601_rs.yaml` | Seeed reBot Arm B601-RS (48V RobStride motors, 2.5 kg rated payload) |

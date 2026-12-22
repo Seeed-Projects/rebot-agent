@@ -357,17 +357,15 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
         "memory_manage",
     }
     assert rt.tool_registry.get("grasp_wrist_rgb").spec.canonical_id == "manipulation.grasp_wrist_rgb"
-    assert {"locate_object", "place_object", "desk_greeting", "track_target"}.isdisjoint(hw_tools)
-    # Simulation-only workflows (pick-and-place, tidy-desk) are automatically flagged as missing sim tools on hardware!
+    assert {"locate_object", "pick_object", "place_object", "desk_greeting", "track_target"}.isdisjoint(hw_tools)
+    # All builtin skills are hardware-unified (no simulation-only pick-and-place / tidy-desk skills)
     hw_catalog = {s.name: s for s in rt.skill_manager.get_catalog()}
     assert "未注册所需工具" not in hw_catalog["b601-emotion"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["voice-control-demo"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["desk-inspection"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["visual-tracking"].unavailable_reason
-    assert hw_catalog["pick-and-place"].available is False
-    assert "place_object" in hw_catalog["pick-and-place"].unavailable_reason
-    assert hw_catalog["tidy-desk"].available is False
-    assert "place_object" in hw_catalog["tidy-desk"].unavailable_reason
+    assert "pick-and-place" not in hw_catalog
+    assert "tidy-desk" not in hw_catalog
 
     # Hot-toggling a peripheral via HardwareProfileManager syncs cleanly to ReBotB601Adapter
     rt.hardware_profile.set_peripheral_installed("gripper", False)

@@ -204,7 +204,7 @@ class ToolRegistry:
         )
 
     def resolve_canonical_skill_id(self, name_or_id: str) -> str:
-        """Resolve an MCP tool name (e.g. 'pick_object') or canonical skill_id to canonical skill_id."""
+        """Resolve an MCP tool name (e.g. 'arm_control') or canonical skill_id to canonical skill_id."""
         self.sync_from_skill_registry(notify=False)
         clean = name_or_id.strip()
         with self._lock:

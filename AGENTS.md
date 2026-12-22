@@ -19,7 +19,7 @@
 
 > 如需开发新的机械臂技能插件，请优先阅读项目内置 Agent Skill：[.agents/skills/develop-rebot-skill/SKILL.md](./.agents/skills/develop-rebot-skill/SKILL.md)。
 
-普通 Tool 用 `uv run rebot-agent tool init my_tool` 创建。仅修改 `src/rebot_agent/tools/{builtin,simulation}/<name>/`，声明 Provider、依赖与安全属性。业务 Skill 放在 `skills/builtin/<slug>/`，通过 `required_tools` 声明依赖。外部可安装包用 `uv run rebot-agent skill init community.my_skill` 创建，模板位于 `src/rebot_agent/skills/sdk/templates/`。禁止新增集中注册清单或跨 Tool 实现导入。
+普通 Tool 用 `uv run rebot-agent tool init my_tool` 创建。仅修改 `src/rebot_agent/tools/builtin/<name>/`，声明 Provider、依赖与安全属性（所有 Tool 与 Skill 统一适配实机与 MuJoCo 仿真，不再设独立 simulation-only Tool）。业务 Skill 放在 `skills/builtin/<slug>/`，通过 `required_tools` 声明依赖。外部可安装包用 `uv run rebot-agent skill init community.my_skill` 创建，模板位于 `src/rebot_agent/skills/sdk/templates/`。禁止新增集中注册清单或跨 Tool 实现导入。
 
 ## 2. 不可违背的 8 条红线（Hard Invariants）
 

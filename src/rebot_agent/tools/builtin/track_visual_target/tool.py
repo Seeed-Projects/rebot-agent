@@ -446,7 +446,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                 return fail(SkillErrorCode.HARDWARE_ERROR, "无效的关节反馈")
 
             q_min, q_max = effective_joint_limits_from_config(
-                chain, profile, cfg_ref, is_simulation=ctx.robot.is_simulation
+                chain, profile, cfg_ref, is_simulation=not ctx.robot.uses_realtime_dynamics
             )
             ibvs = IBVSServoController(
                 chain,
@@ -461,7 +461,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
             )
 
             def _current_hw_base_vel() -> float | None:
-                if ctx.robot.is_simulation:
+                if not ctx.robot.uses_realtime_dynamics:
                     return None
                 getter = getattr(ctx.robot, "get_motion_speed_config", None)
                 if not callable(getter):
@@ -482,7 +482,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                 wrist_hold_pose=(float(q0[4]), float(q0[5])),
                 speed_scale=params.speed_scale,
                 hardware_velocity_cap_rad_s=(init_hw_vel * 0.90) if init_hw_vel is not None else None,
-                enforce_workspace=not ctx.robot.is_simulation,
+                enforce_workspace=ctx.robot.uses_realtime_dynamics,
             )
 
             init_rect_px: tuple[int, int, int, int] = (

@@ -21,6 +21,7 @@ from rebot_agent.core.secrets import SecretStore
 from rebot_agent.executor.engine import ReplanCallback, TaskExecutor, TaskRecord
 from rebot_agent.hardware.base import RobotAdapter
 from rebot_agent.hardware.mock_robot import MockRobotAdapter
+from rebot_agent.hardware.mujoco_b601 import MujocoB601Adapter
 from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
 from rebot_agent.hardware.ros2_bridge import Ros2RobotAdapter
 from rebot_agent.manipulation import GraspBackendRegistry
@@ -289,6 +290,8 @@ class RobotRuntime:
             )
         if kind in ("rebot_b601_dm", "rebot_b601_rs"):
             return ReBotB601Adapter(self.config, root_dir=self._root_dir)
+        if kind in ("mujoco_b601_dm", "mujoco_b601_rs"):
+            return MujocoB601Adapter(self.config, root_dir=self._root_dir)
         if kind == "ros2":
             return Ros2RobotAdapter(self.config)
         return MockRobotAdapter(

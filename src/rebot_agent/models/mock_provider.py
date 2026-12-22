@@ -100,144 +100,41 @@ class MockModelProvider(BaseModelProvider):
         return f"我收到了你的消息：“{text}”。你可以让我整理桌面、拿水杯、找笔、跟着你的手移动，或者随时让我停下来。"
 
     def _mock_plan(self, goal: str, context: dict[str, Any]) -> dict[str, Any]:
-        objects = context.get("objects") or {}
+        del context
         t = goal.lower()
 
-        # 2A Single-object pick-and-place: "把桌上的积木放到左侧收纳区"
-        if "积木" in t or "block" in t:
-            target_zone = "left_storage" if ("左" in t or "收纳" in t or "left" in t) else "left_storage"
+        # Desk inspection + arm home sequence
+        if any(k in t for k in ("整理", "tidy", "巡检", "检查", "演示", "demo")):
             return {
                 "goal": goal,
                 "steps": [
                     {
-                        "step_id": "s1_locate_block",
-                        "title": "定位蓝色积木",
-                        "skill_id": "sim.locate_object",
-                        "params": {"target": "block_1", "refresh_vision": True},
+                        "step_id": "s1_scan_desk",
+                        "title": "全桌面物体检测与语义扫描",
+                        "skill_id": "vision.inspect",
+                        "params": {},
                         "depends_on": [],
+                        "expected_postconditions": ["world.objects_fresh"],
                         "on_failure": "retry_safe_only",
                         "max_retries": 1,
                     },
                     {
-                        "step_id": "s2_pick_block",
-                        "title": "夹取蓝色积木",
-                        "skill_id": "sim.pick_object",
-                        "params": {"object_id": "block_1"},
-                        "depends_on": ["s1_locate_block"],
-                        "expected_postconditions": ["holding_object"],
-                        "on_failure": "reperceive_and_replan",
-                        "max_retries": 0,
+                        "step_id": "s2_move_inspect",
+                        "title": "移动到桌面观察位",
+                        "skill_id": "arm.control",
+                        "params": {"action": "look_desk", "speed_scale": 0.5},
+                        "depends_on": ["s1_scan_desk"],
                     },
                     {
-                        "step_id": "s3_place_block",
-                        "title": "将积木放入左侧收纳区",
-                        "skill_id": "sim.place_object",
-                        "params": {"object_id": "block_1", "target_zone": target_zone},
-                        "depends_on": ["s2_pick_block"],
-                        "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
-                        "on_failure": "abort",
-                        "max_retries": 0,
+                        "step_id": "s3_final_home",
+                        "title": "巡检完成机械臂复位",
+                        "skill_id": "arm.control",
+                        "params": {"action": "home", "speed_scale": 0.5},
+                        "depends_on": ["s2_move_inspect"],
+                        "expected_postconditions": ["arm_homed"],
                     },
                 ],
             }
-
-        # Bring cup: "帮我把水杯拿过来"
-        if "水杯" in t or "cup" in t:
-            return {
-                "goal": goal,
-                "requires_user_confirmation": False,
-                "steps": [
-                    {
-                        "step_id": "s1_locate_cup",
-                        "title": "定位桌面水杯",
-                        "skill_id": "sim.locate_object",
-                        "params": {"target": "cup_1", "refresh_vision": True},
-                        "depends_on": [],
-                    },
-                    {
-                        "step_id": "s2_pick_cup",
-                        "title": "平稳夹取水杯",
-                        "skill_id": "sim.pick_object",
-                        "params": {"object_id": "cup_1", "speed_scale": 0.45},
-                        "depends_on": ["s1_locate_cup"],
-                        "expected_postconditions": ["holding_object"],
-                        "on_failure": "reperceive_and_replan",
-                    },
-                    {
-                        "step_id": "s3_deliver_cup",
-                        "title": "将水杯递送至用户递送区",
-                        "skill_id": "sim.place_object",
-                        "params": {"object_id": "cup_1", "target_zone": "user_handover", "speed_scale": 0.45},
-                        "depends_on": ["s2_pick_cup"],
-                        "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
-                        "on_failure": "abort",
-                    },
-                ],
-            }
-
-        # Tidy desk: "帮我整理一下桌面"
-        if "整理" in t or "tidy" in t:
-            steps: list[dict[str, Any]] = [
-                {
-                    "step_id": "s1_scan_desk",
-                    "title": "全桌面物体检测与定位",
-                    "skill_id": "vision.inspect",
-                    "params": {},
-                    "depends_on": [],
-                    "expected_postconditions": ["world.objects_fresh"],
-                    "on_failure": "retry_safe_only",
-                    "max_retries": 1,
-                }
-            ]
-            prev = "s1_scan_desk"
-            plan_items = [
-                ("pen_1", "stationery_zone", "笔", "文具区"),
-                ("block_1", "left_storage", "积木", "左侧收纳区"),
-                ("cup_1", "drink_zone", "水杯", "右侧杯垫区"),
-            ]
-            for obj_id, zone_id, label, zone_label in plan_items:
-                obj_info = objects.get(obj_id)
-                if obj_info and obj_info.get("zone") == zone_id:
-                    continue
-                if objects and obj_id not in objects:
-                    continue
-                pick_id = f"pick_{obj_id}"
-                place_id = f"place_{obj_id}"
-                steps.append(
-                    {
-                        "step_id": pick_id,
-                        "title": f"夹取{label}",
-                        "skill_id": "sim.pick_object",
-                        "params": {"object_id": obj_id, "speed_scale": 0.55},
-                        "depends_on": [prev],
-                        "expected_postconditions": ["holding_object"],
-                        "on_failure": "reperceive_and_replan",
-                    }
-                )
-                steps.append(
-                    {
-                        "step_id": place_id,
-                        "title": f"将{label}放到{zone_label}",
-                        "skill_id": "sim.place_object",
-                        "params": {"object_id": obj_id, "target_zone": zone_id, "speed_scale": 0.55},
-                        "depends_on": [pick_id],
-                        "expected_postconditions": ["object_in_target_zone", "gripper_empty"],
-                        "on_failure": "abort",
-                    }
-                )
-                prev = place_id
-
-            steps.append(
-                {
-                    "step_id": "s_final_home",
-                    "title": "整理完成机械臂复位",
-                    "skill_id": "arm.control",
-                    "params": {"action": "home"},
-                    "depends_on": [prev],
-                    "expected_postconditions": ["arm_homed"],
-                }
-            )
-            return {"goal": goal, "steps": steps}
 
         # Default fallback single scan
         return {
@@ -249,6 +146,7 @@ class MockModelProvider(BaseModelProvider):
                     "skill_id": "vision.inspect",
                     "params": {},
                     "depends_on": [],
+                    "expected_postconditions": ["world.objects_fresh"],
                 }
             ],
         }
