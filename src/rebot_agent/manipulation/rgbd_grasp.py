@@ -36,6 +36,23 @@ def _pose_from_dict(raw: dict[str, Any], *, calibration_version: str | None) -> 
     )
 
 
+def _nearest_equivalent_yaw(
+    target_yaw: float,
+    reference_yaw: float,
+    *,
+    symmetry_step_rad: float = math.pi,
+) -> float:
+    """Wrap `target_yaw` by multiples of `symmetry_step_rad` to the equivalent angle closest to `reference_yaw`."""
+    step = max(0.1, float(symmetry_step_rad))
+    k = round((reference_yaw - target_yaw) / step)
+    cand = target_yaw + k * step
+    while cand > math.pi:
+        cand -= 2.0 * math.pi
+    while cand < -math.pi:
+        cand += 2.0 * math.pi
+    return float(cand)
+
+
 def _clamp_pose_to_workspace(pose: Pose3D, bounds: Any | None, *, floor_z_m: float) -> Pose3D:
     z = max(float(floor_z_m), float(pose.z))
     if bounds is None:
@@ -187,7 +204,15 @@ class Rgbd3DGraspBackend:
                 first_motion_at=first_motion_at,
             )
 
-        grasp_pose = _clamp_pose_to_workspace(grasp_pose, bounds, floor_z_m=self.config.floor_z_m)
+        # Parallel gripper jaws are strictly 180-deg symmetric around vertical Z: choose the
+        # equivalent yaw closest to current wrist yaw to prevent pointless ~180-deg J6 spins.
+        cur_ee_grasp = io.read_arm_state().ee_pose
+        opt_grasp_yaw = _nearest_equivalent_yaw(grasp_pose.yaw, cur_ee_grasp.yaw, symmetry_step_rad=math.pi)
+        grasp_pose = _clamp_pose_to_workspace(
+            grasp_pose.model_copy(update={"yaw": round(opt_grasp_yaw, 6)}),
+            bounds,
+            floor_z_m=self.config.floor_z_m,
+        )
         approach_pose = _clamp_pose_to_workspace(
             grasp_pose.model_copy(update={"z": grasp_pose.z + float(req.approach_offset_z_m)}),
             bounds,
@@ -294,7 +319,7 @@ class Rgbd3DGraspBackend:
             return self._fail(GraspPhase.CANCELLED, "CANCELLED", "cancelled", "抓取已取消。", steps=steps, first_motion_at=first_motion_at)
 
         # 7. Conservative vertical descent to grasp pose
-        descend_speed = min(float(req.speed_scale), 0.35)
+        descend_speed = min(float(req.speed_scale), 0.40)
         ok, code, msg, f_ts = io.move_to_pose(
             grasp_pose,
             speed_scale=descend_speed,

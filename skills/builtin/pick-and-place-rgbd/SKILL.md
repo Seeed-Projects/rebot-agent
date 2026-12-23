@@ -16,13 +16,15 @@ status: active
 ## 标准执行策略（严格按安装位防遮挡）
 
 ### 场景 A：腕部深度相机（`eye_in_hand`，例如腕部 RealSense D405）
-由于抓起木块后物体会遮挡腕部近距镜头，**必须先在空爪俯视位一次性定位木块和盒子**：
-1. **俯视观察**：若机械臂当前不在俯视桌面姿态，先调用 `arm_control(action="look_desk", wait=true)`（使 D405 处于距桌面约 20–45 cm 的亚毫米黄金测距区间）。
-2. **定位目标木块与目标盒子（任选其一协作方式）**：
-   - **自然语言定位**：直接调用 `vision_localize_3d(target_query="红色木块")` 与 `vision_localize_3d(target_query="白色盒子")`。
-   - **多模态看图定框**：若场景复杂或存在多个同类物体，可先调用 `camera_capture(view="primary")` 查看实时画面，再将你确认的归一化框/点传入 `vision_localize_3d(bbox_norm=[x1,y1,x2,y2], target_query="...")`。
-3. **执行 RGB-D 3D 抓取**：调用 `grasp_rgbd(target_query="红色木块", target_pose_base=<木块 grasp_pose_base>, wait=true)`，等待夹爪力控闭合、抬升并通过独立传感后置核验（`holding_object`）。
-4. **执行 RGB-D 3D 放置**：调用 `place_rgbd(target_query="白色盒子", target_pose_base=<盒子 place_top_pose_base>, placement_mode="on_top", object_height_m=<木块 height_m>, grasp_offset_from_bottom_m=<木块 grasp_offset_from_bottom_m>, wait=true)`，安全抬升平移至盒子正上方、低速下放、松爪并垂直撤退，等待后置传感核验（`gripper_empty`）。
+由于抓起木块后物体会遮挡腕部近距镜头，**必须先在空爪俯视位一次性定位木块和目标位置**，并尽量减少不必要的串行 LLM 往返：
+1. **直接进入俯视位（避免在 `home`/`park` 位空拍）**：若当前不在俯视桌面姿态（可结合已有上下文判断），直接调用 `arm_control(action="look_desk", wait=true)`；**不要**在 `home`/`park` 平视状态下先调用 `camera_capture`。
+2. **单次看图 + 并行双定位（兼顾高精度与低延迟）**：
+   - 在 `look_desk` 调用 **1 次** `camera_capture(view="primary")` 查看桌面全局画面（在多色/相似物体场景下可大幅提升定位准确率）；
+   - 看图后**同一轮并行调用两次** `vision_localize_3d`（分别为待抓物体 `surface_mode="grasp"` 与放置目标 `surface_mode="place_top"`，传入你视觉确认的 `bbox_norm` 与 `target_query`）。
+3. **一次 `plan_execute` 连续执行抓取与放置（消除中途悬空等待）**：
+   - 拿到两个 3D 坐标后，优先用 **1 次 `plan_execute(action="submit", wait=true)`** 将 `manipulation.grasp_rgbd`（`post_action="hold"`）与 `manipulation.place_rgbd`（`depends_on` 依赖抓取、`on_failure="abort"`、`post_action="retract"`）串联提交，避免抓取后悬空等待大模型再发放置指令（同时降低持物滑落风险）。
+   - 若仅执行单步抓取或需要分步调试，可直接分别调用 `grasp_rgbd` 与 `place_rgbd`。
+4. **完成后直接汇报（免冗余视觉复拍）**：`grasp_rgbd` 与 `place_rgbd` 已内置独立的 `holding_object` 与 `gripper_empty` 传感器后置核验；`place_rgbd` 默认 `post_action="retract"` 垂直撤退即已完成，**除非用户明确要求复查画面或某步骤失败**，否则无需再回 `look_desk` 额外拍照与二次定位。
 
 ### 场景 B：全局固定深度相机（`eye_to_hand`，例如桌面固定 D435i / D455 / Orbbec）
 1. 保持机械臂在避让位（如 `home`），避免遮挡全局相机对桌面的俯视视野，**无需**调用 `look_desk`。

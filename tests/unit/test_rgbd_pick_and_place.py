@@ -871,3 +871,109 @@ async def test_universal_joint_zero_offset_hand_eye_calibration_and_tcp_persiste
         assert any(abs(v) > 0.01 for v in rt2.robot.get_joint_zero_offsets())
     finally:
         await rt2.stop()
+
+
+def test_place_rgbd_shortest_yaw_and_safe_transit_lift_guardrails():
+    """Verify latency optimizations preserve general-object reliability:
+    1. Square `on_top` target picks shortest 90-deg equivalent yaw (-72.3 deg -> +17.7 deg near +4.5 deg).
+    2. Elongated rectangular target (or `inside` container) strictly preserves 180-deg long-axis alignment.
+    3. Safe smart `transit_lift`: skips extra vertical stop when held object already clears target top by >= 4.5cm,
+       and ALWAYS triggers vertical lift first when approaching a tall box with < 4.5cm clearance!
+    """
+    import threading
+    from types import SimpleNamespace
+
+    from rebot_agent.core.config import RgbdGraspConfig
+    from rebot_agent.manipulation.models import RgbdPlaceRequest
+    from rebot_agent.manipulation.rgbd_place import Rgbd3DPlaceBackend
+
+    class _RecordingIO:
+        def __init__(self, cur_ee: Pose3D) -> None:
+            self.cur_ee = cur_ee
+            self.moves: list[Pose3D] = []
+            self.holding = True
+
+        def calibration_transform(self) -> CalibrationTransform:
+            return CalibrationTransform(version="v1", hand_eye_mode="eye_in_hand", valid=True)
+
+        def workspace_bounds(self):
+            return None
+
+        def read_arm_state(self) -> ArmState:
+            return ArmState(ee_pose=self.cur_ee)
+
+        def read_telemetry(self):
+            return SimpleNamespace(is_holding_detected=self.holding)
+
+        def move_to_pose(self, pose: Pose3D, *, speed_scale: float = 0.5, requires_calibration_check: bool = True):
+            self.moves.append(pose)
+            self.cur_ee = pose
+            return True, "OK", "ok", 0.0
+
+        def set_gripper(self, open_ratio: float):
+            if open_ratio > 0.5:
+                self.holding = False
+            return True, "OK", "ok", 0.0
+
+    backend = Rgbd3DPlaceBackend(RgbdGraspConfig(mount_mode="eye_in_hand", approach_offset_z_m=0.07))
+    cancel = threading.Event()
+
+    # Case A: Nearly-square target (`yaw_symmetry_deg=90`) with plenty of clearance (6.5cm) ->
+    # rotates only 13 deg (to +17.7 deg) AND skips redundant transit_lift (3 arm moves: approach, descend, retract)
+    io_sq = _RecordingIO(Pose3D(x=0.25, y=-0.05, z=0.125, roll=0.0, pitch=math.pi / 2.0, yaw=0.078))
+    out_sq = backend.execute(
+        RgbdPlaceRequest(
+            target_pose_base={"x": 0.30, "y": 0.05, "z": 0.040, "yaw": -1.262, "yaw_symmetry_deg": 90},
+            placement_mode="on_top",
+            object_height_m=0.04,
+            grasp_offset_from_bottom_m=0.02,
+            approach_offset_z_m=0.07,
+            release_clearance_m=0.008,
+            retract_height_m=0.08,
+        ),
+        io_sq,
+        cancel,
+    )
+    assert out_sq.ok is True
+    assert len(io_sq.moves) == 3  # approach -> descend -> retract (no redundant transit_lift!)
+    assert abs(io_sq.moves[0].yaw - 0.3088) < 0.01  # +17.7 deg instead of -72.3 deg!
+
+    # Case B: Elongated rectangular target (`yaw_symmetry_deg=180`) -> keeps exact -72.3 deg alignment!
+    io_rect = _RecordingIO(Pose3D(x=0.25, y=-0.05, z=0.125, roll=0.0, pitch=math.pi / 2.0, yaw=0.078))
+    out_rect = backend.execute(
+        RgbdPlaceRequest(
+            target_pose_base={"x": 0.30, "y": 0.05, "z": 0.040, "yaw": -1.262, "yaw_symmetry_deg": 180},
+            placement_mode="on_top",
+            object_height_m=0.04,
+            grasp_offset_from_bottom_m=0.02,
+            approach_offset_z_m=0.07,
+            release_clearance_m=0.008,
+            retract_height_m=0.08,
+        ),
+        io_rect,
+        cancel,
+    )
+    assert out_rect.ok is True
+    assert abs(io_rect.moves[0].yaw - (-1.262)) < 0.01
+
+    # Case C: Tall box (`z = 0.10m`, clearance = 0.5cm < 4.5cm!) -> MUST lift straight up first before moving XY!
+    io_tall = _RecordingIO(Pose3D(x=0.25, y=-0.05, z=0.125, roll=0.0, pitch=math.pi / 2.0, yaw=0.078))
+    out_tall = backend.execute(
+        RgbdPlaceRequest(
+            target_pose_base={"x": 0.30, "y": 0.05, "z": 0.100, "yaw": 0.0, "yaw_symmetry_deg": 90},
+            placement_mode="on_top",
+            object_height_m=0.04,
+            grasp_offset_from_bottom_m=0.02,
+            approach_offset_z_m=0.07,
+            release_clearance_m=0.008,
+            retract_height_m=0.08,
+        ),
+        io_tall,
+        cancel,
+    )
+    assert out_tall.ok is True
+    assert len(io_tall.moves) == 4  # transit_lift -> approach -> descend -> retract!
+    # First move stays at original XY (0.25, -0.05) and lifts vertically above the tall box!
+    assert io_tall.moves[0].x == pytest.approx(0.25, abs=1e-4)
+    assert io_tall.moves[0].y == pytest.approx(-0.05, abs=1e-4)
+    assert io_tall.moves[0].z >= 0.195

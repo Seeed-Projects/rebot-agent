@@ -140,8 +140,9 @@ class PlaceRgbdSkill(BaseSkill[PlaceRgbdInput, PlaceRgbdOutput]):
         return SkillManifest(
             guidance=(
                 "将已夹起的物体稳放到指定盒子上或指定区域时，调用 "
-                "place_rgbd(target_query=盒子描述, target_pose_base=预定位顶面坐标, placement_mode='on_top', wait=true)。"
-                "腕部深度相机场景推荐空爪时先用 vision_localize_3d 定位盒子并将 place_top_pose_base 传入。"
+                "place_rgbd(target_query=盒子描述, target_pose_base=预定位顶面坐标, placement_mode='on_top', post_action='retract', wait=true)。"
+                "腕部深度相机场景推荐空爪时先用 vision_localize_3d 定位盒子，再通过 plan_execute 串联 grasp_rgbd 与 place_rgbd；"
+                "放置完成默认保持 post_action='retract' 垂直撤退即可，无需额外切回 look_desk。"
             ),
             skill_id="manipulation.place_rgbd",
             tool_name="place_rgbd",

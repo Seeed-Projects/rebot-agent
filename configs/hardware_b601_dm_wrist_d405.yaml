@@ -118,12 +118,12 @@ grasp:
     require_calibration: true
     min_depth_m: 0.06
     max_depth_m: 0.60
-    approach_offset_z_m: 0.10
-    default_speed_scale: 0.40
+    approach_offset_z_m: 0.07
+    default_speed_scale: 0.60
     default_grip_force: "normal"
     default_lift_height_m: 0.12
     default_release_clearance_m: 0.008
-    default_retract_height_m: 0.10
-    refine_at_approach: true       # 悬停于木块上方 ~10cm（D405 亚毫米区）自动精修一次
+    default_retract_height_m: 0.08
+    refine_at_approach: true       # 悬停于木块上方 ~7-10cm（D405 亚毫米区）自动精修一次
     obs_preset_eye_in_hand: "look_desk"
     floor_z_m: 0.008

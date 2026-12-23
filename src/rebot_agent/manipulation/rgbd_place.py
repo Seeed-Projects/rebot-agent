@@ -21,6 +21,23 @@ from rebot_agent.world.models import Pose3D
 logger = logging.getLogger("rebot_agent.manipulation.rgbd_place")
 
 
+def _nearest_equivalent_yaw(
+    target_yaw: float,
+    reference_yaw: float,
+    *,
+    symmetry_step_rad: float = math.pi,
+) -> float:
+    """Wrap `target_yaw` by multiples of `symmetry_step_rad` to the equivalent angle closest to `reference_yaw`."""
+    step = max(0.1, float(symmetry_step_rad))
+    k = round((reference_yaw - target_yaw) / step)
+    cand = target_yaw + k * step
+    while cand > math.pi:
+        cand -= 2.0 * math.pi
+    while cand < -math.pi:
+        cand += 2.0 * math.pi
+    return float(cand)
+
+
 def _clamp_pose_to_workspace(pose: Pose3D, bounds: Any | None, *, floor_z_m: float) -> Pose3D:
     z = max(float(floor_z_m), float(pose.z))
     if bounds is None:
@@ -193,7 +210,7 @@ class Rgbd3DPlaceBackend:
                 "放置需要提供 target_query、bbox_norm/point_norm、target_pose_base 或 target_zone。",
             )
 
-        # 3. Compute safe release pose height above target box surface
+        # 3. Compute safe release pose height and shortest geometrically-equivalent yaw
         grasp_to_bottom = (
             float(req.grasp_offset_from_bottom_m)
             if req.grasp_offset_from_bottom_m is not None
@@ -204,6 +221,28 @@ class Rgbd3DPlaceBackend:
         else:
             # Inside an open container: release gently above interior bottom / rim clearance
             z_release = float(surface_pose.z) + float(req.release_clearance_m)
+
+        # Determine safe rotational symmetry:
+        # - 180 deg ALWAYS preserves exact alignment for rectangular / asymmetric objects.
+        # - 90 deg ONLY when placing `on_top` of a nearly-square / circular footprint (`aspect <= 1.25`).
+        sym_deg = 180
+        if req.placement_mode == "on_top":
+            raw_sym = (req.target_pose_base or {}).get("yaw_symmetry_deg")
+            if raw_sym is not None:
+                sym_deg = 90 if float(raw_sym) <= 95.0 else 180
+            elif localized is not None and len(localized.dimensions_m) >= 2:
+                d_max = max(float(localized.dimensions_m[0]), float(localized.dimensions_m[1]))
+                d_min = max(min(float(localized.dimensions_m[0]), float(localized.dimensions_m[1])), 1e-4)
+                if (d_max / d_min) <= 1.25:
+                    sym_deg = 90
+
+        cur_ee = io.read_arm_state().ee_pose
+        opt_yaw = _nearest_equivalent_yaw(
+            surface_pose.yaw,
+            cur_ee.yaw,
+            symmetry_step_rad=math.radians(sym_deg),
+        )
+        surface_pose = surface_pose.model_copy(update={"yaw": round(opt_yaw, 6)})
 
         place_pose = _clamp_pose_to_workspace(
             surface_pose.model_copy(update={"z": z_release}),
@@ -253,9 +292,12 @@ class Rgbd3DPlaceBackend:
                 metadata=plan_meta,
             )
 
-        # 4. Lift vertically first if current EE height is lower than safe transit height
+        # 4. Lift vertically first ONLY if held object bottom lacks >= 4.5cm clearance above target surface
+        #    or current EE is significantly below approach height (> 4cm); otherwise glide smoothly upward into approach_pose.
         cur_ee = io.read_arm_state().ee_pose
-        if cur_ee.z < approach_pose.z - 0.015:
+        held_bottom_clearance_m = (float(cur_ee.z) - grasp_to_bottom) - float(surface_pose.z)
+        needs_transit_lift = (held_bottom_clearance_m < 0.045) or (float(cur_ee.z) < float(approach_pose.z) - 0.040)
+        if needs_transit_lift:
             transit_lift = _clamp_pose_to_workspace(
                 cur_ee.model_copy(
                     update={
@@ -295,8 +337,8 @@ class Rgbd3DPlaceBackend:
         if cancel_event.is_set():
             return self._fail("CANCELLED", "cancelled", "放置已取消。", steps=steps, first_motion_at=first_motion_at)
 
-        # 6. Slow vertical descent to safe release height
-        descend_speed = min(float(req.speed_scale), 0.30)
+        # 6. Gentle vertical descent to safe release height (conservative speed to avoid tipping stacked objects)
+        descend_speed = min(float(req.speed_scale), 0.35)
         ok, code, msg, f_ts = io.move_to_pose(
             place_pose,
             speed_scale=descend_speed,

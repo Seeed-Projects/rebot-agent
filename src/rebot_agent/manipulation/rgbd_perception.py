@@ -495,6 +495,13 @@ def _compute_localized_object_from_mask(
             round(float(ys.max() + 1) / h, 4),
         ]
 
+    place_top_dict = place_top_pose.model_dump()
+    aspect_ratio = length_m / max(width_along_jaw, 1e-4)
+    # Nearly-square / circular footprints (cubes, square boxes, cups) have 90-deg rotational symmetry
+    # so downstream placement can pick the shortest wrist rotation without altering alignment;
+    # elongated rectangles preserve exact 180-deg long-axis alignment.
+    place_top_dict["yaw_symmetry_deg"] = 90 if aspect_ratio <= 1.25 else 180
+
     return LocalizedObject3D(
         label=label,
         bbox_norm=[round(float(v), 4) for v in bbox_norm],
@@ -504,7 +511,7 @@ def _compute_localized_object_from_mask(
         ],
         centroid_base_m=[round(center_x, 4), round(center_y, 4), round(bottom_z + 0.5 * height_m, 4)],
         grasp_pose_base=grasp_pose.model_dump(),
-        place_top_pose_base=place_top_pose.model_dump(),
+        place_top_pose_base=place_top_dict,
         dimensions_m=[round(length_m, 4), round(width_along_jaw, 4), round(height_m, 4)],
         top_surface_z_m=round(top_z, 4),
         bottom_z_m=round(bottom_z, 4),
