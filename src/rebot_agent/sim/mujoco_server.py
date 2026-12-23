@@ -508,7 +508,7 @@ class MujocoSimEngine:
                 return {"ok": False, "message": "MuJoCo torque disabled; enable torque first"}
             self._q_target = q
             self._qd_ff = np.zeros(6, dtype=np.float64)
-            self._max_joint_vel = max(0.05, min(2.5, float(max_joint_vel_rad_s)))
+            self._max_joint_vel = max(0.05, min(3.5, float(max_joint_vel_rad_s)))
             self._stream_mode = False
             self._soft_stop_requested = False
             if gripper_open_ratio is not None:
@@ -528,7 +528,7 @@ class MujocoSimEngine:
     ) -> dict[str, Any]:
         q = np.clip(np.asarray(joints_rad[:6], dtype=np.float64), self._arm_jmin, self._arm_jmax)
         qd = (
-            np.clip(np.asarray(joint_velocities_rad_s[:6], dtype=np.float64), -2.0, 2.0)
+            np.clip(np.asarray(joint_velocities_rad_s[:6], dtype=np.float64), -3.5, 3.5)
             if joint_velocities_rad_s is not None and len(joint_velocities_rad_s) >= 6
             else np.zeros(6, dtype=np.float64)
         )
@@ -538,9 +538,8 @@ class MujocoSimEngine:
             if not self._torque_enabled:
                 return {"ok": False, "message": "MuJoCo torque disabled"}
             self._q_target = q
-            self._q_cmd = q.copy()
             self._qd_ff = qd
-            self._max_joint_vel = max(0.1, min(3.0, float(max_joint_vel_rad_s)))
+            self._max_joint_vel = max(0.1, min(4.5, float(max_joint_vel_rad_s)))
             self._stream_mode = True
             self._soft_stop_requested = False
             if gripper_open_ratio is not None:

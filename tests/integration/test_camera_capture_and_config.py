@@ -249,7 +249,7 @@ def test_hardware_arm_speed_slider_api_clamp_and_persistence(tmp_path: Path) -> 
         assert body1["diagnostics"]["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(0.70, abs=1e-3)
 
         # Request above max_safe -> strictly clamped to max_safe_joint_velocity_rad_s
-        r_hi = client1.put("/api/v1/hardware/arm/speed", json={"default_joint_velocity_rad_s": 1.90})
+        r_hi = client1.put("/api/v1/hardware/arm/speed", json={"default_joint_velocity_rad_s": 2.90})
         assert r_hi.status_code == 200
         max_safe = r_hi.json()["speed_config"]["max_safe_joint_velocity_rad_s"]
         assert r_hi.json()["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(max_safe, abs=1e-3)

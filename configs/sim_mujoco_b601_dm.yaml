@@ -25,9 +25,9 @@ hardware:
     mujoco_xml_path: "assets/mujoco/b601_dm_desk.xml"
     urdf_path: "third_party/reBotArm_control_py/urdf/DM/urdf/ReBot_Arm_DM.urdf"
     end_effector_frame: "end_link"
-    # 与 configs/hardware_b601_dm.yaml 保持 1:1 运动学、预设姿态与限速一致
-    default_joint_velocity_rad_s: 0.55
-    max_safe_joint_velocity_rad_s: 0.90
+    # 仿真默认速度 0.90 rad/s，可调上限 2.20 rad/s（配合 500Hz C¹ 加速度限幅不误触碰撞保护）
+    default_joint_velocity_rad_s: 0.90
+    max_safe_joint_velocity_rad_s: 2.20
     home_joints_rad: [0.0, -0.45, -0.55, 0.20, 0.0, 0.0]
     park_joints_rad: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     # 适配 332000147 v2.0 腕部支架 34.46° 倾角（与 Student6D 观测位一致）：相机光轴垂直俯视桌面中央，完整框住指尖与全部物体
@@ -63,8 +63,8 @@ hardware:
     repeatability_mm: 0.2
     joint_min_rad: [-2.80, -3.14, -3.14, -1.87, -1.57, -3.14]
     joint_max_rad: [2.80, 0.0, 0.0, 1.57, 1.57, 3.14]
-    max_joint_velocity_rad_s: 1.0
-    max_ee_speed_m_s: 0.30
+    max_joint_velocity_rad_s: 2.5
+    max_ee_speed_m_s: 0.70
     max_joint_torque_nm: 18.0
   settling:
     velocity_threshold_rad_s: 0.035

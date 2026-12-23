@@ -245,10 +245,10 @@ async def test_mujoco_max_speed_and_all_emotions_no_false_collision_and_real_col
         eng._qd_cmd = np.zeros(6, dtype=np.float64)
         eng._tau_lpf = np.array([float(eng._data.qfrc_bias[a]) for a in eng._arm_dof_adr], dtype=np.float64)
 
-        traj, _ = minimum_jerk_points(q_start, q_end, max_joint_vel_rad_s=0.90, step_hz=40.0)
+        traj, _ = minimum_jerk_points(q_start, q_end, max_joint_vel_rad_s=2.20, step_hz=40.0)
         peak = np.zeros(6, dtype=np.float64)
         for pt in traj:
-            eng.set_joint_target(pt.tolist(), max_joint_vel_rad_s=0.90 * 1.15)
+            eng.set_joint_target(pt.tolist(), max_joint_vel_rad_s=2.20 * 1.15)
             for _ in range(12):
                 eng._step_physics_on_sim_thread(1)
                 peak = np.maximum(peak, np.abs(eng._tau_lpf))
@@ -301,7 +301,8 @@ async def test_mujoco_max_speed_and_all_emotions_no_false_collision_and_real_col
         peak_blocked_j3 = max(peak_blocked_j3, abs(float(eng._tau_lpf[2])))
     assert peak_blocked_j3 > 18.0, f"Blocked J3 collision failed to trip threshold ({peak_blocked_j3:.2f} Nm)"
 
-    # Part 2: Live end-to-end SafetySupervisor + RobotRuntime at max 0.90 rad/s speed running happy!
+    # Part 2: Live end-to-end SafetySupervisor + RobotRuntime at max 2.20 rad/s speed running happy
+    # plus persistence reload verification above 1.00 rad/s!
     eng._apply_reset_on_sim_thread()
     server = MujocoSimHttpServer(eng, host="127.0.0.1", port=0)
     sim_url = server.start_background()
@@ -310,14 +311,31 @@ async def test_mujoco_max_speed_and_all_emotions_no_false_collision_and_real_col
     cfg.system.sqlite_path = str(tmp_path / "data" / "mj_spd.db")
     cfg.skills.installed_dir = str(tmp_path / "data" / "installed")
     cfg.hardware.transport["sim_server_url"] = sim_url
-    cfg.hardware.transport["default_joint_velocity_rad_s"] = 0.90
 
     rt = RobotRuntime(config=cfg, root_dir=REPO_ROOT)
     try:
         await rt.start()
+        scfg0 = rt.robot.get_motion_speed_config()
+        assert scfg0["max_safe_joint_velocity_rad_s"] == pytest.approx(2.20, abs=1e-3)
+        res_hi = rt.robot.set_motion_speed_config(default_joint_velocity_rad_s=3.50)
+        assert res_hi["ok"] is True
+        assert res_hi["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(2.20, abs=1e-3)
+
         res_happy = await rt.call_tool("play_emotion", {"emotion": "happy", "speed": 1.6, "wait": True})
-        assert res_happy.ok is True, f"happy failed at 0.90 rad/s: {res_happy.message}"
+        assert res_happy.ok is True, f"happy failed at 2.20 rad/s: {res_happy.message}"
         assert rt.safety.state == SafetyState.SAFE_IDLE
+
+        # Persist a high speed (> 1.00 rad/s) and verify a fresh adapter reloads it cleanly
+        res_persist = rt.robot.set_motion_speed_config(default_joint_velocity_rad_s=1.85)
+        assert res_persist["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(1.85, abs=1e-3)
+        from rebot_agent.hardware.mujoco_b601 import MujocoB601Adapter
+
+        cfg_reload = load_config("configs/sim_mujoco_b601_dm.yaml", root_dir=REPO_ROOT)
+        cfg_reload.system.data_dir = str(tmp_path / "data")
+        adapter_reload = MujocoB601Adapter(cfg_reload, root_dir=REPO_ROOT)
+        assert adapter_reload.get_motion_speed_config()["default_joint_velocity_rad_s"] == pytest.approx(
+            1.85, abs=1e-3
+        )
     finally:
         await rt.stop()
         server.stop()

@@ -180,11 +180,11 @@ class MujocoB601Adapter(RobotAdapter):
     # --- Speed Config (mirrors ReBotB601Adapter) ---
 
     def _default_safe_joint_vel(self) -> float:
-        return max(0.10, min(self._max_safe_joint_vel(), float(self._transport().get("default_joint_velocity_rad_s", 0.55))))
+        return max(0.10, min(self._max_safe_joint_vel(), float(self._transport().get("default_joint_velocity_rad_s", 0.90))))
 
     def _max_safe_joint_vel(self) -> float:
         lim = float(self._config.hardware.arm_limits.max_joint_velocity_rad_s)
-        return max(0.20, min(lim, float(self._transport().get("max_safe_joint_velocity_rad_s", 0.90))))
+        return max(0.20, min(lim, float(self._transport().get("max_safe_joint_velocity_rad_s", 2.20))))
 
     def _effective_joint_vel(self, speed_scale: float) -> float:
         base = self._default_safe_joint_vel()
@@ -197,9 +197,10 @@ class MujocoB601Adapter(RobotAdapter):
         try:
             raw = json.loads(self._motion_speed_file.read_text(encoding="utf-8"))
             v = float(raw.get("default_joint_velocity_rad_s"))
-            if 0.10 <= v <= 1.00:
+            if math.isfinite(v):
+                clamped = max(0.10, min(self._max_safe_joint_vel(), v))
                 t = dict(self._config.hardware.transport or {})
-                t["default_joint_velocity_rad_s"] = round(v, 3)
+                t["default_joint_velocity_rad_s"] = round(clamped, 3)
                 self._config.hardware.transport = t
         except Exception:
             pass

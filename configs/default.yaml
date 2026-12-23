@@ -33,8 +33,8 @@ hardware:
     repeatability_mm: 0.2
     joint_min_rad: [-2.96, -1.75, -2.62, -2.96, -2.09, -3.14]
     joint_max_rad: [2.96, 1.75, 2.62, 2.96, 2.09, 3.14]
-    max_joint_velocity_rad_s: 1.8
-    max_ee_speed_m_s: 0.45
+    max_joint_velocity_rad_s: 2.5
+    max_ee_speed_m_s: 0.70
     max_joint_torque_nm: 12.0
   settling:
     velocity_threshold_rad_s: 0.02

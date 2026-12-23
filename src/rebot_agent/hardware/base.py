@@ -356,13 +356,13 @@ class RobotAdapter(ABC):
     def get_motion_speed_config(self) -> dict[str, Any]:
         """Return active default/min/max safe joint velocity bounds for UI & servo alignment."""
         default_v = 0.45
-        max_v = 0.90
+        max_v = 1.80
         return {
             "default_joint_velocity_rad_s": default_v,
             "default_joint_velocity_deg_s": round(default_v * 180.0 / 3.141592653589793, 1),
             "min_joint_velocity_rad_s": 0.10,
             "max_safe_joint_velocity_rad_s": max_v,
-            "hard_limit_joint_velocity_rad_s": 1.00,
+            "hard_limit_joint_velocity_rad_s": 2.00,
             "speed_percent": int(round(default_v / max(max_v, 0.01) * 100)),
         }
 

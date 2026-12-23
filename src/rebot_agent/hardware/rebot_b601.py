@@ -6,8 +6,8 @@ Safety & engineering invariants strictly enforced by this adapter:
    `hardware.layer1_safety_record.verified` is False.
 2. Zero-Jump Startup: Before enabling motors or starting the control loop, reads
    ACTUAL live joint & gripper positions and locks targets to current posture.
-3. Conservative Speed & Minimum-Jerk Smoothing: Defaults to <= 0.50 rad/s (capped at
-   <= 1.00 rad/s or arm_limits) with zero-endpoint-velocity minimum-jerk interpolation.
+3. Conservative Speed & Minimum-Jerk Smoothing: Defaults to <= 0.50 rad/s (adjustable up to
+   max_safe_joint_velocity_rad_s / arm_limits) with zero-endpoint-velocity minimum-jerk interpolation.
 4. Dedicated Heartbeat Thread: Runs `rebotarm.start_control_loop` in its own thread
    and caches live telemetry so SafetySupervisor (60Hz) never stalls the bus.
 5. Drop-Proof Park Before Teardown: `disconnect()` smoothly interpolates back to the
@@ -870,7 +870,7 @@ class ReBotB601Adapter(RobotAdapter):
         t = self._transport()
         lim = float(self._config.hardware.arm_limits.max_joint_velocity_rad_s)
         # Hard ceiling <= min(arm_limits.max_joint_velocity_rad_s, max_safe_joint_velocity_rad_s)
-        return max(0.10, min(lim, float(t.get("max_safe_joint_velocity_rad_s", 1.00))))
+        return max(0.10, min(lim, float(t.get("max_safe_joint_velocity_rad_s", 1.80))))
 
     def _effective_joint_vel(self, speed_scale: float) -> float:
         scaled = self._default_safe_joint_vel() * max(0.10, min(2.0, float(speed_scale)))

@@ -544,7 +544,7 @@ class GripperCalibBody(BaseModel):
 
 
 class ArmSpeedBody(BaseModel):
-    default_joint_velocity_rad_s: float = Field(ge=0.05, le=2.0)
+    default_joint_velocity_rad_s: float = Field(ge=0.05, le=3.0)
 
 
 def create_app(

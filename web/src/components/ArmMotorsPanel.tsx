@@ -163,14 +163,15 @@ export const ArmMotorsPanel: React.FC<Props> = ({ onRefreshGlobal }) => {
   const gripperMotor = motors.find((m) => m.name === "gripper");
   const speedCfg = diag?.speed_config;
   const minVel = speedCfg?.min_joint_velocity_rad_s ?? 0.1;
-  const maxVel = speedCfg?.max_safe_joint_velocity_rad_s ?? 0.9;
+  const maxVel = speedCfg?.max_safe_joint_velocity_rad_s ?? 1.8;
   const activeVel = speedDraft ?? speedCfg?.default_joint_velocity_rad_s ?? 0.45;
   const activeDegS = (activeVel * 180) / Math.PI;
   const activePct = Math.round((activeVel / Math.max(maxVel, 0.01)) * 100);
   const speedPresets = [
     { label: "超慢", val: Math.min(maxVel, 0.25) },
-    { label: "标准", val: Math.min(maxVel, 0.45) },
-    { label: "较快", val: Math.min(maxVel, 0.65) },
+    { label: "标准", val: Math.min(maxVel, 0.5) },
+    { label: "较快", val: Math.min(maxVel, 0.9) },
+    { label: "高速", val: Math.min(maxVel, 1.4) },
     { label: "上限", val: maxVel },
   ].filter((item, idx, arr) => idx === arr.findIndex((other) => Math.abs(other.val - item.val) < 0.01));
 

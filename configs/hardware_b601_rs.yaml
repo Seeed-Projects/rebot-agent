@@ -17,6 +17,8 @@ hardware:
     motor_ids: [1, 2, 3, 4, 5, 6]
     gripper_motor_id: 7
     voltage_v: 48.0
+    default_joint_velocity_rad_s: 0.50
+    max_safe_joint_velocity_rad_s: 1.80
   simulation_only_unless_layer1_verified: true
   layer1_safety_record:
     verified: false
@@ -34,8 +36,8 @@ hardware:
     repeatability_mm: 0.1
     joint_min_rad: [-2.96, -1.75, -2.62, -2.96, -2.09, -3.14]
     joint_max_rad: [2.96, 1.75, 2.62, 2.96, 2.09, 3.14]
-    max_joint_velocity_rad_s: 1.5
-    max_ee_speed_m_s: 0.35
+    max_joint_velocity_rad_s: 2.0
+    max_ee_speed_m_s: 0.60
     max_joint_torque_nm: 14.0
   settling:
     velocity_threshold_rad_s: 0.015

@@ -1058,7 +1058,7 @@ class MockRobotAdapter(RobotAdapter):
     def _max_safe_joint_vel(self) -> float:
         t = dict(self._config.hardware.transport or {})
         lim = float(self._config.hardware.arm_limits.max_joint_velocity_rad_s)
-        return max(0.10, min(lim, float(t.get("max_safe_joint_velocity_rad_s", min(lim, 1.00)))))
+        return max(0.10, min(lim, float(t.get("max_safe_joint_velocity_rad_s", min(lim, 2.20)))))
 
     def _default_safe_joint_vel(self) -> float:
         t = dict(self._config.hardware.transport or {})
