@@ -4,14 +4,16 @@
 
 ---
 
-## 目录式能力开发
+## 目录式能力开发（零框架侵入 & 私有代码内聚）
+
+开发或修改任何 Tool / Skill 时请遵守两条铁律：**① 只增删改自己目录，严禁改动框架无关核心代码或新增集中注册清单；② 只与本 Skill/Tool 有关的辅助脚本、模块、数据资产一律放在本目录内（用相对导入 `from .helper import ...`），严禁散落到根目录 `scripts/` 或 `src/rebot_agent/` 公共模块。**
 
 在仓库根目录运行 `uv run rebot-agent tool init my_tool`。命令只创建 `src/rebot_agent/tools/builtin/my_tool/`，拒绝覆盖已有目录。示例通过 Pydantic 生成参数 Schema，默认是只读问候工具。
 
-1. 在 `tool.py` 实现参数、输出模型与处理函数。在 `provider.py` 导出 `provider = Provider("runtime.my_tool", "my_tool", register)`。注册时设置 ToolSpec 的资源、硬件、安全等级、副作用、执行模式与 MCP 策略。物理动作采用 BaseSkill、执行器与同步运动门禁。
+1. 在 `src/rebot_agent/tools/builtin/my_tool/` 内实现 `tool.py`、私有辅助模块（包内相对导入 `level <= 1`）与 `provider.py`，导出 `provider = Provider("runtime.my_tool", "my_tool", register)`。注册时设置 ToolSpec 的资源、硬件、安全等级、副作用、执行模式与 MCP 策略。物理动作采用 BaseSkill、执行器与同步运动门禁。
 2. `requires` 使用规范 ID 元组，`enabled(ctx)` 处理模式与配置，`close(ctx)` 释放资源。共享能力通过 `ctx.runtime` 获取，禁止导入其他工具实现。调用其他工具须经 ToolRuntime。
 3. `guidance` 提供调用说明，`trigger_keywords` 声明触发词，`intent_examples` 将语句映射到参数。复杂匹配可添加 `intent.py`，导出 `canonical_id`、整数 `priority` 和 `match(ctx)`，可选 `respond(ctx, tname, payload, call_id)`。数字小的规则优先，同优先级冲突时追问。
-4. 新增知识或工作流技能只需创建 `skills/builtin/<slug>/SKILL.md`，可同目录添加 `workflow.json`、资源及测试。示例见下方。使用规范 ID 可区分硬件和仿真工具。删除目录后重启，检查 MCP 与 Web 列表以及关联技能的缺失原因。
+4. 新增业务技能只需创建 `skills/builtin/<slug>/SKILL.md`：纯知识/编排型可同目录添加 `workflow.json`、`landmarks.json` 与参考文档；若需要技能专用 Python 代码/脚本与资产，可参考 `skills/builtin/b601-emotion/` 在 `SKILL.md` frontmatter 声明 `entry_point: "skill:MySkill"`，并把 `skill.py`、`helper.py`、`scripts/`、`assets/` 全放本目录（通过相对导入调用，经 AST 安全审计隔离加载）。删除目录后重启即可干净移除，不留框架残留。
 
 ```yaml
 ---
@@ -68,9 +70,9 @@ required_hardware: []
    - **发布至远端服务器**：`uv run rebot-agent skill publish <file.zip> --url https://your-hub/api/v1/skills/publish --token <TOKEN>`（协议详见 [skill_registry_protocol.md](./skill_registry_protocol.md)）
    - **丝滑对话使用**：安装完成后无需重启，打开 **交互调试** 页面直接说出你在 `trigger_keywords` 中配置的关键词（如“帮我敲两下桌子”），或通过大模型自由规划调用，立即生效！
 
-4. **覆盖内置模拟技能与无损卸载**：
-   - 若你用真实硬件插件替换内置模拟技能（例如设置 `skill_id: arm.pick_object` 与 `implementation_mode: hardware`），上传勾选“允许覆盖”即可热替换；
-   - 后续在 Web 界面点击 **卸载**（或执行 `uv run rebot-agent skill uninstall arm.pick_object`），系统会自动删除外部包并**恢复内置模拟技能**。
+4. **覆盖内置技能与无损卸载**：
+   - 若你用自定义插件替换内置技能（例如设置 `skill_id: emotion.play` 或 `vision.inspect`），上传勾选“允许覆盖”即可热替换，无需修改框架核心代码；
+   - 后续在 Web 界面点击 **卸载**（或执行 `uv run rebot-agent skill uninstall <skill_id>`），系统会自动删除外部包并**恢复原始内置技能**。
 
 ---
 

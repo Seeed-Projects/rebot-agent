@@ -17,11 +17,30 @@
 | [docs/skill_sdk_guide.md](./docs/skill_sdk_guide.md) | 第三方技能插件开发、AST 安全审计、`.zip` 热安装与发布指南 |
 | [docs/real_hardware_integration.md](./docs/real_hardware_integration.md) | Seeed reBot Arm B601-DM/RS 实机接入与 Layer-1 物理安全核验清单 |
 
-> 如需开发新的机械臂技能插件，请优先阅读项目内置 Agent Skill：[.agents/skills/develop-rebot-skill/SKILL.md](./.agents/skills/develop-rebot-skill/SKILL.md)。
+> 如需开发或修改机械臂 Skill / Tool，请优先阅读项目内置 Agent Skill：[.agents/skills/develop-rebot-skill/SKILL.md](./.agents/skills/develop-rebot-skill/SKILL.md)。
 
-普通 Tool 用 `uv run rebot-agent tool init my_tool` 创建。仅修改 `src/rebot_agent/tools/builtin/<name>/`，声明 Provider、依赖与安全属性（所有 Tool 与 Skill 统一适配实机与 MuJoCo 仿真，不再设独立 simulation-only Tool）。业务 Skill 放在 `skills/builtin/<slug>/`，通过 `required_tools` 声明依赖。外部可安装包用 `uv run rebot-agent skill init community.my_skill` 创建，模板位于 `src/rebot_agent/skills/sdk/templates/`。禁止新增集中注册清单或跨 Tool 实现导入。
+## 2. Skill / Tool 独立解耦开发原则（零框架侵入）
 
-## 2. 不可违背的 8 条红线（Hard Invariants）
+基于本仓库使用 AI Agent 开发、修改或删除任何 Skill / Tool 时，必须严格遵守以下两条解耦规范：
+
+1. **零框架侵入（只增删改自身目录）**：
+   - 新增、修改或删除某个 Skill / Tool 时，**只允许操作该能力自己所属的目录**（及对应的独立测试文件），严禁修改框架无关核心代码（`robot_runtime/`、`agent/`、`mcp_server/`、`api/`、`safety/`、`configs/`、全局 `scripts/` 等）。
+   - 禁止新增集中注册清单，禁止跨 Tool / 跨 Skill 互相导入实现（受 `tests/test_capabilities.py` 与 `tests/integration/test_capability_directories.py` 自动化门禁约束）；删除该目录即可干净移除能力且不影响系统启动。
+   - 所有内置 Tool 与 Skill 统一适配实机与 MuJoCo 仿真，不再设独立 simulation-only Tool / Skill。
+2. **私有脚本与代码就地内聚（Co-location）**：
+   - 凡是**只与当前 Skill（或当前 Tool）有关**的辅助 Python 模块、计算/处理脚本、动作/配置资产与说明文档，**一律放在该 Skill / Tool 自己的目录内**（例如 `helper.py`、`scripts/`、`assets/`、`motions/`、`workflow.json`），统一通过包内相对导入调用（`from .helper import ...`、`from .scripts.xxx import ...`）。
+   - 严禁把某个 Skill 专用的脚本或工具函数散落放到仓库根目录 `scripts/` 或 `src/rebot_agent/` 公共模块中。
+
+### 能力形态与唯一允许改动目录速查
+
+| 能力形态 | 唯一改动目录 / 脚手架 | 私有脚本与资产位置 | 独立测试位置 |
+|---|---|---|---|
+| 纯知识 / 工作流 / 示教型业务 Skill | `skills/builtin/<slug>/`（或运行时 `data/skills/custom/<slug>/`） | 同目录下 `SKILL.md`、`workflow.json`、`landmarks.json`、参考文档 | `tests/unit/test_<slug>.py` |
+| 自带专用 Python 代码与资产的垂直自包含 Skill（范例：[b601-emotion](./skills/builtin/b601-emotion/)） | `skills/builtin/<slug>/`（`SKILL.md` frontmatter 声明 `entry_point: "skill:MySkill"`） | 同目录下 `skill.py`、`helper.py`、`scripts/`、`assets/`（相对导入，经 AST 审计加载） | `tests/unit/test_<slug>.py` |
+| 外部可分发 `.zip` 热安装 Skill 包 | `uv run rebot-agent skill init community.<name>`（仅改生成的 `<pkg>/` 目录） | 同包内 `skill.yaml`、`skill.py`、`helper.py`、`scripts/`、`assets/`（支持相对导入与跨包隔离） | `<pkg>/tests/test_skill.py`（打包/安装时自动剥离） |
+| 底层受信任原子 Tool | `uv run rebot-agent tool init <name>`（仅改 `src/rebot_agent/tools/builtin/<name>/`） | 同目录下 `provider.py`、`tool.py`、可选 `intent.py` 及私有辅助模块（相对导入 `level <= 1`，禁跨 Tool 导入） | `tests/unit/test_<name>.py` |
+
+## 3. 不可违背的 8 条红线（Hard Invariants）
 
 1. **安全独立最高优**：`safety/` 严禁导入 `models/`、`intent/`、`planner/`、`executor/`、`voice/`、`api/`。
 2. **运动必经同步门禁**：所有机械臂运动原语必须经 `SafetySupervisor.execute_guarded_motion()`，严禁直调 `RobotAdapter` 运动方法。
@@ -32,7 +51,7 @@
 7. **测试严禁读写根目录 `data/`**：测试必须用 `tmp_path` 或 `tempfile.mkdtemp()` 隔离 `data_dir`、`sqlite_path`、`installed_dir`。
 8. **仿真与实机诚实隔离**：Mock 通过不得宣称实机安全或真实标定通过；`layer1_safety_record.verified == False` 时拒绝实机运动。
 
-## 3. 常用开发与全量验证命令
+## 4. 常用开发与全量验证命令
 
 ```bash
 # 启动后端 + Web 控制台 (http://localhost:8000)

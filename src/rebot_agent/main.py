@@ -75,7 +75,7 @@ def _handle_skill_cmd(args: argparse.Namespace) -> int:
 
     if args.skill_cmd == "validate":
         pm = SkillPackageManager(cfg, SkillRegistry(), EventBus(), root_dir=root)
-        report = pm.validate_directory(Path(args.path))
+        report = pm.validate_directory(Path(args.path), ignore_dev_tests=True)
         if not report.valid:
             print("VALIDATION FAILED:")
             for err in report.errors:
