@@ -18,14 +18,19 @@ class CameraMode(StrEnum):
 
 
 class StereoCameraSourceType(StrEnum):
-    MOCK_STEREO = "mock_stereo"          # 3D-projected synthetic stereo ChArUco camera for simulation/testing
-    USB_SBS = "usb_sbs"                  # Single USB stereo camera outputting side-by-side (L|R) frames
-    USB_DUAL = "usb_dual"                # Two separate USB camera indices (/dev/videoX + /dev/videoY)
-    MOCK_MONO = "mock_mono"              # 3D-projected synthetic monocular ChArUco camera for simulation/testing
-    USB_MONO = "usb_mono"                # Single USB monocular camera (/dev/videoX)
-    MUJOCO_WRIST = "mujoco_wrist"        # MuJoCo rendered wrist camera (eye_in_hand)
-    MUJOCO_OVERHEAD = "mujoco_overhead"  # MuJoCo rendered overhead desk camera (eye_to_hand)
-    MUJOCO_SIDE = "mujoco_side"          # MuJoCo rendered third-person observer camera
+    MOCK_STEREO = "mock_stereo"                  # 3D-projected synthetic stereo ChArUco camera for simulation/testing
+    USB_SBS = "usb_sbs"                          # Single USB stereo camera outputting side-by-side (L|R) frames
+    USB_DUAL = "usb_dual"                        # Two separate USB camera indices (/dev/videoX + /dev/videoY)
+    MOCK_MONO = "mock_mono"                      # 3D-projected synthetic monocular ChArUco camera for simulation/testing
+    USB_MONO = "usb_mono"                        # Single USB monocular camera (/dev/videoX)
+    MUJOCO_WRIST = "mujoco_wrist"                # MuJoCo rendered wrist camera (eye_in_hand)
+    MUJOCO_OVERHEAD = "mujoco_overhead"          # MuJoCo rendered overhead desk camera (eye_to_hand)
+    MUJOCO_SIDE = "mujoco_side"                  # MuJoCo rendered third-person observer camera
+    REALSENSE_RGBD = "realsense_rgbd"            # Intel RealSense depth camera (D405 / D415 / D435 / D455)
+    DEPTH_CAMERA = "depth_camera"                # Generic registered depth camera driver (Orbbec / ROS 2 / custom)
+    MUJOCO_WRIST_RGBD = "mujoco_wrist_rgbd"      # MuJoCo wrist RGB-D depth camera (eye_in_hand)
+    MUJOCO_OVERHEAD_RGBD = "mujoco_overhead_rgbd"  # MuJoCo overhead RGB-D depth camera (eye_to_hand)
+    MOCK_RGBD = "mock_rgbd"                      # Synthetic pinhole RGB-D camera for unit/integration testing
 
 
 # Alias for clearer cross-mode usage while keeping StereoCameraSourceType backward-compatible
@@ -37,12 +42,22 @@ MUJOCO_CAMERA_NAME_MAP: dict[StereoCameraSourceType, str] = {
     StereoCameraSourceType.MUJOCO_SIDE: "third_person",
 }
 MUJOCO_SOURCE_TYPES: frozenset[StereoCameraSourceType] = frozenset(MUJOCO_CAMERA_NAME_MAP.keys())
+DEPTH_SOURCE_TYPES: frozenset[StereoCameraSourceType] = frozenset(
+    {
+        StereoCameraSourceType.REALSENSE_RGBD,
+        StereoCameraSourceType.DEPTH_CAMERA,
+        StereoCameraSourceType.MUJOCO_WRIST_RGBD,
+        StereoCameraSourceType.MUJOCO_OVERHEAD_RGBD,
+        StereoCameraSourceType.MOCK_RGBD,
+    }
+)
 
 MONO_SOURCE_TYPES: frozenset[StereoCameraSourceType] = frozenset(
     {
         StereoCameraSourceType.MOCK_MONO,
         StereoCameraSourceType.USB_MONO,
         *MUJOCO_SOURCE_TYPES,
+        *DEPTH_SOURCE_TYPES,
     }
 )
 STEREO_SOURCE_TYPES: frozenset[StereoCameraSourceType] = frozenset(
@@ -57,6 +72,9 @@ SIMULATION_SOURCE_TYPES: frozenset[StereoCameraSourceType] = frozenset(
         StereoCameraSourceType.MOCK_MONO,
         StereoCameraSourceType.MOCK_STEREO,
         *MUJOCO_SOURCE_TYPES,
+        StereoCameraSourceType.MUJOCO_WRIST_RGBD,
+        StereoCameraSourceType.MUJOCO_OVERHEAD_RGBD,
+        StereoCameraSourceType.MOCK_RGBD,
     }
 )
 
@@ -145,6 +163,9 @@ class CameraStreamConfig(BaseModel):
     source_type: StereoCameraSourceType = StereoCameraSourceType.MOCK_STEREO
     left_device: int = 0
     right_device: int = 1
+    depth_camera_id: str = "camera"
+    depth_driver: str = ""
+    depth_serial: str = ""
     width: int = Field(default=640, ge=160, le=3840)  # Per-eye width (USB_SBS captures 2*width or splits frame in half)
     height: int = Field(default=480, ge=120, le=2160)
     fps: int = Field(default=30, ge=1, le=60)

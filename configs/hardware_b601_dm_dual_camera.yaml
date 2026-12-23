@@ -85,9 +85,12 @@ grasp:
     - "manipulation.grasp_rgbd"
     - "manipulation.grasp_wrist_rgb"
   rgbd:
-    # Phase 2 接入具体 RGB-D 相机驱动与抓取算法后端后置为 true
+    # 接入全局固定 RGB-D 相机（如 RealSense D435i/D455 设 driver: "realsense"，或奥比中光设 driver: "orbbec"）
+    # 并完成 eye_to_hand 标定后将 enabled 置为 true 即可激活 grasp_rgbd 与 place_rgbd；
+    # 如后期将深度相机改为腕部安装，请参考 configs/hardware_b601_dm_wrist_d405.yaml。
     enabled: false
     backend: "rgbd_3d"
+    place_backend: "rgbd_place_3d"
     camera_peripheral_id: "desk_rgbd_camera"
     mount_mode: "eye_to_hand"
     require_calibration: true

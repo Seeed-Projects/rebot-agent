@@ -161,7 +161,7 @@ flowchart TB
 | 设备视觉与伺服 | `vision/{detectors,fastsam,nanotrack,ibvs,tracking_session,kinematics,visual_anchor}.py` | YuNet/YOLO/VLM 检测、FastSAM 实例分割、NanoTrack 跟拍、可选免标定 L2 视觉锚点前景匹配与眼在手上 IBVS 伺服 |
 | 规划与执行底座 | `planner/{plan_schema,reference_resolver,condition_eval,validator,planner}.py`、`executor/*` | 结构化 DAG、`save_as`+`$ref`、只读/感知原生工具安全桥接、乐观锁重规划、资源互斥锁、后置传感核验 |
 | 语音、模型与技能底座 | `voice/`、`models/`、`tools/builtin/*/tool.py`、`world/`、`calibration/` | ReSpeaker 音频管线、BYOM 多厂商 LLM 路由、内置原子能力（含 `goto_landmark`、`timing.wait`、力控夹爪与分片习得回放）、`.zip` AST 审计、世界状态与相机标定 |
-| 硬件抽象层 | `hardware/{base,kinematics,mock_robot,mujoco_b601,rebot_b601,ros2_bridge}.py` | `RobotAdapter` 抽象、共享 `B601Kinematics`、Mock、**MuJoCo 纯 HTTP 桥接（零 `mujoco` 导入）**、Seeed B601-DM/RS 真机驱动（`POS_VEL` 默认 + 停靠位切 `MIT+Pinocchio g(q)` + 200Hz 夹爪力控） |
+| 硬件抽象层 | `hardware/{base,kinematics,mock_robot,mujoco_b601,rebot_b601,ros2_bridge}.py`、`hardware/cameras/*` | `RobotAdapter` 抽象、共享 `B601Kinematics`、Mock、**MuJoCo 纯 HTTP 桥接（零 `mujoco` 导入）**、Seeed B601-DM/RS 真机驱动、**多厂商深度相机适配层 (`DepthCameraAdapter`/`DepthCameraRegistry`/`DepthCameraManager`：RealSense D405·D4xx / Orbbec / ROS 2 / MuJoCo / Mock)** |
 | 可选独立仿真进程 | `sim/mujoco_server.py`、`assets/mujoco/`、`configs/sim_mujoco_b601_dm.yaml` | 仅 `--extra sim` 按需启用：500Hz C¹ 物理步进、真实 332000147 v2.0 腕部支架（34.46° 倾角）、原生 3D 窗 + 独立 `spawn` EGL 三路相机渲染与 `:8765` 监控页（主进程与真机零依赖） |
 | 独立安全监督层 | `safety/{supervisor,motion_guard,watchdog,states}.py` | 60Hz 独立安全线程、同步运动门禁（含示教/拖拽阻断与夹爪安全力矩上限）、急停旁路抢占、停稳确认与人工授权复位（区分 `not_installed` 与 `offline`） |
 | 可选 Web 控制台 | `api/{app,ws_hub,storage}.py`、`web/src/` | FastAPI REST/SSE/WS、SQLite WAL、8 大 Web 管理页面（含 `auto/waypoint` 示教、打点与 Tool 占位控件、技能内 `landmarks.json` 面板、混合 DAG 步骤链及轨迹优化工作台） |

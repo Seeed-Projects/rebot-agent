@@ -1,0 +1,129 @@
+# Seeed Studio reBot Arm B601-DM + 腕部 Intel RealSense Depth Camera D405 实机配置模板
+#
+# 特性说明：
+# 1. 通过多厂商深度相机适配层 (`hardware/cameras/`) 接入腕部 RealSense D405（0.07–0.50m 亚毫米短距立体深度），
+#    自动动态读取 D405 0.1mm 深度标尺 (`get_depth_scale()`) 与出厂内参，并支持后期无缝切换至全局 D435i/D455/Orbbec。
+# 2. 显式停用 `skills/builtin/grasp-wrist-rgb` (`grasp.wrist_rgb_enabled: false`)，
+#    全程使用 `vision_localize_3d` -> `grasp_rgbd` -> `place_rgbd` 完成指定木块夹取并放在指定盒子上。
+# 3. 首次安装 RealSense SDK 请执行：`uv sync --extra hardware --extra realsense`。
+# 4. 首次实机使用请先在 Web 控制台「相机标定」页完成 `eye_in_hand` ChArUco 眼在手上标定；
+#    如需联调阶段先用支架 CAD 名义外参，请将 `calibration.allow_nominal_extrinsics` 置为 true 并填写支架外参。
+extends: "configs/hardware_b601_dm.yaml"
+
+system:
+  name: "rebot-agent-b601-dm-wrist-d405"
+
+hardware:
+  transport:
+    # 启动默认绑定 RealSense 深度相机单管线（标定、camera_capture、vision_detect、grasp_rgbd 共用，杜绝 USB 抢占）
+    default_camera_source: "realsense_rgbd"
+  peripherals:
+    - peripheral_id: "arm"
+      kind: "arm"
+      label: "6-DOF 机械臂本体 (B601-DM)"
+      installed: true
+      safety_critical: true
+      capabilities: ["arm", "arm_motion"]
+      sensor_id: "arm_controller"
+      driver: "rebot_b601_dm"
+    - peripheral_id: "gripper"
+      kind: "gripper"
+      label: "并行夹爪 (DM 0x07)"
+      installed: true
+      safety_critical: false
+      capabilities: ["gripper"]
+      driver: "b601_gripper"
+    - peripheral_id: "camera"
+      kind: "camera"
+      label: "腕部 Intel RealSense D405 深度相机"
+      installed: true
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "depth_camera", "wrist_camera"]
+      sensor_id: "rgbd_camera"
+      driver: "realsense_d405"
+      auto_probe: true
+      metadata:
+        mount: "wrist"
+        model: "d405"
+        serial_number: ""          # 留空自动连接首台 RealSense；多台并存时填写设备序列号
+        width: 640
+        height: 480
+        fps: 30
+        min_depth_m: 0.06          # D405 最佳工作距离 7~50 cm
+        max_depth_m: 0.55
+        align_depth_to_color: true
+        enable_post_processing: true
+    - peripheral_id: "desk_rgbd_camera"
+      kind: "camera"
+      label: "全局固定 RGB-D 摄像头 (后期扩展位，如 D435i / D455 / Orbbec)"
+      installed: false
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "depth_camera", "fixed_camera"]
+      sensor_id: "desk_rgbd_camera"
+      driver: "realsense"
+      auto_probe: false
+      metadata:
+        mount: "fixed"
+        min_depth_m: 0.15
+        max_depth_m: 2.00
+    - peripheral_id: "mic_array"
+      kind: "mic_array"
+      label: "ReSpeaker 麦阵 (DoA)"
+      installed: true
+      safety_critical: false
+      capabilities: ["mic_array", "mic_array_doa"]
+      driver: "respeaker_xvf3800"
+      auto_probe: true
+    - peripheral_id: "obstacle_sensor"
+      kind: "obstacle_sensor"
+      label: "近场避障传感器"
+      installed: false
+      safety_critical: false
+      capabilities: ["obstacle_sensor"]
+      sensor_id: "obstacle_sensor"
+      driver: "tof_obstacle"
+    - peripheral_id: "force_sensor"
+      kind: "force_sensor"
+      label: "末端六维力矩传感器"
+      installed: false
+      safety_critical: false
+      capabilities: ["force_sensor"]
+      driver: "optional_ft_sensor"
+
+calibration:
+  hand_eye_mode: "eye_in_hand"
+  camera_frame: "camera_color_optical_frame"
+  valid: false                     # 默认安全门禁：需完成 ChArUco 眼在手上标定（或在联调期显式启用 CAD 名义外参）
+  allow_nominal_extrinsics: false  # 联调期可置为 true 并按实装支架微调下方 T_ee_cam 名义外参
+  # 腕部 D405 支架参考名义外参 (end_link -> camera_color_optical_frame，仅 allow_nominal_extrinsics=true 时启用)
+  nominal_hand_eye_matrix_4x4:
+    - [0.0, 0.0, 1.0, -0.095]
+    - [-1.0, 0.0, 0.0, 0.000]
+    - [0.0, -1.0, 0.0, 0.055]
+    - [0.0, 0.0, 0.0, 1.000]
+
+grasp:
+  enabled: true
+  # 显式停用 skills/builtin/grasp-wrist-rgb，全程走 RGB-D 3D 抓取与放置链路
+  wrist_rgb_enabled: false
+  preferred_strategy: "manipulation.grasp_rgbd"
+  strategy_priority:
+    - "manipulation.grasp_rgbd"
+  rgbd:
+    enabled: true
+    backend: "rgbd_3d"
+    place_backend: "rgbd_place_3d"
+    camera_peripheral_id: "camera"
+    mount_mode: "eye_in_hand"
+    require_calibration: true
+    min_depth_m: 0.06
+    max_depth_m: 0.60
+    approach_offset_z_m: 0.10
+    default_speed_scale: 0.40
+    default_grip_force: "normal"
+    default_lift_height_m: 0.12
+    default_release_clearance_m: 0.008
+    default_retract_height_m: 0.10
+    refine_at_approach: true       # 悬停于木块上方 ~10cm（D405 亚毫米区）自动精修一次
+    obs_preset_eye_in_hand: "look_desk"
+    floor_z_m: 0.008

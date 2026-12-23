@@ -1,0 +1,122 @@
+# Seeed Studio reBot Arm B601-DM MuJoCo 腕部 RGB-D 深度抓放仿真配置
+#
+# 与实机 `configs/hardware_b601_dm_wrist_d405.yaml` 保持 1:1 链路一致：
+# - 显式停用 `grasp-wrist-rgb` (`wrist_rgb_enabled: false`)
+# - 使用 MuJoCo 渲染的对齐 RGB + 0.1mm 深度图 (`mujoco_wrist_rgbd`) 验证：
+#   Agent -> `arm_control(look_desk)` -> `vision_localize_3d` -> `grasp_rgbd` -> `place_rgbd`
+#
+# 启动方式：
+#   终端 1: uv run --extra sim rebot-agent sim-mujoco
+#   终端 2: uv run rebot-agent serve --config configs/sim_mujoco_b601_dm_wrist_rgbd.yaml
+extends: "configs/sim_mujoco_b601_dm.yaml"
+
+system:
+  name: "rebot-agent-mujoco-b601-dm-wrist-rgbd"
+
+hardware:
+  transport:
+    default_camera_source: "mujoco_wrist_rgbd"
+    expose_ground_truth_objects: false
+  peripherals:
+    - peripheral_id: "arm"
+      kind: "arm"
+      label: "6-DOF 机械臂本体 (MuJoCo B601-DM)"
+      installed: true
+      safety_critical: true
+      capabilities: ["arm", "arm_motion"]
+      sensor_id: "arm_controller"
+      driver: "mujoco_b601_dm"
+    - peripheral_id: "gripper"
+      kind: "gripper"
+      label: "并行夹爪 (MuJoCo 物理接触)"
+      installed: true
+      safety_critical: false
+      capabilities: ["gripper"]
+      driver: "mujoco_gripper"
+    - peripheral_id: "camera"
+      kind: "camera"
+      label: "腕部仿真 RGB-D 深度摄像头 (MuJoCo D405 等效)"
+      installed: true
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "depth_camera", "wrist_camera"]
+      sensor_id: "rgbd_camera"
+      driver: "mujoco_rgbd"
+      auto_probe: false
+      metadata:
+        mount: "wrist"
+        camera_name: "wrist_rgb"
+        width: 640
+        height: 480
+        fps: 30
+        min_depth_m: 0.06
+        max_depth_m: 1.20
+    - peripheral_id: "desk_rgbd_camera"
+      kind: "camera"
+      label: "全局俯视仿真 RGB-D 摄像头 (MuJoCo overhead_rgb)"
+      installed: false
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "depth_camera", "fixed_camera"]
+      sensor_id: "desk_rgbd_camera"
+      driver: "mujoco_rgbd"
+      auto_probe: false
+      metadata:
+        mount: "fixed"
+        camera_name: "overhead_rgb"
+        min_depth_m: 0.15
+        max_depth_m: 2.00
+    - peripheral_id: "mic_array"
+      kind: "mic_array"
+      label: "ReSpeaker 麦阵 (DoA)"
+      installed: false
+      safety_critical: false
+      capabilities: ["mic_array", "mic_array_doa"]
+      driver: "respeaker_xvf3800"
+      auto_probe: false
+    - peripheral_id: "obstacle_sensor"
+      kind: "obstacle_sensor"
+      label: "近场避障传感器"
+      installed: false
+      safety_critical: false
+      capabilities: ["obstacle_sensor"]
+      sensor_id: "obstacle_sensor"
+      driver: "tof_obstacle"
+    - peripheral_id: "force_sensor"
+      kind: "force_sensor"
+      label: "末端六维力矩传感器"
+      installed: false
+      safety_critical: false
+      capabilities: ["force_sensor"]
+      driver: "optional_ft_sensor"
+
+calibration:
+  hand_eye_mode: "eye_in_hand"
+  camera_frame: "camera_color_optical_frame"
+  valid: false
+  # 仿真模式自动读取 MuJoCo 腕部相机精确解析 T_ee_cam 外参（仍可随时通过 Web 标定页跑 ChArUco 覆盖）
+  allow_nominal_extrinsics: true
+
+grasp:
+  enabled: true
+  # 显式停用 skills/builtin/grasp-wrist-rgb
+  wrist_rgb_enabled: false
+  preferred_strategy: "manipulation.grasp_rgbd"
+  strategy_priority:
+    - "manipulation.grasp_rgbd"
+  rgbd:
+    enabled: true
+    backend: "rgbd_3d"
+    place_backend: "rgbd_place_3d"
+    camera_peripheral_id: "camera"
+    mount_mode: "eye_in_hand"
+    require_calibration: true
+    min_depth_m: 0.06
+    max_depth_m: 1.20
+    approach_offset_z_m: 0.10
+    default_speed_scale: 0.55
+    default_grip_force: "normal"
+    default_lift_height_m: 0.12
+    default_release_clearance_m: 0.008
+    default_retract_height_m: 0.10
+    refine_at_approach: true
+    obs_preset_eye_in_hand: "look_desk"
+    floor_z_m: 0.008

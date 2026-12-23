@@ -2868,6 +2868,22 @@ wheels = [
 ]
 
 [[package]]
+name = "pyrealsense2"
+version = "2.59.2.11152"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d2/de/25c97112f58d7948a8719372106e538f642990ee2b13ea073cbe8d3ebfad/pyrealsense2-2.59.2.11152-cp311-cp311-manylinux1_x86_64.whl", hash = "sha256:26fda8dac66ba838916e4457b2a639199c494ac876a9748008ca18668f0adf78", size = 13591723, upload-time = "2026-11-15T10:43:31.625Z" },
+    { url = "https://files.pythonhosted.org/packages/be/f7/2bcddfac2974a50747210030709a254c183644aef4f0cfa61518a16771ac/pyrealsense2-2.59.2.11152-cp311-cp311-win_amd64.whl", hash = "sha256:68a4d7694ef2551f1869e676ccd95c5e04a75f31c2dd5ce3da4a50f0a65513e5", size = 9433284, upload-time = "2026-11-15T10:43:37.117Z" },
+    { url = "https://files.pythonhosted.org/packages/61/7b/e3db3b332285be200af5471e403d972c5e6b4025624d0fc24accde795761/pyrealsense2-2.59.2.11152-cp312-cp312-manylinux1_x86_64.whl", hash = "sha256:d857fac9394976f2153a2267112ed37cb025e979c62e7ac24bd0bfe753bc4b01", size = 13592712, upload-time = "2026-11-15T10:43:44.656Z" },
+    { url = "https://files.pythonhosted.org/packages/30/05/ac7949426a8760dda48064e52456953d41005df6db4fd66b8aa7d226cc64/pyrealsense2-2.59.2.11152-cp312-cp312-manylinux2014_aarch64.whl", hash = "sha256:8cb93213c15ada1d2e31abe1ffcc424e70896db82b9781c08adc03df10547a72", size = 7273976, upload-time = "2026-11-15T10:43:51.127Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/e8/9c79c5894ad955146eec545c6eb800bead77778f324734524050bd465826/pyrealsense2-2.59.2.11152-cp312-cp312-win_amd64.whl", hash = "sha256:a70f9ba2482d2fe8cda29909573bbd242a4c0e55f4bd6db2ec776bbbbb7ba07f", size = 9433797, upload-time = "2026-11-15T10:43:59.123Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/4f/18f7d37888a7dfa4cb086eade12e0857dc8f863738caefbf33bf0a30ad17/pyrealsense2-2.59.2.11152-cp313-cp313-manylinux1_x86_64.whl", hash = "sha256:19ab0c21bb7c99659d5104c816685c4418311699acef484a721a0cd2c58ebea7", size = 13592688, upload-time = "2026-11-15T10:44:09.808Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/ec/44127c67eac7a4b4f8aad00df3435bd32189d8562d44d995531adb364977/pyrealsense2-2.59.2.11152-cp313-cp313-win_amd64.whl", hash = "sha256:8a55587b672bc374b02e3e03fac07430aa4c07a4ebc4975abd4f10ab59330db6", size = 9434077, upload-time = "2026-11-15T10:44:16.279Z" },
+    { url = "https://files.pythonhosted.org/packages/d3/b4/1805e738dfd34254571eced1527539ec3531fd52305292681a21aa421389/pyrealsense2-2.59.2.11152-cp314-cp314-manylinux1_x86_64.whl", hash = "sha256:cfb26e8923b23e4da6358da73cbf226e95e69af1e5aa4021d5080f769268368e", size = 14075349, upload-time = "2026-11-15T10:44:27.042Z" },
+    { url = "https://files.pythonhosted.org/packages/1b/9a/033333f35c213d8d53309356b97cbf878bfb541355bbea2552407767c8a4/pyrealsense2-2.59.2.11152-cp314-cp314-win_amd64.whl", hash = "sha256:704257572de27b5f7635b2ef4549b66f3db5bd63f420f0443dedccff1d5aa032", size = 9719255, upload-time = "2026-11-15T10:44:35.004Z" },
+]
+
+[[package]]
 name = "pytest"
 version = "9.2.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3070,6 +3086,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+depth = [
+    { name = "pyrealsense2" },
+]
 dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -3079,6 +3098,9 @@ dev = [
 hardware = [
     { name = "motorbridge" },
     { name = "pin" },
+]
+realsense = [
+    { name = "pyrealsense2" },
 ]
 sim = [
     { name = "mujoco" },
@@ -3102,6 +3124,8 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.9.0" },
     { name = "pydantic-ai-slim", extras = ["openai", "anthropic", "mcp"], specifier = ">=0.2.0" },
     { name = "pypinyin", specifier = ">=0.53.0" },
+    { name = "pyrealsense2", marker = "extra == 'depth'", specifier = ">=2.55.0" },
+    { name = "pyrealsense2", marker = "extra == 'realsense'", specifier = ">=2.55.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0" },
@@ -3114,7 +3138,7 @@ requires-dist = [
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
     { name = "websockets", specifier = ">=15.0" },
 ]
-provides-extras = ["dev", "hardware", "sim"]
+provides-extras = ["dev", "hardware", "sim", "realsense", "depth"]
 
 [[package]]
 name = "referencing"

@@ -7,6 +7,7 @@ require `mujoco` or OpenGL/EGL libraries. Exposes a low-latency local HTTP bridg
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
@@ -99,6 +100,13 @@ SIM_MODEL_PRESETS: dict[str, dict[str, Any]] = {
                 "mass_kg": 0.055,
                 "fragile": False,
             },
+            "white_box": {
+                "category": "box",
+                "label": "白色盒子",
+                "dimensions_m": [0.088, 0.088, 0.032],
+                "mass_kg": 0.450,
+                "fragile": False,
+            },
         },
     },
     "b601_rs": {
@@ -123,14 +131,70 @@ def _rotmat_to_rpy(rot: np.ndarray) -> tuple[float, float, float]:
     return roll, pitch, yaw
 
 
+_DEPTH_SCALE_M = 0.0001  # 0.1 mm resolution matching RealSense D405 (uint16 range 0..6.55m)
+_MJCAM_TO_OPTICAL = np.diag([1.0, -1.0, -1.0])
+
+
+def _compute_camera_geometry(
+    mj: Any,
+    model: Any,
+    data: Any,
+    camera: str,
+    width: int,
+    height: int,
+    ee_body_name: str = "end_link",
+) -> dict[str, Any]:
+    cam_id = mj.mj_name2id(model, mj.mjtObj.mjOBJ_CAMERA, str(camera))
+    fovy_deg = float(model.cam_fovy[cam_id]) if cam_id >= 0 else 47.0
+    fy = (0.5 * float(height)) / math.tan(0.5 * math.radians(max(5.0, min(170.0, fovy_deg))))
+    k_mat = [
+        [round(fy, 4), 0.0, round(float(width) * 0.5, 4)],
+        [0.0, round(fy, 4), round(float(height) * 0.5, 4)],
+        [0.0, 0.0, 1.0],
+    ]
+    out: dict[str, Any] = {"fovy_deg": round(fovy_deg, 3), "intrinsics_k": k_mat}
+    if cam_id >= 0:
+        cam_pos = np.asarray(data.cam_xpos[cam_id], dtype=np.float64).reshape(3)
+        cam_rot_mj = np.asarray(data.cam_xmat[cam_id], dtype=np.float64).reshape(3, 3)
+        cam_rot_opt = cam_rot_mj @ _MJCAM_TO_OPTICAL
+        t_base_cam = np.eye(4, dtype=np.float64)
+        t_base_cam[:3, :3] = cam_rot_opt
+        t_base_cam[:3, 3] = cam_pos
+        out["t_base_cam_4x4"] = [[round(float(v), 6) for v in row] for row in t_base_cam]
+
+        ee_id = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, ee_body_name)
+        if ee_id >= 0:
+            ee_pos = np.asarray(data.xpos[ee_id], dtype=np.float64).reshape(3)
+            ee_rot = np.asarray(data.xmat[ee_id], dtype=np.float64).reshape(3, 3)
+            t_ee_base = np.eye(4, dtype=np.float64)
+            t_ee_base[:3, :3] = ee_rot.T
+            t_ee_base[:3, 3] = -(ee_rot.T @ ee_pos)
+            t_ee_cam = t_ee_base @ t_base_cam
+            out["t_ee_cam_4x4"] = [[round(float(v), 6) for v in row] for row in t_ee_cam]
+    return out
+
+
+def _encode_depth_png16(depth_m: np.ndarray) -> bytes:
+    arr = np.asarray(depth_m, dtype=np.float32)
+    valid = np.isfinite(arr) & (arr > 0.0) & (arr < 6.5)
+    scaled = np.zeros(arr.shape, dtype=np.uint16)
+    if np.any(valid):
+        scaled[valid] = np.clip(np.round(arr[valid] / _DEPTH_SCALE_M), 1, 65535).astype(np.uint16)
+    ok, buf = cv2.imencode(".png", scaled)
+    return buf.tobytes() if ok else b""
+
+
 @dataclass
 class _RenderRequest:
     camera: str
     width: int
     height: int
     quality: int
+    include_depth: bool = False
     event: threading.Event = field(default_factory=threading.Event)
     jpeg_bytes: bytes = b""
+    depth_png16_bytes: bytes = b""
+    geom_meta: dict[str, Any] = field(default_factory=dict)
     error: str = ""
     sim_time: float = 0.0
     hand_eye_mode: str = "eye_in_hand"
@@ -164,7 +228,11 @@ def _offscreen_render_worker_main(conn: Any, xml_path: str, camera_modes: dict[s
                 break
             if msg is None:
                 break
-            qpos_bytes, nq, camera, width, height, quality = msg
+            if len(msg) == 7:
+                qpos_bytes, nq, camera, width, height, quality, include_depth = msg
+            else:
+                qpos_bytes, nq, camera, width, height, quality = msg
+                include_depth = False
             try:
                 q_arr = _np.frombuffer(qpos_bytes, dtype=_np.float64)
                 n_copy = min(int(nq), int(model.nq), int(q_arr.size))
@@ -176,16 +244,29 @@ def _offscreen_render_worker_main(conn: Any, xml_path: str, camera_modes: dict[s
                 if renderer is None:
                     renderer = _mj.Renderer(model, height=int(height), width=int(width))
                     renderers[key] = renderer
+                if hasattr(renderer, "disable_depth_rendering"):
+                    renderer.disable_depth_rendering()
                 renderer.update_scene(data, camera=str(camera))
                 rgb = renderer.render()
                 bgr = _cv2.cvtColor(rgb, _cv2.COLOR_RGB2BGR)
                 ok, buf = _cv2.imencode(".jpg", bgr, [int(_cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+                depth_bytes = b""
+                geom: dict[str, Any] = {}
+                if ok and include_depth:
+                    renderer.enable_depth_rendering()
+                    renderer.update_scene(data, camera=str(camera))
+                    depth_m = renderer.render()
+                    renderer.disable_depth_rendering()
+                    depth_bytes = _encode_depth_png16(depth_m)
+                    geom = _compute_camera_geometry(_mj, model, data, str(camera), int(width), int(height))
                 if not ok:
-                    conn.send((False, b"", "", "JPEG encoding failed"))
+                    conn.send((False, b"", b"", {}, "", "JPEG encoding failed"))
                 else:
-                    conn.send((True, buf.tobytes(), camera_modes.get(str(camera), "eye_to_hand"), ""))
+                    conn.send(
+                        (True, buf.tobytes(), depth_bytes, geom, camera_modes.get(str(camera), "eye_to_hand"), "")
+                    )
             except Exception as exc:
-                conn.send((False, b"", "", f"MuJoCo render error ({camera}): {exc}"))
+                conn.send((False, b"", b"", {}, "", f"MuJoCo render error ({camera}): {exc}"))
     finally:
         for r in renderers.values():
             try:
@@ -250,28 +331,31 @@ class _OffscreenRenderProcess:
         width: int,
         height: int,
         quality: int,
+        include_depth: bool = False,
         timeout_sec: float = 3.0,
-    ) -> tuple[bytes, str, str]:
+    ) -> tuple[bytes, bytes, dict[str, Any], str, str]:
         with self._lock:
             if self._closed:
-                return b"", "", "Render worker is closed"
+                return b"", b"", {}, "", "Render worker is closed"
             for attempt in range(2):
                 try:
                     self._ensure_started_locked()
                     arr = np.ascontiguousarray(qpos, dtype=np.float64)
-                    self._conn.send((arr.tobytes(), int(arr.size), camera, int(width), int(height), int(quality)))
+                    self._conn.send(
+                        (arr.tobytes(), int(arr.size), camera, int(width), int(height), int(quality), bool(include_depth))
+                    )
                     if not self._conn.poll(timeout_sec):
                         self._teardown_locked()
-                        return b"", "", "MuJoCo offscreen render timeout"
-                    ok, jpeg_bytes, mode, err = self._conn.recv()
+                        return b"", b"", {}, "", "MuJoCo offscreen render timeout"
+                    ok, jpeg_bytes, depth_bytes, geom, mode, err = self._conn.recv()
                     if ok:
-                        return jpeg_bytes, mode, ""
-                    return b"", "", str(err or "MuJoCo offscreen render failed")
+                        return jpeg_bytes, depth_bytes, geom, mode, ""
+                    return b"", b"", {}, "", str(err or "MuJoCo offscreen render failed")
                 except Exception as exc:
                     self._teardown_locked()
                     if attempt == 1:
-                        return b"", "", f"MuJoCo offscreen worker error: {exc}"
-            return b"", "", "MuJoCo offscreen worker failed"
+                        return b"", b"", {}, "", f"MuJoCo offscreen worker error: {exc}"
+            return b"", b"", {}, "", "MuJoCo offscreen worker failed"
 
     def _teardown_locked(self) -> None:
         conn, self._conn = self._conn, None
@@ -756,6 +840,72 @@ class MujocoSimEngine:
             "hand_eye_mode": req.hand_eye_mode,
         }
 
+    def render_camera_rgbd(
+        self,
+        camera: str = "wrist_rgb",
+        *,
+        width: int = 640,
+        height: int = 480,
+        quality: int = 88,
+        timeout_sec: float = 2.5,
+    ) -> tuple[bytes, bytes, dict[str, Any]]:
+        """Render aligned RGB JPEG + 16-bit lossless metric depth PNG + exact pinhole intrinsics & extrinsics."""
+        cam = camera if camera in self._available_cameras else (self._available_cameras[0] if self._available_cameras else "wrist_rgb")
+        w = max(160, min(1280, int(width)))
+        h = max(120, min(720, int(height)))
+        q = max(30, min(95, int(quality)))
+
+        with self._render_lock:
+            worker = self._render_worker
+
+        if worker is not None:
+            with self._state_lock:
+                qpos_copy = self._latest_qpos.copy()
+                sim_time = float(self._latest_sim_time)
+            jpeg, depth_png, geom, mode, err = worker.render(
+                qpos_copy,
+                cam,
+                width=w,
+                height=h,
+                quality=q,
+                include_depth=True,
+                timeout_sec=max(2.5, timeout_sec),
+            )
+            if not jpeg or not depth_png:
+                return b"", b"", {"camera": cam, "error": err or "MuJoCo RGB-D render failed"}
+            return jpeg, depth_png, {
+                "camera": cam,
+                "width": w,
+                "height": h,
+                "sim_time": sim_time,
+                "hand_eye_mode": mode,
+                "depth_scale_m": _DEPTH_SCALE_M,
+                **geom,
+            }
+
+        req = _RenderRequest(camera=cam, width=w, height=h, quality=q, include_depth=True)
+        with self._render_lock:
+            self._pending_renders.append(req)
+        if not req.event.wait(timeout=timeout_sec):
+            return b"", b"", {"camera": cam, "error": "MuJoCo RGB-D render timeout"}
+        if req.error or not req.jpeg_bytes or not req.depth_png16_bytes:
+            if "EGL" in (req.error or "") or "context" in (req.error or "").lower():
+                with self._render_lock:
+                    if self._render_worker is None:
+                        self._render_worker = _OffscreenRenderProcess(self._xml_path, self._camera_modes)
+                    worker = self._render_worker
+                return self.render_camera_rgbd(cam, width=w, height=h, quality=q, timeout_sec=timeout_sec)
+            return b"", b"", {"camera": cam, "error": req.error or "MuJoCo RGB-D render failed"}
+        return req.jpeg_bytes, req.depth_png16_bytes, {
+            "camera": cam,
+            "width": w,
+            "height": h,
+            "sim_time": req.sim_time,
+            "hand_eye_mode": req.hand_eye_mode,
+            "depth_scale_m": _DEPTH_SCALE_M,
+            **req.geom_meta,
+        }
+
     def _render_via_worker(
         self,
         worker: _OffscreenRenderProcess,
@@ -769,12 +919,13 @@ class MujocoSimEngine:
         with self._state_lock:
             qpos_copy = self._latest_qpos.copy()
             sim_time = float(self._latest_sim_time)
-        jpeg_bytes, mode, err = worker.render(
+        jpeg_bytes, _depth_bytes, _geom, mode, err = worker.render(
             qpos_copy,
             cam,
             width=width,
             height=height,
             quality=quality,
+            include_depth=False,
             timeout_sec=max(2.0, timeout_sec),
         )
         if not jpeg_bytes:
@@ -1089,6 +1240,8 @@ class MujocoSimEngine:
                 if renderer is None:
                     renderer = self._mj.Renderer(self._model, height=req.height, width=req.width)
                     self._renderers[key] = renderer
+                if hasattr(renderer, "disable_depth_rendering"):
+                    renderer.disable_depth_rendering()
                 renderer.update_scene(self._data, camera=req.camera)
                 rgb = renderer.render()
                 bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -1099,6 +1252,15 @@ class MujocoSimEngine:
                     req.jpeg_bytes = buf.tobytes()
                     req.sim_time = float(self._data.time)
                     req.hand_eye_mode = self._camera_modes.get(req.camera, "eye_to_hand")
+                    if req.include_depth:
+                        renderer.enable_depth_rendering()
+                        renderer.update_scene(self._data, camera=req.camera)
+                        depth_m = renderer.render()
+                        renderer.disable_depth_rendering()
+                        req.depth_png16_bytes = _encode_depth_png16(depth_m)
+                        req.geom_meta = _compute_camera_geometry(
+                            self._mj, self._model, self._data, req.camera, req.width, req.height
+                        )
                     with self._render_lock:
                         self._render_cache[(req.camera, req.width, req.height)] = (
                             time.monotonic(),
@@ -1459,6 +1621,25 @@ class MujocoSimHttpServer:
                     self.send_header("X-Sim-Time", f"{float(meta.get('sim_time', 0.0)):.4f}")
                     self.end_headers()
                     self.wfile.write(jpeg)
+                    return
+
+                if path == "/api/sim/camera/rgbd":
+                    cam = (qs.get("camera") or ["wrist_rgb"])[0]
+                    w = int((qs.get("width") or ["640"])[0])
+                    h = int((qs.get("height") or ["480"])[0])
+                    q = int((qs.get("quality") or ["88"])[0])
+                    jpeg, depth_png, meta = engine.render_camera_rgbd(cam, width=w, height=h, quality=q)
+                    if not jpeg or not depth_png:
+                        self._send_json({"ok": False, **meta}, status=HTTPStatus.SERVICE_UNAVAILABLE)
+                        return
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "rgb_jpeg_b64": base64.b64encode(jpeg).decode("ascii"),
+                            "depth_png16_b64": base64.b64encode(depth_png).decode("ascii"),
+                            **meta,
+                        }
+                    )
                     return
 
                 if path == "/api/sim/camera/stream":

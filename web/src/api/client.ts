@@ -69,7 +69,39 @@ export type CameraSourceType =
   | "usb_mono"
   | "mujoco_wrist"
   | "mujoco_overhead"
-  | "mujoco_side";
+  | "mujoco_side"
+  | "realsense_rgbd"
+  | "depth_camera"
+  | "mujoco_wrist_rgbd"
+  | "mujoco_overhead_rgbd"
+  | "mock_rgbd";
+
+export interface DepthCameraDeviceInfo {
+  driver: string;
+  model: string;
+  serial_number: string;
+  name: string;
+  usb_port?: string;
+  firmware_version?: string;
+  min_depth_m: number;
+  max_depth_m: number;
+  sdk_available: boolean;
+  capabilities: string[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface DepthCameraDriverSpec {
+  driver_id: string;
+  label: string;
+  aliases: string[];
+  is_simulation: boolean;
+}
+
+export interface DepthCameraStatusSnapshot {
+  primary_camera_id: string | null;
+  cameras: Record<string, Record<string, unknown>>;
+  registered_drivers: DepthCameraDriverSpec[];
+}
 
 export interface CalibrationStages {
   camera_mode?: CameraMode;
@@ -86,6 +118,9 @@ export interface CameraStreamConfig {
   source_type: CameraSourceType;
   left_device: number;
   right_device: number;
+  depth_camera_id?: string;
+  depth_driver?: string;
+  depth_serial?: string;
   width: number;
   height: number;
   fps: number;
@@ -239,6 +274,8 @@ export interface HardwareCameraStatus {
   camera_config: CameraStreamConfig;
   camera_stats?: CameraLiveStats;
   usb_devices: UsbVideoDevice[];
+  depth_cameras?: DepthCameraDeviceInfo[];
+  depth_status?: DepthCameraStatusSnapshot;
   camera_installed: boolean;
   camera_status: string;
   is_simulation?: boolean;

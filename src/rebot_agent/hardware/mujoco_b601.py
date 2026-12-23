@@ -8,6 +8,7 @@ settling, gripper contact feedback, and live rendered simulator cameras.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
@@ -549,7 +550,6 @@ class MujocoB601Adapter(RobotAdapter):
         *,
         include_depth: bool = False,
     ) -> tuple[np.ndarray | None, np.ndarray | None, dict[str, Any]]:
-        _ = include_depth
         client = self._cam_client
         if client is None or not self.is_online():
             return None, None, {
@@ -557,6 +557,36 @@ class MujocoB601Adapter(RobotAdapter):
                 "error": self._connect_error or f"MuJoCo 仿真进程未连接 ({self._base_url})，请先运行 `uv run --extra sim rebot-agent sim-mujoco`。",
             }
         try:
+            if include_depth:
+                resp = client.get(
+                    "/api/sim/camera/rgbd",
+                    params={"camera": camera_name, "width": int(width), "height": int(height), "quality": 88},
+                )
+                if resp.status_code != 200:
+                    return None, None, {"live": False, "error": f"MuJoCo RGB-D 渲染失败 (HTTP {resp.status_code})"}
+                data = resp.json()
+                if not data.get("ok"):
+                    return None, None, {"live": False, "error": str(data.get("error") or "MuJoCo RGB-D 渲染失败")}
+                rgb_raw = base64.b64decode(data["rgb_jpeg_b64"])
+                depth_raw = base64.b64decode(data["depth_png16_b64"])
+                bgr = cv2.imdecode(np.frombuffer(rgb_raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+                depth_u16 = cv2.imdecode(np.frombuffer(depth_raw, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+                if bgr is None or depth_u16 is None:
+                    return None, None, {"live": False, "error": "MuJoCo RGB-D 帧解码失败"}
+                scale = float(data.get("depth_scale_m", 0.0001))
+                depth_m = depth_u16.astype(np.float32) * np.float32(scale)
+                return bgr, depth_m, {
+                    "live": True,
+                    "camera": str(data.get("camera", camera_name)),
+                    "hand_eye_mode": str(data.get("hand_eye_mode", "eye_in_hand")),
+                    "sim_time": float(data.get("sim_time", 0.0) or 0.0),
+                    "depth_scale_m": scale,
+                    "fovy_deg": data.get("fovy_deg"),
+                    "intrinsics_k": data.get("intrinsics_k"),
+                    "t_ee_cam_4x4": data.get("t_ee_cam_4x4"),
+                    "t_base_cam_4x4": data.get("t_base_cam_4x4"),
+                }
+
             resp = client.get(
                 "/api/sim/camera/frame",
                 params={"camera": camera_name, "width": int(width), "height": int(height), "quality": 88},

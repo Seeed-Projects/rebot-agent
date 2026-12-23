@@ -1934,6 +1934,11 @@ class ReBotB601Adapter(RobotAdapter):
                     error_message=f"{p.label or p.peripheral_id} is not installed",
                 )
             elif p.kind == "camera":
+                # Depth cameras with dedicated SDK drivers (RealSense / Orbbec / ROS 2) are monitored
+                # by `DepthCameraManager`; skip generic `/dev/video*` probe so host webcams don't mask them.
+                drv_low = (p.driver or "").strip().lower()
+                if any(tok in drv_low for tok in ("realsense", "orbbec", "ros2_rgbd")):
+                    continue
                 # USB camera plugs directly into host PC independently of the B601 CAN motor bus!
                 cam_online = self._has_local_usb_video_device()
                 sensors[p.sensor_id] = SensorHealth(

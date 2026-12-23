@@ -41,7 +41,18 @@ class WorldStateStore:
             rotation_rpy_rad=list(config.calibration.rotation_rpy_rad),
             valid=config.calibration.valid,
             hand_eye_mode=config.calibration.hand_eye_mode,
+            hand_eye_matrix_4x4=(
+                [list(r) for r in config.calibration.hand_eye_matrix_4x4]
+                if config.calibration.hand_eye_matrix_4x4 is not None
+                else None
+            ),
+            calibration_source="config",
         )
+        # Per-camera / per-mount calibration registry so wrist (eye_in_hand) and global (eye_to_hand)
+        # depth cameras can coexist without overwriting each other.
+        self._calibrations_by_camera: dict[str, CalibrationTransform] = {}
+        if self._calibration.hand_eye_mode:
+            self._calibrations_by_camera[self._calibration.hand_eye_mode] = self._calibration.model_copy(deep=True)
         self._desk_zones: dict[str, DeskZone] = dict(config.workspace.desk_zones)
         self._objects: dict[str, PerceivedObject] = {}
         self._objects_updated_at: float = 0.0
@@ -65,6 +76,31 @@ class WorldStateStore:
         with self._lock:
             return self._calibration.model_copy(deep=True)
 
+    def get_calibration(
+        self,
+        *,
+        camera_id: str | None = None,
+        mount_mode: str | None = None,
+    ) -> CalibrationTransform:
+        """Resolve calibration transform for a specific camera_id or mount_mode, falling back to active."""
+        with self._lock:
+            if camera_id and camera_id in self._calibrations_by_camera:
+                return self._calibrations_by_camera[camera_id].model_copy(deep=True)
+            if mount_mode:
+                if self._calibration.hand_eye_mode in ("", mount_mode):
+                    return self._calibration.model_copy(deep=True)
+                cached = self._calibrations_by_camera.get(mount_mode)
+                if cached is not None and cached.valid:
+                    return cached.model_copy(deep=True)
+                for cal in self._calibrations_by_camera.values():
+                    if cal.hand_eye_mode == mount_mode and cal.valid:
+                        return cal.model_copy(deep=True)
+            return self._calibration.model_copy(deep=True)
+
+    def list_calibrations(self) -> dict[str, CalibrationTransform]:
+        with self._lock:
+            return {k: v.model_copy(deep=True) for k, v in self._calibrations_by_camera.items()}
+
     def set_calibration(
         self,
         *,
@@ -73,8 +109,18 @@ class WorldStateStore:
         translation_m: list[float] | None = None,
         rotation_rpy_rad: list[float] | None = None,
         hand_eye_mode: str | None = None,
+        hand_eye_matrix_4x4: list[list[float]] | None = None,
+        calibration_source: str | None = None,
+        intrinsics_k: list[list[float]] | None = None,
+        camera_id: str | None = None,
+        set_as_primary: bool = True,
     ) -> CalibrationTransform:
         with self._lock:
+            base_cal = (
+                self._calibrations_by_camera.get(camera_id, self._calibration)
+                if (camera_id and not set_as_primary)
+                else self._calibration
+            )
             updates: dict[str, Any] = {}
             if version is not None:
                 updates["version"] = version
@@ -86,8 +132,20 @@ class WorldStateStore:
                 updates["rotation_rpy_rad"] = list(rotation_rpy_rad)
             if hand_eye_mode is not None:
                 updates["hand_eye_mode"] = hand_eye_mode
-            self._calibration = self._calibration.model_copy(update=updates)
-            return self._calibration.model_copy(deep=True)
+            if hand_eye_matrix_4x4 is not None:
+                updates["hand_eye_matrix_4x4"] = [list(r) for r in hand_eye_matrix_4x4]
+            if calibration_source is not None:
+                updates["calibration_source"] = calibration_source
+            if intrinsics_k is not None:
+                updates["intrinsics_k"] = [list(r) for r in intrinsics_k]
+            updated = base_cal.model_copy(update=updates)
+            if set_as_primary:
+                self._calibration = updated
+            if camera_id:
+                self._calibrations_by_camera[camera_id] = updated.model_copy(deep=True)
+            if updated.hand_eye_mode:
+                self._calibrations_by_camera[updated.hand_eye_mode] = updated.model_copy(deep=True)
+            return updated.model_copy(deep=True)
 
     def update_workspace(self, workspace: WorkspaceConfig) -> None:
         """Hot-update desk surface, arm base placement, safe bounds, and desk zones."""

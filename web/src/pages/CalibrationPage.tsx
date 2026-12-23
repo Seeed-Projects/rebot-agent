@@ -398,7 +398,9 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
                   ? camCfg.source_type === "usb_dual"
                     ? `/dev/video${camCfg.left_device} & /dev/video${camCfg.right_device}`
                     : `/dev/video${camCfg.left_device}`
-                  : "仿真相机"}{" "}
+                  : camCfg.source_type === "realsense_rgbd" || camCfg.source_type === "depth_camera"
+                    ? `${camCfg.depth_driver || camCfg.source_type}${camCfg.depth_serial ? ` (${camCfg.depth_serial})` : ""}`
+                    : "仿真相机"}{" "}
                 · {camCfg.width}×{camCfg.height}
               </span>
             </div>

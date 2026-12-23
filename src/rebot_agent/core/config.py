@@ -166,6 +166,11 @@ class CalibrationConfig(BaseModel):
     rotation_rpy_rad: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
     valid: bool = True
     hand_eye_mode: str = ""  # "" | "eye_in_hand" | "eye_to_hand"
+    hand_eye_matrix_4x4: list[list[float]] | None = None
+    allow_nominal_extrinsics: bool = False
+    nominal_hand_eye_xyz_m: list[float] | None = None
+    nominal_hand_eye_rpy_rad: list[float] | None = None
+    nominal_hand_eye_matrix_4x4: list[list[float]] | None = None
 
 
 class SafetyConfig(BaseModel):
@@ -485,10 +490,11 @@ class TeachingConfig(BaseModel):
 
 
 class RgbdGraspConfig(BaseModel):
-    """Configuration for RGB-D depth-based 3D grasping (Phase 1 extensible foundation)."""
+    """Configuration for RGB-D depth-based 3D grasping & placement (wrist eye_in_hand & global eye_to_hand)."""
 
     enabled: bool = False
     backend: str = "rgbd_3d"
+    place_backend: str = "rgbd_place_3d"
     camera_peripheral_id: str = "desk_rgbd_camera"
     mount_mode: Literal["eye_in_hand", "eye_to_hand"] = "eye_to_hand"
     require_calibration: bool = True
@@ -498,9 +504,18 @@ class RgbdGraspConfig(BaseModel):
     default_speed_scale: float = Field(default=0.45, ge=0.05, le=1.0)
     default_grip_force: Literal["soft", "normal", "firm"] = "normal"
     default_lift_height_m: float = Field(default=0.12, ge=0.02, le=0.25)
+    default_release_clearance_m: float = Field(default=0.008, ge=0.0, le=0.05)
+    default_retract_height_m: float = Field(default=0.10, ge=0.02, le=0.25)
     default_timeout_sec: float = Field(default=30.0, ge=5.0, le=120.0)
     max_telemetry_age_ms: float = Field(default=150.0, ge=20.0, le=1000.0)
     post_verify_mode: Literal["proprioception", "proprioception_plus_vision"] = "proprioception"
+    refine_at_approach: bool = True
+    refine_max_xy_m: float = Field(default=0.035, ge=0.005, le=0.10)
+    refine_max_z_m: float = Field(default=0.025, ge=0.005, le=0.10)
+    obs_preset_eye_in_hand: str = "look_desk"
+    obs_preset_eye_to_hand: str = "home"
+    floor_z_m: float = Field(default=0.005, ge=0.0, le=0.20)
+    max_jaw_opening_mm: float = Field(default=80.0, ge=25.0, le=120.0)
 
     def required_hardware(self) -> list[str]:
         mount_cap = "wrist_camera" if self.mount_mode == "eye_in_hand" else "fixed_camera"

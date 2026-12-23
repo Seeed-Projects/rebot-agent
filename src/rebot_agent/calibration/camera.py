@@ -30,6 +30,7 @@ from rebot_agent.calibration.charuco import (
     generate_charuco_texture,
 )
 from rebot_agent.calibration.models import (
+    DEPTH_SOURCE_TYPES,
     MUJOCO_CAMERA_NAME_MAP,
     MUJOCO_SOURCE_TYPES,
     SIMULATION_SOURCE_TYPES,
@@ -40,6 +41,7 @@ from rebot_agent.calibration.models import (
     source_type_to_camera_mode,
 )
 from rebot_agent.hardware.base import RobotAdapter
+from rebot_agent.hardware.cameras.base import RgbdFramePacket, colorize_depth_m
 
 logger = logging.getLogger("rebot_agent.calibration.camera")
 
@@ -215,9 +217,16 @@ class StereoCameraManager:
     _SYNTH_MARGIN_PX = 48
     _SYNTH_SUPERSAMPLE = 2
 
-    def __init__(self, robot: RobotAdapter, config: CameraStreamConfig | None = None) -> None:
+    def __init__(
+        self,
+        robot: RobotAdapter,
+        config: CameraStreamConfig | None = None,
+        *,
+        depth_cameras: Any | None = None,
+    ) -> None:
         self._robot = robot
         self._config = config or CameraStreamConfig()
+        self._depth_cameras = depth_cameras
         self._hand_eye_mode: HandEyeMode = HandEyeMode.EYE_IN_HAND
         self._lock = threading.RLock()
         self._cap_lock = threading.Lock()
@@ -335,6 +344,88 @@ class StereoCameraManager:
                 "last_frame_age_sec": age,
             }
 
+    def set_depth_cameras(self, depth_cameras: Any | None) -> None:
+        with self._lock:
+            self._depth_cameras = depth_cameras
+
+    def _resolve_depth_adapter(self, cfg: CameraStreamConfig) -> Any | None:
+        mgr = self._depth_cameras
+        if mgr is None:
+            return None
+        adapter = mgr.get_source(cfg.depth_camera_id or None)
+        if adapter is None:
+            driver_map = {
+                StereoCameraSourceType.REALSENSE_RGBD: cfg.depth_driver or "realsense",
+                StereoCameraSourceType.DEPTH_CAMERA: cfg.depth_driver or "realsense",
+                StereoCameraSourceType.MUJOCO_WRIST_RGBD: "mujoco_wrist_rgbd",
+                StereoCameraSourceType.MUJOCO_OVERHEAD_RGBD: "mujoco_overhead_rgbd",
+                StereoCameraSourceType.MOCK_RGBD: "mock_rgbd",
+            }
+            drv = driver_map.get(cfg.source_type)
+            if drv:
+                mount = (
+                    "eye_to_hand"
+                    if cfg.source_type == StereoCameraSourceType.MUJOCO_OVERHEAD_RGBD
+                    else self._hand_eye_mode.value
+                )
+                try:
+                    adapter = mgr.reconfigure_camera(
+                        cfg.depth_camera_id or "camera",
+                        driver=drv,
+                        serial_number=cfg.depth_serial,
+                        width=cfg.width,
+                        height=cfg.height,
+                        fps=cfg.fps,
+                        mount_mode=mount,
+                        camera_name=(
+                            "overhead_rgb"
+                            if cfg.source_type == StereoCameraSourceType.MUJOCO_OVERHEAD_RGBD
+                            else ("wrist_rgb" if cfg.source_type == StereoCameraSourceType.MUJOCO_WRIST_RGBD else None)
+                        ),
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to lazily configure depth adapter (%s): %s", drv, exc)
+                    return None
+        return adapter
+
+    def capture_rgbd(self, *, camera_id: str | None = None, timeout_s: float = 0.25) -> RgbdFramePacket | None:
+        """Capture an aligned RGB-D frame from the active or specified depth camera adapter."""
+        with self._lock:
+            cfg = self._config
+            mgr = self._depth_cameras
+        if mgr is None:
+            return None
+        adapter = mgr.get_source(camera_id) if camera_id else self._resolve_depth_adapter(cfg)
+        if adapter is None:
+            return None
+        return adapter.read_rgbd(timeout_s=timeout_s)
+
+    def render_depth_preview_jpeg(
+        self,
+        *,
+        camera_id: str | None = None,
+        max_width: int = 640,
+        jpeg_quality: int = 82,
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Render a Turbo-colorized metric depth preview JPEG from the active depth camera."""
+        pkt = self.capture_rgbd(camera_id=camera_id, timeout_s=0.35)
+        if pkt is None or pkt.depth_m is None or pkt.depth_m.size == 0:
+            return b"", {"live": False, "error": "当前未获取到有效深度图，请检查深度相机连接。"}
+        d_min = float(pkt.meta.get("min_depth_m", 0.06))
+        d_max = float(pkt.meta.get("max_depth_m", 1.50))
+        vis = colorize_depth_m(pkt.depth_m, min_depth_m=d_min, max_depth_m=d_max, annotate_center=True)
+        if max_width > 0 and vis.shape[1] > max_width:
+            scale = max_width / float(vis.shape[1])
+            vis = cv2.resize(
+                vis,
+                (max_width, max(1, int(round(vis.shape[0] * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
+        if not ok:
+            return b"", {"live": False, "error": "深度伪彩 JPEG 编码失败"}
+        return buf.tobytes(), {**pkt.meta, "live": True, "view": "depth"}
+
     @property
     def config(self) -> CameraStreamConfig:
         with self._lock:
@@ -383,6 +474,9 @@ class StereoCameraManager:
                 new_cfg.source_type != self._config.source_type
                 or new_cfg.left_device != self._config.left_device
                 or new_cfg.right_device != self._config.right_device
+                or new_cfg.depth_camera_id != self._config.depth_camera_id
+                or new_cfg.depth_driver != self._config.depth_driver
+                or new_cfg.depth_serial != self._config.depth_serial
                 or new_cfg.width != self._config.width
                 or new_cfg.height != self._config.height
                 or new_cfg.fps != self._config.fps
@@ -397,9 +491,36 @@ class StereoCameraManager:
                 self._usb_fail_cooldown_until = 0.0
                 self._usb_last_error = ""
             cfg_copy = self._config.model_copy(deep=True)
+            mgr = self._depth_cameras
 
         if need_reopen:
             self._teardown_usb_grabber_and_captures(old_thread)
+            if mgr is not None and cfg_copy.source_type in DEPTH_SOURCE_TYPES:
+                drv_map = {
+                    StereoCameraSourceType.REALSENSE_RGBD: cfg_copy.depth_driver or "realsense",
+                    StereoCameraSourceType.DEPTH_CAMERA: cfg_copy.depth_driver or "realsense",
+                    StereoCameraSourceType.MUJOCO_WRIST_RGBD: "mujoco_wrist_rgbd",
+                    StereoCameraSourceType.MUJOCO_OVERHEAD_RGBD: "mujoco_overhead_rgbd",
+                    StereoCameraSourceType.MOCK_RGBD: "mock_rgbd",
+                }
+                drv = drv_map.get(cfg_copy.source_type)
+                if drv:
+                    try:
+                        mgr.reconfigure_camera(
+                            cfg_copy.depth_camera_id or "camera",
+                            driver=drv,
+                            serial_number=cfg_copy.depth_serial,
+                            width=cfg_copy.width,
+                            height=cfg_copy.height,
+                            fps=cfg_copy.fps,
+                            camera_name=(
+                                "overhead_rgb"
+                                if cfg_copy.source_type == StereoCameraSourceType.MUJOCO_OVERHEAD_RGBD
+                                else ("wrist_rgb" if cfg_copy.source_type == StereoCameraSourceType.MUJOCO_WRIST_RGBD else None)
+                            ),
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to reconfigure depth camera (%s): %s", drv, exc)
         return cfg_copy
 
     def discover_devices(self) -> list[dict[str, Any]]:
@@ -879,6 +1000,40 @@ class StereoCameraManager:
                 if cfg.source_type == StereoCameraSourceType.USB_MONO:
                     return self._error_frame_single(err, cfg)
                 return self._error_frame_pair(err, cfg)
+
+        if cfg.source_type in DEPTH_SOURCE_TYPES:
+            adapter = self._resolve_depth_adapter(cfg)
+            if adapter is None:
+                return self._error_frame_single(
+                    f"深度相机源 '{cfg.source_type.value}' 未配置或驱动初始化失败。", cfg
+                )
+            pkt = adapter.read_rgbd(timeout_s=0.35)
+            if pkt is None or pkt.rgb_bgr is None or pkt.rgb_bgr.size == 0:
+                health = adapter.read_sensor_health()
+                return self._error_frame_single(
+                    health.error_message or f"深度相机 '{adapter.driver_name}' 当前离线或取帧超时。",
+                    cfg,
+                )
+            ts = float(pkt.timestamp_monotonic or time.monotonic())
+            with self._lock:
+                self._mock_seq += 1
+                stats_meta = self._record_frame_stats_locked(
+                    pkt.rgb_bgr.shape[1], pkt.rgb_bgr.shape[0], now=ts
+                )
+                if pkt.meta.get("reported_fps"):
+                    self._reported_fps = float(pkt.meta["reported_fps"])
+                if pkt.meta.get("fourcc"):
+                    self._actual_fourcc = str(pkt.meta["fourcc"])
+            out_meta: dict[str, Any] = {
+                **stats_meta,
+                **pkt.meta,
+                "source": cfg.source_type.value,
+                "camera_mode": CameraMode.MONOCULAR.value,
+                "live": True,
+                "has_depth": bool(pkt.depth_m is not None and pkt.depth_m.size > 0),
+                "depth_scale": float(pkt.depth_scale),
+            }
+            return pkt.rgb_bgr.copy(), None, out_meta
 
         if cfg.source_type in MUJOCO_SOURCE_TYPES:
             cam_name = MUJOCO_CAMERA_NAME_MAP[cfg.source_type]

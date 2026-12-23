@@ -511,10 +511,19 @@ class MockRobotAdapter(RobotAdapter):
 
     def capture_camera_objects(self) -> list[PerceivedObject]:
         with self._lock:
-            cam_p = self._peripheral_by_sensor_id_locked("rgbd_camera")
-            if cam_p is not None and not cam_p.installed:
-                raise RuntimeError("Camera is not installed on this robot")
-            if "rgbd_camera" in self._offline_sensors:
+            cam_peripherals = [p for p in self._peripherals if p.kind == "camera"]
+            if cam_peripherals:
+                installed_cams = [p for p in cam_peripherals if p.installed]
+                if not installed_cams:
+                    raise RuntimeError("Camera is not installed on this robot")
+                online_cams = [
+                    p
+                    for p in installed_cams
+                    if (getattr(p, "sensor_id", None) or "rgbd_camera") not in self._offline_sensors
+                ]
+                if not online_cams:
+                    raise RuntimeError("RGB-D camera is offline")
+            elif "rgbd_camera" in self._offline_sensors:
                 raise RuntimeError("RGB-D camera is offline")
             now = time.monotonic()
             res: list[PerceivedObject] = []

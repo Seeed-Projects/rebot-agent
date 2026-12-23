@@ -1,0 +1,640 @@
+"""Shared RGB-D 3D object localization, mask unprojection, SE(3) transform, and grasp/place pose estimation.
+
+Supports two complementary Agent-vision collaboration modes:
+1. Natural-language `target_query` (routed through `UnifiedObjectDetector` [VLM / YOLO / YuNet]
+   with optional FastSAM pixel-mask refinement, plus deterministic color/shape fallback in
+   offline simulation when no VLM API key is configured).
+2. Explicit visual prompts (`bbox_norm` / `point_norm` / `fg_points_norm`) supplied directly
+   by a multimodal Agent after inspecting `camera_capture` or `vision_segment`.
+
+Works identically for wrist-mounted depth cameras (`eye_in_hand`, e.g., RealSense D405)
+and global fixed depth cameras (`eye_to_hand`, e.g., RealSense D435i/D455, Orbbec).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from typing import Any
+
+import cv2
+import numpy as np
+from pydantic import BaseModel, Field
+
+from rebot_agent.hardware.cameras.base import RgbdFramePacket, colorize_depth_m
+from rebot_agent.manipulation.models import GraspTarget
+from rebot_agent.vision.detectors import match_coco_classes
+from rebot_agent.world.models import ArmState, CalibrationTransform, Pose3D
+
+
+class LocalizedObject3D(BaseModel):
+    """Metric 3D object geometry & grasp/place poses in `base_link` (meters / radians)."""
+
+    label: str = ""
+    bbox_norm: list[float] | None = None
+    point_norm: list[float] | None = None
+    centroid_base_m: list[float]
+    grasp_pose_base: dict[str, Any]
+    place_top_pose_base: dict[str, Any]
+    dimensions_m: list[float]
+    top_surface_z_m: float
+    bottom_z_m: float
+    height_m: float
+    yaw_rad: float
+    width_along_jaw_m: float
+    grasp_offset_from_bottom_m: float
+    depth_stats: dict[str, Any] = Field(default_factory=dict)
+    camera_frame: str = "camera_color_optical_frame"
+    calibration_version: str = ""
+    calibration_source: str = "config"
+    hand_eye_mode: str = ""
+    method: str = "bbox_interior"
+
+
+def _normalize_jaw_yaw(yaw_rad: float) -> float:
+    """Fold parallel-jaw yaw modulo pi into [-pi/2, pi/2] to minimize wrist J6 rotation."""
+    y = ((yaw_rad + 0.5 * math.pi) % math.pi) - 0.5 * math.pi
+    return float(y)
+
+
+def _match_rendered_object_bbox(frame: RgbdFramePacket, query: str) -> tuple[list[float], str] | None:
+    rendered = frame.meta.get("rendered_objects")
+    if not isinstance(rendered, list) or not rendered:
+        return None
+    q = (query or "").strip().lower()
+    if not q:
+        return None
+    best: tuple[int, list[float], str] | None = None
+    for item in rendered:
+        if not isinstance(item, dict) or not item.get("bbox_norm"):
+            continue
+        oid = str(item.get("object_id") or "").lower()
+        lbl = str(item.get("label") or "").lower()
+        cat = str(item.get("category") or "").lower()
+        score = 0
+        if q == oid or q == lbl:
+            score = 100
+        elif lbl and (lbl in q or q in lbl):
+            score = 80
+        elif oid and (oid in q or q in oid):
+            score = 70
+        else:
+            # Token overlap for Chinese/English compound phrases like "红色木块" vs "红色方块" or "白色盒子"
+            tokens = [
+                ("红", "red"), ("蓝", "blue"), ("绿", "green"), ("黄", "yellow"),
+                ("白", "white"), ("黑", "black"), ("木块", "积木", "方块", "block", "cube"),
+                ("盒", "箱", "box", "tray"), ("杯", "cup"), ("笔", "pen"),
+            ]
+            hay = f"{oid} {lbl} {cat}"
+            matched_groups = 0
+            requested_groups = 0
+            for grp in tokens:
+                if any(tok in q for tok in grp):
+                    requested_groups += 1
+                    if any(tok in hay for tok in grp):
+                        matched_groups += 1
+            if requested_groups > 0 and matched_groups == requested_groups:
+                score = 60 + matched_groups * 10
+        if score > 0 and (best is None or score > best[0]):
+            best = (score, [float(v) for v in item["bbox_norm"]], str(item.get("label") or query))
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _color_hsv_mask(rgb_bgr: np.ndarray, query: str) -> np.ndarray | None:
+    """Deterministic HSV color-region cue for clean tabletop blocks/boxes when no VLM is configured."""
+    q = (query or "").strip().lower()
+    if not q:
+        return None
+    hsv = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2HSV)
+    mask: np.ndarray | None = None
+    if any(k in q for k in ("红", "red")):
+        m1 = cv2.inRange(hsv, np.array([0, 90, 60]), np.array([12, 255, 255]))
+        m2 = cv2.inRange(hsv, np.array([168, 90, 60]), np.array([180, 255, 255]))
+        mask = cv2.bitwise_or(m1, m2)
+    elif any(k in q for k in ("蓝", "blue")):
+        mask = cv2.inRange(hsv, np.array([95, 85, 55]), np.array([135, 255, 255]))
+    elif any(k in q for k in ("绿", "green")):
+        mask = cv2.inRange(hsv, np.array([38, 70, 50]), np.array([88, 255, 255]))
+    elif any(k in q for k in ("黄", "yellow")):
+        mask = cv2.inRange(hsv, np.array([18, 90, 80]), np.array([36, 255, 255]))
+    elif any(k in q for k in ("白", "white")):
+        mask = cv2.inRange(hsv, np.array([0, 0, 175]), np.array([180, 48, 255]))
+    if mask is None:
+        return None
+    kernel = np.ones((5, 5), dtype=np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    return mask
+
+
+def _find_best_color_bbox(
+    frame: RgbdFramePacket,
+    query: str,
+    *,
+    min_depth_m: float,
+    max_depth_m: float,
+) -> tuple[list[float], np.ndarray] | None:
+    h, w = frame.rgb_bgr.shape[:2]
+    cmask = _color_hsv_mask(frame.rgb_bgr, query)
+    if cmask is None:
+        return None
+    # Intersect with valid finite depth so background walls/sky are ignored
+    valid_d = np.isfinite(frame.depth_m) & (frame.depth_m >= min_depth_m) & (frame.depth_m <= max_depth_m)
+    cmask = np.where(valid_d, cmask, 0).astype(np.uint8)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(cmask, connectivity=8)
+    min_area = max(35, int(0.0005 * h * w))
+    max_area = int(0.45 * h * w)
+    best_idx = -1
+    best_area = 0
+    for idx in range(1, num_labels):
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        if min_area <= area <= max_area and area > best_area:
+            best_area = area
+            best_idx = idx
+    if best_idx < 0:
+        return None
+    comp_mask = labels == best_idx
+    x = int(stats[best_idx, cv2.CC_STAT_LEFT])
+    y = int(stats[best_idx, cv2.CC_STAT_TOP])
+    bw = int(stats[best_idx, cv2.CC_STAT_WIDTH])
+    bh = int(stats[best_idx, cv2.CC_STAT_HEIGHT])
+    bbox_norm = [
+        max(0.0, x / float(w)),
+        max(0.0, y / float(h)),
+        min(1.0, (x + bw) / float(w)),
+        min(1.0, (y + bh) / float(h)),
+    ]
+    return bbox_norm, comp_mask
+
+
+def _resolve_2d_prompt_sync(
+    frame: RgbdFramePacket,
+    target: GraspTarget,
+    *,
+    detector: Any = None,
+    min_depth_m: float = 0.05,
+    max_depth_m: float = 2.0,
+) -> tuple[list[float] | None, list[float] | None, np.ndarray | None, str, str]:
+    """Resolve `(bbox_norm, point_norm, precomputed_mask, label, method_hint)`."""
+    label = (target.label or target.object_id or "").strip()
+    if target.bbox_norm is not None:
+        return [float(v) for v in target.bbox_norm], target.point_norm, None, label, "explicit_bbox"
+    if target.point_norm is not None:
+        return None, [float(v) for v in target.point_norm], None, label, "explicit_point"
+    if target.fg_points_norm:
+        pt = [float(v) for v in target.fg_points_norm[0]]
+        return None, pt, None, label, "explicit_fg_point"
+
+    if not label:
+        raise ValueError("RGB-D 3D 定位需要提供 target_query、bbox_norm 或 point_norm。")
+
+    # 1. Try UnifiedObjectDetector (VLM open-vocabulary / YOLO / YuNet) when available
+    if detector is not None:
+        try:
+            det_res = None
+            if hasattr(detector, "detect_async"):
+                try:
+                    asyncio.get_running_loop()
+                    # Already inside an event loop; caller should use async path. Skip nested run().
+                except RuntimeError:
+                    det_res = asyncio.run(detector.detect_async(frame.rgb_bgr, query=label))
+            elif hasattr(detector, "detect"):
+                det_res = detector.detect(frame.rgb_bgr, query=label)
+            if det_res is not None and getattr(det_res, "best_match", None) is not None:
+                match = det_res.best_match
+                det_used = str(getattr(det_res, "detector_used", ""))
+                if det_used == "yolo":
+                    classes = match_coco_classes(label)
+                    matches = [item for item in det_res.detections if item.label in classes]
+                    if len(matches) == 1:
+                        match = matches[0]
+                    else:
+                        match = None
+                if match is not None:
+                    return [float(v) for v in match.bbox_norm], None, None, label, f"detector_{det_used or 'auto'}"
+        except Exception:
+            pass
+
+    # 2. Synthetic mock rendered metadata fallback (deterministic unit/integration tests)
+    rendered = _match_rendered_object_bbox(frame, label)
+    if rendered is not None:
+        return rendered[0], None, None, rendered[1], "rendered_bbox"
+
+    # 3. Color + valid-depth blob segmentation fallback (enables zero-API-key MuJoCo / tabletop color blocks)
+    color_hit = _find_best_color_bbox(frame, label, min_depth_m=min_depth_m, max_depth_m=max_depth_m)
+    if color_hit is not None:
+        return color_hit[0], None, color_hit[1], label, "hsv_color_depth"
+
+    raise LookupError(
+        f"未能在 RGB-D 画面中定位目标「{label}」。"
+        "请确认目标在相机视野内，已配置多模态 VLM 检测器，或直接传入归一化 bbox_norm / point_norm。"
+    )
+
+
+async def _resolve_2d_prompt_async(
+    frame: RgbdFramePacket,
+    target: GraspTarget,
+    *,
+    detector: Any = None,
+    min_depth_m: float = 0.05,
+    max_depth_m: float = 2.0,
+) -> tuple[list[float] | None, list[float] | None, np.ndarray | None, str, str]:
+    label = (target.label or target.object_id or "").strip()
+    if target.bbox_norm is not None:
+        return [float(v) for v in target.bbox_norm], target.point_norm, None, label, "explicit_bbox"
+    if target.point_norm is not None:
+        return None, [float(v) for v in target.point_norm], None, label, "explicit_point"
+    if target.fg_points_norm:
+        pt = [float(v) for v in target.fg_points_norm[0]]
+        return None, pt, None, label, "explicit_fg_point"
+
+    if not label:
+        raise ValueError("RGB-D 3D 定位需要提供 target_query、bbox_norm 或 point_norm。")
+
+    if detector is not None and hasattr(detector, "detect_async"):
+        try:
+            det_res = await detector.detect_async(frame.rgb_bgr, query=label)
+            if det_res is not None and getattr(det_res, "best_match", None) is not None:
+                match = det_res.best_match
+                det_used = str(getattr(det_res, "detector_used", ""))
+                if det_used == "yolo":
+                    classes = match_coco_classes(label)
+                    matches = [item for item in det_res.detections if item.label in classes]
+                    match = matches[0] if len(matches) == 1 else None
+                if match is not None:
+                    return [float(v) for v in match.bbox_norm], None, None, label, f"detector_{det_used or 'auto'}"
+        except Exception:
+            pass
+
+    rendered = _match_rendered_object_bbox(frame, label)
+    if rendered is not None:
+        return rendered[0], None, None, rendered[1], "rendered_bbox"
+
+    color_hit = _find_best_color_bbox(frame, label, min_depth_m=min_depth_m, max_depth_m=max_depth_m)
+    if color_hit is not None:
+        return color_hit[0], None, color_hit[1], label, "hsv_color_depth"
+
+    raise LookupError(
+        f"未能在 RGB-D 画面中定位目标「{label}」。"
+        "请确认目标在相机视野内，已配置多模态 VLM 检测器，或直接传入归一化 bbox_norm / point_norm。"
+    )
+
+
+def _extract_pixel_mask(
+    frame: RgbdFramePacket,
+    *,
+    bbox_norm: list[float] | None,
+    point_norm: list[float] | None,
+    precomputed_mask: np.ndarray | None,
+    segmenter: Any = None,
+) -> tuple[np.ndarray, str]:
+    h, w = frame.depth_m.shape[:2]
+    if precomputed_mask is not None and precomputed_mask.shape == (h, w) and np.any(precomputed_mask):
+        return precomputed_mask.astype(bool), "color_mask"
+
+    # Try FastSAM pixel-level instance mask refinement when available
+    if segmenter is not None and hasattr(segmenter, "segment"):
+        try:
+            if bbox_norm is not None:
+                seg_res, masks = segmenter.segment(
+                    frame.rgb_bgr,
+                    prompt_mode="box",
+                    bbox=tuple(float(v) for v in bbox_norm[:4]),
+                    max_masks=3,
+                    include_polygon=False,
+                )
+            elif point_norm is not None:
+                seg_res, masks = segmenter.segment(
+                    frame.rgb_bgr,
+                    prompt_mode="point",
+                    points=[(float(point_norm[0]), float(point_norm[1]))],
+                    point_labels=[1],
+                    max_masks=3,
+                    include_polygon=False,
+                )
+            else:
+                seg_res, masks = None, []
+            if seg_res is not None and getattr(seg_res, "ok", False) and masks:
+                m0 = np.asarray(masks[0], dtype=bool)
+                if m0.shape != (h, w):
+                    m0 = cv2.resize(m0.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+                if int(np.count_nonzero(m0)) >= 12:
+                    return m0, "fastsam_mask"
+        except Exception:
+            pass
+
+    mask = np.zeros((h, w), dtype=bool)
+    if bbox_norm is not None:
+        x1, y1, x2, y2 = [float(v) for v in bbox_norm[:4]]
+        px1 = max(0, min(w - 1, int(round(x1 * w))))
+        py1 = max(0, min(h - 1, int(round(y1 * h))))
+        px2 = max(px1 + 1, min(w, int(round(x2 * w))))
+        py2 = max(py1 + 1, min(h, int(round(y2 * h))))
+        # Use central 70% interior to exclude background desk edges around bounding box corners
+        bw, bh = px2 - px1, py2 - py1
+        mx = int(round(bw * 0.15)) if bw >= 12 else 0
+        my = int(round(bh * 0.15)) if bh >= 12 else 0
+        mask[py1 + my : max(py1 + my + 1, py2 - my), px1 + mx : max(px1 + mx + 1, px2 - mx)] = True
+        return mask, "bbox_interior"
+
+    assert point_norm is not None
+    cx = max(0, min(w - 1, int(round(float(point_norm[0]) * w))))
+    cy = max(0, min(h - 1, int(round(float(point_norm[1]) * h))))
+    rad = max(4, min(14, int(round(min(w, h) * 0.015))))
+    mask[max(0, cy - rad) : min(h, cy + rad + 1), max(0, cx - rad) : min(w, cx + rad + 1)] = True
+    return mask, "point_neighborhood"
+
+
+def _compute_localized_object_from_mask(
+    frame: RgbdFramePacket,
+    mask: np.ndarray,
+    *,
+    arm_state: ArmState,
+    calibration: CalibrationTransform,
+    label: str,
+    bbox_norm: list[float] | None,
+    point_norm: list[float] | None,
+    method: str,
+    min_depth_m: float = 0.05,
+    max_depth_m: float = 2.00,
+    floor_z_m: float = 0.005,
+) -> LocalizedObject3D:
+    depth = np.asarray(frame.depth_m, dtype=np.float32)
+    h, w = depth.shape[:2]
+    k_mat = np.asarray(frame.intrinsics_k, dtype=np.float64).reshape(3, 3)
+    fx, fy = float(k_mat[0, 0]), float(k_mat[1, 1])
+    cx, cy = float(k_mat[0, 2]), float(k_mat[1, 2])
+    if fx <= 1.0 or fy <= 1.0:
+        raise ValueError("无效的相机内参矩阵 intrinsics_k。")
+
+    valid = mask & np.isfinite(depth) & (depth >= float(min_depth_m)) & (depth <= float(max_depth_m))
+    total_mask_px = max(1, int(np.count_nonzero(mask)))
+    valid_px = int(np.count_nonzero(valid))
+    if valid_px < 5:
+        raise ValueError(
+            f"目标区域有效深度点不足（仅 {valid_px} 点，有效测距范围 {min_depth_m:.2f}–{max_depth_m:.2f}m）。"
+            "请检查目标是否在深度相机有效量程内（如 D405 为 7–50cm）。"
+        )
+
+    ys, xs = np.where(valid)
+    ds = depth[ys, xs].astype(np.float64)
+
+    # Subsample deterministically if huge mask to keep latency < 5ms
+    if ds.size > 4000:
+        stride = max(1, ds.size // 4000)
+        ys, xs, ds = ys[::stride], xs[::stride], ds[::stride]
+
+    # Unproject pixels into camera optical frame (X right, Y down, Z forward)
+    x_c = (xs.astype(np.float64) - cx) * ds / fx
+    y_c = (ys.astype(np.float64) - cy) * ds / fy
+    pts_cam = np.stack([x_c, y_c, ds], axis=-1)
+
+    # Transform to base_link via full 6-DoF SE(3) (dynamic T_base_ee @ T_ee_cam for eye_in_hand)
+    pts_base = calibration.camera_points_to_base(pts_cam, ee_pose=arm_state.ee_pose)
+
+    # Separate elevated object pixels from desk plane (z ~= 0) if sufficient elevated points exist
+    elevated = pts_base[:, 2] > 0.004
+    if int(np.count_nonzero(elevated)) >= max(8, int(pts_base.shape[0] * 0.20)):
+        pts_obj = pts_base[elevated]
+    else:
+        pts_obj = pts_base
+
+    # Robust MAD outlier rejection on XYZ
+    med = np.median(pts_obj, axis=0)
+    abs_dev = np.abs(pts_obj - med)
+    mad = np.maximum(np.median(abs_dev, axis=0), 0.004)
+    inliers = np.all(abs_dev <= 3.5 * mad, axis=1)
+    if int(np.count_nonzero(inliers)) >= 5:
+        pts_obj = pts_obj[inliers]
+
+    # Estimate object height & top surface in base_link
+    top_z = float(np.percentile(pts_obj[:, 2], 90))
+    # Focus XY centroid & footprint on upper surface points so angled side-walls don't bias top center
+    upper_sel = pts_obj[:, 2] >= (top_z - max(0.010, 0.25 * max(top_z, 0.01)))
+    pts_top = pts_obj[upper_sel] if int(np.count_nonzero(upper_sel)) >= 5 else pts_obj
+
+    center_x = float(np.median(pts_top[:, 0]))
+    center_y = float(np.median(pts_top[:, 1]))
+    bottom_z = max(0.0, float(np.percentile(pts_obj[:, 2], 5)))
+    # Objects resting on the desk have physical bottom at z=0 when only top surface is visible
+    if bottom_z > 0.008 and (top_z - bottom_z) < 0.012:
+        bottom_z = 0.0
+    height_m = max(0.012, top_z - bottom_z)
+
+    # Compute minimal oriented bounding rectangle in base_link XY plane (mm precision via cv2.minAreaRect)
+    xy_mm = (pts_top[:, :2] * 1000.0).astype(np.float32)
+    yaw_rad = 0.0
+    if xy_mm.shape[0] >= 5:
+        rect = cv2.minAreaRect(xy_mm)
+        (rcx_mm, rcy_mm), (rw_mm, rh_mm), angle_deg = rect
+        center_x = float(rcx_mm) / 1000.0
+        center_y = float(rcy_mm) / 1000.0
+        dim_a = max(0.012, float(rw_mm) / 1000.0)
+        dim_b = max(0.012, float(rh_mm) / 1000.0)
+        theta = math.radians(float(angle_deg))
+        # OpenCV minAreaRect angle_deg is the direction of the `width` edge (`rw_mm`).
+        # We want the gripper jaw opening axis (+Y_end, rotated by `yaw` from +Y_base)
+        # to align with the SHORTER side of the block so the parallel jaws straddle it cleanly!
+        # At yaw, +Y_end points along (-sin(yaw), cos(yaw)), i.e. angle = yaw + pi/2.
+        # Therefore setting jaw_axis_angle = shorter_edge_angle => yaw = shorter_edge_angle - pi/2.
+        if dim_a <= dim_b:
+            width_along_jaw = dim_a
+            length_m = dim_b
+            shorter_axis_angle = theta
+        else:
+            width_along_jaw = dim_b
+            length_m = dim_a
+            shorter_axis_angle = theta + 0.5 * math.pi
+        yaw_rad = _normalize_jaw_yaw(shorter_axis_angle - 0.5 * math.pi)
+    else:
+        span_xy = np.ptp(pts_top[:, :2], axis=0)
+        dim_x = max(0.015, float(span_xy[0]))
+        dim_y = max(0.015, float(span_xy[1]))
+        width_along_jaw = min(dim_x, dim_y)
+        length_m = max(dim_x, dim_y)
+
+    # Compute safe top-down grasp Z (upper-mid body, safely above floor_z_m)
+    grasp_depth_from_top = min(0.018, 0.45 * height_m)
+    z_grasp = max(float(floor_z_m), top_z - grasp_depth_from_top)
+    grasp_offset_from_bottom = max(0.005, z_grasp - bottom_z)
+
+    # B601 end_link top-down convention: pitch = +pi/2 (+X_end straight down along -Z_base)
+    top_down_pitch = math.pi / 2.0
+    grasp_pose = Pose3D(
+        x=round(center_x, 5),
+        y=round(center_y, 5),
+        z=round(z_grasp, 5),
+        roll=0.0,
+        pitch=round(top_down_pitch, 6),
+        yaw=round(yaw_rad, 6),
+        frame_id="base_link",
+        unit="m",
+        source="rgbd_camera",
+        calibration_version=calibration.version,
+    )
+    place_top_pose = Pose3D(
+        x=round(center_x, 5),
+        y=round(center_y, 5),
+        z=round(top_z, 5),
+        roll=0.0,
+        pitch=round(top_down_pitch, 6),
+        yaw=round(yaw_rad, 6),
+        frame_id="base_link",
+        unit="m",
+        source="rgbd_camera",
+        calibration_version=calibration.version,
+    )
+
+    if bbox_norm is None:
+        bbox_norm = [
+            round(float(xs.min()) / w, 4),
+            round(float(ys.min()) / h, 4),
+            round(float(xs.max() + 1) / w, 4),
+            round(float(ys.max() + 1) / h, 4),
+        ]
+
+    return LocalizedObject3D(
+        label=label,
+        bbox_norm=[round(float(v), 4) for v in bbox_norm],
+        point_norm=[round(float(v), 4) for v in point_norm] if point_norm is not None else [
+            round(0.5 * (bbox_norm[0] + bbox_norm[2]), 4),
+            round(0.5 * (bbox_norm[1] + bbox_norm[3]), 4),
+        ],
+        centroid_base_m=[round(center_x, 4), round(center_y, 4), round(bottom_z + 0.5 * height_m, 4)],
+        grasp_pose_base=grasp_pose.model_dump(),
+        place_top_pose_base=place_top_pose.model_dump(),
+        dimensions_m=[round(length_m, 4), round(width_along_jaw, 4), round(height_m, 4)],
+        top_surface_z_m=round(top_z, 4),
+        bottom_z_m=round(bottom_z, 4),
+        height_m=round(height_m, 4),
+        yaw_rad=round(yaw_rad, 4),
+        width_along_jaw_m=round(width_along_jaw, 4),
+        grasp_offset_from_bottom_m=round(grasp_offset_from_bottom, 4),
+        depth_stats={
+            "median_m": round(float(np.median(ds)), 4),
+            "min_m": round(float(np.min(ds)), 4),
+            "max_m": round(float(np.max(ds)), 4),
+            "valid_points": valid_px,
+            "valid_ratio": round(valid_px / float(total_mask_px), 3),
+        },
+        camera_frame=frame.camera_frame,
+        calibration_version=calibration.version,
+        calibration_source=calibration.calibration_source,
+        hand_eye_mode=calibration.hand_eye_mode,
+        method=method,
+    )
+
+
+def localize_target_in_rgbd(
+    frame: RgbdFramePacket,
+    target: GraspTarget,
+    *,
+    arm_state: ArmState,
+    calibration: CalibrationTransform,
+    detector: Any = None,
+    segmenter: Any = None,
+    min_depth_m: float = 0.05,
+    max_depth_m: float = 2.00,
+    floor_z_m: float = 0.005,
+) -> tuple[LocalizedObject3D, np.ndarray]:
+    """Synchronous 3D RGB-D object localization returning `(LocalizedObject3D, pixel_mask)`."""
+    bbox_norm, point_norm, pre_mask, label, det_method = _resolve_2d_prompt_sync(
+        frame, target, detector=detector, min_depth_m=min_depth_m, max_depth_m=max_depth_m
+    )
+    mask, mask_method = _extract_pixel_mask(
+        frame, bbox_norm=bbox_norm, point_norm=point_norm, precomputed_mask=pre_mask, segmenter=segmenter
+    )
+    loc = _compute_localized_object_from_mask(
+        frame,
+        mask,
+        arm_state=arm_state,
+        calibration=calibration,
+        label=label,
+        bbox_norm=bbox_norm,
+        point_norm=point_norm,
+        method=f"{det_method}+{mask_method}",
+        min_depth_m=min_depth_m,
+        max_depth_m=max_depth_m,
+        floor_z_m=floor_z_m,
+    )
+    return loc, mask
+
+
+async def localize_target_in_rgbd_async(
+    frame: RgbdFramePacket,
+    target: GraspTarget,
+    *,
+    arm_state: ArmState,
+    calibration: CalibrationTransform,
+    detector: Any = None,
+    segmenter: Any = None,
+    min_depth_m: float = 0.05,
+    max_depth_m: float = 2.00,
+    floor_z_m: float = 0.005,
+) -> tuple[LocalizedObject3D, np.ndarray]:
+    """Async 3D RGB-D object localization (awaits VLM detector cleanly without blocking event loop)."""
+    bbox_norm, point_norm, pre_mask, label, det_method = await _resolve_2d_prompt_async(
+        frame, target, detector=detector, min_depth_m=min_depth_m, max_depth_m=max_depth_m
+    )
+
+    def _finish() -> tuple[LocalizedObject3D, np.ndarray]:
+        mask, mask_method = _extract_pixel_mask(
+            frame, bbox_norm=bbox_norm, point_norm=point_norm, precomputed_mask=pre_mask, segmenter=segmenter
+        )
+        loc = _compute_localized_object_from_mask(
+            frame,
+            mask,
+            arm_state=arm_state,
+            calibration=calibration,
+            label=label,
+            bbox_norm=bbox_norm,
+            point_norm=point_norm,
+            method=f"{det_method}+{mask_method}",
+            min_depth_m=min_depth_m,
+            max_depth_m=max_depth_m,
+            floor_z_m=floor_z_m,
+        )
+        return loc, mask
+
+    return await asyncio.to_thread(_finish)
+
+
+def draw_localized_rgbd_preview(
+    frame: RgbdFramePacket,
+    localized: LocalizedObject3D,
+    mask: np.ndarray | None = None,
+    *,
+    min_depth_m: float = 0.06,
+    max_depth_m: float = 1.50,
+) -> np.ndarray:
+    """Render side-by-side annotated RGB + Turbo depth diagnostic visualization."""
+    rgb = frame.rgb_bgr.copy()
+    h, w = rgb.shape[:2]
+    if mask is not None and mask.shape[:2] == (h, w):
+        overlay = rgb.copy()
+        overlay[mask] = (40, 220, 120)
+        cv2.addWeighted(overlay, 0.35, rgb, 0.65, 0.0, rgb)
+    if localized.bbox_norm:
+        x1, y1, x2, y2 = localized.bbox_norm
+        p1 = (int(round(x1 * w)), int(round(y1 * h)))
+        p2 = (int(round(x2 * w)), int(round(y2 * h)))
+        cv2.rectangle(rgb, p1, p2, (56, 220, 120), 2)
+        cx, cy, cz = localized.centroid_base_m
+        txt = f"{localized.label or 'target'} ({cx*100:.1f}, {cy*100:.1f}, {cz*100:.1f})cm"
+        cv2.putText(rgb, txt, (p1[0], max(18, p1[1] - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (56, 220, 120), 1, cv2.LINE_AA)
+
+    depth_vis = colorize_depth_m(frame.depth_m, min_depth_m=min_depth_m, max_depth_m=max_depth_m, annotate_center=True)
+    if depth_vis.shape[:2] != (h, w):
+        depth_vis = cv2.resize(depth_vis, (w, h), interpolation=cv2.INTER_NEAREST)
+    if localized.bbox_norm:
+        x1, y1, x2, y2 = localized.bbox_norm
+        cv2.rectangle(
+            depth_vis,
+            (int(round(x1 * w)), int(round(y1 * h))),
+            (int(round(x2 * w)), int(round(y2 * h))),
+            (255, 255, 255),
+            2,
+        )
+    return np.hstack([rgb, depth_vis])

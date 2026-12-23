@@ -131,8 +131,8 @@ async def check(mock):
     finally:
         await rt.stop()
 
-if not removed or args[0] == "simulation" or removed not in ("grasp_wrist_rgb", "grasp_rgbd"):
+if not removed or args[0] == "simulation" or removed not in ("grasp_wrist_rgb", "grasp_rgbd", "place_rgbd"):
     asyncio.run(check(True))
-if not removed or args in (["builtin", "grasp_wrist_rgb"], ["builtin", "grasp_rgbd"]):
+if not removed or args in (["builtin", "grasp_wrist_rgb"], ["builtin", "grasp_rgbd"], ["builtin", "place_rgbd"]):
     asyncio.run(check(False))
 """

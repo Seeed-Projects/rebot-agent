@@ -6,6 +6,8 @@ import {
   type CameraLiveStats,
   type CameraSourceType,
   type CameraStreamConfig,
+  type DepthCameraDeviceInfo,
+  type DepthCameraDriverSpec,
   type UsbVideoDevice,
 } from "../api/client";
 
@@ -25,6 +27,10 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
   const [camCfg, setCamCfg] = useState<CameraStreamConfig | null>(null);
   const [camStats, setCamStats] = useState<CameraLiveStats | null>(null);
   const [usbDevices, setUsbDevices] = useState<UsbVideoDevice[]>([]);
+  const [depthDevices, setDepthDevices] = useState<DepthCameraDeviceInfo[]>([]);
+  const [depthDrivers, setDepthDrivers] = useState<DepthCameraDriverSpec[]>([]);
+  const [showDepthPreview, setShowDepthPreview] = useState(false);
+  const [depthPreviewNonce, setDepthPreviewNonce] = useState(0);
   const [cameraInstalled, setCameraInstalled] = useState(true);
   const [cameraStatus, setCameraStatus] = useState("unknown");
   const [busy, setBusy] = useState(false);
@@ -43,6 +49,8 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
         setCamStats(res.camera_stats);
       }
       setUsbDevices(res.usb_devices || []);
+      setDepthDevices(res.depth_cameras || []);
+      setDepthDrivers(res.depth_status?.registered_drivers || []);
       setCameraInstalled(res.camera_installed);
       setCameraStatus(res.camera_status);
     } catch (err) {
@@ -79,6 +87,12 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
 
   const isUsb = camCfg.source_type === "usb_mono" || camCfg.source_type === "usb_sbs" || camCfg.source_type === "usb_dual";
   const isDual = camCfg.source_type === "usb_dual";
+  const isDepthSource =
+    camCfg.source_type === "realsense_rgbd" ||
+    camCfg.source_type === "depth_camera" ||
+    camCfg.source_type === "mujoco_wrist_rgbd" ||
+    camCfg.source_type === "mujoco_overhead_rgbd" ||
+    camCfg.source_type === "mock_rgbd";
 
   const handleSave = async () => {
     setBusy(true);
@@ -88,6 +102,9 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
         source_type: camCfg.source_type,
         left_device: camCfg.left_device,
         right_device: camCfg.right_device,
+        depth_camera_id: camCfg.depth_camera_id || "camera",
+        depth_driver: camCfg.depth_driver || "",
+        depth_serial: camCfg.depth_serial || "",
         width: camCfg.width,
         height: camCfg.height,
         fps: camCfg.fps,
@@ -97,17 +114,22 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
         setCamStats(res.camera_stats);
       }
       setUsbDevices(res.usb_devices || []);
+      setDepthDevices(res.depth_cameras || []);
+      setDepthDrivers(res.depth_status?.registered_drivers || []);
       setCameraStatus(res.camera_status);
       setStreamKey((k) => k + 1);
+      setDepthPreviewNonce((n) => n + 1);
       const devSummary =
         res.camera_config.source_type === "usb_dual"
           ? `/dev/video${res.camera_config.left_device} & /dev/video${res.camera_config.right_device}`
           : res.camera_config.source_type.startsWith("usb")
             ? `/dev/video${res.camera_config.left_device}`
-            : res.camera_config.source_type;
+            : res.camera_config.depth_serial
+              ? `${res.camera_config.depth_driver || res.camera_config.source_type} (${res.camera_config.depth_serial})`
+              : res.camera_config.source_type;
       setNotice({
         kind: "ok",
-        text: `USB 摄像头配置已保存并持久化（${res.camera_config.source_type} · ${devSummary} · ${res.camera_config.width}×${res.camera_config.height} @ ${res.camera_config.fps} fps），相机标定页、视觉跟拍与 camera_capture 工具将自动同步使用该配置。`,
+        text: `摄像头配置已保存并持久化（${res.camera_config.source_type} · ${devSummary} · ${res.camera_config.width}×${res.camera_config.height} @ ${res.camera_config.fps} fps），相机标定页、RGB-D 抓放与 camera_capture 将自动共享单管线配置。`,
       });
       onRefreshGlobal?.();
     } catch (err) {
@@ -125,6 +147,9 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
         source_type: camCfg.source_type,
         left_device: camCfg.left_device,
         right_device: camCfg.right_device,
+        depth_camera_id: camCfg.depth_camera_id || "camera",
+        depth_driver: camCfg.depth_driver || "",
+        depth_serial: camCfg.depth_serial || "",
         width: camCfg.width,
         height: camCfg.height,
         fps: camCfg.fps,
@@ -182,10 +207,10 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
           <Camera className="h-4 w-4 text-sky-400" />
           <div>
             <h3 className="text-sm font-semibold text-slate-100">
-              USB 摄像头设备号与实时预览 (camera_capture / 标定共用)
+              摄像头 / RGB-D 深度相机配置与实时预览 (标定 / 抓放共用单管线)
             </h3>
             <p className="text-[11px] text-slate-400">
-              在此统一配置摄像头类型、分辨率、目标帧率与 <span className="font-mono text-slate-300">/dev/videoN</span> 设备号（已自动启用 V4L2 MJPG 防超时）。
+              统一管理 USB 摄像头与 RealSense D405 / D4xx / Orbbec / ROS 2 / MuJoCo 深度相机，单管线复用避免 USB 争用。
             </p>
           </div>
         </div>
@@ -251,17 +276,28 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
                     ...camCfg,
                     source_type: nextSrc,
                     camera_mode:
-                      nextSrc === "usb_mono" ||
-                      nextSrc === "mock_mono" ||
-                      nextSrc === "mujoco_wrist" ||
-                      nextSrc === "mujoco_overhead" ||
-                      nextSrc === "mujoco_side"
-                        ? "monocular"
-                        : "stereo",
+                      nextSrc === "usb_sbs" || nextSrc === "usb_dual" || nextSrc === "mock_stereo"
+                        ? "stereo"
+                        : "monocular",
+                    depth_driver:
+                      nextSrc === "realsense_rgbd"
+                        ? camCfg.depth_driver || "realsense_d405"
+                        : nextSrc === "mujoco_wrist_rgbd"
+                          ? "mujoco_wrist_rgbd"
+                          : nextSrc === "mujoco_overhead_rgbd"
+                            ? "mujoco_overhead_rgbd"
+                            : nextSrc === "mock_rgbd"
+                              ? "mock_rgbd"
+                              : camCfg.depth_driver || "",
                   });
                 }}
                 className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
               >
+                <option value="realsense_rgbd">Intel RealSense 深度相机 (D405 / D435 / D455)</option>
+                <option value="depth_camera">通用多厂商深度相机 (Orbbec / ROS 2 / 自定义驱动)</option>
+                <option value="mujoco_wrist_rgbd">MuJoCo 腕部 RGB-D 深度仿真相机 (mujoco_wrist_rgbd)</option>
+                <option value="mujoco_overhead_rgbd">MuJoCo 全局俯视 RGB-D 仿真相机 (mujoco_overhead_rgbd)</option>
+                <option value="mock_rgbd">合成 RGB-D 深度相机 (mock_rgbd · 离线联调)</option>
                 <option value="usb_mono">单目 USB 摄像头 (usb_mono)</option>
                 <option value="usb_sbs">双目并排 USB 摄像头 (usb_sbs)</option>
                 <option value="usb_dual">双目双口 USB 摄像头 (usb_dual)</option>
@@ -358,6 +394,84 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
               调整帧率后点击「保存设备配置」或直接开启实时流即生效；高帧率视觉跟拍推荐 640×480 @ 30 fps（实际帧率以 USB 摄像头 MJPG 硬件支持为准）。
             </div>
           </div>
+
+          {isDepthSource && (
+            <div className="rounded-lg border border-sky-500/25 bg-sky-500/5 p-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-sky-200">RGB-D 深度相机驱动与设备选择</span>
+                <span className="font-mono text-[10px] text-slate-400">
+                  已探测深度相机：{depthDevices.length} 台
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <label className="space-y-1">
+                  <span className="text-slate-400">深度相机驱动 (driver)</span>
+                  <select
+                    value={camCfg.depth_driver || "realsense_d405"}
+                    onChange={(e) => setCamCfg({ ...camCfg, depth_driver: e.target.value })}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-100"
+                  >
+                    <option value="realsense_d405">realsense_d405 (RealSense D405 · 7–55cm)</option>
+                    <option value="realsense">realsense (RealSense D415 / D435i / D455)</option>
+                    <option value="orbbec">orbbec (奥比中光 Gemini 2 / Femto)</option>
+                    <option value="ros2_rgbd">ros2_rgbd (ROS 2 RGB-D 话题桥接)</option>
+                    <option value="mujoco_wrist_rgbd">mujoco_wrist_rgbd (MuJoCo 腕部深度)</option>
+                    <option value="mujoco_overhead_rgbd">mujoco_overhead_rgbd (MuJoCo 全局俯视深度)</option>
+                    <option value="mock_rgbd">mock_rgbd (合成深度相机)</option>
+                    {depthDrivers
+                      .filter(
+                        (d) =>
+                          ![
+                            "realsense",
+                            "orbbec",
+                            "ros2_rgbd",
+                            "mujoco_rgbd",
+                            "mock_rgbd",
+                          ].includes(d.driver_id)
+                      )
+                      .map((d) => (
+                        <option key={d.driver_id} value={d.driver_id}>
+                          {d.driver_id} ({d.label})
+                        </option>
+                      ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-slate-400">设备序列号 (留空自动匹配)</span>
+                  <input
+                    value={camCfg.depth_serial || ""}
+                    onChange={(e) => setCamCfg({ ...camCfg, depth_serial: e.target.value })}
+                    placeholder="如 RealSense 序列号，留空自动"
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-100"
+                  />
+                </label>
+              </div>
+              {depthDevices.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {depthDevices.map((d, idx) => (
+                    <button
+                      key={`${d.driver}-${d.serial_number || idx}`}
+                      type="button"
+                      onClick={() =>
+                        setCamCfg({
+                          ...camCfg,
+                          depth_driver: d.driver,
+                          depth_serial: d.serial_number || "",
+                        })
+                      }
+                      className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-left font-mono text-[10px] text-slate-200 hover:border-sky-400"
+                    >
+                      {d.model}
+                      {d.serial_number ? ` · SN:${d.serial_number}` : ""}
+                      {` · ${Math.round(d.min_depth_m * 100)}-${Math.round(d.max_depth_m * 100)}cm`}
+                      {!d.sdk_available ? " (缺少 SDK)" : ""}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {isUsb && (
             <div className="space-y-2">
@@ -481,15 +595,56 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
                 </>
               )}
             </button>
+            {isDepthSource && (
+              <button
+                type="button"
+                disabled={!cameraInstalled}
+                onClick={async () => {
+                  if (!showDepthPreview) {
+                    await handleSave();
+                  }
+                  setShowDepthPreview((v) => !v);
+                  setDepthPreviewNonce((n) => n + 1);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium disabled:opacity-50 ${
+                  showDepthPreview
+                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                    : "border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
+                }`}
+              >
+                {showDepthPreview ? "切回 RGB 画面" : "查看深度伪彩图"}
+              </button>
+            )}
             <span className="text-[11px] text-slate-500">
-              可用视频流节点：{captureDevices.length} 个（共 {usbDevices.length} 个 /dev/video*）
+              {isDepthSource
+                ? `已探测深度相机：${depthDevices.length} 台`
+                : `可用视频流节点：${captureDevices.length} 个（共 ${usbDevices.length} 个 /dev/video*）`}
             </span>
           </div>
         </div>
 
         <div className="lg:col-span-5">
           <div className="flex h-full min-h-[175px] flex-col items-center justify-center overflow-hidden rounded-lg border border-slate-800 bg-slate-950 p-2">
-            {livePreview ? (
+            {showDepthPreview && isDepthSource ? (
+              <div className="w-full space-y-1.5">
+                <img
+                  key={depthPreviewNonce}
+                  src={`/api/v1/hardware/camera/depth-preview?camera_id=${encodeURIComponent(camCfg.depth_camera_id || "camera")}&v=${depthPreviewNonce}`}
+                  alt="Depth Colormap Preview"
+                  className="max-h-[210px] w-full rounded object-contain"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono text-emerald-300">
+                  <span>DEPTH COLORMAP · {camCfg.depth_driver || camCfg.source_type}</span>
+                  <button
+                    type="button"
+                    onClick={() => setDepthPreviewNonce((n) => n + 1)}
+                    className="underline hover:text-emerald-200"
+                  >
+                    刷新深度帧
+                  </button>
+                </div>
+              </div>
+            ) : livePreview ? (
               <div className="w-full space-y-1.5">
                 <img
                   key={streamKey}

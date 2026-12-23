@@ -8,7 +8,31 @@ import math
 import time
 from typing import Any
 
+import numpy as np
 from pydantic import BaseModel, Field
+
+
+def _rpy_to_rotmat(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]], dtype=np.float64)
+    ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=np.float64)
+    rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return rz @ ry @ rx
+
+
+def _rotmat_to_rpy(rot: np.ndarray) -> tuple[float, float, float]:
+    sy = math.sqrt(float(rot[0, 0] ** 2 + rot[1, 0] ** 2))
+    if sy >= 1e-6:
+        roll = math.atan2(float(rot[2, 1]), float(rot[2, 2]))
+        pitch = math.atan2(float(-rot[2, 0]), sy)
+        yaw = math.atan2(float(rot[1, 0]), float(rot[0, 0]))
+    else:
+        roll = math.atan2(float(-rot[1, 2]), float(rot[1, 1]))
+        pitch = math.atan2(float(-rot[2, 0]), sy)
+        yaw = 0.0
+    return float(roll), float(pitch), float(yaw)
 
 
 class Pose3D(BaseModel):
@@ -32,7 +56,7 @@ class Pose3D(BaseModel):
 
 
 class CalibrationTransform(BaseModel):
-    """Camera-to-base rigid transform with explicit version for safety verification."""
+    """Camera-to-base or EE-to-camera rigid SE(3) transform with explicit version for safety verification."""
 
     version: str
     camera_frame: str = "camera_color_optical_frame"
@@ -41,9 +65,58 @@ class CalibrationTransform(BaseModel):
     rotation_rpy_rad: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
     valid: bool = True
     hand_eye_mode: str = ""  # "" | "eye_in_hand" | "eye_to_hand"
+    hand_eye_matrix_4x4: list[list[float]] | None = None
+    calibration_source: str = "config"  # charuco_calibrated | nominal_cad | config
+    intrinsics_k: list[list[float]] | None = None
 
-    def transform_to_base(self, pose: Pose3D) -> Pose3D:
-        """Transform a camera-frame pose into base_link, enforcing calibration integrity."""
+    def hand_eye_matrix(self) -> np.ndarray:
+        """Return 4x4 rigid transform (`T_ee_cam` for eye_in_hand, `T_base_cam` for eye_to_hand)."""
+        if self.hand_eye_matrix_4x4 is not None:
+            mat = np.asarray(self.hand_eye_matrix_4x4, dtype=np.float64)
+            if mat.shape == (4, 4) and np.isfinite(mat).all():
+                return mat
+        tx, ty, tz = [float(v) for v in (self.translation_m or [0.0, 0.0, 0.0])[:3]]
+        rr, rp, ry = [float(v) for v in (self.rotation_rpy_rad or [0.0, 0.0, 0.0])[:3]]
+        mat = np.eye(4, dtype=np.float64)
+        mat[:3, :3] = _rpy_to_rotmat(rr, rp, ry)
+        mat[:3, 3] = [tx, ty, tz]
+        return mat
+
+    def camera_to_base_matrix(self, *, ee_pose: Pose3D | None = None) -> np.ndarray:
+        """Compute 4x4 `T_base_cam` (static for eye_to_hand; `T_base_ee @ T_ee_cam` for eye_in_hand)."""
+        if not self.valid:
+            raise ValueError("Camera-to-base calibration is marked invalid; motion blocked.")
+        t_he = self.hand_eye_matrix()
+        if self.hand_eye_mode == "eye_in_hand":
+            if ee_pose is None:
+                raise ValueError(
+                    "eye_in_hand calibration requires synchronized arm end-effector pose `ee_pose`."
+                )
+            t_be = np.eye(4, dtype=np.float64)
+            t_be[:3, :3] = _rpy_to_rotmat(ee_pose.roll, ee_pose.pitch, ee_pose.yaw)
+            t_be[:3, 3] = [ee_pose.x, ee_pose.y, ee_pose.z]
+            return t_be @ t_he
+        return t_he
+
+    def camera_points_to_base(
+        self,
+        points_cam: np.ndarray,
+        *,
+        ee_pose: Pose3D | None = None,
+    ) -> np.ndarray:
+        """Vectorized transform of Nx3 points from camera optical frame into `base_link` (meters)."""
+        pts = np.asarray(points_cam, dtype=np.float64)
+        single = pts.ndim == 1
+        if single:
+            pts = pts.reshape(1, 3)
+        if pts.shape[-1] != 3:
+            raise ValueError(f"Expected Nx3 camera points, got shape {pts.shape}.")
+        t_bc = self.camera_to_base_matrix(ee_pose=ee_pose)
+        out = (pts @ t_bc[:3, :3].T) + t_bc[:3, 3]
+        return out[0] if single else out
+
+    def transform_to_base(self, pose: Pose3D, *, ee_pose: Pose3D | None = None) -> Pose3D:
+        """Transform a camera-frame pose into base_link using full SE(3), enforcing calibration integrity."""
         if not self.valid:
             raise ValueError("Camera-to-base calibration is marked invalid; motion blocked.")
         if pose.unit != "m":
@@ -66,20 +139,19 @@ class CalibrationTransform(BaseModel):
                 f"expected '{self.version}'."
             )
 
-        tx, ty, tz = self.translation_m
-        rr, rp, ry = self.rotation_rpy_rad
-        # Simple yaw-dominated rigid transform for tabletop calibration; full RPY matrix supported.
-        cy, sy = math.cos(ry), math.sin(ry)
-        bx = cy * pose.x - sy * pose.y + tx
-        by = sy * pose.x + cy * pose.y + ty
-        bz = pose.z + tz
+        t_bc = self.camera_to_base_matrix(ee_pose=ee_pose)
+        p_cam = np.array([pose.x, pose.y, pose.z], dtype=np.float64)
+        p_base = (t_bc[:3, :3] @ p_cam) + t_bc[:3, 3]
+        r_obj_cam = _rpy_to_rotmat(pose.roll, pose.pitch, pose.yaw)
+        r_obj_base = t_bc[:3, :3] @ r_obj_cam
+        br, bp, by = _rotmat_to_rpy(r_obj_base)
         return Pose3D(
-            x=round(bx, 5),
-            y=round(by, 5),
-            z=round(bz, 5),
-            roll=pose.roll + rr,
-            pitch=pose.pitch + rp,
-            yaw=pose.yaw + ry,
+            x=round(float(p_base[0]), 5),
+            y=round(float(p_base[1]), 5),
+            z=round(float(p_base[2]), 5),
+            roll=round(br, 6),
+            pitch=round(bp, 6),
+            yaw=round(by, 6),
             frame_id=self.base_frame,
             unit="m",
             sampled_at=pose.sampled_at,

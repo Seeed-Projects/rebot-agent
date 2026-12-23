@@ -79,16 +79,19 @@ class HardwareProfileManager:
         event_bus: EventBus,
         *,
         data_dir: Path,
+        depth_cameras: Any | None = None,
     ) -> None:
         self._config = config
         self._robot = robot
         self._world = world
         self._event_bus = event_bus
         self._data_dir = data_dir
+        self._depth_cameras = depth_cameras
         adapter_name = str(
             getattr(robot, "adapter_name", "") or config.hardware.adapter or "default"
         ).strip()
         self._adapter_name = adapter_name
+        self._config_name = str(getattr(config.system, "name", "") or "").strip()
         # Isolate MuJoCo simulator custom hardware profiles from real-hardware overrides so a
         # leftover real-robot `hardware_profile_custom.yaml` never wipes sim `wrist_camera` (or vice versa).
         if adapter_name.startswith("mujoco_"):
@@ -125,13 +128,56 @@ class HardwareProfileManager:
                     self._adapter_name,
                 )
                 return
+            saved_config_name = str(raw.get("config_name") or "").strip()
+            if saved_config_name and self._config_name and saved_config_name != self._config_name:
+                logger.info(
+                    "Skipping persisted hardware profile %s (config '%s' != active '%s')",
+                    self._custom_file,
+                    saved_config_name,
+                    self._config_name,
+                )
+                return
             items = raw.get("peripherals") or []
             if not items:
                 return
             loaded = [PeripheralConfig.model_validate(item) for item in items]
+            factory_map = {p.peripheral_id: p for p in self._factory_peripherals}
+            is_legacy_unscoped = not saved_config_name
+            merged: dict[str, PeripheralConfig] = {}
+            for p in loaded:
+                fac = factory_map.get(p.peripheral_id)
+                if is_legacy_unscoped and fac is not None:
+                    saved_drv = (p.driver or "").strip().lower()
+                    fac_drv = (fac.driver or "").strip().lower()
+                    if fac_drv and saved_drv and fac_drv != saved_drv:
+                        # Active config template explicitly switched hardware driver (e.g. usb_camera -> realsense_d405);
+                        # do NOT let a legacy persisted profile overwrite the new hardware kit's driver & capabilities.
+                        logger.info(
+                            "Upgrading stale legacy peripheral '%s' from persisted %s "
+                            "(saved driver='%s' -> active config driver='%s')",
+                            p.peripheral_id,
+                            self._custom_file,
+                            saved_drv,
+                            fac_drv,
+                        )
+                        merged[p.peripheral_id] = fac.model_copy(deep=True)
+                        continue
+                    if p.installed and fac.installed:
+                        # Preserve user's installed/safety flags while backfilling newly added factory
+                        # capabilities & mount metadata that pre-upgrade legacy files lacked.
+                        caps = list(dict.fromkeys([*p.capabilities, *fac.capabilities]))
+                        meta = {**fac.metadata, **p.metadata}
+                        p = p.model_copy(update={"capabilities": caps, "metadata": meta})
+                merged[p.peripheral_id] = p
+
+            if is_legacy_unscoped:
+                for pid, fac in factory_map.items():
+                    if pid not in merged:
+                        merged[pid] = fac.model_copy(deep=True)
+
             with self._lock:
-                self._peripherals = {p.peripheral_id: p for p in loaded}
-                self._config.hardware.peripherals = [p.model_copy(deep=True) for p in loaded]
+                self._peripherals = merged
+                self._config.hardware.peripherals = [p.model_copy(deep=True) for p in merged.values()]
             logger.info("Loaded persisted custom hardware profile from %s", self._custom_file)
         except Exception as exc:
             logger.warning("Failed to load persisted hardware profile: %s", exc)
@@ -140,9 +186,12 @@ class HardwareProfileManager:
         self._custom_file.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
             rows = [p.model_dump(mode="json") for p in self._peripherals.values()]
-        payload: dict[str, Any] = {"peripherals": rows}
+        payload: dict[str, Any] = {}
         if self._adapter_name:
-            payload = {"adapter": self._adapter_name, "peripherals": rows}
+            payload["adapter"] = self._adapter_name
+        if self._config_name:
+            payload["config_name"] = self._config_name
+        payload["peripherals"] = rows
         self._custom_file.write_text(
             yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
             encoding="utf-8",
@@ -164,7 +213,13 @@ class HardwareProfileManager:
         """Compute live authoritative HardwareStatusSnapshot fusing config, sensors & calibration."""
         now_m = time.monotonic()
         now_w = time.time()
-        sensors = self._robot.read_sensor_health()
+        sensors = dict(self._robot.read_sensor_health())
+        depth_health: dict[str, Any] = {}
+        if self._depth_cameras is not None:
+            try:
+                depth_health = self._depth_cameras.read_sensor_health()
+            except Exception as exc:
+                logger.debug("Failed to read depth camera sensor health: %s", exc)
         robot_online = self._robot.is_online()
         calib = self._world.calibration
 
@@ -195,10 +250,37 @@ class HardwareProfileManager:
                 status = "not_installed"
                 reason = f"当前机械臂未装配{label}"
             else:
+                # Reconcile live connected depth camera metadata & capabilities so a streaming
+                # RealSense/Orbbec/ROS 2 depth camera is always accurately represented in robot_state.
+                if cfg.kind == "camera" and self._depth_cameras is not None:
+                    live_adapter = self._depth_cameras.get_source(cfg.peripheral_id)
+                    if live_adapter is not None and live_adapter.config.camera_id == cfg.peripheral_id:
+                        dev_info = live_adapter.get_device_info()
+                        details["depth_driver"] = live_adapter.driver_name
+                        details["depth_mount_mode"] = live_adapter.config.mount_mode
+                        details["depth_connected"] = bool(live_adapter.is_online())
+                        if dev_info.model:
+                            details["model"] = dev_info.model
+                        if dev_info.serial_number:
+                            details["serial_number"] = dev_info.serial_number
+                        if live_adapter.is_online():
+                            if "depth_camera" not in caps:
+                                caps.append("depth_camera")
+                            if live_adapter.config.mount_mode == "eye_in_hand" and "wrist_camera" not in caps:
+                                caps.append("wrist_camera")
+                            elif live_adapter.config.mount_mode == "eye_to_hand" and "fixed_camera" not in caps:
+                                caps.append("fixed_camera")
+
                 installed_caps.update(caps)
-                # 1. Check live RobotAdapter sensor health if mapped
-                sh = sensors.get(cfg.sensor_id) if cfg.sensor_id else None
+                # 1. Check live DepthCameraManager health first for managed depth cameras, then RobotAdapter sensor health
+                sh = depth_health.get(cfg.peripheral_id)
+                if sh is None and cfg.sensor_id:
+                    sh = depth_health.get(cfg.sensor_id) or sensors.get(cfg.sensor_id)
                 if sh is not None:
+                    # On simulation adapters where robot explicitly injected sensor offline, respect robot's offline state
+                    robot_sh = sensors.get(cfg.sensor_id) if (self._robot.is_simulation and cfg.sensor_id) else None
+                    if robot_sh is not None and robot_sh.status in ("offline", "not_installed") and sh.status == "online":
+                        sh = robot_sh
                     source = f"sensor:{sh.sensor_id}"
                     details["fps"] = sh.fps
                     if sh.status == "not_installed":
@@ -294,10 +376,16 @@ class HardwareProfileManager:
             }
 
         # Synthesize mount-scoped hand-eye calibration capabilities (`eye_in_hand_calibrated`, `eye_to_hand_calibrated`)
+        get_cal_fn = getattr(self._world, "get_calibration", None)
         for cal_cap, cam_cap, mode_expected, mode_label in (
             ("eye_in_hand_calibrated", "wrist_camera", "eye_in_hand", "腕部眼在手上"),
             ("eye_to_hand_calibrated", "fixed_camera", "eye_to_hand", "外部眼在手外"),
         ):
+            mode_cal = (
+                get_cal_fn(mount_mode=mode_expected)
+                if callable(get_cal_fn)
+                else calib
+            )
             if cam_cap in installed_caps:
                 installed_caps.add(cal_cap)
                 if cam_cap not in available_caps:
@@ -308,11 +396,11 @@ class HardwareProfileManager:
                         "peripheral_id": cam_info.get("peripheral_id", cam_cap),
                         "label": CAPABILITY_LABELS[cal_cap],
                     }
-                elif calib.valid and calib.hand_eye_mode in ("", mode_expected):
+                elif mode_cal.valid and mode_cal.hand_eye_mode in ("", mode_expected):
                     available_caps.add(cal_cap)
                 else:
-                    if calib.valid and calib.hand_eye_mode and calib.hand_eye_mode != mode_expected:
-                        cal_reason = f"当前仅完成 {calib.hand_eye_mode} 标定，缺少{mode_label}标定"
+                    if mode_cal.valid and mode_cal.hand_eye_mode and mode_cal.hand_eye_mode != mode_expected:
+                        cal_reason = f"当前仅完成 {mode_cal.hand_eye_mode} 标定，缺少{mode_label}标定"
                     else:
                         cal_reason = f"摄像头在线，但尚未完成{mode_label}标定"
                     owner_pid = next(
@@ -585,6 +673,40 @@ class HardwareProfileManager:
                         "details": {"mode": "simulation"},
                     }
                     continue
+
+                is_depth_periph = "depth_camera" in (p.capabilities or []) or any(
+                    tok in (p.driver or "").lower() for tok in ("realsense", "orbbec", "ros2_rgbd")
+                )
+                if is_depth_periph and self._depth_cameras is not None:
+                    drv_filter = p.driver if self._depth_cameras.registry.supports_driver(p.driver) else None
+                    depth_devs = self._depth_cameras.discover_devices(driver_filter=drv_filter)
+                    adapter = self._depth_cameras.get_source(p.peripheral_id)
+                    adapter_online = bool(adapter is not None and adapter.is_online())
+                    sdk_missing = bool(depth_devs and not any(d.sdk_available for d in depth_devs))
+                    online = adapter_online or any(d.sdk_available for d in depth_devs)
+                    reason = ""
+                    if not online:
+                        if sdk_missing:
+                            reason = f"已探测到深度相机 {depth_devs[0].model}，但未安装对应 SDK（请执行 uv sync --extra realsense）。"
+                        else:
+                            reason = f"未探测到可用的深度相机设备（driver={p.driver or 'depth'}）。"
+                    probe_info = {
+                        "online": online,
+                        "source": "depth_camera_probe",
+                        "reason": reason,
+                        "details": {
+                            "detected_depth_cameras": len(depth_devs),
+                            "models": [d.model for d in depth_devs],
+                            "serials": [d.serial_number for d in depth_devs if d.serial_number],
+                            "sdk_available": not sdk_missing,
+                        },
+                        "probed_at": now_m,
+                    }
+                    with self._lock:
+                        self._probe_results[p.peripheral_id] = probe_info
+                    results[p.peripheral_id] = probe_info
+                    continue
+
                 devices: list[dict[str, Any]] = []
                 if camera_manager is not None and hasattr(camera_manager, "discover_devices"):
                     try:

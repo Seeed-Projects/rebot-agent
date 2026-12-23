@@ -98,6 +98,7 @@
     <material name="obj_cup_mat" rgba="0.95 0.80 0.16 1" specular="0.55" roughness="0.22"/>
     <material name="obj_pen_mat" rgba="0.12 0.14 0.18 1" specular="0.45" roughness="0.30"/>
     <material name="obj_green_mat" rgba="0.16 0.72 0.42 1" specular="0.35" roughness="0.38"/>
+    <material name="obj_white_box_mat" rgba="0.90 0.88 0.84 1" specular="0.20" roughness="0.55"/>
   </asset>
 
   <worldbody>
@@ -151,6 +152,13 @@
       <freejoint name="green_cylinder_joint"/>
       <geom name="green_cylinder_visual" class="visual" type="cylinder" size="0.020 0.030" material="obj_green_mat"/>
       <geom name="green_cylinder_col" class="collision" type="cylinder" size="0.020 0.030" mass="0.055" friction="1.8 0.06 0.01"/>
+    </body>
+
+    <!-- Stable desktop target placement box (8.8cm x 8.8cm x 3.2cm) visible to both wrist and overhead cameras -->
+    <body name="white_box" pos="0.23 -0.09 0.016">
+      <freejoint name="white_box_joint"/>
+      <geom name="white_box_visual" class="visual" type="box" size="0.044 0.044 0.016" material="obj_white_box_mat"/>
+      <geom name="white_box_col" class="collision" type="box" size="0.044 0.044 0.016" mass="0.450" friction="2.2 0.08 0.02"/>
     </body>
 
     <!-- Seeed Studio reBot Arm B601-DM (6-DOF + parallel gripper + wrist camera) -->

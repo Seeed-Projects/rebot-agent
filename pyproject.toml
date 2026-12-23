@@ -45,6 +45,12 @@ hardware = [
 sim = [
     "mujoco>=3.2.0",
 ]
+realsense = [
+    "pyrealsense2>=2.55.0",
+]
+depth = [
+    "pyrealsense2>=2.55.0",
+]
 
 [project.scripts]
 rebot-agent = "rebot_agent.main:cli"

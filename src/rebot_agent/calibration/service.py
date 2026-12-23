@@ -24,6 +24,7 @@ from rebot_agent.calibration.charuco import (
     generate_printable_charuco_png,
 )
 from rebot_agent.calibration.models import (
+    DEPTH_SOURCE_TYPES,
     MUJOCO_SOURCE_TYPES,
     SIMULATION_SOURCE_TYPES,
     ArucoDictionaryName,
@@ -140,6 +141,7 @@ class CalibrationService:
         event_bus: EventBus,
         *,
         root_dir: Path | None = None,
+        depth_cameras: Any | None = None,
     ) -> None:
         self._config = config
         self._robot = robot
@@ -147,6 +149,7 @@ class CalibrationService:
         self._safety = safety
         self._event_bus = event_bus
         self._root_dir = root_dir or Path.cwd()
+        self._depth_cameras = depth_cameras
 
         data_dir = Path(config.system.data_dir)
         if not data_dir.is_absolute():
@@ -154,23 +157,31 @@ class CalibrationService:
         self._storage = CalibrationStorage(data_dir / "calibrations")
         saved_cam_cfg = self._storage.load_camera_config()
         default_src_raw = str((config.hardware.transport or {}).get("default_camera_source") or "").strip().lower()
-        default_mujoco_src: StereoCameraSourceType | None = None
+        default_explicit_src: StereoCameraSourceType | None = None
         if default_src_raw:
             try:
                 cand = StereoCameraSourceType(default_src_raw)
-                if cand in MUJOCO_SOURCE_TYPES:
-                    default_mujoco_src = cand
+                if cand in MUJOCO_SOURCE_TYPES or cand in DEPTH_SOURCE_TYPES:
+                    default_explicit_src = cand
             except ValueError:
-                default_mujoco_src = None
+                default_explicit_src = None
 
-        if default_mujoco_src is not None:
-            if saved_cam_cfg is None or saved_cam_cfg.source_type not in MUJOCO_SOURCE_TYPES:
+        rgbd_cam_id = str(config.grasp.rgbd.camera_peripheral_id or "camera")
+        if default_explicit_src is not None:
+            if default_explicit_src in DEPTH_SOURCE_TYPES:
+                if saved_cam_cfg is None or saved_cam_cfg.source_type != default_explicit_src:
+                    saved_cam_cfg = CameraStreamConfig(
+                        camera_mode=CameraMode.MONOCULAR,
+                        source_type=default_explicit_src,
+                        depth_camera_id=rgbd_cam_id,
+                    )
+            elif saved_cam_cfg is None or saved_cam_cfg.source_type not in MUJOCO_SOURCE_TYPES:
                 saved_cam_cfg = CameraStreamConfig(
                     camera_mode=CameraMode.MONOCULAR,
-                    source_type=default_mujoco_src,
+                    source_type=default_explicit_src,
                 )
-        elif not robot.is_simulation and saved_cam_cfg is not None and saved_cam_cfg.source_type in MUJOCO_SOURCE_TYPES:
-            # Switching back from MuJoCo sim to physical hardware: restore USB monocular camera
+        elif not robot.is_simulation and saved_cam_cfg is not None and saved_cam_cfg.source_type in SIMULATION_SOURCE_TYPES:
+            # Switching back from MuJoCo/Mock sim to physical hardware: restore USB monocular camera
             saved_cam_cfg = CameraStreamConfig(
                 camera_mode=CameraMode.MONOCULAR,
                 source_type=StereoCameraSourceType.USB_MONO,
@@ -188,7 +199,9 @@ class CalibrationService:
                 )
             else:
                 saved_cam_cfg = CameraStreamConfig()
-        self._camera = StereoCameraManager(robot, saved_cam_cfg)
+        self._camera = StereoCameraManager(robot, saved_cam_cfg, depth_cameras=depth_cameras)
+        if config.calibration.hand_eye_mode in ("eye_in_hand", "eye_to_hand"):
+            self._camera.set_hand_eye_mode(HandEyeMode(config.calibration.hand_eye_mode))
 
         self._lock = threading.RLock()
         self._active_bundle: CalibrationBundle | None = None
@@ -229,7 +242,14 @@ class CalibrationService:
     # --- Lifecycle & Persistence Sync ---
 
     def load_persisted_calibration(self) -> CalibrationBundle | None:
-        """Restore persisted calibration bundle on startup and sync to WorldStateStore."""
+        """Restore persisted calibration bundle on startup and sync to WorldStateStore.
+
+        Precedence:
+        1. Active verified ChArUco calibration bundle on disk (`active_calibration.json`) ALWAYS wins.
+        2. Only if no ChArUco bundle is active AND `config.calibration.allow_nominal_extrinsics` is
+           explicitly True, populate nominal CAD / simulator hand-eye extrinsics tagged honestly as
+           `calibration_source="nominal_cad"`.
+        """
         bundle = self._storage.load_active_bundle()
         with self._lock:
             self._active_bundle = bundle
@@ -242,26 +262,113 @@ class CalibrationService:
                 bundle.hand_eye_mode.value,
                 bundle.verification.passed if bundle.verification else False,
             )
+            return bundle
+
+        if self._config.calibration.allow_nominal_extrinsics:
+            self._apply_nominal_extrinsics_to_world()
         return bundle
+
+    def _apply_nominal_extrinsics_to_world(self) -> bool:
+        """Apply explicit CAD / simulator nominal hand-eye extrinsics (never claims ChArUco verified)."""
+        from rebot_agent.calibration.camera import (
+            euler_rpy_to_matrix,
+            make_transform_4x4,
+            matrix_to_euler_rpy,
+        )
+
+        cal_cfg = self._config.calibration
+        mode = cal_cfg.hand_eye_mode or self._config.grasp.rgbd.mount_mode or "eye_in_hand"
+        mat_4x4: np.ndarray | None = None
+        intr_k: list[list[float]] | None = None
+
+        if cal_cfg.nominal_hand_eye_matrix_4x4 is not None:
+            mat_4x4 = np.asarray(cal_cfg.nominal_hand_eye_matrix_4x4, dtype=np.float64).reshape(4, 4)
+        elif cal_cfg.nominal_hand_eye_xyz_m is not None:
+            xyz = np.asarray(cal_cfg.nominal_hand_eye_xyz_m[:3], dtype=np.float64)
+            rpy = cal_cfg.nominal_hand_eye_rpy_rad or [0.0, 0.0, 0.0]
+            mat_4x4 = make_transform_4x4(euler_rpy_to_matrix(rpy[0], rpy[1], rpy[2]), xyz)
+        elif self._depth_cameras is not None:
+            # Query nominal/analytical extrinsics from connected simulation depth camera (MuJoCo / Mock)
+            cam_id = self._config.grasp.rgbd.camera_peripheral_id or "camera"
+            src = self._depth_cameras.get_source(cam_id)
+            if src is not None and src.is_simulation:
+                pkt = src.read_rgbd(timeout_s=0.5)
+                if pkt is not None:
+                    raw_mat = pkt.meta.get("t_ee_cam_4x4") if mode == "eye_in_hand" else pkt.meta.get("t_base_cam_4x4")
+                    if raw_mat is not None:
+                        mat_4x4 = np.asarray(raw_mat, dtype=np.float64).reshape(4, 4)
+                    if pkt.intrinsics_k is not None:
+                        intr_k = [[round(float(v), 4) for v in row] for row in pkt.intrinsics_k]
+                elif hasattr(src, "hand_eye_matrix"):
+                    mat_4x4 = np.asarray(src.hand_eye_matrix(), dtype=np.float64).reshape(4, 4)
+
+        if mat_4x4 is None:
+            return False
+
+        trans = [round(float(v), 6) for v in mat_4x4[:3, 3]]
+        rr, rp, ry = matrix_to_euler_rpy(mat_4x4[:3, :3])
+        rpy_list = [round(rr, 6), round(rp, 6), round(ry, 6)]
+        mat_list = [[round(float(v), 6) for v in row] for row in mat_4x4]
+        ver = f"nominal-cad-{mode}"
+        cam_id = self._config.grasp.rgbd.camera_peripheral_id or "camera"
+        self._world.set_calibration(
+            version=ver,
+            valid=True,
+            translation_m=trans,
+            rotation_rpy_rad=rpy_list,
+            hand_eye_mode=mode,
+            hand_eye_matrix_4x4=mat_list,
+            calibration_source="nominal_cad",
+            intrinsics_k=intr_k,
+            camera_id=cam_id,
+        )
+        cal_cfg.camera_to_base_version = ver
+        cal_cfg.translation_m = trans
+        cal_cfg.rotation_rpy_rad = rpy_list
+        cal_cfg.hand_eye_matrix_4x4 = mat_list
+        cal_cfg.valid = True
+        cal_cfg.hand_eye_mode = mode
+        logger.warning(
+            "Activated NOMINAL CAD/SIM hand-eye extrinsics '%s' (mode=%s, camera=%s) — NOT ChArUco calibrated.",
+            ver,
+            mode,
+            cam_id,
+        )
+        return True
 
     def _apply_bundle_to_world(self, bundle: CalibrationBundle) -> None:
         trans = [0.0, 0.0, 0.0]
         rpy = [0.0, 0.0, 0.0]
-        # Only Eye-to-Hand directly defines static camera->base extrinsics;
-        # Eye-in-Hand defines ee->camera (dynamic T_base_cam(t) = T_base_ee(t) @ T_ee_cam).
-        if bundle.hand_eye is not None and bundle.hand_eye.mode == HandEyeMode.EYE_TO_HAND:
+        mat_4x4: list[list[float]] | None = None
+        intr_k: list[list[float]] | None = None
+        # Store full 6-DoF SE(3) hand-eye transform for BOTH eye_to_hand (T_base_cam) AND eye_in_hand (T_ee_cam)
+        if bundle.hand_eye is not None:
             trans = list(bundle.hand_eye.translation_m)
             rpy = list(bundle.hand_eye.rotation_rpy_rad)
+            if bundle.hand_eye.transform_4x4:
+                mat_4x4 = [list(r) for r in bundle.hand_eye.transform_4x4]
+        if bundle.mono_left is not None and bundle.mono_left.camera_matrix:
+            intr_k = [list(r) for r in bundle.mono_left.camera_matrix]
+        cam_id = (
+            self._camera.config.depth_camera_id
+            if bundle.hand_eye_mode == HandEyeMode.EYE_IN_HAND
+            else self._config.grasp.rgbd.camera_peripheral_id
+        )
         self._world.set_calibration(
             version=bundle.calibration_version,
             valid=bundle.is_calibrated,
             translation_m=trans,
             rotation_rpy_rad=rpy,
             hand_eye_mode=bundle.hand_eye_mode.value,
+            hand_eye_matrix_4x4=mat_4x4,
+            calibration_source="charuco_calibrated",
+            intrinsics_k=intr_k,
+            camera_id=cam_id or None,
         )
         self._config.calibration.camera_to_base_version = bundle.calibration_version
         self._config.calibration.translation_m = trans
         self._config.calibration.rotation_rpy_rad = rpy
+        self._config.calibration.hand_eye_matrix_4x4 = mat_4x4
         self._config.calibration.valid = bundle.is_calibrated
         self._config.calibration.hand_eye_mode = bundle.hand_eye_mode.value
 

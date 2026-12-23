@@ -75,7 +75,7 @@
 | 模型类 | 关键字段 | 职责与约束 |
 |---|---|---|
 | `Pose3D` | `x, y, z, roll=0, pitch=0, yaw=0`, `frame_id="base_link"`, `unit="m"`, `sampled_at`, `wall_time`, `source`, `calibration_version: str \| None` | 所有空间坐标必须显式带坐标系、单位与标定版本 |
-| `CalibrationTransform` | `version`, `camera_frame`, `base_frame`, `translation_m[3]`, `rotation_rpy_rad[3]`, `valid: bool` | `transform_to_base(pose)` 强制校验 `valid` 与 `calibration_version` |
+| `CalibrationTransform` | `version`, `camera_frame`, `base_frame`, `translation_m[3]`, `rotation_rpy_rad[3]`, `valid: bool`, `hand_eye_mode`, `hand_eye_matrix_4x4`, `calibration_source`, `intrinsics_k` | 完整 6-DoF SE(3) 变换：支持 `eye_in_hand`（动态 $T_{\text{base\_ee}}(t) \cdot T_{\text{ee\_cam}}$）与 `eye_to_hand`（静态 $T_{\text{base\_cam}}$），按 `camera_id` 独立隔离多路标定 |
 | `PerceivedObject` | `object_id`, `category`, `label`, `pose: Pose3D`, `dimensions_m[3]`, `mass_kg`, `confidence`, `graspable`, `fragile`, `zone: str \| None`, `sampled_at`, `ttl_sec=8.0` | 提供 `is_fresh(now_monotonic, max_age_sec)` |
 | `ArmState` | `joint_positions_rad[6]`, `joint_velocities_rad_s[6]`, `joint_torques_nm[6]`, `ee_pose: Pose3D`, `gripper_open_ratio`, `is_moving`, `controller_stopped`, `mode`, `sampled_at` | `SafetySupervisor` 停稳确认和碰撞力矩检测的直接依据 |
 | `GripperFeedback` | `open_ratio`, `contact_force_n`, `is_holding_detected`, `held_object_hint`, `torque_nm`, `max_torque_nm`, `temperature_c`, `thermal_derated`, `sampled_at`, `source` | 独立于抓取技能回执的夹爪物理传感状态（含实时力矩、限幅上限与温控降额状态） |

@@ -1,11 +1,13 @@
 """Data shared by manipulation skills, IO adapters and grasp algorithms."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
 
 import numpy as np
 from pydantic import BaseModel, Field
+
+from rebot_agent.hardware.cameras.base import RgbdFramePacket
 
 
 class GraspPhase(StrEnum):
@@ -87,25 +89,14 @@ class ArmTelemetrySnapshot:
     is_holding_detected: bool
 
 
-@dataclass
-class RgbdFramePacket:
-    """Aligned RGB + metric depth frame bundle with camera intrinsics."""
-
-    rgb_bgr: np.ndarray
-    depth_m: np.ndarray
-    intrinsics_k: np.ndarray
-    camera_frame: str
-    timestamp_monotonic: float
-    seq: int = 0
-    meta: dict[str, Any] = field(default_factory=dict)
-
-
 class RgbdGraspRequest(BaseModel):
     """Execution request for depth-based 3D grasping backends."""
 
     target: GraspTarget
     target_pose_base: dict[str, Any] | None = None
     grasp_mode: Literal["auto", "top_down", "side"] = "auto"
+    move_to_obs_first: bool = False
+    refine_at_approach: bool | None = None
     approach_offset_z_m: float = Field(default=0.08, ge=0.02, le=0.25)
     dry_run: bool = False
     speed_scale: float = Field(default=0.45, ge=0.05, le=1.0)
@@ -114,3 +105,49 @@ class RgbdGraspRequest(BaseModel):
     timeout_sec: float = Field(default=30.0, gt=0, le=120)
     post_action: Literal["hold", "obs", "home"] = "hold"
     task_id: str = "standalone"
+
+
+class RgbdPlaceRequest(BaseModel):
+    """Execution request for depth-based 3D placement backends (on top of or inside a target box/zone)."""
+
+    target: GraspTarget | None = None
+    target_pose_base: dict[str, Any] | None = None
+    target_zone: str | None = None
+    placement_mode: Literal["on_top", "inside"] = "on_top"
+    object_height_m: float = Field(default=0.04, ge=0.005, le=0.25)
+    grasp_offset_from_bottom_m: float | None = Field(default=None, ge=0.0, le=0.20)
+    approach_offset_z_m: float = Field(default=0.08, ge=0.02, le=0.25)
+    release_clearance_m: float = Field(default=0.008, ge=0.0, le=0.05)
+    retract_height_m: float = Field(default=0.10, ge=0.02, le=0.25)
+    move_to_obs_first: bool = False
+    dry_run: bool = False
+    speed_scale: float = Field(default=0.40, ge=0.05, le=1.0)
+    timeout_sec: float = Field(default=30.0, gt=0, le=120)
+    post_action: Literal["retract", "look_desk", "home"] = "retract"
+    task_id: str = "standalone"
+
+
+class PlaceOutcome(BaseModel):
+    ok: bool
+    error_code: str = "OK"
+    termination_reason: str
+    message: str = ""
+    backend_used: str = "rgbd_place_3d"
+    steps_executed: int = 0
+    released: bool = False
+    placed_pose: dict[str, Any] | None = None
+    first_motion_at: float | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+__all__ = [
+    "ArmTelemetrySnapshot",
+    "GraspOutcome",
+    "GraspPhase",
+    "GraspRequest",
+    "GraspTarget",
+    "PlaceOutcome",
+    "RgbdFramePacket",
+    "RgbdGraspRequest",
+    "RgbdPlaceRequest",
+]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 
@@ -11,23 +12,29 @@ from rebot_agent.hardware.base import MotionCommand, MotionCommandType, MotionRe
 from rebot_agent.manipulation.base import MotionReply, RgbdCameraSource
 from rebot_agent.manipulation.models import ArmTelemetrySnapshot, RgbdFramePacket
 from rebot_agent.skills.sdk import SkillContext
-from rebot_agent.world.models import CalibrationTransform, Pose3D
+from rebot_agent.world.models import ArmState, CalibrationTransform, Pose3D
 
 
 class GuardedRgbdGraspIO:
-    """Routes every RGB-D grasp motion strictly through SafetySupervisor.execute_guarded_motion()."""
+    """Routes every RGB-D grasp/place motion strictly through SafetySupervisor.execute_guarded_motion()."""
 
     def __init__(
         self,
         ctx: SkillContext,
         *,
         camera_source: RgbdCameraSource | None = None,
+        camera_source_resolver: Callable[[], RgbdCameraSource | None] | None = None,
+        camera_id: str | None = None,
+        mount_mode: str | None = None,
         max_torque_nm: float | None = None,
         dry_run: bool = False,
         source_tag: str = "rgbd_grasp",
     ) -> None:
         self.ctx = ctx
         self.camera_source = camera_source
+        self._camera_source_resolver = camera_source_resolver
+        self.camera_id = camera_id
+        self.mount_mode = mount_mode
         self.max_torque_nm = max_torque_nm
         self.dry_run = dry_run
         self.source_tag = source_tag
@@ -35,13 +42,36 @@ class GuardedRgbdGraspIO:
         self.closed = float(transport.get("gripper_closed_rad", 0.0))
         self.span = float(transport.get("gripper_open_rad", 1.0)) - self.closed
 
+    def _active_camera_source(self) -> RgbdCameraSource | None:
+        if self.camera_source is not None:
+            return self.camera_source
+        if self._camera_source_resolver is not None:
+            return self._camera_source_resolver()
+        return None
+
     def read_rgbd(self, timeout_s: float = 0.10) -> RgbdFramePacket | None:
-        if self.camera_source is None:
+        src = self._active_camera_source()
+        if src is None:
             return None
-        return self.camera_source.read_rgbd(timeout_s=timeout_s)
+        return src.read_rgbd(timeout_s=timeout_s)
+
+    def read_arm_state(self) -> ArmState:
+        return self.ctx.robot.read_arm_state()
 
     def calibration_transform(self) -> CalibrationTransform:
+        get_cal = getattr(self.ctx.world, "get_calibration", None)
+        if callable(get_cal):
+            return get_cal(camera_id=self.camera_id, mount_mode=self.mount_mode)
         return self.ctx.world.calibration
+
+    def resolve_zone_center(self, zone_id: str) -> Pose3D | None:
+        return self.ctx.world.get_zone_center(zone_id)
+
+    def workspace_bounds(self) -> Any | None:
+        cfg = getattr(self.ctx.world, "_config", None)
+        if cfg is None:
+            return None
+        return getattr(getattr(cfg, "workspace", None), "safe_workspace_bounds", None)
 
     def read_telemetry(self) -> ArmTelemetrySnapshot:
         arm = self.ctx.robot.read_arm_state()
@@ -155,10 +185,51 @@ class GuardedRgbdGraspIO:
             ),
         )
 
+    def move_to_preset(self, preset: str, *, speed_scale: float) -> MotionReply:
+        name = (preset or "home").strip().lower()
+        if name == "home":
+            cmd = MotionCommand(
+                command_type=MotionCommandType.HOME,
+                speed_scale=speed_scale,
+                metadata={"source": self.source_tag, "preset": "home"},
+            )
+            return self._dispatch(
+                cmd,
+                lambda spd: self.ctx.robot.home(speed_scale=spd, cancel_event=self.ctx.cancel_event),
+            )
+        if name == "look_desk":
+            q = self.ctx.robot.get_preset_joints("look_desk")
+            cmd = MotionCommand(
+                command_type=MotionCommandType.MOVE_JOINTS,
+                target_joints_rad=q,
+                speed_scale=speed_scale,
+                metadata={"source": self.source_tag, "preset": "look_desk"},
+            )
+            return self._dispatch(
+                cmd,
+                lambda spd: self.ctx.robot.look_desk(speed_scale=spd, cancel_event=self.ctx.cancel_event),
+            )
+        if name == "look_forward":
+            q = self.ctx.robot.get_preset_joints("look_forward")
+            cmd = MotionCommand(
+                command_type=MotionCommandType.MOVE_JOINTS,
+                target_joints_rad=q,
+                speed_scale=speed_scale,
+                metadata={"source": self.source_tag, "preset": "look_forward"},
+            )
+            return self._dispatch(
+                cmd,
+                lambda spd: self.ctx.robot.look_forward(speed_scale=spd, cancel_event=self.ctx.cancel_event),
+            )
+        q = self.ctx.robot.get_preset_joints(name)
+        if q is None:
+            return False, "INVALID_PARAMS", f"Unknown preset posture '{preset}'.", None
+        return self.move_to_joints(q, speed_scale=speed_scale)
+
     def home_joints(self) -> list[float] | None:
         joints = self.ctx.robot.transport_config().get("home_joints_rad")
         return [float(v) for v in joints] if joints is not None else None
 
     def close(self) -> None:
-        if self.camera_source is not None:
-            self.camera_source.close()
+        # Shared DepthCameraManager adapters are owned by RobotRuntime; only close standalone test sources.
+        return

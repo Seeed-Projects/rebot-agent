@@ -324,8 +324,12 @@ async def test_rgbd_fail_closed_when_unregistered_and_enforces_safety_and_cancel
         rt.hardware_profile.refresh_world_snapshot()
         rt.skills.register(RgbdGraspSkill(rt.calibration, cfg.grasp.rgbd, rt.grasp_backends), overwrite=True)
 
-        # 1. No Phase 2 backend registered yet -> must fail closed with zero motion!
-        res_unreg = await rt.call_tool("grasp_rgbd", {"target_query": "水杯", "dry_run": True}, wait=True)
+        # 1. Explicit unregistered backend name -> must fail closed with zero motion!
+        res_unreg = await rt.call_tool(
+            "grasp_rgbd",
+            {"target_query": "水杯", "dry_run": True, "backend": "unregistered_backend"},
+            wait=True,
+        )
         assert not res_unreg.ok and res_unreg.error_code == SkillErrorCode.PRECONDITION_FAILED.value
         assert rt.robot.motion_dispatch_count == 0
 

@@ -231,6 +231,9 @@ class CameraConfigUpdateBody(BaseModel):
     source_type: str | None = None
     left_device: int | None = Field(default=None, ge=0, le=64)
     right_device: int | None = Field(default=None, ge=0, le=64)
+    depth_camera_id: str | None = None
+    depth_driver: str | None = None
+    depth_serial: str | None = None
     width: int | None = Field(default=None, ge=160, le=3840)
     height: int | None = Field(default=None, ge=120, le=2160)
     fps: int | None = Field(default=None, ge=1, le=60)
@@ -1620,10 +1623,14 @@ def create_app(
         hw_snap = rt.hardware_profile.refresh_world_snapshot()
         cam_p = hw_snap.peripherals.get("camera")
         usb_devices = await asyncio.to_thread(list_usb_video_devices)
+        depth_devices = await asyncio.to_thread(rt.robot_runtime.depth_cameras.discover_devices)
+        depth_status = rt.robot_runtime.depth_cameras.status_snapshot()
         return {
             "camera_config": rt.calibration.camera.config.model_dump(),
             "camera_stats": rt.calibration.camera.get_live_stream_stats(),
             "usb_devices": usb_devices,
+            "depth_cameras": [d.model_dump() for d in depth_devices],
+            "depth_status": depth_status,
             "camera_installed": bool(cam_p.installed) if cam_p else False,
             "camera_status": cam_p.status if cam_p else "not_installed",
             "is_simulation": bool(rt.robot.is_simulation),
@@ -1643,12 +1650,14 @@ def create_app(
             hw_snap = rt.hardware_profile.refresh_world_snapshot()
             cam_p = hw_snap.peripherals.get("camera")
             usb_devices = await asyncio.to_thread(list_usb_video_devices)
+            depth_devices = await asyncio.to_thread(rt.robot_runtime.depth_cameras.discover_devices)
+            depth_status = rt.robot_runtime.depth_cameras.status_snapshot()
             rt.log_buffer.record(
                 level="INFO",
                 category="hardware",
                 message=(
-                    f"Updated USB camera config: source={cfg.source_type.value}, "
-                    f"left_device={cfg.left_device}, right_device={cfg.right_device}, "
+                    f"Updated camera config: source={cfg.source_type.value}, "
+                    f"left_device={cfg.left_device}, depth_driver={cfg.depth_driver or 'auto'}, "
                     f"{cfg.width}x{cfg.height}@{cfg.fps}fps"
                 ),
             )
@@ -1657,11 +1666,34 @@ def create_app(
                 "camera_config": cfg.model_dump(),
                 "camera_stats": rt.calibration.camera.get_live_stream_stats(),
                 "usb_devices": usb_devices,
+                "depth_cameras": [d.model_dump() for d in depth_devices],
+                "depth_status": depth_status,
                 "camera_installed": bool(cam_p.installed) if cam_p else False,
                 "camera_status": cam_p.status if cam_p else "not_installed",
             }
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/hardware/camera/depth-preview")
+    async def get_hardware_camera_depth_preview(
+        camera_id: str | None = None,
+        max_width: int = 640,
+    ) -> Response:
+        jpeg_bytes, meta = await asyncio.to_thread(
+            rt.calibration.camera.render_depth_preview_jpeg,
+            camera_id=camera_id,
+            max_width=max(160, min(1280, int(max_width))),
+        )
+        if not jpeg_bytes:
+            raise HTTPException(
+                status_code=503,
+                detail=str(meta.get("error") or "当前未获取到有效深度预览帧。"),
+            )
+        return Response(
+            content=jpeg_bytes,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/api/v1/hardware/camera/capture")
     async def capture_hardware_camera(body: CameraCaptureBody | None = None) -> dict[str, Any]:

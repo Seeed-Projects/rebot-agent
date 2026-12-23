@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+from collections.abc import Callable
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -61,6 +62,14 @@ class RgbdGraspInput(BaseModel):
     grasp_mode: Literal["auto", "top_down", "side"] = Field(
         default="auto", description="期望抓取姿态策略：auto | top_down（俯抓）| side（侧抓）。"
     )
+    move_to_obs_first: bool = Field(
+        default=False,
+        description="抓取定位前是否先移动到观察姿态（腕部为 look_desk，全局固定相机为 home）。",
+    )
+    refine_at_approach: bool | None = Field(
+        default=None,
+        description="腕部 eye_in_hand 到达预抓取悬停位后是否执行二次近距精修（全局相机自动忽略）。",
+    )
     approach_offset_z_m: float | None = Field(default=None, ge=0.02, le=0.25)
     dry_run: bool = Field(default=False, description="仅计算抓取位姿不下发物理运动，用于安全联调。")
     speed_scale: float | None = Field(default=None, ge=0.05, le=1.0)
@@ -85,6 +94,10 @@ class RgbdGraspOutput(BaseModel):
     final_jaw_mm: float = 0.0
     final_tau7_nm: float | None = None
     lift_delta_m: float | None = None
+    grasp_pose_base: dict[str, Any] | None = None
+    object_dimensions_m: list[float] | None = None
+    object_height_m: float | None = None
+    grasp_offset_from_bottom_m: float | None = None
     trace_dir: str | None = None
 
 
@@ -108,6 +121,7 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
         backends: GraspBackendRegistry,
         *,
         camera_source: RgbdCameraSource | None = None,
+        camera_source_resolver: Callable[[], RgbdCameraSource | None] | None = None,
         detector: Any = None,
     ):
         super().__init__()
@@ -115,6 +129,7 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
         self.config = config
         self.backends = backends
         self.camera_source = camera_source
+        self.camera_source_resolver = camera_source_resolver
         self.detector = detector
 
     def build_manifest(self) -> SkillManifest:
@@ -162,7 +177,12 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
         if not ok_grip:
             return False, grip_msg
         if self.config.require_calibration:
-            calib = ctx.world.calibration
+            get_cal = getattr(ctx.world, "get_calibration", None)
+            calib = (
+                get_cal(camera_id=self.config.camera_peripheral_id, mount_mode=self.config.mount_mode)
+                if callable(get_cal)
+                else ctx.world.calibration
+            )
             if not calib.valid:
                 return False, "相机-机械臂手眼标定无效或尚未完成，禁止执行 RGB-D 抓取。"
             if calib.hand_eye_mode and calib.hand_eye_mode != self.config.mount_mode:
@@ -218,6 +238,8 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
                 target=target,
                 target_pose_base=dict(params.target_pose_base) if params.target_pose_base is not None else None,
                 grasp_mode=params.grasp_mode,
+                move_to_obs_first=params.move_to_obs_first,
+                refine_at_approach=params.refine_at_approach,
                 approach_offset_z_m=params.approach_offset_z_m or c.approach_offset_z_m,
                 dry_run=params.dry_run,
                 speed_scale=params.speed_scale or c.default_speed_scale,
@@ -230,6 +252,9 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
             io = GuardedRgbdGraspIO(
                 ctx,
                 camera_source=self.camera_source,
+                camera_source_resolver=self.camera_source_resolver,
+                camera_id=c.camera_peripheral_id,
+                mount_mode=c.mount_mode,
                 max_torque_nm=torque,
                 dry_run=params.dry_run,
             )
@@ -241,6 +266,7 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
                 await wait_fresh_gripper_telemetry(
                     ctx, action_end=action_end, max_age_ms=c.max_telemetry_age_ms
                 )
+            meta_out = outcome.metadata or {}
             output = RgbdGraspOutput(
                 object_id=params.object_id,
                 target_label=label,
@@ -253,6 +279,10 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
                 final_jaw_mm=outcome.final_jaw_mm,
                 final_tau7_nm=outcome.final_tau7_nm,
                 lift_delta_m=outcome.lift_delta_m,
+                grasp_pose_base=meta_out.get("grasp_pose_base"),
+                object_dimensions_m=meta_out.get("object_dimensions_m"),
+                object_height_m=meta_out.get("object_height_m"),
+                grasp_offset_from_bottom_m=meta_out.get("grasp_offset_from_bottom_m"),
                 trace_dir=outcome.trace_dir,
             )
             self._last_status = "success" if outcome.ok else "error"
