@@ -423,14 +423,23 @@ class MujocoB601Adapter(RobotAdapter):
                 source="mujoco_sim",
             )
 
+    def _expose_ground_truth_objects(self) -> bool:
+        """Whether MuJoCo may expose simulator ground-truth object poses / held hints.
+
+        Defaults to False so MuJoCo honestly matches a real monocular-wrist B601-DM and
+        forces perception/grasping through rendered camera frames (grasp_wrist_rgb / VLM).
+        """
+        return bool(self._transport().get("expose_ground_truth_objects", False))
+
     def read_gripper_feedback(self) -> GripperFeedback:
         with self._lock:
             g = self._gripper_state
+            expose_gt = self._expose_ground_truth_objects()
             return GripperFeedback(
                 open_ratio=float(g.get("open_ratio", 1.0)),
                 contact_force_n=float(g.get("contact_force_n", 0.0)),
                 is_holding_detected=bool(g.get("is_holding_detected", False)),
-                held_object_hint=g.get("held_object_hint"),
+                held_object_hint=g.get("held_object_hint") if expose_gt else None,
                 position_rad=float(g["position_rad"]) if g.get("position_rad") is not None else None,
                 torque_nm=float(g.get("torque_nm", 0.0)),
                 max_torque_nm=float(g.get("max_torque_nm", 0.9)),
@@ -492,6 +501,11 @@ class MujocoB601Adapter(RobotAdapter):
             return sensors
 
     def capture_camera_objects(self) -> list[PerceivedObject]:
+        if not self.is_peripheral_installed("camera"):
+            raise RuntimeError("Camera peripheral is not installed on this robot.")
+        if not self._expose_ground_truth_objects():
+            # Honest real-hardware parity: monocular wrist RGB camera has no built-in 3D oracle.
+            return []
         with self._lock:
             if not self._online:
                 return []

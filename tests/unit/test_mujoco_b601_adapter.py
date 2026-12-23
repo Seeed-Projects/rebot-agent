@@ -483,3 +483,110 @@ async def test_mujoco_kinesthetic_drag_mode_and_teach_skill_replay(tmp_path: Pat
     finally:
         await rt.stop()
         server.stop()
+
+
+@pytest.mark.asyncio
+async def test_mujoco_profile_isolation_and_honest_ground_truth_gating(tmp_path: Path) -> None:
+    """Verify MuJoCo keeps wrist_camera isolated from real-hardware overrides and gates ground-truth poses.
+
+    1. A pre-existing real-hardware `hardware_profile_custom.yaml` lacking `wrist_camera` MUST NOT
+       overwrite `configs/sim_mujoco_b601_dm.yaml`'s `wrist_camera` capability or hide `grasp_wrist_rgb`.
+    2. Updating MuJoCo peripherals persists to `hardware_profile_mujoco_b601_dm_custom.yaml` without
+       touching `hardware_profile_custom.yaml`.
+    3. Default `expose_ground_truth_objects: false` prevents `capture_camera_objects()` / `vision_inspect`
+       from leaking MuJoCo `mujoco_scene` coordinates or `held_object_hint`, while explicit `true` opts in.
+    """
+    import yaml
+
+    from rebot_agent.hardware.mujoco_b601 import MujocoB601Adapter
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    real_custom_file = data_dir / "hardware_profile_custom.yaml"
+    real_custom_payload = {
+        "peripherals": [
+            {
+                "peripheral_id": "arm",
+                "kind": "arm",
+                "label": "6-DOF 机械臂本体 (B601-DM)",
+                "installed": True,
+                "safety_critical": True,
+                "capabilities": ["arm", "arm_motion"],
+                "sensor_id": "arm_controller",
+                "driver": "rebot_b601_dm",
+                "auto_probe": False,
+                "metadata": {},
+            },
+            {
+                "peripheral_id": "camera",
+                "kind": "camera",
+                "label": "USB 摄像头",
+                "installed": True,
+                "safety_critical": False,
+                "capabilities": ["camera", "rgb_camera"],
+                "sensor_id": "rgbd_camera",
+                "driver": "usb_camera",
+                "auto_probe": True,
+                "metadata": {},
+            },
+        ]
+    }
+    real_custom_file.write_text(yaml.safe_dump(real_custom_payload, allow_unicode=True), encoding="utf-8")
+    real_before = real_custom_file.read_text(encoding="utf-8")
+
+    cfg = load_config("configs/sim_mujoco_b601_dm.yaml", root_dir=REPO_ROOT)
+    assert cfg.hardware.transport.get("expose_ground_truth_objects") is False
+    cfg.system.data_dir = str(data_dir)
+    cfg.system.sqlite_path = str(data_dir / "mj_honest.db")
+    cfg.skills.installed_dir = str(data_dir / "installed")
+
+    rt = RobotRuntime(config=cfg, root_dir=REPO_ROOT)
+    assert isinstance(rt.robot, MujocoB601Adapter)
+
+    # 1. Stale real-hardware profile did NOT wipe MuJoCo's wrist_camera; grasp_wrist_rgb stays eligible!
+    snap = rt.hardware_profile.snapshot()
+    assert "wrist_camera" in snap.installed_capabilities
+    grasp_skill = rt.skills.get("manipulation.grasp_wrist_rgb")
+    assert grasp_skill is not None
+    # Simulate online sensor state so availability evaluates installed+online capabilities
+    rt.robot._online = True
+    snap_online = rt.hardware_profile.snapshot()
+    assert "wrist_camera" in snap_online.available_capabilities
+    ev = rt.hardware_profile.evaluate_requirements(grasp_skill.manifest().required_hardware)
+    assert ev.satisfied is True, f"grasp_wrist_rgb unexpectedly blocked: {ev.reasons}"
+
+    # 2. Persisting MuJoCo peripheral change writes adapter-scoped file and leaves real custom file untouched
+    rt.hardware_profile.set_peripheral_installed("desk_rgbd_camera", True)
+    sim_custom_file = data_dir / "hardware_profile_mujoco_b601_dm_custom.yaml"
+    assert sim_custom_file.exists()
+    assert "adapter: mujoco_b601_dm" in sim_custom_file.read_text(encoding="utf-8")
+    assert real_custom_file.read_text(encoding="utf-8") == real_before
+
+    # 3. Default expose_ground_truth_objects=False suppresses mujoco_scene oracle & held_object_hint
+    rt.robot._objects = [
+        {
+            "object_id": "red_cube",
+            "category": "block",
+            "label": "红色方块",
+            "x": 0.34,
+            "y": -0.05,
+            "z": 0.022,
+            "dimensions_m": [0.044, 0.044, 0.044],
+            "mass_kg": 0.07,
+        }
+    ]
+    rt.robot._gripper_state["is_holding_detected"] = True
+    rt.robot._gripper_state["held_object_hint"] = "red_cube"
+
+    assert rt.robot.capture_camera_objects() == []
+    assert rt.robot.read_gripper_feedback().held_object_hint is None
+    assert rt.robot.read_gripper_feedback().is_holding_detected is True
+
+    # Explicit opt-in expose_ground_truth_objects=True restores oracle poses & held_object_hint
+    rt.robot._config.hardware.transport["expose_ground_truth_objects"] = True
+    objs = rt.robot.capture_camera_objects()
+    assert len(objs) == 1
+    assert objs[0].object_id == "red_cube"
+    assert objs[0].source == "mujoco_scene"
+    assert rt.robot.read_gripper_feedback().held_object_hint == "red_cube"
+

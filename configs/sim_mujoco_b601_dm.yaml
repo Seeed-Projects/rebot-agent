@@ -22,6 +22,11 @@ hardware:
     sim_request_timeout_sec: 3.0
     # 默认仿真相机数据源：mujoco_wrist（腕部眼在手上）| mujoco_overhead（俯视桌面）| mujoco_side（第三人称）
     default_camera_source: "mujoco_wrist"
+    # 诚实仿真感知开关（默认 false，严格对齐实机腕部单目 RGB 摄像头，杜绝“上帝视角”真值坐标旁路）：
+    # - false: capture_camera_objects() 返回 [] 且不透传 held_object_hint，强制走真实视觉链路
+    #          （grasp_wrist_rgb / camera_capture / VLM）
+    # - true:  仅用于调试或基准对照，允许 vision_inspect 直接读取 MuJoCo 刚体真值坐标 (source=mujoco_scene)
+    expose_ground_truth_objects: false
     mujoco_xml_path: "assets/mujoco/b601_dm_desk.xml"
     urdf_path: "third_party/reBotArm_control_py/urdf/DM/urdf/ReBot_Arm_DM.urdf"
     end_effector_frame: "end_link"

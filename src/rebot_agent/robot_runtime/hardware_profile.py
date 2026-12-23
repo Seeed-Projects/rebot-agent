@@ -85,7 +85,16 @@ class HardwareProfileManager:
         self._world = world
         self._event_bus = event_bus
         self._data_dir = data_dir
-        self._custom_file = data_dir / "hardware_profile_custom.yaml"
+        adapter_name = str(
+            getattr(robot, "adapter_name", "") or config.hardware.adapter or "default"
+        ).strip()
+        self._adapter_name = adapter_name
+        # Isolate MuJoCo simulator custom hardware profiles from real-hardware overrides so a
+        # leftover real-robot `hardware_profile_custom.yaml` never wipes sim `wrist_camera` (or vice versa).
+        if adapter_name.startswith("mujoco_"):
+            self._custom_file = data_dir / f"hardware_profile_{adapter_name}_custom.yaml"
+        else:
+            self._custom_file = data_dir / "hardware_profile_custom.yaml"
         self._lock = threading.RLock()
 
         # Keep clean copy of factory defaults for reset
@@ -107,6 +116,15 @@ class HardwareProfileManager:
             return
         try:
             raw = yaml.safe_load(self._custom_file.read_text(encoding="utf-8")) or {}
+            saved_adapter = str(raw.get("adapter") or "").strip()
+            if saved_adapter and self._adapter_name and saved_adapter != self._adapter_name:
+                logger.info(
+                    "Skipping persisted hardware profile %s (adapter '%s' != active '%s')",
+                    self._custom_file,
+                    saved_adapter,
+                    self._adapter_name,
+                )
+                return
             items = raw.get("peripherals") or []
             if not items:
                 return
@@ -122,8 +140,11 @@ class HardwareProfileManager:
         self._custom_file.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
             rows = [p.model_dump(mode="json") for p in self._peripherals.values()]
+        payload: dict[str, Any] = {"peripherals": rows}
+        if self._adapter_name:
+            payload = {"adapter": self._adapter_name, "peripherals": rows}
         self._custom_file.write_text(
-            yaml.safe_dump({"peripherals": rows}, allow_unicode=True, sort_keys=False),
+            yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
             encoding="utf-8",
         )
 
