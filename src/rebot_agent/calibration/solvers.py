@@ -25,6 +25,7 @@ from rebot_agent.calibration.charuco import (
     match_stereo_charuco_points,
 )
 from rebot_agent.calibration.models import (
+    ArucoDictionaryName,
     CalibrationBundle,
     CalibrationSession,
     CalibrationVerificationReport,
@@ -47,6 +48,164 @@ def _rotation_angle_deg(rot_a: np.ndarray, rot_b: np.ndarray) -> float:
     rel = rot_a.T @ rot_b
     cos_val = max(-1.0, min(1.0, (float(np.trace(rel)) - 1.0) / 2.0))
     return math.degrees(math.acos(cos_val))
+
+
+def _mean_rotation_so3(rotations: list[np.ndarray]) -> np.ndarray:
+    """Compute chordal L2 mean rotation on SO(3) via SVD projection (order-invariant)."""
+    if not rotations:
+        return np.eye(3, dtype=np.float64)
+    rot_sum = np.sum(np.stack(rotations, axis=0), axis=0)
+    u, _, vt = np.linalg.svd(rot_sum)
+    r_mean = u @ vt
+    if float(np.linalg.det(r_mean)) < 0.0:
+        u[:, -1] *= -1.0
+        r_mean = u @ vt
+    return r_mean
+
+
+def _diagnose_aruco_mismatch(session: CalibrationSession, session_dir: Path) -> str:
+    """When ChArUco detection yields too few frames, probe common ArUco dicts to pinpoint config mismatch."""
+    probe_dicts = [
+        ArucoDictionaryName.DICT_4X4_50,
+        ArucoDictionaryName.DICT_4X4_100,
+        ArucoDictionaryName.DICT_5X5_100,
+        ArucoDictionaryName.DICT_6X6_100,
+        ArucoDictionaryName.DICT_7X7_100,
+    ]
+    sample_imgs: list[np.ndarray] = []
+    for smp in session.samples[:4]:
+        if not smp.left_image_file:
+            continue
+        p = session_dir / smp.left_image_file
+        if p.exists():
+            im = cv2.imread(str(p))
+            if im is not None:
+                sample_imgs.append(im)
+    if not sample_imgs:
+        return ""
+
+    best_dict: ArucoDictionaryName | None = None
+    best_corners = 0
+    for cand in probe_dicts:
+        if cand == session.aruco_dict:
+            continue
+        try:
+            board = create_charuco_board(
+                session.squares_x,
+                session.squares_y,
+                session.square_size_m,
+                session.marker_size_m,
+                cand,
+            )
+            detector = create_charuco_detector(board)
+        except Exception:
+            continue
+        total_c = 0
+        for im in sample_imgs:
+            det = detect_charuco_board(
+                im,
+                squares_x=session.squares_x,
+                squares_y=session.squares_y,
+                square_size_m=session.square_size_m,
+                marker_size_m=session.marker_size_m,
+                aruco_dict=cand,
+                min_corners=session.min_charuco_corners,
+                board=board,
+                detector=detector,
+            )
+            if det.valid:
+                total_c += det.corners_count
+        if total_c > best_corners:
+            best_corners = total_c
+            best_dict = cand
+
+    if best_dict is not None and best_corners >= 8:
+        return (
+            f" 诊断提示：图像中的标定板实际匹配字典 {best_dict.value}（而非当前配置的 "
+            f"{session.aruco_dict.value}），请在上方将 ArUco 字典改为 {best_dict.value} "
+            f"并核对方格/标记物理尺寸后点击「应用 ChArUco 标定板参数」再重新标定。"
+        )
+    return " 请核对标定板方格数、方格/标记尺寸与 ArUco 字典是否与打印件一致，并确保画面完整清晰拍到标定板。"
+
+
+def evaluate_factory_intrinsics(
+    session: CalibrationSession,
+    session_dir: Path,
+    *,
+    width: int,
+    height: int,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    dist_coeffs: list[float],
+    max_reproj_error_px: float = 2.0,
+) -> MonoIntrinsicsResult:
+    """Wrap RealSense/depth camera factory intrinsics as MonoIntrinsicsResult and measure real PnP RMS."""
+    k_mat = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    d_vec = np.array(dist_coeffs or [0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    board = create_charuco_board(
+        session.squares_x,
+        session.squares_y,
+        session.square_size_m,
+        session.marker_size_m,
+        session.aruco_dict,
+    )
+    detector = create_charuco_detector(board)
+
+    per_view: list[float] = []
+    for smp in session.samples:
+        if not smp.left_image_file:
+            continue
+        p = session_dir / smp.left_image_file
+        if not p.exists():
+            continue
+        im = cv2.imread(str(p))
+        if im is None:
+            continue
+        det = detect_charuco_board(
+            im,
+            squares_x=session.squares_x,
+            squares_y=session.squares_y,
+            square_size_m=session.square_size_m,
+            marker_size_m=session.marker_size_m,
+            aruco_dict=session.aruco_dict,
+            min_corners=session.min_charuco_corners,
+            board=board,
+            detector=detector,
+        )
+        matched = match_charuco_object_image_points(board, det)
+        if matched is None:
+            continue
+        obj_pts, img_pts = matched
+        ok_pnp, rvec, tvec = cv2.solvePnP(obj_pts, img_pts, k_mat, d_vec, flags=cv2.SOLVEPNP_ITERATIVE)
+        if not ok_pnp:
+            continue
+        proj, _ = cv2.projectPoints(obj_pts, rvec, tvec, k_mat, d_vec)
+        diff = img_pts.reshape(-1, 2).astype(np.float64) - proj.reshape(-1, 2).astype(np.float64)
+        per_view.append(round(float(np.sqrt(np.mean(np.sum(diff * diff, axis=1)))), 4))
+
+    if len(per_view) < 4:
+        hint = _diagnose_aruco_mismatch(session, session_dir)
+        raise ValueError(
+            f"出厂内参验算有效 ChArUco 样本不足（当前 {len(per_view)} 张，至少需要 4 张）。{hint}"
+        )
+    rms_val = round(float(np.sqrt(np.mean(np.square(per_view)))), 4)
+    return MonoIntrinsicsResult(
+        camera_role="factory_rgbd",
+        image_width=int(width),
+        image_height=int(height),
+        camera_matrix=[[round(float(v), 6) for v in row] for row in k_mat],
+        dist_coeffs=[round(float(v), 6) for v in d_vec.reshape(-1)],
+        fx=round(float(fx), 4),
+        fy=round(float(fy), 4),
+        cx=round(float(cx), 4),
+        cy=round(float(cy), 4),
+        reprojection_error_px=rms_val,
+        per_view_errors_px=per_view,
+        used_samples=len(per_view),
+        passed=rms_val <= max_reproj_error_px,
+    )
 
 
 def solve_monocular_intrinsics(
@@ -103,8 +262,9 @@ def solve_monocular_intrinsics(
             img_points.append(img_pts)
 
     if len(obj_points) < 4 or img_size is None:
+        hint = _diagnose_aruco_mismatch(session, session_dir)
         raise ValueError(
-            f"{camera_role} 相机有效 ChArUco 标定图像不足（当前 {len(obj_points)} 张，至少需要 4 张非共线视角，推荐 10~20 张）。"
+            f"{camera_role} 相机有效 ChArUco 标定图像不足（当前 {len(obj_points)} 张，至少需要 4 张非共线视角，推荐 10~20 张）。{hint}"
         )
 
     rms, k_mat, dist, rvecs, tvecs = cv2.calibrateCamera(
@@ -344,8 +504,9 @@ def solve_hand_eye_calibration(
         t_target2cam.append(t_ct)
 
     if len(r_gripper2base) < 5:
+        hint = _diagnose_aruco_mismatch(session, session_dir)
         raise ValueError(
-            f"手眼标定有效多视角 ChArUco 样本不足（当前 {len(r_gripper2base)} 组，至少需要 5 组不同姿态）。"
+            f"手眼标定有效多视角 ChArUco 样本不足（当前 {len(r_gripper2base)} 组，至少需要 5 组不同姿态）。{hint}"
         )
 
     r_he, t_he = cv2.calibrateHandEye(
@@ -372,8 +533,8 @@ def solve_hand_eye_calibration(
     pos_dists_mm = [float(np.linalg.norm(pos - mean_pos) * 1000.0) for pos in positions]
     trans_consistency_mm = round(float(np.sqrt(np.mean(np.square(pos_dists_mm)))), 3)
 
-    ref_rot = invariants[0][:3, :3]
-    rot_errs = [_rotation_angle_deg(ref_rot, m[:3, :3]) for m in invariants[1:]]
+    mean_rot = _mean_rotation_so3([m[:3, :3] for m in invariants])
+    rot_errs = [_rotation_angle_deg(mean_rot, m[:3, :3]) for m in invariants]
     rot_consistency_deg = round(float(np.mean(rot_errs)) if rot_errs else 0.0, 3)
 
     roll, pitch, yaw = matrix_to_euler_rpy(r_he)

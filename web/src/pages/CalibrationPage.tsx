@@ -76,9 +76,12 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
   // Capture parameters (user configurable)
   const [numSamples, setNumSamples] = useState(12);
   const [handEyeMode, setHandEyeMode] = useState<"eye_in_hand" | "eye_to_hand">("eye_in_hand");
+  const [boardCenterXCm, setBoardCenterXCm] = useState(22);
+  const [boardCenterYCm, setBoardCenterYCm] = useState(0);
   const [settleWaitSec, setSettleWaitSec] = useState(0.2);
   const [speedScale, setSpeedScale] = useState(0.45);
   const [handEyeMethod, setHandEyeMethod] = useState("PARK");
+  const [useFactoryIntrinsics, setUseFactoryIntrinsics] = useState(true);
   const [versionOverride, setVersionOverride] = useState("");
   const [notes, setNotes] = useState("");
 
@@ -166,6 +169,8 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
         aruco_dict: camCfg.aruco_dict,
         min_charuco_corners: camCfg.min_charuco_corners,
         hand_eye_mode: handEyeMode,
+        board_center_x_m: Number((boardCenterXCm / 100).toFixed(3)),
+        board_center_y_m: Number((boardCenterYCm / 100).toFixed(3)),
         settle_wait_sec: settleWaitSec,
         speed_scale: speedScale,
         require_both_corners: !isMono,
@@ -258,6 +263,7 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
     camCfg.source_type === "usb_mono" ||
     camCfg.source_type === "usb_sbs" ||
     camCfg.source_type === "usb_dual";
+  const hasFactoryIntrinsics = Boolean(status?.has_factory_intrinsics && status?.factory_intrinsics);
 
   return (
     <div className="space-y-5 text-xs">
@@ -552,6 +558,14 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
       {/* STEP 1: Data Capture (Automated Multi-Angle Arm + Manual Shot) */}
       {step === "capture" && (
         <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          {hasFactoryIntrinsics && status?.factory_intrinsics && (
+            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+              已自动读取 RealSense / RGB-D 深度相机出厂内参（fx={status.factory_intrinsics.fx.toFixed(1)}, fy=
+              {status.factory_intrinsics.fy.toFixed(1)}, {status.factory_intrinsics.width}×
+              {status.factory_intrinsics.height}）。采集 6~15 张不同角度 ChArUco 画面后，
+              <strong>无需单独标定内参</strong>，可直接进入「手眼标定」求解外参。
+            </div>
+          )}
           <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
             <label className="space-y-1">
               <span className="text-slate-400">自动拍摄张数 (4 ~ 50)</span>
@@ -601,6 +615,38 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
             </label>
           </div>
 
+          {handEyeMode === "eye_in_hand" && (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3 rounded-lg border border-slate-800/80 bg-slate-950/50 p-3">
+              <label className="space-y-1">
+                <span className="text-slate-400">标定板中心距基座前向距离 X (cm)</span>
+                <input
+                  type="number"
+                  min={14}
+                  max={45}
+                  step={1}
+                  value={boardCenterXCm}
+                  onChange={(e) => setBoardCenterXCm(Number(e.target.value))}
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">标定板左右偏移 Y (cm，左正右负)</span>
+                <input
+                  type="number"
+                  min={-25}
+                  max={25}
+                  step={1}
+                  value={boardCenterYCm}
+                  onChange={(e) => setBoardCenterYCm(Number(e.target.value))}
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+                />
+              </label>
+              <div className="flex items-end text-[11px] text-slate-400 pb-1">
+                机械臂将按 33° 腕部俯角自动围绕 ({boardCenterXCm} cm, {boardCenterYCm} cm) 多高度多倾角对准拍摄。
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2.5">
             {!status?.capturing ? (
               <button
@@ -626,12 +672,21 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
               <Camera className="h-4 w-4" /> 手动单张拍照
             </button>
             {matchedSession && matchedSession.samples.length >= 4 && !status?.capturing && (
-              <button
-                onClick={() => setStep("mono")}
-                className="rounded-lg bg-emerald-600/80 px-3.5 py-2 font-medium text-white hover:bg-emerald-500"
-              >
-                下一步：单目内参标定 →
-              </button>
+              hasFactoryIntrinsics ? (
+                <button
+                  onClick={() => setStep("handeye")}
+                  className="rounded-lg bg-emerald-600/80 px-3.5 py-2 font-medium text-white hover:bg-emerald-500"
+                >
+                  下一步：手眼标定（用出厂内参） →
+                </button>
+              ) : (
+                <button
+                  onClick={() => setStep("mono")}
+                  className="rounded-lg bg-emerald-600/80 px-3.5 py-2 font-medium text-white hover:bg-emerald-500"
+                >
+                  下一步：单目内参标定 →
+                </button>
+              )
             )}
           </div>
 
@@ -877,7 +932,17 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
                 融合机械臂 6-DOF 稳定位姿与 ChArUco 标定板 PnP 位姿，求解相机到末端 / 基座的外参变换矩阵。
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {hasFactoryIntrinsics && (
+                <label className="inline-flex items-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                  <input
+                    type="checkbox"
+                    checked={useFactoryIntrinsics}
+                    onChange={(e) => setUseFactoryIntrinsics(e.target.checked)}
+                  />
+                  使用深度相机出厂内参（免单目标定）
+                </label>
+              )}
               <select
                 value={handEyeMethod}
                 onChange={(e) => setHandEyeMethod(e.target.value)}
@@ -892,8 +957,8 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
                 disabled={busy || !matchedSession}
                 onClick={() =>
                   void runAction(
-                    () => api.solveHandEye(matchedSession?.session_id, handEyeMethod),
-                    `手眼标定 (${handEyeMethod}) 计算完成！`
+                    () => api.solveHandEye(matchedSession?.session_id, handEyeMethod, useFactoryIntrinsics),
+                    `手眼标定 (${handEyeMethod}${hasFactoryIntrinsics && useFactoryIntrinsics ? " · 出厂内参" : ""}) 计算完成！`
                   )
                 }
                 className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-500 disabled:opacity-50"

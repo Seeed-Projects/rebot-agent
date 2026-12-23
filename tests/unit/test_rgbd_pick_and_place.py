@@ -484,3 +484,172 @@ def test_stale_legacy_usb_hardware_profile_does_not_hide_realsense_d405(tmp_path
     plain_cfg.vision.fastsam_auto_download = False
     rt_plain = RobotRuntime(config=plain_cfg, root_dir=ROOT)
     assert rt_plain.hardware_profile.snapshot().peripherals["mic_array"].installed is True
+
+
+@pytest.mark.asyncio
+async def test_b601_multi_angle_poses_aim_at_20cm_board_and_factory_intrinsics_hand_eye(tmp_path: Path):
+    """Verify:
+    1. B601 Eye-in-Hand auto-capture poses pitch downward and aim cleanly at a ChArUco board at 20cm & 25cm.
+    2. ArUco dict mismatch gives an explicit hint naming the actual dictionary, and updating board config
+       automatically re-detects corners on already-captured photos.
+    3. RealSense / depth camera hand-eye calibration can directly use factory intrinsics without running
+       separate monocular intrinsics calibration.
+    """
+    from rebot_agent.calibration.camera import StereoCameraManager, euler_rpy_to_matrix
+    from rebot_agent.calibration.charuco import generate_charuco_texture
+    from rebot_agent.calibration.models import (
+        ArucoDictionaryName,
+        CalibrationSession,
+        CameraMode,
+        CapturedSampleRecord,
+        HandEyeMode,
+        StereoCameraSourceType,
+    )
+    from rebot_agent.calibration.service import generate_multi_angle_poses
+    from rebot_agent.calibration.solvers import solve_monocular_intrinsics
+
+    # 1. Verify B601-DM pose generation aims downward at 20cm & 25cm board (NOT horizontally forward!)
+    hw_cfg = load_config("configs/hardware_b601_dm_wrist_d405.yaml", root_dir=ROOT)
+    poses_20 = generate_multi_angle_poses(
+        hw_cfg, num_samples=12, hand_eye_mode=HandEyeMode.EYE_IN_HAND, board_center_x_m=0.20
+    )
+    assert len(poses_20) == 12
+    assert all(p.pitch > math.radians(25.0) for p in poses_20)
+    assert all(p.z >= 0.105 for p in poses_20)
+
+    # Check actual 33-deg wrist mount optical axis intersects desk within 25mm of (0.20, 0.0)
+    t_ee_cam = np.array(hw_cfg.calibration.nominal_hand_eye_matrix_4x4, dtype=float)
+    for p in poses_20:
+        t_be = np.eye(4)
+        t_be[:3, :3] = euler_rpy_to_matrix(p.roll, p.pitch, p.yaw)
+        t_be[:3, 3] = [p.x, p.y, p.z]
+        t_bc = t_be @ t_ee_cam
+        cam_p, cam_z = t_bc[:3, 3], t_bc[:3, 2]
+        assert cam_z[2] < -0.65, f"Camera not looking down at desk: {cam_z}"
+        t_hit = -cam_p[2] / cam_z[2]
+        hit_xy = (cam_p + t_hit * cam_z)[:2]
+        assert float(np.linalg.norm(hit_xy - np.array([0.20, 0.0]))) < 0.025
+
+    # 2. Verify ArUco dictionary mismatch diagnostic & auto re-detect on config update
+    cfg = _build_wrist_rgbd_config(tmp_path, mount_mode="eye_in_hand", allow_nominal=False, hardware_mode=False)
+    rt = RobotRuntime(config=cfg, root_dir=ROOT)
+    await rt.start()
+    try:
+        # Render synthetic DICT_4X4_50 ChArUco board images into a session configured wrongly as DICT_5X5_100
+        tex_4x4 = generate_charuco_texture(7, 5, 0.025, 0.018, ArucoDictionaryName.DICT_4X4_50, px_per_square=80, margin_px=30)
+        bgr_4x4 = cv2.cvtColor(tex_4x4, cv2.COLOR_GRAY2BGR)
+        bgr_4x4 = cv2.resize(bgr_4x4, (640, 480))
+        sess = CalibrationSession(
+            name="mismatch_test",
+            camera_mode=CameraMode.MONOCULAR,
+            squares_x=7,
+            squares_y=5,
+            square_size_m=0.025,
+            marker_size_m=0.018,
+            aruco_dict=ArucoDictionaryName.DICT_5X5_100,
+            hand_eye_mode=HandEyeMode.EYE_IN_HAND,
+            source_type=StereoCameraSourceType.MOCK_RGBD,
+            status="ready",
+        )
+        sdir = rt.calibration.storage.session_dir(sess.session_id)
+        for idx in range(5):
+            fname = f"sample_{idx + 1:03d}_mono.jpg"
+            cv2.imwrite(str(sdir / fname), bgr_4x4)
+            sess.samples.append(
+                CapturedSampleRecord(
+                    index=idx + 1,
+                    left_image_file=fname,
+                    left_corners_found=False,
+                    left_corners_count=0,
+                    arm_ee_pose={"x": 0.25, "y": 0.0, "z": 0.20, "roll": 0.0, "pitch": 0.8, "yaw": 0.0},
+                )
+            )
+        rt.calibration.storage.save_session(sess)
+        rt.calibration._current_session = sess
+
+        # Wrong dictionary -> clear diagnostic pointing directly to DICT_4X4_50!
+        with pytest.raises(ValueError, match="DICT_4X4_50"):
+            solve_monocular_intrinsics(sess, sdir, camera_role="mono")
+
+        # Applying DICT_4X4_50 in update_camera_config automatically re-detects all 5 saved frames!
+        rt.calibration.update_camera_config(
+            {"squares_x": 7, "squares_y": 5, "square_size_m": 0.025, "marker_size_m": 0.018, "aruco_dict": "DICT_4X4_50"}
+        )
+        reloaded = rt.calibration.get_session(sess.session_id)
+        assert all(s.left_corners_found and s.left_corners_count >= 16 for s in reloaded.samples)
+
+        # 3. Direct Hand-Eye calibration using depth camera factory intrinsics (no monocular step needed!)
+        # Synthesize 8 diverse ChArUco views rendered with exact MockDepthCameraAdapter intrinsics
+        cam_adapt = rt.depth_cameras.get_source("camera")
+        assert cam_adapt is not None
+        factory_intr = cam_adapt.get_intrinsics()
+        assert factory_intr is not None
+        assert rt.calibration.status_summary()["has_factory_intrinsics"] is True
+
+        sess_he = CalibrationSession(
+            name="factory_he",
+            camera_mode=CameraMode.MONOCULAR,
+            squares_x=7,
+            squares_y=5,
+            square_size_m=0.030,
+            marker_size_m=0.022,
+            aruco_dict=ArucoDictionaryName.DICT_5X5_100,
+            hand_eye_mode=HandEyeMode.EYE_IN_HAND,
+            source_type=StereoCameraSourceType.MOCK_RGBD,
+            status="ready",
+        )
+        sdir_he = rt.calibration.storage.session_dir(sess_he.session_id)
+        # Render exact synthetic views using StereoCameraManager's pinhole renderer aligned to factory intrinsics
+        sim_mgr = StereoCameraManager(rt.robot)
+        sim_mgr.MOCK_K_LEFT = np.array(
+            [[factory_intr.fx, 0.0, factory_intr.cx], [0.0, factory_intr.fy, factory_intr.cy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        sim_mgr.MOCK_DIST_LEFT = np.zeros(5, dtype=np.float64)
+        sim_mgr.update_config({"camera_mode": "monocular", "source_type": "mock_mono", "width": factory_intr.width, "height": factory_intr.height})
+        mock_poses = generate_multi_angle_poses(AppConfig(), num_samples=8, hand_eye_mode=HandEyeMode.EYE_IN_HAND)
+        for idx, pose in enumerate(mock_poses):
+            sim_mgr._override_ee_pose = (pose.x, pose.y, pose.z, pose.roll, pose.pitch, pose.yaw)
+            img_l, _, _ = sim_mgr.capture_frames()
+            fname = f"sample_{idx + 1:03d}_mono.jpg"
+            cv2.imwrite(str(sdir_he / fname), img_l)
+            sess_he.samples.append(
+                CapturedSampleRecord(
+                    index=idx + 1,
+                    left_image_file=fname,
+                    left_corners_found=True,
+                    left_corners_count=24,
+                    arm_ee_pose={
+                        "x": pose.x, "y": pose.y, "z": pose.z,
+                        "roll": pose.roll, "pitch": pose.pitch, "yaw": pose.yaw,
+                    },
+                )
+            )
+        rt.calibration.storage.save_session(sess_he)
+
+        he_res = await rt.calibration.run_hand_eye_calibration(
+            sess_he.session_id, method="PARK", use_factory_intrinsics=True
+        )
+        assert he_res["ok"] is True
+        assert he_res["used_factory_intrinsics"] is True
+        assert he_res["mono_left"]["camera_role"] == "factory_rgbd"
+        assert he_res["hand_eye"]["passed"] is True
+    finally:
+        await rt.stop()
+
+
+def test_mean_rotation_so3_is_order_invariant_and_unbiased():
+    """Verify rotation consistency uses SO(3) mean rather than sample #0 (which doubled error when #0 was off-center)."""
+    from rebot_agent.calibration.camera import euler_rpy_to_matrix
+    from rebot_agent.calibration.solvers import _mean_rotation_so3, _rotation_angle_deg
+
+    # Symmetric +/- 2 deg perturbations around identity: sample #0 at -2 deg, others at 0 / +2 deg
+    angles_deg = [-2.0, 0.0, 0.0, 2.0]
+    rots = [euler_rpy_to_matrix(0.0, 0.0, math.radians(a)) for a in angles_deg]
+    r_mean = _mean_rotation_so3(rots)
+    errs = [_rotation_angle_deg(r_mean, r) for r in rots]
+    assert float(np.mean(errs)) == pytest.approx(1.0, abs=1e-3)
+    # Reversing sample order yields identical SO(3) mean error
+    r_mean_rev = _mean_rotation_so3(list(reversed(rots)))
+    errs_rev = [_rotation_angle_deg(r_mean_rev, r) for r in reversed(rots)]
+    assert float(np.mean(errs_rev)) == pytest.approx(float(np.mean(errs)), abs=1e-6)

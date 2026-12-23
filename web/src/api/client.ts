@@ -316,6 +316,17 @@ export interface CalibrationStatusPayload {
   is_calibrated: boolean;
   camera_mode: CameraMode;
   board_type: string;
+  has_factory_intrinsics?: boolean;
+  factory_intrinsics?: {
+    width: number;
+    height: number;
+    fx: number;
+    fy: number;
+    cx: number;
+    cy: number;
+    dist_coeffs: number[];
+    distortion_model?: string;
+  } | null;
   active_bundle: CalibrationBundle | null;
   stages: CalibrationStages;
   capturing: boolean;
@@ -1127,6 +1138,8 @@ export const api = {
     aruco_dict: string;
     min_charuco_corners?: number;
     hand_eye_mode: "eye_in_hand" | "eye_to_hand";
+    board_center_x_m?: number;
+    board_center_y_m?: number;
     settle_wait_sec: number;
     speed_scale: number;
     require_both_corners?: boolean;
@@ -1171,10 +1184,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ session_id }),
     }),
-  solveHandEye: (session_id?: string, method = "PARK") =>
-    request<{ ok: boolean; hand_eye: HandEyeResult }>("/api/v1/calibration/solve/hand-eye", {
+  solveHandEye: (session_id?: string, method = "PARK", use_factory_intrinsics = true) =>
+    request<{
+      ok: boolean;
+      used_factory_intrinsics?: boolean;
+      mono_left?: MonoIntrinsics;
+      hand_eye: HandEyeResult;
+    }>("/api/v1/calibration/solve/hand-eye", {
       method: "POST",
-      body: JSON.stringify({ session_id, method }),
+      body: JSON.stringify({ session_id, method, use_factory_intrinsics }),
     }),
   verifyCalibration: (session_id?: string) =>
     request<{ ok: boolean; verification: CalibrationVerification }>("/api/v1/calibration/verify", {

@@ -15,7 +15,12 @@ from typing import Any
 import cv2
 import numpy as np
 
-from rebot_agent.calibration.camera import StereoCameraManager, list_usb_video_devices
+from rebot_agent.calibration.camera import (
+    StereoCameraManager,
+    euler_rpy_to_matrix,
+    list_usb_video_devices,
+    matrix_to_euler_rpy,
+)
 from rebot_agent.calibration.charuco import (
     create_charuco_board,
     create_charuco_detector,
@@ -43,6 +48,7 @@ from rebot_agent.calibration.models import (
     validate_charuco_spec,
 )
 from rebot_agent.calibration.solvers import (
+    evaluate_factory_intrinsics,
     solve_hand_eye_calibration,
     solve_monocular_intrinsics,
     solve_stereo_calibration,
@@ -65,6 +71,9 @@ def generate_multi_angle_poses(
     *,
     num_samples: int,
     hand_eye_mode: HandEyeMode,
+    board_center_x_m: float = 0.22,
+    board_center_y_m: float = 0.0,
+    board_center_z_m: float = 0.005,
 ) -> list[Pose3D]:
     """Generate `num_samples` safe, diverse 6-DOF arm poses inside workspace bounds.
 
@@ -79,12 +88,85 @@ def generate_multi_angle_poses(
     golden_angle = 2.399963229728653  # ~137.5 deg for uniform multi-angle distribution
     n = max(4, num_samples)
 
+    adapter_low = str(config.hardware.adapter or "").strip().lower()
+    ee_frame = str((config.hardware.transport or {}).get("end_effector_frame") or "").strip().lower()
+    use_b601_kinematics = adapter_low != "mock" and (
+        adapter_low.startswith(("rebot_b601", "mujoco_b601")) or ee_frame == "end_link"
+    )
+
+    if use_b601_kinematics and hand_eye_mode == HandEyeMode.EYE_IN_HAND:
+        # B601 end_link has +X along gripper axis and wrist camera tilted ~33 deg downward
+        # (verified on ReBot_Arm_DM.urdf + real B601-DM wrist D405 & MuJoCo wrist_rgb).
+        # Build a 3D look-at dome aimed directly at `(board_center_x_m, board_center_y_m, board_center_z_m)`
+        # so the ChArUco board stays centered in frame across 20..35cm placement distances
+        # with 100% 6-DoF IK reachability and rich 3-axis rotational diversity for AX=XB.
+        tilt_rad = math.radians(33.0)
+        r_ee_opt = euler_rpy_to_matrix(0.0, tilt_rad, 0.0)
+        p_ee_cam = np.array([-0.105, 0.0, 0.100], dtype=np.float64)
+        board_pt = np.array([float(board_center_x_m), float(board_center_y_m), float(board_center_z_m)], dtype=np.float64)
+        layers = 3 if n >= 9 else 2
+
+        for idx in range(n):
+            layer = (idx * layers) // n
+            layer_frac = layer / max(layers - 1, 1)
+            # Interleave left/right azimuths behind & above the board
+            az_deg = -52.0 + 104.0 * ((idx * 5) % n) / max(n - 1, 1)
+            az = math.radians(az_deg)
+            elev = math.radians(62.0 + 22.0 * ((idx % 4) / 3.0))
+            dist = 0.25 + 0.11 * layer_frac
+            horiz_d = dist * math.cos(elev)
+
+            cx = max(0.175, float(board_center_x_m) + 0.03 - horiz_d * math.cos(az))
+            cy = float(board_center_y_m) + horiz_d * math.sin(az)
+            cz = max(0.22, float(board_center_z_m) + dist * math.sin(elev))
+            cam_pt = np.array([cx, cy, cz], dtype=np.float64)
+
+            ux_opt = board_pt - cam_pt
+            norm_u = float(np.linalg.norm(ux_opt))
+            ux_opt = ux_opt / max(norm_u, 1e-6)
+            base_yaw = math.atan2(cy - float(board_center_y_m), max(cx, 0.08))
+            spin = base_yaw + math.radians(30.0 * math.sin(idx * 1.55))
+            horiz_ref = np.array([math.cos(spin), math.sin(spin), 0.0], dtype=np.float64)
+            uz_opt = horiz_ref - float(np.dot(horiz_ref, ux_opt)) * ux_opt
+            uz_norm = float(np.linalg.norm(uz_opt))
+            if uz_norm < 1e-6:
+                uz_opt = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            else:
+                uz_opt = uz_opt / uz_norm
+            uy_opt = np.cross(uz_opt, ux_opt)
+            uy_opt = uy_opt / max(float(np.linalg.norm(uy_opt)), 1e-6)
+            r_base_opt = np.column_stack([ux_opt, uy_opt, uz_opt])
+            r_base_ee = r_base_opt @ r_ee_opt.T
+            ee_pt = cam_pt - r_base_ee @ p_ee_cam
+
+            x = max(bounds.x_min + 0.03, min(min(bounds.x_max - 0.06, 0.45), float(ee_pt[0])))
+            y = max(bounds.y_min + 0.06, min(bounds.y_max - 0.06, float(ee_pt[1])))
+            z = max(max(bounds.z_min + 0.06, 0.105), min(bounds.z_max - 0.05, float(ee_pt[2])))
+            for kz in keep_outs:
+                if kz.contains(x, y, z):
+                    x = min(x, kz.x_min - 0.03) if x > 0.35 else max(x, kz.x_max + 0.03)
+            roll, pitch, yaw = matrix_to_euler_rpy(r_base_ee)
+            poses.append(
+                Pose3D(
+                    x=round(x, 4),
+                    y=round(y, 4),
+                    z=round(z, 4),
+                    roll=round(roll, 4),
+                    pitch=round(pitch, 4),
+                    yaw=round(yaw, 4),
+                    frame_id=config.workspace.frame_id,
+                    unit="m",
+                    source="calibration_planner",
+                )
+            )
+        return poses
+
     for idx in range(n):
         frac = (idx + 0.5) / n
         angle = idx * golden_angle
 
         if hand_eye_mode == HandEyeMode.EYE_IN_HAND:
-            # Hover above desk board center (0.33, 0.0, 0.02) at safe heights with inward multi-axis tilts
+            # Legacy mock synthetic camera dome (MockRobotAdapter assumes +Z_ee up & MOCK_T_EE_CAM = Rx(pi))
             radius = 0.015 + 0.055 * math.sqrt(frac)
             x = 0.28 + radius * math.cos(angle)
             y = 0.01 + radius * math.sin(angle)
@@ -94,13 +176,15 @@ def generate_multi_angle_poses(
             roll = -0.14 * math.sin(angle) + 0.05 * math.cos(idx * 0.9)
             yaw = 0.28 * math.sin(idx * 0.75)
         else:
-            # Eye-to-hand: hold board under overhead camera at varied heights & multi-axis tilts
-            radius = 0.015 + 0.055 * math.sqrt(frac)
-            x = 0.33 + radius * math.cos(angle)
+            # Eye-to-hand: hold board under overhead/global camera at varied heights & multi-axis tilts
+            radius = 0.015 + (0.050 if use_b601_kinematics else 0.055) * math.sqrt(frac)
+            cx0 = 0.26 if use_b601_kinematics else 0.33
+            z0 = 0.17 if use_b601_kinematics else 0.14
+            x = cx0 + radius * math.cos(angle)
             y = radius * math.sin(angle)
-            z = 0.14 + 0.10 * ((idx % 4) / 3.0)  # 0.14m ~ 0.24m (clear ArUco resolution under overhead cam)
-            roll = 0.22 * math.sin(angle) + 0.06 * math.cos(idx * 1.3)
-            pitch = 0.20 * math.cos(angle) - 0.05 * math.sin(idx * 0.8)
+            z = z0 + 0.10 * ((idx % 4) / 3.0)
+            roll = 0.26 * math.sin(angle) + 0.08 * math.cos(idx * 1.3)
+            pitch = 0.22 * math.cos(angle) - 0.06 * math.sin(idx * 0.8)
             yaw = 0.32 * math.cos(idx * 0.7)
 
         # Clamp strictly into safe desktop workspace bounds (and away from monitor keep-out x >= 0.52)
@@ -222,10 +306,126 @@ class CalibrationService:
     def storage(self) -> CalibrationStorage:
         return self._storage
 
+    def _get_live_factory_intrinsics(self) -> Any | None:
+        """Return active depth camera factory intrinsics (e.g. RealSense EEPROM) if connected."""
+        if self._depth_cameras is None or self._camera.config.source_type not in DEPTH_SOURCE_TYPES:
+            return None
+        adapter = self._depth_cameras.get_source(self._camera.config.depth_camera_id or None)
+        if adapter is None:
+            return None
+        try:
+            intr = adapter.get_intrinsics()
+        except Exception:
+            return None
+        if intr is None or float(getattr(intr, "fx", 0.0)) <= 0.0 or float(getattr(intr, "fy", 0.0)) <= 0.0:
+            return None
+        return intr
+
+    def _redetect_session_samples(self, session: CalibrationSession, cfg: CameraStreamConfig) -> int:
+        """Sync updated ChArUco board params onto an existing session and re-detect corners on saved photos."""
+        sdir = self._storage.session_dir(session.session_id)
+        session.squares_x = cfg.squares_x
+        session.squares_y = cfg.squares_y
+        session.square_size_m = cfg.square_size_m
+        session.marker_size_m = cfg.marker_size_m
+        session.aruco_dict = cfg.aruco_dict
+        session.min_charuco_corners = cfg.min_charuco_corners
+        if session.bundle is not None:
+            session.bundle.squares_x = cfg.squares_x
+            session.bundle.squares_y = cfg.squares_y
+            session.bundle.square_size_m = cfg.square_size_m
+            session.bundle.marker_size_m = cfg.marker_size_m
+            session.bundle.aruco_dict = cfg.aruco_dict
+            session.bundle.min_charuco_corners = cfg.min_charuco_corners
+
+        board = create_charuco_board(
+            session.squares_x,
+            session.squares_y,
+            session.square_size_m,
+            session.marker_size_m,
+            session.aruco_dict,
+        )
+        detector = create_charuco_detector(board)
+        valid_cnt = 0
+        is_mono = session.camera_mode == CameraMode.MONOCULAR
+        for smp in session.samples:
+            lp = sdir / smp.left_image_file if smp.left_image_file else None
+            if lp is None or not lp.exists():
+                continue
+            left = cv2.imread(str(lp))
+            if left is None:
+                continue
+            det_l = detect_charuco_board(
+                left,
+                squares_x=session.squares_x,
+                squares_y=session.squares_y,
+                square_size_m=session.square_size_m,
+                marker_size_m=session.marker_size_m,
+                aruco_dict=session.aruco_dict,
+                min_corners=session.min_charuco_corners,
+                board=board,
+                detector=detector,
+            )
+            smp.left_corners_found = det_l.valid
+            smp.left_corners_count = det_l.corners_count
+            smp.left_markers_count = det_l.markers_count
+
+            prev_l = left.copy()
+            draw_charuco_overlay(prev_l, det_l)
+            if is_mono:
+                if det_l.valid:
+                    valid_cnt += 1
+                    smp.notes = ""
+                thumb = cv2.resize(prev_l, (320, 240))
+            else:
+                rp = sdir / smp.right_image_file if smp.right_image_file else None
+                right = cv2.imread(str(rp)) if rp is not None and rp.exists() else None
+                if right is not None:
+                    det_r = detect_charuco_board(
+                        right,
+                        squares_x=session.squares_x,
+                        squares_y=session.squares_y,
+                        square_size_m=session.square_size_m,
+                        marker_size_m=session.marker_size_m,
+                        aruco_dict=session.aruco_dict,
+                        min_corners=session.min_charuco_corners,
+                        board=board,
+                        detector=detector,
+                    )
+                    smp.right_corners_found = det_r.valid
+                    smp.right_corners_count = det_r.corners_count
+                    smp.right_markers_count = det_r.markers_count
+                    if det_l.valid and det_r.valid:
+                        valid_cnt += 1
+                        smp.notes = ""
+                    prev_r = right.copy()
+                    draw_charuco_overlay(prev_r, det_r)
+                    if prev_l.shape != prev_r.shape:
+                        prev_r = cv2.resize(prev_r, (prev_l.shape[1], prev_l.shape[0]))
+                    thumb = cv2.resize(np.hstack([prev_l, prev_r]), (360, 135))
+                else:
+                    thumb = cv2.resize(prev_l, (320, 240))
+            cv2.imwrite(str(sdir / f"{smp.sample_id}_preview.jpg"), thumb)
+
+        if session.samples:
+            session.message = (
+                f"已按新 ChArUco 参数 ({session.squares_x}×{session.squares_y} {session.aruco_dict.value}) "
+                f"重新检测已有 {len(session.samples)} 帧样本，有效 {valid_cnt} 帧。"
+            )
+        self._storage.save_session(session)
+        return valid_cnt
+
     def update_camera_config(self, updates: dict[str, Any]) -> CameraStreamConfig:
         """Update camera mode/source/ChArUco parameters and persist to disk."""
         cfg = self._camera.update_config(updates)
         self._storage.save_camera_config(cfg)
+        board_keys = {"squares_x", "squares_y", "square_size_m", "marker_size_m", "aruco_dict", "min_charuco_corners"}
+        if board_keys.intersection(updates.keys()):
+            with self._lock:
+                cur_sess = self._current_session
+                capturing = self._capture_task is not None and not self._capture_task.done()
+            if cur_sess is not None and not capturing and cur_sess.samples:
+                self._redetect_session_samples(cur_sess, cfg)
         return cfg
 
     def generate_board_png(self) -> bytes:
@@ -386,11 +586,14 @@ class CalibrationService:
 
         cam_cfg = self._camera.config
         stage_mode = cur_sess.camera_mode if cur_sess else cam_cfg.camera_mode
+        factory_intr = self._get_live_factory_intrinsics()
 
         return {
             "is_calibrated": bool(active and active.is_calibrated),
             "camera_mode": cam_cfg.camera_mode.value,
             "board_type": "charuco",
+            "has_factory_intrinsics": factory_intr is not None,
+            "factory_intrinsics": factory_intr.model_dump() if factory_intr is not None else None,
             "active_bundle": active.model_dump() if active else None,
             "stages": {
                 "camera_mode": stage_mode.value,
@@ -559,10 +762,15 @@ class CalibrationService:
         self, session: CalibrationSession, req: CalibrationCaptureRequest
     ) -> CalibrationSession:
         poses = generate_multi_angle_poses(
-            self._config, num_samples=req.num_samples, hand_eye_mode=req.hand_eye_mode
+            self._config,
+            num_samples=req.num_samples,
+            hand_eye_mode=req.hand_eye_mode,
+            board_center_x_m=req.board_center_x_m,
+            board_center_y_m=req.board_center_y_m,
         )
         sdir = self._storage.session_dir(session.session_id)
         is_mono = session.camera_mode == CameraMode.MONOCULAR
+        skipped_ik = 0
 
         try:
             for idx, pose in enumerate(poses):
@@ -592,11 +800,25 @@ class CalibrationService:
                     ),
                 )
                 if not verdict.allowed or motion_res is None or not motion_res.ok:
-                    session.status = "failed" if not self._capture_cancel_event.is_set() else "cancelled"
-                    session.message = (
-                        f"第 {idx + 1} 姿态移动失败: "
-                        f"{verdict.reason if not verdict.allowed else (motion_res.message if motion_res else 'unknown')}"
+                    err_msg = (
+                        verdict.reason
+                        if not verdict.allowed
+                        else (motion_res.message if motion_res else "unknown")
                     )
+                    # If only IK/joint-limit rejected a single viewpoint (not safety/cancel), skip cleanly
+                    if (
+                        verdict.allowed
+                        and not self._capture_cancel_event.is_set()
+                        and ("IK" in err_msg or "joint limits" in err_msg)
+                    ):
+                        skipped_ik += 1
+                        logger.warning("Skipping unreachable calibration pose #%d: %s", idx + 1, err_msg)
+                        session.progress = round((idx + 1) / len(poses), 3)
+                        session.message = f"第 {idx + 1}/{len(poses)} 姿态超出可达角，已自动跳过..."
+                        self._storage.save_session(session)
+                        continue
+                    session.status = "failed" if not self._capture_cancel_event.is_set() else "cancelled"
+                    session.message = f"第 {idx + 1} 姿态移动失败: {err_msg}"
                     self._storage.save_session(session)
                     return session
 
@@ -678,15 +900,16 @@ class CalibrationService:
                 lambda spd: self._robot.home(speed_scale=spd, cancel_event=self._capture_cancel_event),
             )
 
+            skip_note = f"（已自动跳过 {skipped_ik} 个超可达角姿态）" if skipped_ik > 0 else ""
             if is_mono:
                 valid_cnt = sum(1 for s in session.samples if s.left_corners_found)
                 session.message = (
-                    f"自动采集完成：共 {len(session.samples)} 帧，其中有效 ChArUco 帧 {valid_cnt} 帧。"
+                    f"自动采集完成：共 {len(session.samples)} 帧，其中有效 ChArUco 帧 {valid_cnt} 帧。{skip_note}"
                 )
             else:
                 valid_cnt = sum(1 for s in session.samples if s.left_corners_found and s.right_corners_found)
                 session.message = (
-                    f"自动采集完成：共 {len(session.samples)} 组，其中双目 ChArUco 有效 {valid_cnt} 组。"
+                    f"自动采集完成：共 {len(session.samples)} 组，其中双目 ChArUco 有效 {valid_cnt} 组。{skip_note}"
                 )
             session.status = "ready"
             session.progress = 1.0
@@ -976,14 +1199,45 @@ class CalibrationService:
     # --- Stage 2c: Hand-Eye Calibration ---
 
     async def run_hand_eye_calibration(
-        self, session_id: str | None = None, *, method: str = "PARK"
+        self,
+        session_id: str | None = None,
+        *,
+        method: str = "PARK",
+        use_factory_intrinsics: bool = True,
     ) -> dict[str, Any]:
         session = self.get_session(session_id)
         sdir = self._storage.session_dir(session.session_id)
         bundle = self._ensure_session_bundle(session)
 
-        if bundle.mono_left is None:
-            await self.run_monocular_calibration(session.session_id, eye="left")
+        used_factory = False
+        if bundle.mono_left is None or (
+            use_factory_intrinsics
+            and session.source_type in DEPTH_SOURCE_TYPES
+            and bundle.mono_left.camera_role == "factory_rgbd"
+        ):
+            factory_intr = (
+                self._get_live_factory_intrinsics()
+                if (use_factory_intrinsics and session.source_type in DEPTH_SOURCE_TYPES)
+                else None
+            )
+            if factory_intr is not None:
+                bundle.mono_left = await asyncio.to_thread(
+                    evaluate_factory_intrinsics,
+                    session,
+                    sdir,
+                    width=int(factory_intr.width),
+                    height=int(factory_intr.height),
+                    fx=float(factory_intr.fx),
+                    fy=float(factory_intr.fy),
+                    cx=float(factory_intr.cx),
+                    cy=float(factory_intr.cy),
+                    dist_coeffs=[float(c) for c in (factory_intr.dist_coeffs or [])],
+                )
+                used_factory = True
+            elif bundle.mono_left is None:
+                await self.run_monocular_calibration(session.session_id, eye="left")
+        else:
+            used_factory = bundle.mono_left.camera_role == "factory_rgbd"
         assert bundle.mono_left is not None
 
         he: HandEyeCalibrationResult = await asyncio.to_thread(
@@ -992,7 +1246,13 @@ class CalibrationService:
         bundle.hand_eye = he
         bundle.updated_at = time.time()
         self._storage.save_session(session)
-        return {"ok": True, "session_id": session.session_id, "hand_eye": he.model_dump()}
+        return {
+            "ok": True,
+            "session_id": session.session_id,
+            "used_factory_intrinsics": used_factory,
+            "mono_left": bundle.mono_left.model_dump(),
+            "hand_eye": he.model_dump(),
+        }
 
     # --- Stage 3: Test Verification & Save/Activate ---
 

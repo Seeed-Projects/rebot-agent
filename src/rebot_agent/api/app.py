@@ -272,6 +272,7 @@ class SolveCalibrationBody(BaseModel):
     session_id: str | None = None
     eye: str = "both"
     method: str = "PARK"
+    use_factory_intrinsics: bool = True
 
 
 class ActivateCalibrationBody(BaseModel):
@@ -2779,7 +2780,11 @@ def create_app(
     @app.post("/api/v1/calibration/solve/hand-eye")
     async def solve_calibration_hand_eye(body: SolveCalibrationBody) -> dict[str, Any]:
         try:
-            return await rt.calibration.run_hand_eye_calibration(body.session_id, method=body.method)
+            return await rt.calibration.run_hand_eye_calibration(
+                body.session_id,
+                method=body.method,
+                use_factory_intrinsics=body.use_factory_intrinsics,
+            )
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

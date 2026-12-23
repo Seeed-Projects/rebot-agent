@@ -95,12 +95,12 @@ calibration:
   camera_frame: "camera_color_optical_frame"
   valid: false                     # 默认安全门禁：需完成 ChArUco 眼在手上标定（或在联调期显式启用 CAD 名义外参）
   allow_nominal_extrinsics: false  # 联调期可置为 true 并按实装支架微调下方 T_ee_cam 名义外参
-  # 腕部 D405 支架参考名义外参 (end_link -> camera_color_optical_frame，仅 allow_nominal_extrinsics=true 时启用)
+  # 腕部 D405 支架参考名义外参 (end_link -> camera_color_optical_frame，约 33° 俯倾角，仅 allow_nominal_extrinsics=true 时启用)
   nominal_hand_eye_matrix_4x4:
-    - [0.0, 0.0, 1.0, -0.095]
-    - [-1.0, 0.0, 0.0, 0.000]
-    - [0.0, -1.0, 0.0, 0.055]
-    - [0.0, 0.0, 0.0, 1.000]
+    - [0.0000, -0.5446, 0.8387, -0.103]
+    - [-1.0000, 0.0000, 0.0000, 0.000]
+    - [0.0000, -0.8387, -0.5446, 0.111]
+    - [0.0000, 0.0000, 0.0000, 1.000]
 
 grasp:
   enabled: true
