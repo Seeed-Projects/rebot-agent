@@ -41,7 +41,7 @@ logger = logging.getLogger("rebot_agent.robot_runtime.skills")
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
 _SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
-_INTERNAL_RESOURCE_DIRS = frozenset({"__pycache__", "motions", "assets", "scripts", "models", "keyframes"})
+_INTERNAL_RESOURCE_DIRS = frozenset({"__pycache__", "motions", "assets", "scripts", "models", "keyframes", "tests"})
 _BLOCKED_RESOURCE_SUFFIXES = frozenset({".py", ".pyc", ".pyo", ".so", ".onnx", ".pt", ".bin", ".zip"})
 _PACKAGE_BUILTIN_SKILLS_DIR = Path(__file__).resolve().parents[4] / "skills" / "builtin"
 
@@ -159,6 +159,7 @@ class SkillManager:
         root_dir: Path | None = None,
         data_dir: Path | None = None,
         hardware_profile: HardwareProfileManager | None = None,
+        defer_refresh: bool = False,
     ) -> None:
         self._config = config
         self._skill_registry = skill_registry
@@ -175,7 +176,8 @@ class SkillManager:
         self._dir_backed_skills: dict[str, tuple[str, Path, float, str]] = {}
         self._load_errors: dict[str, str] = {}
         self._ensure_dirs()
-        self.refresh(notify=False)
+        if not defer_refresh:
+            self.refresh(notify=False)
 
     @property
     def load_errors(self) -> dict[str, str]:
@@ -278,6 +280,9 @@ class SkillManager:
         description = str(meta.get("description") or f"Skill '{name}'").strip()
         version = str(meta.get("version") or "0.1.0")
         tags = [str(t) for t in (meta.get("tags") or [])]
+        capability_group = str(meta.get("capability_group") or "").strip()
+        if not capability_group and "grasp" in [t.lower() for t in tags]:
+            capability_group = "grasp"
         trigger_phrases = [str(p).strip() for p in (meta.get("trigger_phrases") or []) if str(p).strip()]
         parameters = dict(meta.get("parameters") or {}) if isinstance(meta.get("parameters"), dict) else {}
         recorded_mode = str(meta.get("recorded_mode") or "").strip()
@@ -351,7 +356,7 @@ class SkillManager:
                     )
 
             backed_skill_id = sid
-            backed_tool_name = canonical_to_mcp_name(sid)
+            backed_tool_name = self._skill_registry.get_manifest(sid).tool_name or canonical_to_mcp_name(sid)
             if backed_tool_name not in required_tools:
                 required_tools.append(backed_tool_name)
             backed_record = (sid, resolved_dir, py_mtime, origin)
@@ -392,6 +397,7 @@ class SkillManager:
                 execution_type=execution_type,
                 status=status,
                 tags=tags,
+                capability_group=capability_group,
                 trigger_phrases=trigger_phrases,
                 parameters=parameters,
                 recorded_mode=recorded_mode,
@@ -432,11 +438,18 @@ class SkillManager:
     def _annotate_hardware_status(self, entry: SkillEntry, hw_snap: Any | None = None) -> SkillEntry:
         eff_hw = self._effective_skill_hardware(entry)
         updates: dict[str, Any] = {"required_hardware": eff_hw}
-        missing_tools = [t for t in entry.required_tools if self._tool_registry.get(t) is None]
+        dependencies = list(entry.required_tools)
+        for step in (entry.workflow or {}).get("steps", []):
+            if isinstance(step, dict) and (ref := step.get("skill_id") or step.get("tool")):
+                dependencies.append(str(ref))
+        missing_tools = [
+            t for t in dict.fromkeys(dependencies)
+            if not ((dep := self._tool_registry.get(t)) and dep.spec.enabled)
+        ]
         if missing_tools:
             updates["available"] = False
             updates["missing_hardware"] = []
-            updates["unavailable_reason"] = f"依赖未注册工具 {missing_tools}（当前模式不可用）"
+            updates["unavailable_reason"] = f"依赖未注册工具 {missing_tools}（当前模式不可用或已禁用）"
             return entry.model_copy(update=updates)
         if self._hardware_profile is not None and eff_hw:
             chk = self._hardware_profile.evaluate_requirements(eff_hw, snap=hw_snap)
@@ -462,7 +475,7 @@ class SkillManager:
             # Self-contained vertical skill packages already have a canonical SKILL.md catalog entry
             if m.skill_id in doc_backed_ids and m.origin in ("builtin", "custom", "learned"):
                 continue
-            tool_name = canonical_to_mcp_name(m.skill_id)
+            tool_name = m.tool_name or canonical_to_mcp_name(m.skill_id)
             kw_line = (
                 f"触发关键词：{', '.join(m.trigger_keywords)}\n"
                 if m.trigger_keywords
@@ -489,6 +502,7 @@ class SkillManager:
                         else SkillLifecycleStatus.DISABLED
                     ),
                     tags=list(m.tags),
+                    capability_group="grasp" if "grasp" in [t.lower() for t in m.tags] else "",
                     required_tools=[tool_name],
                     required_hardware=m.effective_required_hardware(),
                     has_workflow=False,
@@ -499,6 +513,55 @@ class SkillManager:
                 )
             )
         return items
+
+    @staticmethod
+    def _matches_strategy_token(item: SkillCatalogItem, token: str) -> bool:
+        norm = token.strip().lower()
+        if not norm:
+            return False
+        candidates = {item.name.lower()}
+        if item.backed_skill_id:
+            candidates.add(item.backed_skill_id.lower())
+        if item.backed_tool_name:
+            candidates.add(item.backed_tool_name.lower())
+        for tool_ref in item.required_tools:
+            ref = str(tool_ref).strip().lower()
+            if ref:
+                candidates.add(ref)
+        lower_tags = {t.lower() for t in item.tags}
+        if norm in ("rgbd", "depth"):
+            return "rgbd" in lower_tags or "manipulation.grasp_rgbd" in candidates
+        if norm in ("wrist_rgb", "mono_rgb"):
+            return "wrist_rgb" in lower_tags or "manipulation.grasp_wrist_rgb" in candidates
+        return norm in candidates
+
+    def _preferred_names_by_group(self, items: list[SkillCatalogItem]) -> set[str]:
+        groups: dict[str, list[SkillCatalogItem]] = {}
+        for item in items:
+            if item.capability_group and item.available and item.status == SkillLifecycleStatus.ACTIVE:
+                groups.setdefault(item.capability_group, []).append(item)
+        preferred: set[str] = set()
+        for group_name, candidates in groups.items():
+            chosen: SkillCatalogItem | None = None
+            if group_name == "grasp":
+                pref = str(self._config.grasp.preferred_strategy or "auto").strip()
+                if pref and pref.lower() != "auto":
+                    for cand in candidates:
+                        if self._matches_strategy_token(cand, pref):
+                            chosen = cand
+                            break
+                if chosen is None:
+                    for token in self._config.grasp.strategy_priority:
+                        for cand in candidates:
+                            if self._matches_strategy_token(cand, str(token)):
+                                chosen = cand
+                                break
+                        if chosen is not None:
+                            break
+            if chosen is None:
+                chosen = sorted(candidates, key=lambda x: (x.origin, x.name))[0]
+            preferred.add(chosen.name)
+        return preferred
 
     def get_catalog(self, *, enabled_only: bool = True) -> list[SkillCatalogItem]:
         """Return lightweight Skill Catalog for Context Builder injection (with live hardware status)."""
@@ -512,21 +575,32 @@ class SkillManager:
                 continue
             annotated = self._annotate_hardware_status(entry, hw_snap=hw_snap)
             result.append(SkillCatalogItem.model_validate(annotated.model_dump()))
+        preferred_names = self._preferred_names_by_group(result)
+        result = [
+            item.model_copy(update={"preferred": item.name in preferred_names})
+            for item in result
+        ]
         result.sort(key=lambda x: (x.origin, x.name))
         return result
 
     def load_skill(self, name: str) -> SkillEntry | None:
         clean = name.strip()
         hw_snap = self._hardware_profile.snapshot() if self._hardware_profile is not None else None
+        found: SkillEntry | None = None
         with self._lock:
             if clean in self._doc_skills:
-                return self._annotate_hardware_status(
+                found = self._annotate_hardware_status(
                     self._doc_skills[clean].model_copy(deep=True), hw_snap=hw_snap
                 )
-        for plugin in self._synthesized_plugin_skills():
-            if plugin.name == clean or plugin.backed_tool_name == clean:
-                return self._annotate_hardware_status(plugin, hw_snap=hw_snap)
-        return None
+        if found is None:
+            for plugin in self._synthesized_plugin_skills():
+                if plugin.name == clean or plugin.backed_tool_name == clean:
+                    found = self._annotate_hardware_status(plugin, hw_snap=hw_snap)
+                    break
+        if found is not None and found.capability_group:
+            preferred_names = {c.name for c in self.get_catalog(enabled_only=True) if c.preferred}
+            found = found.model_copy(update={"preferred": found.name in preferred_names})
+        return found
 
     def read_resource(self, skill_name: str, rel_path: str) -> str:
         """Read a safe document resource inside a skill directory (blocks traversal & internal code/assets)."""

@@ -69,7 +69,7 @@ async def test_standalone_mcp_server_dynamic_hardware_tool_hiding_resource_and_g
 
         # Before disabling camera: vision_inspect & robot_state are exposed
         tools_before = {t["name"] for t in await client.list_tools()}
-        assert {"vision_inspect", "locate_object", "pick_object", "robot_state", "arm_control"}.issubset(
+        assert {"vision_inspect", "camera_capture", "vision_detect", "robot_state", "arm_control"}.issubset(
             tools_before
         )
 
@@ -79,7 +79,7 @@ async def test_standalone_mcp_server_dynamic_hardware_tool_hiding_resource_and_g
 
         # MCP list_tools() immediately hides camera-dependent tools
         tools_after = {t["name"] for t in await client.list_tools()}
-        assert {"vision_inspect", "locate_object", "pick_object", "track_visual_target"}.isdisjoint(tools_after)
+        assert {"vision_inspect", "camera_capture", "vision_detect", "track_visual_target"}.isdisjoint(tools_after)
         assert {"arm_control", "gripper_control", "robot_state", "plan_execute"}.issubset(tools_after)
 
         # Read MCP resource robot://hardware directly over Streamable HTTP

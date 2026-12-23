@@ -231,7 +231,7 @@ class IntentRouter:
                     confidence=0.95,
                     fast_path=True,
                     goal=clean,
-                    action="locate_object",
+                    action="detect_objects",
                     target_object=target,
                     priority=70,
                     route_source="rule",

@@ -23,8 +23,8 @@ from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
 from rebot_agent.planner.plan_schema import PlanStep, TaskPlan
 from rebot_agent.robot_runtime.landmarks import SpatialLandmark, default_approach_offset_for_kind
 from rebot_agent.robot_runtime.runtime import RobotRuntime
-from rebot_agent.skills.builtin.timing import WaitForInput, WaitForSkill
 from rebot_agent.skills.sdk import SkillContext, SkillErrorCode
+from rebot_agent.tools.builtin.wait_for.tool import WaitForInput, WaitForSkill
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

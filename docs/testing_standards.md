@@ -12,7 +12,7 @@
 | **L1 · 单元测试 (Unit)** | `tests/unit/` | 配置加载与扩展、Fernet 密钥加密脱敏、世界状态标定校验、安全状态机/停稳确认、白名单 AST 求值、DAG 静态校验、模型熔断与离线降级 | < 2s | 否 |
 | **L2 · 集成测试 (Integration)** | `tests/integration/` | FastAPI REST & WebSocket、密钥不泄露、双目/手眼标定 5 阶段、技能包 AST 审计/热装/卸载/远端商店、1:1 工作区布局热更新与重启持久化、LLM/Voice 多厂商预设持久化 | < 8s | 否 |
 | **L3 · 业务与故障场景 (Scenarios)** | `tests/scenarios/` | Phase 2A 3 项硬验收（含空抓防盲重、运动中取消停稳确认）与 S1–S9 九大强制业务/安全/断网/并发场景 | < 8s | 否 |
-| **L4 · 第三方模板自检** | `skill_templates/starter_skill/test_skill.py` | 保证官方技能脚手架始终能通过校验、打包、热装并安全执行 | < 2s | 否 |
+| **L4 · 第三方模板自检** | `tests/integration/test_sdk_scaffold.py` | 保证官方技能脚手架始终能通过校验、打包、热装并安全执行 | < 2s | 否 |
 | **L5 · 性能基准回归 (Benchmarks)** | `scripts/run_benchmarks.py` | 基于 `time.monotonic()` 采集 10 项核心时延/频率指标并输出 `data/benchmark_report.json` | < 10s | 否 |
 | **L6 · 实机/真接口验证（手工门禁）** | 见 [real_hardware_integration.md](./real_hardware_integration.md) | 真实 B601 Layer-1 安全核验、真实 USB 双目实拍标定、ReSpeaker XVF3800 实音对话与真实云端 LLM 联调 | 人工实测 | **是（禁止用模拟结果冒充）** |
 
@@ -90,11 +90,11 @@
 
 | 修改范围 | 必跑命令 |
 |---|---|
-| 任意 Python 源码或测试 | `uv run ruff check src tests scripts skill_templates examples` |
+| 任意 Python 源码或测试 | `uv run ruff check src tests scripts examples` |
 | `core/`、`safety/`、`hardware/` | `uv run pytest tests/unit tests/scenarios -v` |
 | `models/`、`intent/`、`planner/`、`executor/` | `uv run pytest tests/unit tests/scenarios tests/integration/test_models_and_voice_presets.py -v` |
 | `world/`、`calibration/` | `uv run pytest tests/integration/test_camera_calibration.py tests/integration/test_workspace_layout.py -v` |
-| `skills/`、`skill_templates/`、`examples/` | `uv run pytest tests/integration/test_skill_package_lifecycle.py skill_templates/starter_skill/test_skill.py -v` |
+| `skills/`、`src/rebot_agent/skills/sdk/templates/`、`examples/` | `uv run pytest tests/integration/test_skill_package_lifecycle.py tests/integration/test_sdk_scaffold.py -v` |
 | `voice/`、`api/` | `uv run pytest tests/integration -v` |
 | `web/src/` | `cd web && pnpm typecheck && pnpm build` |
 | **合并主干 / 交付前全量门禁（强制）** | 见下方第 5 节一键命令 |
@@ -107,10 +107,10 @@
 
 ```bash
 # 1. Python 静态代码规范与导入/Bugbear 检查
-uv run ruff check src tests scripts skill_templates examples
+uv run ruff check src tests scripts examples
 
 # 2. 全量单元测试 + 集成测试 + 2A/S1-S9 场景测试 + 技能脚手架测试
-uv run pytest tests skill_templates/starter_skill/test_skill.py -v
+uv run pytest tests -v
 
 # 3. 前端 TypeScript 严格类型检查与生产构建（生成 FastAPI 静态托管产物）
 cd web && pnpm typecheck && pnpm build

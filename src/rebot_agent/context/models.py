@@ -13,6 +13,13 @@ from pydantic import BaseModel, Field
 class AgentContextBundle(BaseModel):
     """Explicit 6-section context bundle for pluggable Agent Harnesses."""
 
+    def tool_metadata(self, name: str) -> dict[str, Any]:
+        return next((tool for tool in self.tool_definitions if tool.get("name") == name), {})
+
+    def control_mode(self, name: str, args: dict[str, Any]) -> str:
+        spec = self.tool_metadata(name)
+        return spec.get("action_modes", {}).get(args.get("action"), spec.get("control_mode", ""))
+
     snapshot_id: str = Field(default_factory=lambda: f"ctx_{uuid.uuid4().hex[:10]}")
     built_at_wall: float = Field(default_factory=time.time)
     built_at_mono: float = Field(default_factory=time.monotonic)
@@ -57,16 +64,30 @@ class AgentContextBundle(BaseModel):
                 ]
             )
         if self.skill_catalog:
+            available_group_counts: dict[str, int] = {}
+            for s in self.skill_catalog:
+                grp = str(s.get("capability_group") or "").strip()
+                if grp and s.get("available") is not False:
+                    available_group_counts[grp] = available_group_counts.get(grp, 0) + 1
             skill_lines: list[str] = []
             for s in self.skill_catalog:
                 avail_tag = ""
                 if s.get("available") is False:
                     avail_tag = f" [当前硬件不可用: {s.get('unavailable_reason') or '缺少必需硬件'}]"
+                grp = str(s.get("capability_group") or "").strip()
+                pref_tag = (
+                    " [默认首选]"
+                    if s.get("preferred") is True
+                    and s.get("available") is not False
+                    and grp
+                    and available_group_counts.get(grp, 0) >= 2
+                    else ""
+                )
                 origin_tag = f"/{s['origin']}" if s.get("origin") == "learned" else ""
                 triggers = [str(p) for p in (s.get("trigger_phrases") or []) if p]
                 trig_tag = f" [触发语: {', '.join(triggers[:4])}]" if triggers else ""
                 skill_lines.append(
-                    f"- `{s['name']}` ({s.get('execution_type', 'knowledge')}{origin_tag}){avail_tag}{trig_tag}: {s.get('description', '')}"
+                    f"- `{s['name']}` ({s.get('execution_type', 'knowledge')}{origin_tag}){pref_tag}{avail_tag}{trig_tag}: {s.get('description', '')}"
                 )
             sections.extend(
                 [

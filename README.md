@@ -140,15 +140,51 @@ uv run rebot-agent voice-channel --agent-url http://127.0.0.1:8002
 uv run rebot-agent chat --gateway-url http://127.0.0.1:8002
 ```
 
+### Mode D: Hardware-Free MuJoCo B601-DM Physics Simulation (Optional `--extra sim`, Zero Real-Robot Dependency)
+
+Test the full Web console (`:8000`), VLM vision inspection, IK control, and unified production tools/skills without a physical arm or camera. Real-robot deployments do **not** install or import `mujoco`.
+
+```bash
+# Terminal 1 — Launch standalone MuJoCo B601-DM 3D viewer + multi-camera monitor (http://127.0.0.1:8765)
+uv run --extra sim rebot-agent sim-mujoco
+# For headless servers (EGL offscreen rendering + browser monitor only):
+# uv run --extra sim rebot-agent sim-mujoco --headless
+
+# Terminal 2 — Launch full ReBot Agent framework + Web console (http://localhost:8000, zero mujoco import)
+uv run rebot-agent serve --config configs/sim_mujoco_b601_dm.yaml
+```
+
+### Troubleshooting: Cleaning Up Stale / Suspended `rebot-agent` Processes
+
+Suspending `rebot-agent` with `Ctrl+Z` instead of stopping it cleanly with `Ctrl+C` leaves stopped (`T`/`Tl`) background processes holding `/dev/ttyACM*` serial handles or ports `8000`/`8001`, which can cause serial port drift (e.g. `/dev/ttyACM0` → `/dev/ttyACM2`) or bus/port conflicts on reconnect.
+
+```bash
+# 1. Inspect all rebot-agent processes (look for T/Tl suspended states) and serial port holders
+ps -eo pid,stat,etime,args | grep "[r]ebot-agent"
+lsof /dev/ttyACM* /dev/ttyUSB* 2>/dev/null
+
+# 2. Gracefully stop a running instance first (lets a physical arm park before releasing torque)
+pkill -INT -f "[r]ebot-agent"
+
+# 3. Force-kill ONLY Ctrl+Z suspended (state T) stale processes without touching an active instance
+ps -eo pid,stat,args | awk '$2 ~ /^T/ && /[r]ebot-agent/ {print $1}' | xargs -r kill -9
+
+# 4. Or force-kill specific stale PIDs / all rebot-agent processes
+#    (hardware safety: ensure the physical arm is already parked before using kill -9)
+kill -9 <PID1> <PID2> ...
+# pkill -9 -f "[r]ebot-agent"
+```
+
 ---
 
 ## Configuration Templates
 
 | File | Description |
 |---|---|
-| `configs/default.yaml` | Default desktop simulation config (out-of-the-box, zero API keys, declares `hardware.peripherals` and `mcp.tool_visibility_policy: hide_not_installed`) |
+| `configs/default.yaml` | Default lightweight mock config (out-of-the-box, zero API keys, declares `hardware.peripherals` and `mcp.tool_visibility_policy: hide_not_installed`) |
+| `configs/sim_mujoco_b601_dm.yaml` | **Standalone MuJoCo B601-DM physics simulation config** (connects over local HTTP bridge to `rebot-agent sim-mujoco` with wrist/overhead/side rendered cameras; zero `mujoco` dependency in main process) |
 | `configs/workspace_desk.yaml` | Desk geometry, safe workspace envelope, forbidden zones, and non-overlapping functional zones |
-| `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM (24V Damiao motors, 1.5 kg rated payload) |
+| `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM (24V Damiao motors, 1.5 kg rated payload) with Student6D single-object grasping on PC using wrist RGB and ONNX. No hand-eye calibration file required. |
 | `configs/hardware_b601_rs.yaml` | Seeed reBot Arm B601-RS (48V RobStride motors, 2.5 kg rated payload) |
 | `configs/rk3588_edge.yaml` | Low-resource edge profile for RK3588 / Jetson deployments |
 
@@ -160,10 +196,10 @@ Runtime user overrides (`data/hardware_profile_custom.yaml`, `data/agent_custom.
 
 ```bash
 # Static lint check
-uv run ruff check src tests scripts skill_templates examples
+uv run ruff check src tests scripts examples
 
 # Full automated test suite (unit + integration + 2A / S1–S9 scenarios + hardware gating + starter skill)
-uv run pytest tests skill_templates/starter_skill/test_skill.py -v
+uv run pytest tests -v
 
 # 10-metric monotonic-clock benchmark baseline (outputs data/benchmark_report.json)
 uv run python scripts/run_benchmarks.py
@@ -227,3 +263,15 @@ vibe_rebot/
 - [Model Provider Integration Guide](./docs/model_provider_guide.md)
 - [Real Hardware Integration & Layer-1 Safety Checklist](./docs/real_hardware_integration.md)
 - [Known Limitations & Roadmap](./docs/limitations_and_roadmap.md)
+
+
+## Adding a capability
+
+Create one trusted tool directory with the CLI below. Restart the runtime after adding or deleting a tool. Knowledge and workflow skills live in `skills/builtin/<slug>/SKILL.md` and declare canonical IDs in `required_tools`. See the [SDK guide](docs/skill_sdk_guide.md) for audited installable packages and dependency rules.
+
+```bash
+uv run rebot-agent tool init my_tool
+uv run rebot-agent skill init community.my_skill
+uv run rebot-agent skill validate my_skills/community_my_skill
+uv run rebot-agent skill pack my_skills/community_my_skill
+```

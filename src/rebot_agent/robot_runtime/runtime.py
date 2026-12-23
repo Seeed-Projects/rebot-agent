@@ -21,31 +21,22 @@ from rebot_agent.core.secrets import SecretStore
 from rebot_agent.executor.engine import ReplanCallback, TaskExecutor, TaskRecord
 from rebot_agent.hardware.base import RobotAdapter
 from rebot_agent.hardware.mock_robot import MockRobotAdapter
+from rebot_agent.hardware.mujoco_b601 import MujocoB601Adapter
 from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
 from rebot_agent.hardware.ros2_bridge import Ros2RobotAdapter
 from rebot_agent.manipulation import GraspBackendRegistry
-from rebot_agent.manipulation.student6d import Student6DGraspRunner
 from rebot_agent.memory.store import MemoryStore
+from rebot_agent.robot_runtime.capabilities.context import CapabilityContext
+from rebot_agent.robot_runtime.capabilities.discovery import CapabilityLoader
 from rebot_agent.robot_runtime.hardware_profile import HardwareProfileManager
 from rebot_agent.robot_runtime.landmarks import SkillLandmarkManager
 from rebot_agent.robot_runtime.lease import CallerContext, ControlLeaseManager
 from rebot_agent.robot_runtime.skills.manager import SkillManager
 from rebot_agent.robot_runtime.teaching.manager import TeachSessionManager
-from rebot_agent.robot_runtime.tools.builtin_tools import register_builtin_runtime_tools
 from rebot_agent.robot_runtime.tools.models import ToolCallResult
 from rebot_agent.robot_runtime.tools.registry import ToolRegistry
 from rebot_agent.robot_runtime.tools.runtime import ToolRuntime
 from rebot_agent.safety.supervisor import SafetySupervisor
-from rebot_agent.skills.builtin import (
-    ArmControlSkill,
-    GripperControlSkill,
-    InteractionControlSkill,
-    LearnedTrajectoryReplaySkill,
-    NanoTrackSkill,
-    VisionInspectSkill,
-    WaitForSkill,
-)
-from rebot_agent.skills.builtin import PickObjectSkill as VisualPickObjectSkill
 from rebot_agent.skills.observation import ObservationAdapter
 from rebot_agent.skills.package_manager import SkillPackageManager
 from rebot_agent.skills.registry import SkillRegistry
@@ -58,12 +49,6 @@ from rebot_agent.vision.tracking_session import TrackingSessionController
 from rebot_agent.world.state_store import WorldStateStore
 
 logger = logging.getLogger("rebot_agent.robot_runtime")
-
-# Read-only / perception native tools safely callable as DAG steps inside `workflow.json`
-_WORKFLOW_SAFE_NATIVE_TOOLS = frozenset(
-    {"vision_detect", "vision_segment", "camera_capture", "landmark_manage", "robot_state"}
-)
-
 
 class RobotRuntime:
     """Headless device-side runtime uniting hardware, safety, world state, tools, skills & DAG executor."""
@@ -154,7 +139,6 @@ class RobotRuntime:
         self.skills = SkillRegistry()
         self._vision_verifier = vision_verifier
         self.grasp_backends = GraspBackendRegistry()
-        self._register_default_skills()
         self.skill_packages = SkillPackageManager(
             self.config, self.skills, self.event_bus, root_dir=self._root_dir
         )
@@ -195,23 +179,9 @@ class RobotRuntime:
             root_dir=self._root_dir,
             data_dir=self._data_dir,
             hardware_profile=self.hardware_profile,
+            defer_refresh=True,
         )
         self.landmarks.set_skill_manager(self.skill_manager)
-        # Register guarded learned-trajectory replay skill (`learned.replay` -> `replay_learned_skill`)
-        self.skills.register(
-            LearnedTrajectoryReplaySkill(
-                self.skill_manager,
-                calibration=self.calibration,
-                model_name=self.config.hardware.model_name,
-                detector=self.object_detector,
-                vision_verifier=vision_verifier,
-                default_hfov_deg=self.config.vision.default_hfov_deg,
-                allow_nominal_urdf_fallback=self.config.vision.allow_nominal_urdf_fallback,
-            ),
-            overwrite=True,
-        )
-        self.tool_registry.sync_from_skill_registry(notify=False)
-
         # Deterministic DAG Executor (Plan-and-Execute)
         self.executor = TaskExecutor(
             config=self.config,
@@ -251,7 +221,10 @@ class RobotRuntime:
 
         # Shared ToolRuntime (Direct Tool Calling + Plan-and-Execute unified safety & verification kernel)
         self.tool_runtime = ToolRuntime(self, self.tool_registry, self.leases)
-        register_builtin_runtime_tools(self, self.tool_registry)
+        self.capabilities = CapabilityLoader(CapabilityContext(self))
+        self.capabilities.discover()
+        self.capabilities.register_all()
+        self.skill_manager.refresh(notify=False)
 
         self._started = False
         self.robot_connect_error: str | None = None
@@ -273,7 +246,7 @@ class RobotRuntime:
         entry = self.tool_registry.get(tool_name)
         if entry is None or entry.backed_by_skill_id is not None:
             return None
-        allowed = entry.spec.name in _WORKFLOW_SAFE_NATIVE_TOOLS
+        allowed = entry.spec.workflow_allowed and entry.spec.enabled
         return {
             "name": entry.spec.name,
             "allowed_in_workflow": allowed,
@@ -317,6 +290,8 @@ class RobotRuntime:
             )
         if kind in ("rebot_b601_dm", "rebot_b601_rs"):
             return ReBotB601Adapter(self.config, root_dir=self._root_dir)
+        if kind in ("mujoco_b601_dm", "mujoco_b601_rs"):
+            return MujocoB601Adapter(self.config, root_dir=self._root_dir)
         if kind == "ros2":
             return Ros2RobotAdapter(self.config)
         return MockRobotAdapter(
@@ -324,48 +299,6 @@ class RobotRuntime:
             motion_step_delay_sec=motion_step_delay_sec,
             root_dir=self._root_dir,
         )
-
-    def _register_default_skills(self) -> None:
-        # 1. Core built-in primitive skills (real B601 hardware + desktop simulation).
-        #    Self-contained vertical skill packages (e.g. `skills/builtin/b601-emotion/` declaring
-        #    `entry_point` in SKILL.md) are auto-discovered, AST-audited, and registered by SkillManager.
-        self.skills.register(ArmControlSkill(landmark_manager=self.landmarks))
-        self.skills.register(GripperControlSkill())
-        self.skills.register(WaitForSkill())
-        self.skills.register(InteractionControlSkill())
-        self.skills.register(VisionInspectSkill())
-        self.skills.register(
-            NanoTrackSkill(
-                self.calibration,
-                self.config.hardware.model_name,
-                models_dir=self.vision_models_dir,
-                detector=self.object_detector,
-                session=self.tracking_session,
-                default_hfov_deg=self.config.vision.default_hfov_deg,
-                allow_nominal_urdf_fallback=self.config.vision.allow_nominal_urdf_fallback,
-            )
-        )
-
-        if not self.robot.is_simulation and self.config.grasp.enabled:
-            self.grasp_backends.register(Student6DGraspRunner(self.config, root_dir=self._root_dir))
-            self.skills.register(
-                VisualPickObjectSkill(
-                    self.calibration, self.config.grasp, self.grasp_backends,
-                    detector=self.object_detector, vision_verifier=self._vision_verifier,
-                )
-            )
-
-        # 2. Simulation-only 3D pick-and-place skills (NEVER registered or exposed on real B601 hardware!)
-        if self.robot.is_simulation:
-            from rebot_agent.skills.simulation import (
-                LocateObjectSkill,
-                PickObjectSkill,
-                PlaceObjectSkill,
-            )
-
-            self.skills.register(LocateObjectSkill())
-            self.skills.register(PickObjectSkill())
-            self.skills.register(PlaceObjectSkill())
 
     async def start(self) -> None:
         if self._started:
@@ -420,7 +353,11 @@ class RobotRuntime:
             source="robot_runtime",
         )
 
-    async def _close_grasp_backends(self) -> None:
+    async def _close_providers(self) -> None:
+        try:
+            self.capabilities.lifecycle.close()
+        except Exception:
+            logger.exception("Error closing capability providers")
         try:
             await asyncio.to_thread(self.grasp_backends.close_all)
         except Exception:
@@ -428,7 +365,7 @@ class RobotRuntime:
 
     async def stop(self) -> None:
         if not self._started:
-            await self._close_grasp_backends()
+            await self._close_providers()
             return
         try:
             if self.teaching.is_active:
@@ -439,7 +376,7 @@ class RobotRuntime:
             await self.executor.soft_stop_all(reason="RobotRuntime shutting down")
         except Exception:
             pass
-        await self._close_grasp_backends()
+        await self._close_providers()
         self.calibration.close()
         self.object_detector.close()
         self.segmenter.close()

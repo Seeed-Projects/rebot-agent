@@ -477,6 +477,36 @@ class MockRobotAdapter(RobotAdapter):
                         fps=fps,
                         last_heartbeat=now,
                     )
+            for periph in self._peripherals:
+                sid = getattr(periph, "sensor_id", None)
+                if not sid or sid in sensors:
+                    continue
+                if not periph.installed:
+                    sensors[sid] = SensorHealth(
+                        sensor_id=sid,
+                        status="not_installed",
+                        safety_critical=False,
+                        fps=0.0,
+                        last_heartbeat=now,
+                        error_message=f"Peripheral '{sid}' is not installed on this robot",
+                    )
+                elif sid in self._offline_sensors or not self._online:
+                    sensors[sid] = SensorHealth(
+                        sensor_id=sid,
+                        status="offline",
+                        safety_critical=bool(periph.safety_critical),
+                        fps=0.0,
+                        last_heartbeat=0.0,
+                        error_message="Sensor offline or disconnected",
+                    )
+                else:
+                    sensors[sid] = SensorHealth(
+                        sensor_id=sid,
+                        status="online",
+                        safety_critical=bool(periph.safety_critical),
+                        fps=30.0,
+                        last_heartbeat=now,
+                    )
             return sensors
 
     def capture_camera_objects(self) -> list[PerceivedObject]:
@@ -1028,7 +1058,7 @@ class MockRobotAdapter(RobotAdapter):
     def _max_safe_joint_vel(self) -> float:
         t = dict(self._config.hardware.transport or {})
         lim = float(self._config.hardware.arm_limits.max_joint_velocity_rad_s)
-        return max(0.10, min(lim, float(t.get("max_safe_joint_velocity_rad_s", min(lim, 1.00)))))
+        return max(0.10, min(lim, float(t.get("max_safe_joint_velocity_rad_s", min(lim, 2.20)))))
 
     def _default_safe_joint_vel(self) -> float:
         t = dict(self._config.hardware.transport or {})

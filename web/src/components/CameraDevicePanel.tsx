@@ -250,7 +250,14 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
                   setCamCfg({
                     ...camCfg,
                     source_type: nextSrc,
-                    camera_mode: nextSrc === "usb_mono" || nextSrc === "mock_mono" ? "monocular" : "stereo",
+                    camera_mode:
+                      nextSrc === "usb_mono" ||
+                      nextSrc === "mock_mono" ||
+                      nextSrc === "mujoco_wrist" ||
+                      nextSrc === "mujoco_overhead" ||
+                      nextSrc === "mujoco_side"
+                        ? "monocular"
+                        : "stereo",
                   });
                 }}
                 className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
@@ -258,8 +265,11 @@ export const CameraDevicePanel: React.FC<Props> = ({ onRefreshGlobal }) => {
                 <option value="usb_mono">单目 USB 摄像头 (usb_mono)</option>
                 <option value="usb_sbs">双目并排 USB 摄像头 (usb_sbs)</option>
                 <option value="usb_dual">双目双口 USB 摄像头 (usb_dual)</option>
-                <option value="mock_mono">仿真单目相机 (mock_mono · 离线测试)</option>
-                <option value="mock_stereo">仿真双目相机 (mock_stereo · 离线测试)</option>
+                <option value="mujoco_wrist">MuJoCo 腕部仿真相机 (mujoco_wrist)</option>
+                <option value="mujoco_overhead">MuJoCo 俯视仿真相机 (mujoco_overhead)</option>
+                <option value="mujoco_side">MuJoCo 第三人称仿真相机 (mujoco_side)</option>
+                <option value="mock_mono">仿真单目相机 (mock_mono · 离线标定)</option>
+                <option value="mock_stereo">仿真双目相机 (mock_stereo · 离线标定)</option>
               </select>
             </label>
 

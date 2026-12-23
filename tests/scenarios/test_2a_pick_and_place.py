@@ -27,14 +27,47 @@ from rebot_agent.core.config import load_config
 from rebot_agent.core.runtime import AgentRuntime
 from rebot_agent.executor.engine import StepState, TaskState
 from rebot_agent.hardware.mock_robot import MockRobotAdapter
-from rebot_agent.planner.plan_schema import PlanStep, TaskPlan
+from rebot_agent.planner.plan_schema import FailureAction, PlanStep, TaskPlan
 from rebot_agent.safety.states import SafetyState
 from rebot_agent.skills.contracts.grasp_plugin import (
     ContractVerificationStatus,
     validate_grasp_plugin_contract,
 )
+from tests.fixtures.mock_manipulation_skills import register_test_manipulation_skills
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _block_pick_place_plan() -> TaskPlan:
+    return TaskPlan(
+        goal="把桌上的积木放到左侧收纳区",
+        steps=[
+            PlanStep(
+                step_id="s1_locate_block",
+                title="定位蓝色积木",
+                skill_id="test.locate_object",
+                params={"target": "block_1", "refresh_vision": True},
+            ),
+            PlanStep(
+                step_id="s2_pick_block",
+                title="夹取蓝色积木",
+                skill_id="test.pick_object",
+                params={"object_id": "block_1"},
+                depends_on=["s1_locate_block"],
+                expected_postconditions=["holding_object"],
+                on_failure=FailureAction.REPERCEIVE_AND_REPLAN,
+            ),
+            PlanStep(
+                step_id="s3_place_block",
+                title="将积木放入左侧收纳区",
+                skill_id="test.place_object",
+                params={"object_id": "block_1", "target_zone": "left_storage"},
+                depends_on=["s2_pick_block"],
+                expected_postconditions=["object_in_target_zone", "gripper_empty"],
+                on_failure=FailureAction.ABORT,
+            ),
+        ],
+    )
 
 
 async def _make_runtime(motion_step_delay_sec: float = 0.01) -> AgentRuntime:
@@ -57,14 +90,10 @@ async def test_2a_acceptance_1_normal_pick_and_place_verified_by_observation() -
     """2A 验收 1：正常放置 — 动作后新观测确认蓝色积木进入左侧收纳区，任务才标记 SUCCEEDED。"""
     rt = await _make_runtime()
     try:
-        resp = await rt.handle_user_input(
-            "把桌上的积木放到左侧收纳区",
-            auto_confirm=True,
-            wait_for_completion=True,
-        )
-        task = resp["task"]
-        assert task is not None
-        assert task["state"] == TaskState.SUCCEEDED.value
+        register_test_manipulation_skills(rt)
+        rec = await rt.executor.submit_plan(_block_pick_place_plan(), auto_confirm=True)
+        final = await rt.executor.wait_for_task(rec.task_id)
+        assert final.state == TaskState.SUCCEEDED
 
         # Verify post-action sensor observation (independent of skill receipt) confirms block_1 in left_storage
         snap = rt.world.snapshot()
@@ -72,7 +101,7 @@ async def test_2a_acceptance_1_normal_pick_and_place_verified_by_observation() -
         assert block is not None
         assert block.zone == "left_storage"
         assert snap.gripper_feedback.is_holding_detected is False
-        assert task["steps"]["s3_place_block"]["verification_outcome"] == "verified"
+        assert final.steps["s3_place_block"].verification_outcome == "verified"
     finally:
         await rt.stop()
 
@@ -84,30 +113,23 @@ async def test_2a_acceptance_2_empty_grasp_plugin_reports_success_halted_single_
     try:
         robot = rt.robot
         assert isinstance(robot, MockRobotAdapter)
-        pick_skill = rt.skills.get("sim.pick_object")
-        place_skill = rt.skills.get("sim.place_object")
-        assert pick_skill is not None and place_skill is not None
+        _, pick_skill, place_skill = register_test_manipulation_skills(rt)
         pick_skill.reset_dispatch_count()
         place_skill.reset_dispatch_count()
 
         # Inject empty grasp: pick skill returns ok=True, but block_1 physically stays on table!
         robot.inject_empty_grasp("block_1", enabled=True)
 
-        resp = await rt.handle_user_input(
-            "把桌上的积木放到左侧收纳区",
-            auto_confirm=True,
-            wait_for_completion=True,
-        )
-        task = resp["task"]
-        assert task is not None
-        assert task["state"] == TaskState.FAILED.value
-        assert "Empty grasp detected" in task["failure_reason"]
+        rec = await rt.executor.submit_plan(_block_pick_place_plan(), auto_confirm=True)
+        final = await rt.executor.wait_for_task(rec.task_id)
+        assert final.state == TaskState.FAILED
+        assert "Empty grasp detected" in final.failure_reason
 
         # Pick command MUST be sent EXACTLY ONCE (no blind retry, no replan resend)
         assert pick_skill.dispatch_count == 1
         # Subsequent place step MUST NOT execute
         assert place_skill.dispatch_count == 0
-        assert task["steps"]["s3_place_block"]["state"] == StepState.PENDING.value
+        assert final.steps["s3_place_block"].state == StepState.PENDING
 
         # Re-perception refreshed WorldState showing block_1 still at work_center, not left_storage
         snap = rt.world.snapshot()
@@ -276,16 +298,13 @@ async def test_2a_grasp_plugin_contract_and_calibration_block() -> None:
         assert report.checks_failed == []
         assert report.status == ContractVerificationStatus.PENDING_VERIFICATION
 
-        # Invalid calibration blocks pick plan at PlanValidator before any robot motion
+        # Invalid calibration blocks calibrated pick plan at PlanValidator before any robot motion
+        register_test_manipulation_skills(rt)
         rt.world.set_calibration(valid=False)
         dispatches_before = rt.robot.motion_dispatch_count
-        resp = await rt.handle_user_input(
-            "把桌上的积木放到左侧收纳区",
-            auto_confirm=True,
-            wait_for_completion=True,
-        )
-        assert resp["task"]["state"] == TaskState.FAILED.value
-        assert "calibration" in resp["task"]["failure_reason"].lower()
+        rec = await rt.executor.submit_plan(_block_pick_place_plan(), auto_confirm=True)
+        assert rec.state == TaskState.FAILED
+        assert "calibration" in rec.failure_reason.lower()
         assert rt.robot.motion_dispatch_count == dispatches_before
     finally:
         await rt.stop()

@@ -34,6 +34,7 @@ class SubagentState(StrEnum):
 class SubagentStepTrace(BaseModel):
     """One structured tool invocation executed inside a Layer-2 Subagent job."""
 
+    may_move: bool = True
     seq: int
     tool_call_id: str = ""
     tool_name: str

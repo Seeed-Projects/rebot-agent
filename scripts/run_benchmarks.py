@@ -83,7 +83,7 @@ async def _run_mock_benchmarks_with_runtime(
 
     try:
         # 1. Intent Recognition Latency (text submit -> classification complete)
-        for text in ["帮我整理一下桌面", "点个头", "把桌上的积木放到左侧收纳区", "停止", "帮我找到桌上的笔"] * max(1, samples // 5):
+        for text in ["扫描一下桌面", "点个头", "回到初始位置", "停止", "帮我找到桌上的笔"] * max(1, samples // 5):
             t0 = time.monotonic()
             await rt.intent_router.classify(text, world=rt.world.snapshot())
             bench.observe_duration_ms("intent_recognition_ms", t0)
@@ -98,7 +98,7 @@ async def _run_mock_benchmarks_with_runtime(
         # 3. Planning Latency (goal submit -> plan passes PlanValidator)
         for _ in range(samples):
             t0 = time.monotonic()
-            plan, _ = await rt.planner.plan("帮我整理一下桌面", world=rt.world.snapshot())
+            plan, _ = await rt.planner.plan("巡检桌面并复位", world=rt.world.snapshot())
             val = validator.validate(plan, registry=rt.skills, world=rt.world.snapshot(), safety=rt.safety)
             assert val.valid
             bench.observe_duration_ms("planning_to_validated_ms", t0)
@@ -108,12 +108,37 @@ async def _run_mock_benchmarks_with_runtime(
             robot.reset_scene()
             await asyncio.to_thread(rt.observation.observe_objects, replace_all=True)
             tasks_total += 1
-            res = await rt.handle_user_input(
-                "把桌上的积木放到左侧收纳区" if idx % 2 == 0 else "帮我整理一下桌面",
-                auto_confirm=True,
-                wait_for_completion=True,
+            plan = TaskPlan(
+                goal=f"bench_cycle_{idx}",
+                source="benchmark",
+                steps=[
+                    PlanStep(
+                        step_id="s1_scan",
+                        title="扫描桌面物体",
+                        skill_id="vision.inspect",
+                        params={},
+                        expected_postconditions=["world.objects_fresh"],
+                    ),
+                    PlanStep(
+                        step_id="s2_move",
+                        title="移动到观察位",
+                        skill_id="arm.control",
+                        params={"action": "look_desk", "speed_scale": 0.6},
+                        depends_on=["s1_scan"],
+                    ),
+                    PlanStep(
+                        step_id="s3_home",
+                        title="机械臂复位",
+                        skill_id="arm.control",
+                        params={"action": "home", "speed_scale": 0.6},
+                        depends_on=["s2_move"],
+                        expected_postconditions=["arm_homed"],
+                    ),
+                ],
             )
-            if res["task"] and res["task"]["state"] == TaskState.SUCCEEDED.value:
+            t_rec = await rt.executor.submit_plan(plan, auto_confirm=True)
+            final_rec = await rt.executor.wait_for_task(t_rec.task_id)
+            if final_rec.state == TaskState.SUCCEEDED:
                 tasks_verified_ok += 1
             _sample_resources()
 

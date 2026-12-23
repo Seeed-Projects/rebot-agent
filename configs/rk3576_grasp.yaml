@@ -7,6 +7,8 @@ grasp:
   enabled: true
   backend: "student6d"
   inference_backend: "rknn"
+  tracker_backend: "auto"
+  floor_z_m: null  # 保留本机标定文件的高度限制
   # 通用模型支持从 GitHub Release 自动下载并校验 SHA-256（默认落盘至 data/models/student6d/<tag>/）。
   # 离线部署请改为 false，并提前执行：
   #   uv run python scripts/sync_vision_models.py --download-student6d --student6d-backend rknn

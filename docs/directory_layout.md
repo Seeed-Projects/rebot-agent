@@ -20,7 +20,6 @@ vibe_rebot/
 ├── docs/                      # 工程治理与接口规范文档（含 architecture_diagram.html 与 assets/architecture_{en,zh}.svg）
 ├── examples/                  # 示例远端技能商店（Skill Hub）及示例插件包
 ├── scripts/                   # 独立可执行脚本（模拟 Demo、10项指标基准压测）
-├── skill_templates/           # 第三方技能开发脚手架与独立验证测试
 ├── .agents/skills/            # 面向 AI Agent 的工程 Skill（如 develop-rebot-skill）
 ├── src/rebot_agent/           # Python 后端核心源码（按解耦架构域分包）
 ├── tests/                     # 自动化测试套件（unit / integration / scenarios）
@@ -35,7 +34,7 @@ vibe_rebot/
 src/rebot_agent/
 ├── __init__.py
 ├── main.py                    # 统一 CLI 入口：
-│                              #   serve | run | chat | cmd | mcp-server | gateway | voice-channel | skill | voice
+│                              #   serve | run | chat | cmd | sim-mujoco | mcp-server | gateway | voice-channel | skill | tool | voice
 │
 ├── core/                      # [底座层] 配置、密钥、日志、事件总线、单调时钟指标、顶层 Facade
 │   ├── config.py              # Pydantic 分层配置（含 AgentConfig / McpServerConfig / ContextConfig）
@@ -46,8 +45,14 @@ src/rebot_agent/
 │   ├── metrics.py             # 单调时钟延迟直方图、计数器与 CPU/RAM 采样
 │   └── runtime.py             # AgentRuntime 一体化组合 Facade（装配 RobotRuntime + MCP + Gateway + Channels）
 │
+├── tools/
+│   └── builtin/<name>/        # 统一原子 Tool（实机与仿真共用，含 provider.py、tool.py 及可选意图和交互模块）
+├── sim/                       # [可选 MuJoCo 独立仿真进程 · 仅 --extra sim 按需使用，主流程零导入]
+│   └── mujoco_server.py       # 独立 MuJoCo 500Hz 物理仿真守护进程 + 原生 3D Viewer + 多相机预览页 (:8765)
 ├── robot_runtime/             # [统一设备侧运行时 · 零 Web / 零 Agent 依赖]
 │   ├── runtime.py             # 无前端 RobotRuntime（硬件/安全/世界/标定/HardwareProfile/SkillLandmark/Tool/Skill/DAG 执行器）
+│   ├── capabilities/          # 可信目录发现、依赖排序与资源释放
+│   ├── services/              # 图像资源、状态、任务和计划提交
 │   ├── lease.py               # ControlLeaseManager（独占控制租约 + Epoch 围栏仲裁）
 │   ├── hardware_profile.py    # HardwareProfileManager（实际外设装配清单、USB探测、能力评估、动态门控与持久化）
 │   ├── landmarks.py           # SkillLandmarkManager & SpatialLandmark（技能内 <skill_dir>/landmarks.json、双点预备位与草稿吸收）
@@ -55,18 +60,6 @@ src/rebot_agent/
 │   │   ├── models.py          # ToolSpec（含 required_hardware / optional_hardware）、ToolExecutionMode、ToolCallResult
 │   │   ├── registry.py        # ToolRegistry（原生工具 + SkillRegistry 自动热同步 + 按硬件可见性策略裁剪）
 │   │   ├── runtime.py         # ToolRuntime（硬件硬门控 HARDWARE_UNAVAILABLE + Direct Tool Calling/DAG 共享安全流水线）
-│   │   ├── state_tools.py     # robot_state（robot / world / safety / hardware / capabilities / all）
-│   │   ├── camera_tools.py    # camera_capture（实时抓拍 JPEG + MCP 原生 ImageContent + 本地快照保存）
-│   │   ├── vision_tools.py    # vision_detect（YuNet/YOLO/VLM 三级检测）& vision_segment（FastSAM 实例分割）
-│   │   ├── tracking_tools.py  # tracking_control（无锁实时跟拍构图/距离/换目标/暂停/停止）
-│   │   ├── landmark_tools.py  # landmark_manage（零运动 6-DoF 空间打点、双点预备位与草稿/技能地标管理）
-│   │   ├── teach_tools.py     # teach_skill（auto/waypoint 示教分流、技能打点、方式2 Tool 占位、局部重教、优化/微调/回滚）
-│   │   ├── drag_tools.py      # drag_mode（不限时自由拖拽/零重力、重物 0.5s 称重与防上飘负载补偿）
-│   │   ├── task_tools.py      # task_control（status / list / pause / resume / cancel / confirm / soft_stop）
-│   │   ├── plan_tools.py      # plan_execute（submit / replace_remaining）
-│   │   ├── skill_tools.py     # skill_manage（list / load / read_resource / run_workflow / save_workflow / delete）
-│   │   ├── memory_tools.py    # memory_manage（read / save / delete）
-│   │   └── builtin_tools.py   # 聚合注册入口
 │   ├── teaching/              # 技能自学习、方式2占位裁剪、三态混合编译与持续优化子系统（详见 docs/skill_self_learning.md）
 │   │   ├── models.py          # TeachSessionSnapshot、TeachEvent、LearnedSegment(含 tool_call/landmark_move)、LearnedTrajectoryV1、CompiledLearnedSkill
 │   │   ├── codec.py           # 25Hz 轨迹帧二进制压缩编解码（防 JSON 膨胀）与安全读取
@@ -113,7 +106,7 @@ src/rebot_agent/
 │   └── web_channel.py         # Web SSE 流式通道适配器
 │
 ├── world/                     # [真相源层] 世界状态、坐标变换与 UtteranceDoaRecord
-├── hardware/                  # [L6 硬件抽象层] Mock / Seeed B601-DM·RS（POS_VEL默认 + 停靠位切换MIT+g(q) + 200Hz夹爪力控）/ 可选 ROS 2
+├── hardware/                  # [L6 硬件抽象层] Mock / MuJoCo HTTP 桥接 (mujoco_b601_dm，零 mujoco 依赖) / Seeed B601-DM·RS / 可选 ROS 2
 ├── safety/                    # [独立安全监督层] 60Hz 独立线程、MotionGuard（含示教门禁与夹爪力矩上限）、Watchdog（严禁导入上层）
 ├── calibration/               # [单目 / 双目与手眼标定层]
 ├── vision/                    # [设备侧视觉检测、实例分割与眼在手上伺服层]
@@ -126,16 +119,10 @@ src/rebot_agent/
 │   ├── kinematics.py          # 相机-末端近似几何/免标定 Jacobian 步进与安全位姿限幅
 │   └── visual_anchor.py       # L2 抗背景变化前景视觉锚点匹配、目标存在性判别与免标定对准伺服
 ├── skills/                    # [底层 BaseSkill SDK、ObservationAdapter、.zip AST 审计包管理与 Remote Hub]
-│   ├── builtin/               # 7 大底座原语技能（实机 & 仿真通用；垂类自包含技能包见仓库顶层 skills/builtin/）
-│   │   ├── arm.py             # arm.control -> arm_control（home / park / look_desk / look_forward / move_relative / move_joints / move_to_pose / goto_landmark）
-│   │   ├── gripper.py         # gripper.control -> gripper_control（open / close / half / set + grip_force: soft/normal/firm 力控档位）
-│   │   ├── timing.py          # timing.wait -> wait_for（50ms 级可取消标准等待原语）
-│   │   ├── interaction.py     # interaction.control -> interaction_control（turn_to_speaker / get_sound_direction）
-│   │   ├── vision.py          # vision.inspect -> vision_inspect（USB 摄像头抓拍 + VLM 识图 / 桌面观测）
-│   │   ├── learned_replay.py  # learned.replay -> replay_learned_skill（全量/segment_ids 分片回放、交接保夹持与仿真/真机安全隔离）
-│   │   └── tracking/          # tracking.nanotrack -> track_visual_target（真实 ONNX NanoTrack 眼在手上伺服）
-│   └── simulation/            # 仅在仿真模式 (is_simulation=True) 注册的 3D 取放模拟技能
-│       └── pick_place.py      # sim.locate_object / sim.pick_object / sim.place_object
+│   ├── sdk/                   # base.py、models.py、context.py 与 templates/ 脚手架资源
+│   ├── registry.py            # 可执行技能注册与覆盖恢复
+│   ├── package_manager.py     # 安装包审计、加载和卸载
+│   └── remote_registry.py     # 远程技能仓库
 ├── models/                    # [多模型 BYOM 路由层] OpenAI 兼容 / Anthropic / 熔断降级（供 Pydantic AI 与 VLM 复用）
 ├── intent/                    # [多轮会话管理与兼容路由]
 ├── planner/                   # [DAG 规划与静态校验] TaskPlan、reference_resolver ($ref)、condition_eval、PlanValidator

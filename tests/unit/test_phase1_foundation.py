@@ -109,7 +109,8 @@ def test_world_state_calibration_validation_and_receipt_separation() -> None:
 
 def test_b601_adapter_blocks_unverified_layer1_hardware() -> None:
     cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
-    adapter = ReBotB601Adapter(cfg)
+    assert not cfg.hardware.layer1_safety_record.verified
+    adapter = ReBotB601Adapter(cfg, sdk_arm_factory=lambda _: pytest.fail("SDK must stay offline"))
     with pytest.raises(RuntimeError, match="Layer-1"):
         adapter.connect()
 

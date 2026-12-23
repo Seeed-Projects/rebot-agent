@@ -59,7 +59,7 @@ export const SkillsPage: React.FC = () => {
   const [teachLandmarkKind, setTeachLandmarkKind] = useState<
     "pose" | "place_zone" | "recess_target" | "press_target" | "grasp_point" | "waypoint"
   >("pose");
-  const [teachToolName, setTeachToolName] = useState("pick_object");
+  const [teachToolName, setTeachToolName] = useState("grasp_wrist_rgb");
   const [teachToolTarget, setTeachToolTarget] = useState("白色杯子");
   const [teachBusy, setTeachBusy] = useState(false);
   const [skillLmName, setSkillLmName] = useState("");
@@ -896,7 +896,7 @@ export const SkillsPage: React.FC = () => {
                   <input
                     value={teachToolName}
                     onChange={(e) => setTeachToolName(e.target.value)}
-                    placeholder="Tool名如 pick_object"
+                    placeholder="Tool名如 grasp_wrist_rgb"
                     className="w-28 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-slate-100"
                   />
                   <input
@@ -987,6 +987,14 @@ export const SkillsPage: React.FC = () => {
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono font-semibold text-slate-100">{d.name}</span>
                     <div className="flex items-center gap-1">
+                      {d.preferred && d.available !== false && (
+                        <span
+                          className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] text-emerald-200"
+                          title={`同能力族 (${d.capability_group || "default"}) 默认首选`}
+                        >
+                          默认首选
+                        </span>
+                      )}
                       {d.available === false && (
                         <span
                           className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-200"

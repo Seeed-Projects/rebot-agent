@@ -18,18 +18,32 @@ class CameraMode(StrEnum):
 
 
 class StereoCameraSourceType(StrEnum):
-    MOCK_STEREO = "mock_stereo"  # 3D-projected synthetic stereo ChArUco camera for simulation/testing
-    USB_SBS = "usb_sbs"          # Single USB stereo camera outputting side-by-side (L|R) frames
-    USB_DUAL = "usb_dual"        # Two separate USB camera indices (/dev/videoX + /dev/videoY)
-    MOCK_MONO = "mock_mono"      # 3D-projected synthetic monocular ChArUco camera for simulation/testing
-    USB_MONO = "usb_mono"        # Single USB monocular camera (/dev/videoX)
+    MOCK_STEREO = "mock_stereo"          # 3D-projected synthetic stereo ChArUco camera for simulation/testing
+    USB_SBS = "usb_sbs"                  # Single USB stereo camera outputting side-by-side (L|R) frames
+    USB_DUAL = "usb_dual"                # Two separate USB camera indices (/dev/videoX + /dev/videoY)
+    MOCK_MONO = "mock_mono"              # 3D-projected synthetic monocular ChArUco camera for simulation/testing
+    USB_MONO = "usb_mono"                # Single USB monocular camera (/dev/videoX)
+    MUJOCO_WRIST = "mujoco_wrist"        # MuJoCo rendered wrist camera (eye_in_hand)
+    MUJOCO_OVERHEAD = "mujoco_overhead"  # MuJoCo rendered overhead desk camera (eye_to_hand)
+    MUJOCO_SIDE = "mujoco_side"          # MuJoCo rendered third-person observer camera
 
 
 # Alias for clearer cross-mode usage while keeping StereoCameraSourceType backward-compatible
 CameraSourceType = StereoCameraSourceType
 
+MUJOCO_CAMERA_NAME_MAP: dict[StereoCameraSourceType, str] = {
+    StereoCameraSourceType.MUJOCO_WRIST: "wrist_rgb",
+    StereoCameraSourceType.MUJOCO_OVERHEAD: "overhead_rgb",
+    StereoCameraSourceType.MUJOCO_SIDE: "third_person",
+}
+MUJOCO_SOURCE_TYPES: frozenset[StereoCameraSourceType] = frozenset(MUJOCO_CAMERA_NAME_MAP.keys())
+
 MONO_SOURCE_TYPES: frozenset[StereoCameraSourceType] = frozenset(
-    {StereoCameraSourceType.MOCK_MONO, StereoCameraSourceType.USB_MONO}
+    {
+        StereoCameraSourceType.MOCK_MONO,
+        StereoCameraSourceType.USB_MONO,
+        *MUJOCO_SOURCE_TYPES,
+    }
 )
 STEREO_SOURCE_TYPES: frozenset[StereoCameraSourceType] = frozenset(
     {
@@ -39,7 +53,11 @@ STEREO_SOURCE_TYPES: frozenset[StereoCameraSourceType] = frozenset(
     }
 )
 SIMULATION_SOURCE_TYPES: frozenset[StereoCameraSourceType] = frozenset(
-    {StereoCameraSourceType.MOCK_MONO, StereoCameraSourceType.MOCK_STEREO}
+    {
+        StereoCameraSourceType.MOCK_MONO,
+        StereoCameraSourceType.MOCK_STEREO,
+        *MUJOCO_SOURCE_TYPES,
+    }
 )
 
 

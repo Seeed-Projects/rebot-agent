@@ -40,6 +40,7 @@ class WorldStateStore:
             translation_m=list(config.calibration.translation_m),
             rotation_rpy_rad=list(config.calibration.rotation_rpy_rad),
             valid=config.calibration.valid,
+            hand_eye_mode=config.calibration.hand_eye_mode,
         )
         self._desk_zones: dict[str, DeskZone] = dict(config.workspace.desk_zones)
         self._objects: dict[str, PerceivedObject] = {}
@@ -71,6 +72,7 @@ class WorldStateStore:
         valid: bool | None = None,
         translation_m: list[float] | None = None,
         rotation_rpy_rad: list[float] | None = None,
+        hand_eye_mode: str | None = None,
     ) -> CalibrationTransform:
         with self._lock:
             updates: dict[str, Any] = {}
@@ -82,6 +84,8 @@ class WorldStateStore:
                 updates["translation_m"] = list(translation_m)
             if rotation_rpy_rad is not None:
                 updates["rotation_rpy_rad"] = list(rotation_rpy_rad)
+            if hand_eye_mode is not None:
+                updates["hand_eye_mode"] = hand_eye_mode
             self._calibration = self._calibration.model_copy(update=updates)
             return self._calibration.model_copy(deep=True)
 

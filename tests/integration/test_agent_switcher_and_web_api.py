@@ -123,7 +123,9 @@ def test_mcp_tokens_tools_skills_docs_context_sse_and_ws_agent(tmp_path: Path) -
         # 3. SKILL.md Catalog & CRUD (never shadowed by wildcard /api/v1/skills/{skill_id:path})
         r_cat = client.get("/api/v1/skills/catalog")
         assert r_cat.status_code == 200
-        assert any(s["name"] == "tidy-desk" for s in r_cat.json()["skills"])
+        cat_names = {s["name"] for s in r_cat.json()["skills"]}
+        assert "b601-emotion" in cat_names
+        assert {"pick-and-place", "tidy-desk"}.isdisjoint(cat_names)
 
         r_upsert = client.post(
             "/api/v1/skills/docs",

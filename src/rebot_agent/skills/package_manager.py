@@ -15,6 +15,7 @@ import shutil
 import sys
 import tempfile
 import time
+import types
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from rebot_agent.core.config import AppConfig
 from rebot_agent.core.event_bus import EventBus
 from rebot_agent.skills.registry import SkillRegistry
 from rebot_agent.skills.sdk import BaseSkill, SkillManifest
+from rebot_agent.skills.sdk.scaffold import render_templates
 
 logger = logging.getLogger("rebot_agent.skills.package_manager")
 
@@ -187,33 +189,98 @@ def _extract_zip_safely(zip_bytes: bytes, dest_dir: Path, max_bytes: int) -> Pat
     return dest_dir
 
 
+_INSTALLED_SKILL_NAMESPACE = "_rebot_installed_skill"
+
+
+def _entry_rel_path(entry_point: str) -> Path | None:
+    if ":" not in entry_point:
+        return None
+    mod_part, _ = entry_point.split(":", 1)
+    clean = mod_part.strip().strip(".")
+    if not clean:
+        return None
+    return Path(*clean.split(".")).with_suffix(".py")
+
+
+def _is_dev_test_path(rel_path: Path, entry_rel: Path | None) -> bool:
+    """Return True for developer test files (`tests/`, `test_*.py`, `*_test.py`) outside `entry_point`."""
+    if entry_rel is not None and rel_path == entry_rel:
+        return False
+    if "tests" in rel_path.parts[:-1]:
+        return True
+    name = rel_path.name
+    return name.startswith("test_") or name.endswith("_test.py")
+
+
 def _load_skill_instance(pkg_dir: Path, meta: SkillPackageMeta) -> BaseSkill[Any, Any]:
-    """Dynamically load and instantiate a BaseSkill subclass from a package directory."""
+    """Dynamically load and instantiate a BaseSkill subclass from a package directory.
+
+    Mounts `pkg_dir` under a private virtual package (`_rebot_installed_skill.<id>_<ns>`) so
+    skill-private helper modules/scripts (`from .helper import ...`, `from .scripts.calc import ...`)
+    work cleanly with zero cross-skill `sys.modules` collisions.
+    """
     if ":" not in meta.entry_point:
         raise ValueError(f"Invalid entry_point '{meta.entry_point}'; expected 'module:ClassName'.")
-    mod_part, cls_name = meta.entry_point.split(":", 1)
-    py_rel = mod_part.replace(".", "/") + ".py"
-    py_file = (pkg_dir / py_rel).resolve()
-    if not py_file.exists() or pkg_dir.resolve() not in py_file.parents:
-        raise FileNotFoundError(f"Entry module '{py_rel}' not found in skill package.")
+    mod_part, cls_name = (p.strip() for p in meta.entry_point.split(":", 1))
+    clean_mod = mod_part.strip(".")
+    if not clean_mod or ".." in clean_mod.split("."):
+        raise ValueError(f"Invalid entry_point module '{mod_part}'.")
 
-    unique_mod = f"rebot_installed_skill_{_safe_dir_name(meta.skill_id).replace('.', '_')}_{time.time_ns()}"
-    spec = importlib.util.spec_from_file_location(unique_mod, py_file)
+    base = pkg_dir.resolve()
+    rel_parts = clean_mod.split(".")
+    py_file = base.joinpath(*rel_parts).with_suffix(".py").resolve()
+    if not py_file.exists() or base not in py_file.parents:
+        raise FileNotFoundError(f"Entry module '{'/'.join(rel_parts)}.py' not found in skill package.")
+
+    root_mod = sys.modules.get(_INSTALLED_SKILL_NAMESPACE)
+    if root_mod is None:
+        root_mod = types.ModuleType(_INSTALLED_SKILL_NAMESPACE)
+        root_mod.__path__ = []  # type: ignore[attr-defined]
+        sys.modules[_INSTALLED_SKILL_NAMESPACE] = root_mod
+
+    pkg_key = re.sub(r"[^a-zA-Z0-9_]+", "_", meta.skill_id).strip("_") or "skill"
+    if pkg_key[0].isdigit():
+        pkg_key = f"s_{pkg_key}"
+    pkg_full = f"{_INSTALLED_SKILL_NAMESPACE}.{pkg_key}_{time.time_ns()}"
+    pkg_mod = types.ModuleType(pkg_full)
+    pkg_mod.__path__ = [str(base)]  # type: ignore[attr-defined]
+    pkg_mod.__package__ = pkg_full
+    pkg_mod.__file__ = str(base / "__init__.py")
+    sys.modules[pkg_full] = pkg_mod
+
+    parent_pkg = pkg_full
+    for idx, sub in enumerate(rel_parts[:-1]):
+        sub_full = f"{parent_pkg}.{sub}"
+        sub_dir = base.joinpath(*rel_parts[: idx + 1])
+        sub_mod = types.ModuleType(sub_full)
+        sub_mod.__path__ = [str(sub_dir)]  # type: ignore[attr-defined]
+        sub_mod.__package__ = sub_full
+        sys.modules[sub_full] = sub_mod
+        parent_pkg = sub_full
+
+    full_mod_name = f"{pkg_full}.{clean_mod}"
+    spec = importlib.util.spec_from_file_location(full_mod_name, py_file)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load Python module spec from '{py_file}'.")
 
     module = importlib.util.module_from_spec(spec)
-    sys.modules[unique_mod] = module
+    module.__package__ = parent_pkg
+    sys.modules[full_mod_name] = module
     old_sys_path = list(sys.path)
-    sys.path.insert(0, str(pkg_dir.resolve()))
+    sys.path.insert(0, str(base))
     try:
         spec.loader.exec_module(module)
+    except Exception:
+        prefix = pkg_full + "."
+        for k in [name for name in sys.modules if name == pkg_full or name.startswith(prefix)]:
+            sys.modules.pop(k, None)
+        raise
     finally:
         sys.path[:] = old_sys_path
 
     cls = getattr(module, cls_name, None)
     if cls is None or not isinstance(cls, type) or not issubclass(cls, BaseSkill):
-        raise TypeError(f"Entry class '{cls_name}' in '{py_rel}' must subclass BaseSkill.")
+        raise TypeError(f"Entry class '{cls_name}' in '{'/'.join(rel_parts)}.py' must subclass BaseSkill.")
     instance = cls()
     manifest = instance.manifest()
     if manifest.skill_id != meta.skill_id:
@@ -248,7 +315,12 @@ class SkillPackageManager:
     def installed_dir(self) -> Path:
         return self._installed_dir
 
-    def validate_directory(self, pkg_dir: Path) -> PackageValidationReport:
+    def validate_directory(
+        self,
+        pkg_dir: Path,
+        *,
+        ignore_dev_tests: bool = False,
+    ) -> PackageValidationReport:
         errors: list[str] = []
         warnings: list[str] = []
 
@@ -265,13 +337,19 @@ class SkillPackageManager:
         except Exception as exc:
             return PackageValidationReport(valid=False, errors=[f"Invalid skill.yaml: {exc}"])
 
-        py_files = sorted(pkg_dir.rglob("*.py"))
+        base = pkg_dir.resolve()
+        entry_rel = _entry_rel_path(meta.entry_point)
+        py_files = [
+            pyf
+            for pyf in sorted(base.rglob("*.py"))
+            if "__pycache__" not in pyf.parts
+            and not (ignore_dev_tests and _is_dev_test_path(pyf.relative_to(base), entry_rel))
+        ]
         if not py_files:
             errors.append("No Python (.py) source files found in skill package.")
         for pyf in py_files:
-            if "__pycache__" in pyf.parts or pyf.name.startswith("test_"):
-                continue
-            errs, warns = audit_skill_source_ast(pyf.read_text(encoding="utf-8"), pyf.name)
+            rel = pyf.relative_to(base).as_posix()
+            errs, warns = audit_skill_source_ast(pyf.read_text(encoding="utf-8"), rel)
             errors.extend(errs)
             warnings.extend(warns)
 
@@ -333,19 +411,37 @@ class SkillPackageManager:
         allow_override: bool = True,
     ) -> dict[str, Any]:
         """Validate, copy into persistent installed_dir, and hot-load into SkillRegistry."""
-        report = self.validate_directory(src_dir)
+        # Uploaded/remote .zip archives must pass 100% AST audit across every contained .py file;
+        # local developer folders may co-locate `tests/` or `test_*.py`, which are stripped on install.
+        strip_dev_tests = origin == "local_dir"
+        report = self.validate_directory(src_dir, ignore_dev_tests=strip_dev_tests)
         if not report.valid or report.meta is None:
             raise ValueError("Skill package validation failed: " + "; ".join(report.errors))
 
         meta = report.meta
+        entry_rel = _entry_rel_path(meta.entry_point)
+        src_resolved = src_dir.resolve()
         target_dir = self._installed_dir / _safe_dir_name(meta.skill_id)
         if target_dir.exists():
             shutil.rmtree(target_dir)
-        shutil.copytree(
-            src_dir,
-            target_dir,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git", ".pytest_cache"),
-        )
+
+        def _copy_ignore(cur_dir: str, names: list[str]) -> set[str]:
+            ignored: set[str] = set()
+            cur_path = Path(cur_dir).resolve()
+            for name in names:
+                if name in {"__pycache__", ".git", ".pytest_cache"} or name.endswith(".pyc"):
+                    ignored.add(name)
+                    continue
+                if strip_dev_tests:
+                    rel = (cur_path / name).relative_to(src_resolved)
+                    if (
+                        (name == "tests" and (cur_path / name).is_dir() and (entry_rel is None or "tests" not in entry_rel.parts))
+                        or _is_dev_test_path(rel, entry_rel)
+                    ):
+                        ignored.add(name)
+            return ignored
+
+        shutil.copytree(src_dir, target_dir, ignore=_copy_ignore)
 
         install_meta = {
             "skill_id": meta.skill_id,
@@ -484,10 +580,15 @@ class SkillPackageManager:
         meta = SkillPackageMeta.model_validate(
             yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
         )
-        for pyf in sorted(src_dir.rglob("*.py")):
-            if "__pycache__" in pyf.parts or pyf.name.startswith("test_"):
+        base = src_dir.resolve()
+        entry_rel = _entry_rel_path(meta.entry_point)
+        for pyf in sorted(base.rglob("*.py")):
+            if "__pycache__" in pyf.parts:
                 continue
-            errs, _ = audit_skill_source_ast(pyf.read_text(encoding="utf-8"), pyf.name)
+            rel = pyf.relative_to(base)
+            if _is_dev_test_path(rel, entry_rel):
+                continue
+            errs, _ = audit_skill_source_ast(pyf.read_text(encoding="utf-8"), rel.as_posix())
             if errs:
                 raise ValueError("AST safety audit failed:\n" + "\n".join(errs))
 
@@ -496,15 +597,19 @@ class SkillPackageManager:
         out_path = output_zip or (src_dir.parent / f"{_safe_dir_name(meta.skill_id)}-{meta.version}.zip")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for item in sorted(src_dir.rglob("*")):
+            for item in sorted(base.rglob("*")):
+                if item.is_dir():
+                    continue
+                rel = item.relative_to(base)
                 if (
-                    item.is_dir()
-                    or "__pycache__" in item.parts
-                    or item.name.startswith(".")
+                    "__pycache__" in rel.parts
+                    or ".pytest_cache" in rel.parts
+                    or any(part.startswith(".") for part in rel.parts)
                     or item.suffix == ".pyc"
+                    or _is_dev_test_path(rel, entry_rel)
                 ):
                     continue
-                zf.write(item, arcname=str(item.relative_to(src_dir)))
+                zf.write(item, arcname=rel.as_posix())
 
         sha = hashlib.sha256(out_path.read_bytes()).hexdigest()
         return out_path, sha, meta
@@ -537,128 +642,16 @@ class SkillPackageManager:
             trigger_keywords=keywords,
         )
 
+        if target_dir.exists() and any(target_dir.iterdir()):
+            raise FileExistsError(target_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         (target_dir / "skill.yaml").write_text(
             yaml.safe_dump(meta.model_dump(), allow_unicode=True, sort_keys=False),
             encoding="utf-8",
         )
-        (target_dir / "skill.py").write_text(
-            f'''"""Custom ReBot Arm skill: {name} ({skill_id})."""
-
-from __future__ import annotations
-
-import asyncio
-import time
-
-from pydantic import BaseModel, Field
-
-from rebot_agent.hardware.base import MotionCommand, MotionCommandType
-from rebot_agent.skills.sdk import (
-    BaseSkill,
-    HardwareResource,
-    SafetyLevel,
-    SideEffectLevel,
-    SkillContext,
-    SkillErrorCode,
-    SkillManifest,
-    SkillResult,
-)
-
-
-class {cls_name}Input(BaseModel):
-    speed_scale: float = Field(default=0.5, ge=0.1, le=0.8, description="运动速度倍率")
-
-
-class {cls_name}Output(BaseModel):
-    summary: str
-
-
-class {cls_name}(BaseSkill[{cls_name}Input, {cls_name}Output]):
-    input_model = {cls_name}Input
-    output_model = {cls_name}Output
-
-    def build_manifest(self) -> SkillManifest:
-        return SkillManifest(
-            skill_id="{skill_id}",
-            name="{name}",
-            description="{description}",
-            version="0.1.0",
-            category="{category}",
-            preconditions=["safety_ready"],
-            expected_postconditions=["action_completed"],
-            required_resources=[HardwareResource.ARM_MOTION],
-            safety_level=SafetyLevel.LOW_RISK,
-            side_effect_level=SideEffectLevel.REVERSIBLE,
-            timeout_sec=12.0,
-            cancellable=True,
-            concurrent_allowed=False,
-            implementation_mode="{implementation_mode}",
-            trigger_keywords={keywords!r},
-        )
-
-    async def execute(self, ctx: SkillContext, params: {cls_name}Input) -> SkillResult:
-        started = time.monotonic()
-        self._dispatch_count += 1
-        target_joints = [0.0, -0.35, 0.70, 0.0, 0.55, 0.0]
-
-        if ctx.cancel_event.is_set():
-            return SkillResult(
-                ok=False,
-                error_code=SkillErrorCode.CANCELLED,
-                message="Skill cancelled before motion.",
-                started_at=started,
-                finished_at=time.monotonic(),
-            )
-
-        cmd = MotionCommand(
-            command_type=MotionCommandType.MOVE_JOINTS,
-            target_joints_rad=target_joints,
-            speed_scale=params.speed_scale,
-        )
-        verdict, res = await asyncio.to_thread(
-            ctx.safety.execute_guarded_motion,
-            cmd,
-            lambda spd: ctx.robot.move_joints(
-                target_joints, speed_scale=spd, cancel_event=ctx.cancel_event
-            ),
-        )
-        if not verdict.allowed:
-            return SkillResult(
-                ok=False,
-                error_code=SkillErrorCode.SAFETY_BLOCKED,
-                message=verdict.reason,
-                started_at=started,
-                finished_at=time.monotonic(),
-            )
-        if res is None or not res.ok:
-            return SkillResult(
-                ok=False,
-                error_code=SkillErrorCode.HARDWARE_ERROR,
-                message=res.message if res else "Motion failed",
-                started_at=started,
-                finished_at=time.monotonic(),
-            )
-
-        return SkillResult(
-            ok=True,
-            error_code=SkillErrorCode.OK,
-            message="已完成技能：{name}",
-            output={{"summary": "已完成技能：{name}"}},
-            started_at=started,
-            finished_at=time.monotonic(),
-            first_motion_at=res.first_motion_at,
-        )
-''',
-            encoding="utf-8",
-        )
-        (target_dir / "README.md").write_text(
-            f"# {name} (`{skill_id}`)\n\n"
-            f"{description}\n\n"
-            "## 本地校验与打包\n\n"
-            "```bash\n"
-            f"uv run rebot-agent skill validate {target_dir}\n"
-            f"uv run rebot-agent skill pack {target_dir}\n"
-            "```\n",
-            encoding="utf-8",
+        render_templates(
+            "skill", target_dir, cls_name=cls_name, skill_id=skill_id, name=name, description=description,
+            category=category, implementation_mode=implementation_mode, keywords=keywords,
+            message=f"已完成技能：{name}", target_dir=target_dir,
         )
         return target_dir

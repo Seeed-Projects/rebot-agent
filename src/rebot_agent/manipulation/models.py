@@ -1,6 +1,6 @@
 """Data shared by manipulation skills, IO adapters and grasp algorithms."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -85,3 +85,32 @@ class ArmTelemetrySnapshot:
     max_age_ms: float
     sampled_at: float
     is_holding_detected: bool
+
+
+@dataclass
+class RgbdFramePacket:
+    """Aligned RGB + metric depth frame bundle with camera intrinsics."""
+
+    rgb_bgr: np.ndarray
+    depth_m: np.ndarray
+    intrinsics_k: np.ndarray
+    camera_frame: str
+    timestamp_monotonic: float
+    seq: int = 0
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+class RgbdGraspRequest(BaseModel):
+    """Execution request for depth-based 3D grasping backends."""
+
+    target: GraspTarget
+    target_pose_base: dict[str, Any] | None = None
+    grasp_mode: Literal["auto", "top_down", "side"] = "auto"
+    approach_offset_z_m: float = Field(default=0.08, ge=0.02, le=0.25)
+    dry_run: bool = False
+    speed_scale: float = Field(default=0.45, ge=0.05, le=1.0)
+    max_torque_nm: float | None = None
+    lift_height_m: float = Field(default=0.12, ge=0.02, le=0.25)
+    timeout_sec: float = Field(default=30.0, gt=0, le=120)
+    post_action: Literal["hold", "obs", "home"] = "hold"
+    task_id: str = "standalone"

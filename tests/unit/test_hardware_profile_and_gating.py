@@ -70,7 +70,7 @@ async def test_no_camera_arm_safety_tool_visibility_direct_call_and_dag_gating(
         # hide_not_installed dynamically removes camera-requiring tools
         visible = rrt.tool_registry.list_specs(visibility_policy="hide_not_installed")
         visible_names = {s.name for s in visible}
-        assert {"vision_inspect", "locate_object", "pick_object", "track_visual_target"}.isdisjoint(visible_names)
+        assert {"vision_inspect", "camera_capture", "vision_detect", "track_visual_target"}.isdisjoint(visible_names)
         assert {"arm_control", "gripper_control", "play_emotion", "interaction_control", "robot_state", "plan_execute"}.issubset(
             visible_names
         )
@@ -80,7 +80,7 @@ async def test_no_camera_arm_safety_tool_visibility_direct_call_and_dag_gating(
         unavail_map = {u["name"]: u for u in unavail}
         assert "vision_inspect" in unavail_map
         assert "camera" in unavail_map["vision_inspect"]["missing_hardware"]
-        assert "camera" in unavail_map["pick_object"]["missing_hardware"]
+        assert "camera" in unavail_map["track_visual_target"]["missing_hardware"]
 
         # Direct Tool Call hard gate returns HARDWARE_UNAVAILABLE
         res_detect = await rrt.call_tool("vision_inspect", {})
@@ -103,9 +103,9 @@ async def test_no_camera_arm_safety_tool_visibility_direct_call_and_dag_gating(
                 "steps": [
                     {
                         "step_id": "s1",
-                        "title": "定位目标",
-                        "skill_id": "sim.locate_object",
-                        "params": {"target": "block_1"},
+                        "title": "视觉扫描桌面",
+                        "skill_id": "vision.inspect",
+                        "params": {},
                     }
                 ],
             },
@@ -156,18 +156,16 @@ async def test_no_gripper_and_installed_offline_camera_policies(tmp_path: Path) 
     rrt = _make_robot_runtime(tmp_path, camera_installed=True)
     await rrt.start()
     try:
-        # 1. Disable gripper -> gripper_control, pick_object & place_object hidden/blocked; vision_inspect & arm_control remain
+        # 1. Disable gripper -> gripper_control hidden/blocked; vision_inspect & arm_control remain
         rrt.hardware_profile.set_peripheral_installed("gripper", False)
         names_no_grip = {s.name for s in rrt.tool_registry.list_specs(visibility_policy="hide_not_installed")}
         assert "gripper_control" not in names_no_grip
-        assert "pick_object" not in names_no_grip
-        assert "place_object" not in names_no_grip
         assert {"vision_inspect", "arm_control"}.issubset(names_no_grip)
 
-        res_place = await rrt.call_tool("place_object", {"object_id": "block_1", "target_zone": "left_storage"})
-        assert res_place.ok is False
-        assert res_place.error_code == "HARDWARE_UNAVAILABLE"
-        assert "gripper" in res_place.data.get("missing_hardware", [])
+        res_grip = await rrt.call_tool("gripper_control", {"action": "close"})
+        assert res_grip.ok is False
+        assert res_grip.error_code == "HARDWARE_UNAVAILABLE"
+        assert "gripper" in res_grip.data.get("missing_hardware", [])
 
         # Re-enable gripper
         rrt.hardware_profile.set_peripheral_installed("gripper", True)
@@ -231,7 +229,7 @@ async def test_skill_manager_context_builder_and_pydantic_ai_no_camera_honesty(
 
         # 1. SkillManager marks vision-dependent SKILL.md entries unavailable with missing_hardware
         catalog = {s.name: s for s in rt.skill_manager.get_catalog()}
-        for skill_name in ("pick-and-place", "tidy-desk", "desk-inspection"):
+        for skill_name in ("desk-inspection", "visual-tracking"):
             assert skill_name in catalog
             assert catalog[skill_name].available is False
             assert "camera" in catalog[skill_name].missing_hardware

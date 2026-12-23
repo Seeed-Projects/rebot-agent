@@ -71,6 +71,8 @@ class SkillRegistry:
             "removable": (origin != "builtin") if removable is None else removable,
             "overrides_builtin": overrides_builtin,
         }
+        if overrides_builtin:
+            meta["tool_name"] = self._builtin_backups[sid][0].manifest().tool_name
         if implementation_mode is not None:
             meta["implementation_mode"] = implementation_mode
         if author is not None:

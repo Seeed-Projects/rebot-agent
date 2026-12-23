@@ -39,11 +39,20 @@ class ToolSpec(BaseModel):
     timeout_sec: float = 15.0
     cancellable: bool = True
     requires_confirmation: bool = False
+    workflow_allowed: bool = False
+    read_only_actions: tuple[str, ...] = ()
     can_use_in_plan: bool = False
     mcp_exposed: bool = True
     enabled: bool = True
     origin: str = "builtin"  # builtin | skill_plugin | custom
     tags: list[str] = Field(default_factory=list)
+    foreground_allowed: bool = False
+    foreground_alias: str = ""
+    control_mode: str = ""
+    action_modes: dict[str, str] = Field(default_factory=dict)
+    stationary_actions: tuple[str, ...] = ()
+    guidance: str = ""
+    intent_examples: dict[str, dict[str, Any]] = Field(default_factory=dict)
     trigger_keywords: list[str] = Field(default_factory=list)
 
 

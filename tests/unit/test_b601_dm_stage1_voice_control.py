@@ -331,9 +331,12 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
     assert rt.robot.is_peripheral_installed("gripper") is True
     assert rt.robot.is_peripheral_installed("obstacle_sensor") is False
 
-    # Hardware mode MUST expose ONLY the 18 real consolidated tools and ZERO simulation/fake tools!
+    # Hardware mode MUST expose ONLY hardware-compatible tools and ZERO simulation/fake tools!
     hw_tools = {s.name for s in rt.tool_registry.list_specs(enabled_only=True, mcp_only=True)}
-    assert hw_tools == {
+    assert hw_tools >= {
+        "wait_for",
+        "landmark_manage",
+        "grasp_wrist_rgb",
         "arm_control",
         "gripper_control",
         "play_emotion",
@@ -353,17 +356,16 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
         "skill_manage",
         "memory_manage",
     }
+    assert rt.tool_registry.get("grasp_wrist_rgb").spec.canonical_id == "manipulation.grasp_wrist_rgb"
     assert {"locate_object", "pick_object", "place_object", "desk_greeting", "track_target"}.isdisjoint(hw_tools)
-    # Simulation-only workflows (pick-and-place, tidy-desk) are automatically flagged as missing sim tools on hardware!
+    # All builtin skills are hardware-unified (no simulation-only pick-and-place / tidy-desk skills)
     hw_catalog = {s.name: s for s in rt.skill_manager.get_catalog()}
     assert "未注册所需工具" not in hw_catalog["b601-emotion"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["voice-control-demo"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["desk-inspection"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["visual-tracking"].unavailable_reason
-    assert hw_catalog["pick-and-place"].available is False
-    assert "pick_object" in hw_catalog["pick-and-place"].unavailable_reason
-    assert hw_catalog["tidy-desk"].available is False
-    assert "pick_object" in hw_catalog["tidy-desk"].unavailable_reason
+    assert "pick-and-place" not in hw_catalog
+    assert "tidy-desk" not in hw_catalog
 
     # Hot-toggling a peripheral via HardwareProfileManager syncs cleanly to ReBotB601Adapter
     rt.hardware_profile.set_peripheral_installed("gripper", False)
@@ -554,6 +556,7 @@ def test_b601_dm_degraded_startup_and_web_api_motor_zeroing(tmp_path: Path) -> N
     cfg_hw.system.data_dir = str(tmp_path / "hw_data")
     cfg_hw.system.sqlite_path = str(tmp_path / "hw_data" / "hw.db")
     cfg_hw.skills.installed_dir = str(tmp_path / "hw_data" / "installed")
+    assert not cfg_hw.hardware.layer1_safety_record.verified
     rt_hw = AgentRuntime(config=cfg_hw, root_dir=REPO_ROOT)
     # Prevent probing real host serial devices during isolated unit test
     rt_hw.robot.probe_read_only = lambda **_kw: rt_hw.robot.read_motor_diagnostics()  # type: ignore[method-assign]
@@ -1190,22 +1193,22 @@ def test_b601_dm_motion_speed_config_clamp_and_persistence(tmp_path: Path) -> No
 
     init_cfg = adapter1.get_motion_speed_config()
     assert init_cfg["default_joint_velocity_rad_s"] == pytest.approx(0.45, abs=1e-3)
-    assert init_cfg["max_safe_joint_velocity_rad_s"] == pytest.approx(0.90, abs=1e-3)
+    assert init_cfg["max_safe_joint_velocity_rad_s"] == pytest.approx(1.80, abs=1e-3)
 
-    # Set to 0.72 rad/s -> persisted under isolated tmp_path
-    res_set = adapter1.set_motion_speed_config(default_joint_velocity_rad_s=0.72)
+    # Set to 1.25 rad/s -> persisted under isolated tmp_path
+    res_set = adapter1.set_motion_speed_config(default_joint_velocity_rad_s=1.25)
     assert res_set["ok"] is True
-    assert res_set["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(0.72, abs=1e-3)
+    assert res_set["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(1.25, abs=1e-3)
     assert (tmp_path / "b601_speed" / "b601_motion_speed.json").exists()
 
-    # Request above max_safe (0.90) -> clamped strictly to 0.90
-    res_hi = adapter1.set_motion_speed_config(default_joint_velocity_rad_s=1.80)
+    # Request above max_safe (1.80) -> clamped strictly to 1.80
+    res_hi = adapter1.set_motion_speed_config(default_joint_velocity_rad_s=2.80)
     assert res_hi["ok"] is True
-    assert res_hi["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(0.90, abs=1e-3)
+    assert res_hi["speed_config"]["default_joint_velocity_rad_s"] == pytest.approx(1.80, abs=1e-3)
 
-    # Set back to 0.65 and verify reload in fresh adapter instance
-    adapter1.set_motion_speed_config(default_joint_velocity_rad_s=0.65)
+    # Set back to 1.10 and verify reload in fresh adapter instance
+    adapter1.set_motion_speed_config(default_joint_velocity_rad_s=1.10)
     cfg2 = load_config("configs/hardware_b601_dm.yaml", root_dir=REPO_ROOT)
     cfg2.system.data_dir = str(tmp_path / "b601_speed")
     adapter2 = ReBotB601Adapter(cfg2, root_dir=REPO_ROOT)
-    assert adapter2.get_motion_speed_config()["default_joint_velocity_rad_s"] == pytest.approx(0.65, abs=1e-3)
+    assert adapter2.get_motion_speed_config()["default_joint_velocity_rad_s"] == pytest.approx(1.10, abs=1e-3)

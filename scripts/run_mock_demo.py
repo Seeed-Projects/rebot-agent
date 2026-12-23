@@ -23,11 +23,11 @@ async def run_demo() -> None:
     print(f"Calibration: {rt.world.calibration.version} (valid={rt.world.calibration.valid})\n")
 
     scenarios = [
-        ("2A 单物体取放", "把桌上的积木放到左侧收纳区", True),
-        ("简单定位（Fast Path）", "帮我找到桌上的笔", True),
+        ("桌面视觉巡检（Fast Path）", "看看桌面上有什么", True),
+        ("抬起俯视桌面", "起来看桌面", True),
         ("情绪安抚交互", "我今天心情不太好", True),
         ("手部目标追踪", "跟着我的手移动", True),
-        ("复杂任务：整理桌面（含易碎品确认）", "帮我整理一下桌面", False),
+        ("安全回待机位", "回到初始位置", True),
     ]
 
     try:

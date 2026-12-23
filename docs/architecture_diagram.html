@@ -153,7 +153,7 @@
   <header>
     <div class="brand">
       <h1 id="hdr-title">ReBot Agent — Software Architecture</h1>
-      <span>v0.3 Decoupled MCP + L1/L2 Teaching &amp; Force Control</span>
+      <span>v0.4 Decoupled MCP · Unified Tools · Optional MuJoCo B601 Sim</span>
     </div>
     <div class="controls">
       <div class="btn-group" aria-label="Language">
@@ -198,6 +198,10 @@
         <h2>5. Skill Self-Learning, Landmarks &amp; Hybrid Workflows</h2>
         <p>Unified teaching entry (<code>auto</code> / <code>waypoint</code>) + Mode-2 hand-drag Tool placeholder auto-cropping + skill-scoped 6-DoF <code>landmarks.json</code> with two-point collision-free approach + dialogue <code>save_workflow</code>. B601-DM runs <code>POS_VEL</code> normally and safely parks before switching to <code>MIT + Pinocchio g(q)</code> with watchdog keep-alive, 0.5s payload auto-weighing, and 200Hz gripper force control.</p>
       </div>
+      <div class="info-card">
+        <h2>6. Unified Tools &amp; Optional Standalone MuJoCo Sim</h2>
+        <p>All production tools and skills (including symmetric <code>grasp_wrist_rgb</code> / <code>grasp_rgbd</code> and VLM inspection) are unified across real hardware and simulation with zero simulation-only production stubs. When developing without hardware, run <code>uv run --extra sim rebot-agent sim-mujoco</code> (:8765, 500Hz C1 physics, real <code>332000147 v2.0</code> 34.46° wrist camera mount, isolated <code>spawn</code> EGL 3-cam renderer) while real-robot deployments keep <strong>zero <code>mujoco</code> dependency</strong>.</p>
+      </div>
     </section>
 
     <section class="summary-grid" id="cards-zh" style="display:none">
@@ -220,6 +224,10 @@
       <div class="info-card">
         <h2>5. 技能自学习、技能内空间地标与混合工作流编排</h2>
         <p>支持统一示教分流（<code>auto</code> 纯 L1 / 方式 2 手拖占位自动裁剪为分片轨迹+Tool DAG / <code>waypoint</code> 纯打点编排）与对话直接编排（<code>save_workflow</code>），地标独立落盘于 <code>&lt;skill_dir&gt;/landmarks.json</code> 并支持双点无碰撞预备位。B601-DM 默认 <code>POS_VEL</code>，切 <code>MIT+Pinocchio g(q)</code> 先回 <code>park</code> 并保活看门狗，配合不限时重物称重拖拽与 200Hz 夹爪力控。</p>
+      </div>
+      <div class="info-card">
+        <h2>6. 实机/仿真统一能力与可选独立 MuJoCo 物理仿真</h2>
+        <p>彻底移除 simulation-only 生产工具，全部内置工具与对称多抓取技能（<code>grasp_wrist_rgb</code> / <code>grasp_rgbd</code>）与 VLM 视觉链路在实机与仿真间完全统一。无实机开发时可另启独立进程 <code>uv run --extra sim rebot-agent sim-mujoco</code>（<code>:8765</code>，500Hz C¹ 物理、真实 <code>332000147 v2.0</code> 34.46° 腕部支架与独立 <code>spawn</code> EGL 三路相机），<strong>真机部署零 <code>mujoco</code> 依赖</strong>。</p>
       </div>
     </section>
   </main>

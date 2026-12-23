@@ -60,7 +60,7 @@ async def test_context_builder_all_six_sections_and_channel_style(tmp_path: Path
             channel="voice",
             utterance_id="utt-001",
             doa_deg=115,
-            loaded_skills=["pick-and-place"],
+            loaded_skills=["grasp-wrist-rgb"],
         )
 
         # Verify all 6 required sections exist and are populated
@@ -94,10 +94,10 @@ async def test_context_builder_all_six_sections_and_channel_style(tmp_path: Path
         assert "objects_is_fresh" in voice_ctx.world_state
         assert voice_ctx.world_state["latest_doa"]["utterance_id"] == "utt-001"
 
-        assert voice_ctx.task_context["loaded_skills"] == ["pick-and-place"]
+        assert voice_ctx.task_context["loaded_skills"] == ["grasp-wrist-rgb"]
         assert isinstance(voice_ctx.task_context["recent_tasks"], list)
         assert isinstance(voice_ctx.skill_catalog, list)
-        assert any(s["name"] == "pick-and-place" for s in voice_ctx.skill_catalog)
+        assert any(s["name"] == "grasp-wrist-rgb" for s in voice_ctx.skill_catalog)
         assert any(s["name"] == "b601-emotion" for s in voice_ctx.skill_catalog)
 
         assert voice_ctx.user_instruction["text"] == "帮我把桌上的积木放到左侧收纳区"

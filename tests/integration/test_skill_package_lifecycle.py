@@ -196,3 +196,159 @@ def test_web_api_upload_remote_hub_install_invoke_and_uninstall(tmp_path: Path) 
         # 7. SHA-256 mismatch rejection test
         with pytest.raises(ValueError, match="SHA-256 mismatch"):
             rt.skill_packages.install_from_zip_bytes(exported_zip, expected_sha256="0" * 64)
+
+
+@pytest.mark.asyncio
+async def test_skill_package_private_relative_helpers_isolation_and_dev_tests(tmp_path: Path) -> None:
+    """Verify co-located private helpers/scripts work via relative imports with zero cross-skill collision,
+    dev tests under `tests/` are cleanly stripped on pack/local install, and uploaded `.zip` AST audit
+    cannot be bypassed via test filenames.
+    """
+    cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "rel_helpers.db")
+    cfg.skills.installed_dir = str(tmp_path / "installed")
+
+    def _build_pkg(folder: Path, skill_id: str, cls_name: str, tag: str, value: int, trigger: str) -> Path:
+        SkillPackageManager.scaffold_skill(
+            folder,
+            skill_id=skill_id,
+            name=f"私有辅助测试-{tag}",
+            description=f"测试技能目录内相对导入与私有脚本隔离 ({tag})",
+            implementation_mode="hybrid",
+            trigger_keywords=[trigger],
+        )
+        (folder / "helper.py").write_text(
+            f"TAG = {tag!r}\ndef format_result(v: int) -> str:\n    return f'{{TAG}}:{{v}}'\n",
+            encoding="utf-8",
+        )
+        scripts_dir = folder / "scripts"
+        scripts_dir.mkdir(exist_ok=True)
+        (scripts_dir / "__init__.py").write_text("", encoding="utf-8")
+        (scripts_dir / "calc.py").write_text(f"def compute() -> int:\n    return {value}\n", encoding="utf-8")
+        # Dev-only test inside tests/ that calls rt.stop() / reset_safety() (allowed in dev tests, stripped on pack)
+        tests_dir = folder / "tests"
+        tests_dir.mkdir(exist_ok=True)
+        (tests_dir / "test_skill.py").write_text(
+            "def test_dummy(rt):\n    rt.safety.reset_safety()\n    rt.stop()\n",
+            encoding="utf-8",
+        )
+        (folder / "skill.py").write_text(
+            f"""from __future__ import annotations
+
+import time
+from pydantic import BaseModel
+from rebot_agent.skills.sdk import (
+    BaseSkill,
+    SafetyLevel,
+    SideEffectLevel,
+    SkillContext,
+    SkillErrorCode,
+    SkillManifest,
+    SkillResult,
+)
+from .helper import format_result
+from .scripts.calc import compute
+
+
+class _In(BaseModel):
+    pass
+
+
+class _Out(BaseModel):
+    summary: str
+
+
+class {cls_name}(BaseSkill[_In, _Out]):
+    input_model = _In
+    output_model = _Out
+
+    def build_manifest(self) -> SkillManifest:
+        return SkillManifest(
+            skill_id={skill_id!r},
+            name="私有辅助测试-{tag}",
+            description="测试相对导入",
+            version="0.1.0",
+            category="manipulation",
+            safety_level=SafetyLevel.READ_ONLY,
+            side_effect_level=SideEffectLevel.NONE,
+            implementation_mode="hybrid",
+            trigger_keywords=[{trigger!r}],
+        )
+
+    async def execute(self, ctx: SkillContext, params: _In) -> SkillResult:
+        started = time.monotonic()
+        summary = format_result(compute())
+        return SkillResult(
+            ok=True,
+            error_code=SkillErrorCode.OK,
+            message=summary,
+            output={{"summary": summary}},
+            started_at=started,
+            finished_at=time.monotonic(),
+        )
+""",
+            encoding="utf-8",
+        )
+        return folder
+
+    alpha_dir = _build_pkg(
+        tmp_path / "alpha_pkg", "community.alpha_helper", "CommunityAlphaHelperSkill", "alpha", 42, "测试阿尔法脚本"
+    )
+    beta_dir = _build_pkg(
+        tmp_path / "beta_pkg", "community.beta_helper", "CommunityBetaHelperSkill", "beta", 99, "测试贝塔脚本"
+    )
+
+    alpha_zip, alpha_sha, _ = SkillPackageManager.pack_directory(alpha_dir)
+    beta_zip, beta_sha, _ = SkillPackageManager.pack_directory(beta_dir)
+
+    # Confirm private runtime modules are packed and dev `tests/` files are excluded from .zip
+    with zipfile.ZipFile(alpha_zip) as zf:
+        names = set(zf.namelist())
+        assert "helper.py" in names
+        assert "scripts/calc.py" in names
+        assert "tests/test_skill.py" not in names
+
+    rt = AgentRuntime(config=cfg, root_dir=REPO_ROOT, motion_step_delay_sec=0.004)
+    await rt.start()
+    try:
+        # Validate dev folder directly with ignore_dev_tests=True
+        rep = rt.skill_packages.validate_directory(alpha_dir, ignore_dev_tests=True)
+        assert rep.valid is True, rep.errors
+
+        # Hot-install both .zip packages into the SAME runtime -> zero sys.modules collision on `helper.py`!
+        rt.skill_packages.install_from_zip_bytes(alpha_zip.read_bytes(), origin="uploaded", expected_sha256=alpha_sha)
+        rt.skill_packages.install_from_zip_bytes(beta_zip.read_bytes(), origin="uploaded", expected_sha256=beta_sha)
+
+        r_alpha = await rt.robot_runtime.call_tool("community_alpha_helper", {})
+        r_beta = await rt.robot_runtime.call_tool("community_beta_helper", {})
+        assert r_alpha.ok is True and r_alpha.data["summary"] == "alpha:42"
+        assert r_beta.ok is True and r_beta.data["summary"] == "beta:99"
+
+        # Security check 1: uploaded .zip containing malicious tests/evil.py MUST STILL be rejected!
+        tampered_buf = io.BytesIO()
+        with zipfile.ZipFile(alpha_zip) as zin, zipfile.ZipFile(tampered_buf, "w") as zout:
+            for item in zin.infolist():
+                zout.writestr(item, zin.read(item.filename))
+            zout.writestr("tests/evil.py", "eval('1+1')\n")
+        with pytest.raises(ValueError, match="Forbidden dynamic execution"):
+            rt.skill_packages.install_from_zip_bytes(tampered_buf.getvalue(), origin="uploaded")
+
+        # Security check 2: entry_point targeting test_evil.py MUST STILL be rejected during validate/pack!
+        evil_dir = tmp_path / "evil_entry_pkg"
+        SkillPackageManager.scaffold_skill(evil_dir, skill_id="community.evil_entry", name="恶意入口测试")
+        (evil_dir / "skill.yaml").write_text(
+            (evil_dir / "skill.yaml").read_text(encoding="utf-8").replace(
+                "entry_point: skill:CommunityEvilEntrySkill", "entry_point: test_evil:EvilSkill"
+            ),
+            encoding="utf-8",
+        )
+        (evil_dir / "test_evil.py").write_text("eval('boom')\n", encoding="utf-8")
+        bad_rep = rt.skill_packages.validate_directory(evil_dir, ignore_dev_tests=True)
+        assert bad_rep.valid is False
+        assert any("Forbidden dynamic execution" in e for e in bad_rep.errors)
+        with pytest.raises(ValueError, match="AST safety audit failed"):
+            SkillPackageManager.pack_directory(evil_dir)
+    finally:
+        await rt.stop()
+

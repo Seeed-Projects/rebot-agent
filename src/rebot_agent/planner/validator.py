@@ -238,33 +238,39 @@ class PlanValidator:
 
             # Hardware peripheral / capability validation per step
             req_hw = manifest.effective_required_hardware()
-            if "camera_calibrated" in req_hw or step.skill_id in (
-                "sim.pick_object",
-                "vision.inspect",
-                "sim.locate_object",
-            ):
-                if "camera_calibrated" in req_hw or (
-                    world.hardware_profile is None
-                    or "camera" in world.hardware_profile.installed_capabilities
-                ):
-                    if step.skill_id != "vision.inspect" or "camera_calibrated" in req_hw:
+            cal_caps = ("camera_calibrated", "eye_in_hand_calibrated", "eye_to_hand_calibrated")
+            requires_any_cal = any(c in req_hw for c in cal_caps)
+            if requires_any_cal:
+                if "camera_calibrated" in req_hw:
+                    if world.hardware_profile is None or "camera" in world.hardware_profile.installed_capabilities:
                         needs_calibration = True
-                    elif world.hardware_profile is None:
-                        needs_calibration = True
+                else:
+                    needs_calibration = True
+            elif step.skill_id == "vision.inspect" and world.hardware_profile is None:
+                needs_calibration = True
 
             if world.hardware_profile is not None and req_hw:
                 avail_caps = set(world.hardware_profile.available_capabilities)
                 unavail_map = world.hardware_profile.unavailable_capabilities
+                cal_parent = {
+                    "camera_calibrated": "camera",
+                    "eye_in_hand_calibrated": "wrist_camera",
+                    "eye_to_hand_calibrated": "fixed_camera",
+                }
                 for cap in req_hw:
                     if cap in avail_caps:
                         continue
-                    if cap == "camera_calibrated":
-                        cam_info = unavail_map.get("camera") or {}
-                        if cam_info.get("status") == "not_installed":
-                            # Already reported by missing 'camera' check below; avoid duplicate noise
+                    if cap in cal_parent:
+                        parent_cap = cal_parent[cap]
+                        cam_info = unavail_map.get(parent_cap) or {}
+                        if cam_info.get("status") == "not_installed" and parent_cap in req_hw:
+                            # Already reported by missing camera capability check; avoid duplicate noise
                             continue
-                        needs_calibration = True
-                        continue
+                        if cap == "camera_calibrated":
+                            if cam_info.get("status") == "not_installed":
+                                continue
+                            needs_calibration = True
+                            continue
                     info = unavail_map.get(cap) or {}
                     st = str(info.get("status") or "not_installed")
                     reason = str(info.get("reason") or f"硬件能力 '{cap}' 当前不可用")
@@ -276,7 +282,7 @@ class PlanValidator:
             # High-risk / fragile confirmation checks
             if manifest.requires_confirmation or manifest.safety_level == SafetyLevel.HIGH_RISK or step.requires_confirmation:
                 confirm_reasons.append(f"步骤 '{step.title}' 涉及高风险操作 ({step.skill_id})")
-            if (step.skill_id == "sim.pick_object" or "grasp" in manifest.tags) and self._config.safety.require_confirmation_for_fragile:
+            if "grasp" in manifest.tags and self._config.safety.require_confirmation_for_fragile:
                 obj_q = str(step.params.get("object_id", ""))
                 obj = world.find_object(obj_q) if obj_q else None
                 if obj is not None and obj.fragile:

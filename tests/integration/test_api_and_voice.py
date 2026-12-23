@@ -61,11 +61,11 @@ def test_api_overview_models_secret_masking_and_logs(tmp_path: Path) -> None:
 def test_api_interact_skills_safety_estop_and_websocket(tmp_path: Path) -> None:
     app = _make_app(tmp_path)
     with TestClient(app) as client:
-        # 1. Text interaction executes pick-and-place cleanly
+        # 1. Text interaction executes unified multi-step desk patrol DAG cleanly
         r = client.post(
             "/api/v1/interact/text",
             json={
-                "text": "把桌上的积木放到左侧收纳区",
+                "text": "巡检桌面",
                 "session_id": "it_sess",
                 "auto_confirm": True,
                 "wait_for_completion": True,

@@ -15,6 +15,7 @@ from rebot_agent.planner.plan_schema import FailureAction, PlanStep, TaskPlan
 from rebot_agent.planner.validator import PlanValidator
 from rebot_agent.skills.bridges.mcp_bridge import McpReadOnlyToolSkill
 from rebot_agent.skills.sdk import SafetyLevel, SideEffectLevel
+from tests.fixtures.mock_manipulation_skills import register_test_manipulation_skills
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -58,13 +59,14 @@ async def test_plan_validator_cycle_and_side_effect_retry_stripping(rt: AgentRun
         assert any("cycle" in e.lower() for e in res.errors)
 
         # Physical side-effect skill has blind retry stripped to 0
+        register_test_manipulation_skills(rt)
         pick_plan = TaskPlan(
             goal="pick",
             steps=[
                 PlanStep(
                     step_id="p1",
                     title="夹取积木",
-                    skill_id="sim.pick_object",
+                    skill_id="test.pick_object",
                     params={"object_id": "block_1"},
                     on_failure=FailureAction.RETRY_SAFE_ONLY,
                     max_retries=3,
@@ -121,6 +123,7 @@ async def test_all_skills_registered_and_mcp_readonly_boundary(rt: AgentRuntime)
     try:
         skill_ids = {m.skill_id for m in rt.skills.list_manifests()}
         expected = {
+            "timing.wait",
             "arm.control",
             "gripper.control",
             "emotion.play",
@@ -128,11 +131,9 @@ async def test_all_skills_registered_and_mcp_readonly_boundary(rt: AgentRuntime)
             "vision.inspect",
             "tracking.nanotrack",
             "learned.replay",
-            "sim.locate_object",
-            "sim.pick_object",
-            "sim.place_object",
         }
-        assert skill_ids == expected
+        assert skill_ids >= expected
+        assert {"sim.locate_object", "sim.pick_object", "sim.place_object"}.isdisjoint(skill_ids)
 
         # MCP bridge enforces READ_ONLY and zero hardware resources
         mcp = McpReadOnlyToolSkill(

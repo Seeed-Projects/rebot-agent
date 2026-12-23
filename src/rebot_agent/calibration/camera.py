@@ -30,6 +30,8 @@ from rebot_agent.calibration.charuco import (
     generate_charuco_texture,
 )
 from rebot_agent.calibration.models import (
+    MUJOCO_CAMERA_NAME_MAP,
+    MUJOCO_SOURCE_TYPES,
     SIMULATION_SOURCE_TYPES,
     CameraMode,
     CameraStreamConfig,
@@ -877,6 +879,34 @@ class StereoCameraManager:
                 if cfg.source_type == StereoCameraSourceType.USB_MONO:
                     return self._error_frame_single(err, cfg)
                 return self._error_frame_pair(err, cfg)
+
+        if cfg.source_type in MUJOCO_SOURCE_TYPES:
+            cam_name = MUJOCO_CAMERA_NAME_MAP[cfg.source_type]
+            frame, _, rmeta = self._robot.render_camera_frame(cam_name, cfg.width, cfg.height)
+            ts = time.monotonic()
+            if frame is None or not rmeta.get("live"):
+                return self._error_frame_single(
+                    str(rmeta.get("error") or f"MuJoCo 仿真相机 '{cam_name}' 离线或未启动"), cfg
+                )
+            with self._lock:
+                self._mock_seq += 1
+                seq = self._mock_seq
+                stats_meta = self._record_frame_stats_locked(frame.shape[1], frame.shape[0], now=ts)
+            he_mode = str(
+                rmeta.get("hand_eye_mode")
+                or ("eye_in_hand" if cfg.source_type == StereoCameraSourceType.MUJOCO_WRIST else "eye_to_hand")
+            )
+            return frame, None, {
+                "source": cfg.source_type.value,
+                "camera_mode": CameraMode.MONOCULAR.value,
+                "camera_name": cam_name,
+                "live": True,
+                "hand_eye_mode": he_mode,
+                "sim_time": rmeta.get("sim_time"),
+                "seq": seq,
+                "timestamp_monotonic": ts,
+                **stats_meta,
+            }
 
         # High-fidelity synthetic 3D-projected ChArUco camera (monocular or stereo)
         with self._lock:

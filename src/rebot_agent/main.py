@@ -46,6 +46,7 @@ from rebot_agent.models.router import ModelRouter
 from rebot_agent.robot_runtime.runtime import RobotRuntime
 from rebot_agent.skills.package_manager import SkillPackageManager
 from rebot_agent.skills.registry import SkillRegistry
+from rebot_agent.skills.sdk.scaffold import scaffold_tool
 from rebot_agent.voice.respeaker_doa import DEFAULT_VID, ReSpeakerDoaReader
 from rebot_agent.voice.sherpa_kws import download_sherpa_kws_model
 from rebot_agent.voice.wakeword import download_openwakeword_models
@@ -61,7 +62,7 @@ def _handle_skill_cmd(args: argparse.Namespace) -> int:
         created = SkillPackageManager.scaffold_skill(
             out_dir,
             skill_id=args.skill_id,
-            name=args.name,
+            name=args.name or args.skill_id,
             description=args.description,
             author=args.author,
             category=args.category,
@@ -74,7 +75,7 @@ def _handle_skill_cmd(args: argparse.Namespace) -> int:
 
     if args.skill_cmd == "validate":
         pm = SkillPackageManager(cfg, SkillRegistry(), EventBus(), root_dir=root)
-        report = pm.validate_directory(Path(args.path))
+        report = pm.validate_directory(Path(args.path), ignore_dev_tests=True)
         if not report.valid:
             print("VALIDATION FAILED:")
             for err in report.errors:
@@ -483,13 +484,17 @@ def cli() -> None:
     cmd_p.add_argument("--json", action="store_true", help="Output structured JSON result")
 
     # 7. Skill package developer toolchain
+    tool_p = sub.add_parser("tool", help="Built-in tool development")
+    tool_init = tool_p.add_subparsers(dest="tool_cmd", required=True).add_parser("init")
+    tool_init.add_argument("name")
+
     skill_p = sub.add_parser("skill", help="Skill package developer toolchain (init/validate/pack/install/uninstall)")
     skill_p.add_argument("--config", default="configs/default.yaml", help="Config path")
     skill_sub = skill_p.add_subparsers(dest="skill_cmd", required=True)
 
     init_p = skill_sub.add_parser("init", help="Scaffold a new installable skill package")
     init_p.add_argument("skill_id", help="Dotted skill ID, e.g. community.desk_tap")
-    init_p.add_argument("--name", required=True, help="Human readable skill name")
+    init_p.add_argument("--name", default="", help="Human readable skill name")
     init_p.add_argument("--description", default="自定义机械臂扩展技能")
     init_p.add_argument("--author", default="developer")
     init_p.add_argument("--category", default="manipulation")
@@ -539,6 +544,18 @@ def cli() -> None:
     )
     sherpa_p.add_argument("--force", action="store_true", help="Re-download even if model exists")
 
+    # 9. Optional standalone MuJoCo physics & camera simulator (zero dependency for real-robot deployments)
+    sim_p = sub.add_parser(
+        "sim-mujoco",
+        help="Launch standalone MuJoCo B601 simulator & camera bridge (requires optional `[sim]` extra)",
+    )
+    sim_p.add_argument("--model", default="b601_dm", choices=["b601_dm", "b601_rs"], help="Robot model preset")
+    sim_p.add_argument("--config", default="", help="Optional YAML config to read mujoco_xml_path / port")
+    sim_p.add_argument("--scene", default="", help="Optional custom MJCF XML path override")
+    sim_p.add_argument("--host", default="127.0.0.1", help="Bridge HTTP bind host")
+    sim_p.add_argument("--port", type=int, default=8765, help="Bridge HTTP bind port")
+    sim_p.add_argument("--headless", action="store_true", help="Disable native 3D viewer (EGL offscreen + web dashboard only)")
+
     args = parser.parse_args()
     if args.command == "serve":
         root = Path.cwd()
@@ -565,10 +582,42 @@ def cli() -> None:
         sys.exit(asyncio.run(_run_chat_or_cmd(args, one_shot_text=None)))
     elif args.command == "cmd":
         sys.exit(asyncio.run(_run_chat_or_cmd(args, one_shot_text=args.instruction)))
+    elif args.command == "tool":
+        print(scaffold_tool(Path.cwd(), args.name))
     elif args.command == "skill":
         sys.exit(_handle_skill_cmd(args))
     elif args.command == "voice":
         sys.exit(_handle_voice_cmd(args))
+    elif args.command == "sim-mujoco":
+        from urllib.parse import urlparse
+
+        from rebot_agent.sim.mujoco_server import run_mujoco_sim_cli
+
+        root = Path.cwd()
+        xml_override = (args.scene or "").strip() or None
+        bind_host = args.host
+        bind_port = args.port
+        if args.config:
+            cfg = load_config(args.config, root_dir=root)
+            t = dict(cfg.hardware.transport or {})
+            if not xml_override and t.get("mujoco_xml_path"):
+                xml_override = str(t["mujoco_xml_path"])
+            if t.get("sim_server_url") and args.port == 8765 and args.host == "127.0.0.1":
+                parsed_u = urlparse(str(t["sim_server_url"]))
+                if parsed_u.hostname:
+                    bind_host = parsed_u.hostname
+                if parsed_u.port:
+                    bind_port = int(parsed_u.port)
+        sys.exit(
+            run_mujoco_sim_cli(
+                model_variant=args.model,
+                xml_path=xml_override,
+                host=bind_host,
+                port=bind_port,
+                headless=bool(args.headless),
+                root_dir=root,
+            )
+        )
 
 
 if __name__ == "__main__":

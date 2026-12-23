@@ -412,6 +412,7 @@ class HardwareMotion:
             self.points = np.vstack((self.points, array(camera, (3,))))
         array(self.points, (len(self.points), 3))
         self.floor = max(kin.floor, array(ws["floor_z_m"], ()).item())
+        self.transfer_floor = max(.040, array(ws.get("transfer_floor_z_m", .040), ()).item())
         self.box_lo, self.box_hi = array(ws["box_min_m"], (3,)), array(ws["box_max_m"], (3,))
         self.keepouts = [(array(box["min_m"], (3,)), array(box["max_m"], (3,)))
                          for box in ws.get("keepout_boxes", ())]
@@ -447,6 +448,10 @@ class HardwareMotion:
         enc_lo, enc_hi = self.lo, self.hi
         if not np.array_equal(start, goal):
             margin_lo, margin_hi = self.lo + ENCODER_MARGIN_RAD, self.hi - ENCODER_MARGIN_RAD
+            # During an arm-only transfer J7 is a measurement, not a new command.
+            # A stationary open/closed jaw still has to lie inside the hard limits.
+            if transfer and start[6] == goal[6]:
+                margin_lo[6], margin_hi[6] = self.lo[6], self.hi[6]
             if outside_bounds(goal, margin_lo, margin_hi):
                 raise MotionLimitError("encoder_limits")
             enc_lo = np.maximum(self.lo, np.minimum(margin_lo, start - tol))
@@ -474,6 +479,7 @@ class HardwareMotion:
             ws_lo = np.minimum(ws_min, start_tcp) - 1e-4
             ws_hi = np.maximum(ws_max, start_tcp) + 1e-4
 
+        floor = max(self.transfer_floor, self.floor) if transfer else self.floor
         steps = max(1, math.ceil(np.abs(goal[:6] - start[:6]).max() / .02))
         for i, q in enumerate(np.linspace(start, goal, steps + 1)):
             if outside_bounds(q, enc_lo, enc_hi):
@@ -485,7 +491,7 @@ class HardwareMotion:
             pos = end - self.kin.base
             rotation = quat_matrix(wrist)
             points = pos + self.points @ rotation.T
-            if points[:, 2].min() < (max(.040, self.floor) if transfer else self.floor):
+            if points[:, 2].min() < floor:
                 raise MotionLimitError("floor_guard")
             if np.any(points < self.box_lo) or np.any(points > self.box_hi):
                 raise MotionLimitError("workspace_box")
@@ -552,6 +558,9 @@ class HardwareMotion:
                     approach_floor_m = min(approach_floor_m, cap_m)
                 jaw_goal = max(jaw_goal, approach_floor_m)
             j7_ref = measured[6] if guard_jaw else jaw.position(jaw_goal)
+            if not guard_jaw:
+                # The nominal DM opening curve spans the full configured motor stroke.
+                j7_ref = np.clip(j7_ref, self.lo[6] + ENCODER_MARGIN_RAD, self.hi[6] - ENCODER_MARGIN_RAD)
             desired = np.r_[self.kin.model_to_hw(candidate), j7_ref]
             if use_arm_lead:
                 # The previous arm command already includes lead. J7 still steps from its command.

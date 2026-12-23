@@ -61,7 +61,15 @@ export interface SystemOverview {
 }
 
 export type CameraMode = "monocular" | "stereo";
-export type CameraSourceType = "mock_stereo" | "usb_sbs" | "usb_dual" | "mock_mono" | "usb_mono";
+export type CameraSourceType =
+  | "mock_stereo"
+  | "usb_sbs"
+  | "usb_dual"
+  | "mock_mono"
+  | "usb_mono"
+  | "mujoco_wrist"
+  | "mujoco_overhead"
+  | "mujoco_side";
 
 export interface CalibrationStages {
   camera_mode?: CameraMode;
@@ -1820,6 +1828,8 @@ export interface SkillCatalogDocItem {
   execution_type: string;
   status: string;
   tags: string[];
+  capability_group?: string;
+  preferred?: boolean;
   trigger_phrases?: string[];
   parameters?: Record<string, unknown>;
   recorded_mode?: string;

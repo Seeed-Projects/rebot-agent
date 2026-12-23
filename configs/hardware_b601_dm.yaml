@@ -31,9 +31,9 @@ hardware:
     #   退出示教时先在 MIT 下锁稳并折叠回 park 再切回位置模式，全程杜绝半空切换掉臂。
     # - "mit"（可选）：全程统一 MIT + Pinocchio 重力前馈 + 200Hz 软件限速闭环。
     arm_control_mode: "posvel"
-    # 实机安全限速：默认 <= 0.45 rad/s，安全硬上限 <= 0.90 rad/s
+    # 实机安全限速：起步默认 <= 0.45 rad/s，用户可在 Web/API 调节至安全上限 <= 1.80 rad/s
     default_joint_velocity_rad_s: 0.45
-    max_safe_joint_velocity_rad_s: 0.90
+    max_safe_joint_velocity_rad_s: 1.80
     # Pinocchio FK 已核验（ReBot_Arm_DM.urdf，end_link）：
     # - home_joints_rad         -> (+0.278, 0.000, +0.304) m, pitch=+5.7°   温和待机位
     # - park_joints_rad         -> (+0.260, 0.000, +0.192) m, pitch=+0.0°   折叠停靠位（断电防坠落）
@@ -81,8 +81,8 @@ hardware:
     repeatability_mm: 0.2
     joint_min_rad: [-2.80, -3.14, -3.14, -1.87, -1.57, -3.14]
     joint_max_rad: [2.80, 0.0, 0.0, 1.57, 1.57, 3.14]
-    max_joint_velocity_rad_s: 1.0
-    max_ee_speed_m_s: 0.25
+    max_joint_velocity_rad_s: 2.0
+    max_ee_speed_m_s: 0.55
     max_joint_torque_nm: 18.0
   settling:
     # DM4310 12-bit CAN velocity feedback has ±0.0220 rad/s (1-LSB) quantization noise at rest;
@@ -109,13 +109,26 @@ hardware:
       driver: "b601_gripper"
     - peripheral_id: "camera"
       kind: "camera"
-      label: "USB 摄像头"
+      label: "腕部 USB RGB 摄像头"
       installed: true
       safety_critical: false
-      capabilities: ["camera", "rgb_camera"]
+      capabilities: ["camera", "rgb_camera", "wrist_camera"]
       sensor_id: "rgbd_camera"
       driver: "usb_camera"
       auto_probe: true
+      metadata:
+        mount: "wrist"
+    - peripheral_id: "desk_rgbd_camera"
+      kind: "camera"
+      label: "桌面固定 RGB-D 摄像头"
+      installed: false
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "depth_camera", "fixed_camera"]
+      sensor_id: "desk_rgbd_camera"
+      driver: "rgbd_camera"
+      auto_probe: false
+      metadata:
+        mount: "fixed"
     - peripheral_id: "mic_array"
       kind: "mic_array"
       label: "ReSpeaker 麦阵 (DoA)"
@@ -139,6 +152,23 @@ hardware:
       safety_critical: false
       capabilities: ["force_sensor"]
       driver: "optional_ft_sensor"
+
+# PC + B601-DM 腕部 RGB 闭环抓取
+grasp:
+  enabled: true
+  backend: student6d
+  inference_backend: onnx
+  tracker_backend: onnx
+  tracker_variant: fastsam
+  # 优先读取本机缓存。可提前用 scripts/sync_vision_models.py 下载并校验。
+  auto_download: false
+  # 留空从 B601-DM 的关节、夹爪、URDF 和工作区配置生成名义参数。
+  # 可选实测文件须与本机匹配，指定后若无法读取会拒绝执行。
+  profile_path: ""
+  z_cal_file: ""
+  # 仅限抓取闭环的工具最低点（base_link，米）。0 表示基座零平面，无额外余量。
+  # 删除此项或设为 null 可恢复沿用工作区 z_min。观察位转移仍至少保留 40 mm。
+  floor_z_m: 0.0
 
 safety:
   # 分关节碰撞力矩保护阈值（Nm），可通过配置文件按电机等级调整：

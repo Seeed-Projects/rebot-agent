@@ -136,7 +136,69 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
+            guidance='- `play_emotion(emotion="neutral|happy|afraid|curious|sad|angry|surprised|calm", ...)`：B601-DM/RS Format 3 30Hz 烘焙情绪肢体表达（支持单段/序列连播、`playback_speed` 0.5–2.0x 节奏重采样、面向观众或 DoA `face_deg`/`use_doa` 与安全收尾 `return_posture`）',
             skill_id="emotion.play",
+            tool_name="play_emotion",
+            intent_examples={
+                "心情不太好": {"emotion": "calm"},
+                "不开心": {"emotion": "calm"},
+                "有点累": {"emotion": "calm"},
+                "安慰": {"emotion": "calm"},
+                "安抚": {"emotion": "calm"},
+                "平静": {"emotion": "calm"},
+                "冷静": {"emotion": "calm"},
+                "放松": {"emotion": "calm"},
+                "calm": {"emotion": "calm"},
+                "comfort": {"emotion": "calm"},
+                "难过": {"emotion": "sad"},
+                "伤心": {"emotion": "sad"},
+                "委屈": {"emotion": "sad"},
+                "沮丧": {"emotion": "sad"},
+                "sad": {"emotion": "sad"},
+                "害怕": {"emotion": "afraid"},
+                "紧张": {"emotion": "afraid"},
+                "退缩": {"emotion": "afraid"},
+                "胆小": {"emotion": "afraid"},
+                "吓坏": {"emotion": "afraid"},
+                "afraid": {"emotion": "afraid"},
+                "scared": {"emotion": "afraid"},
+                "fear": {"emotion": "afraid"},
+                "生气": {"emotion": "angry"},
+                "愤怒": {"emotion": "angry"},
+                "不满": {"emotion": "angry"},
+                "气愤": {"emotion": "angry"},
+                "摇个头": {"emotion": "angry"},
+                "摇头": {"emotion": "angry"},
+                "angry": {"emotion": "angry"},
+                "shake": {"emotion": "angry"},
+                "惊讶": {"emotion": "surprised"},
+                "吃惊": {"emotion": "surprised"},
+                "吓一跳": {"emotion": "surprised"},
+                "惊喜": {"emotion": "surprised"},
+                "surprised": {"emotion": "surprised"},
+                "surprise": {"emotion": "surprised"},
+                "好奇": {"emotion": "curious"},
+                "张望": {"emotion": "curious"},
+                "curious": {"emotion": "curious"},
+                "开心": {"emotion": "happy"},
+                "高兴": {"emotion": "happy"},
+                "快乐": {"emotion": "happy"},
+                "愉悦": {"emotion": "happy"},
+                "挥挥手": {"emotion": "happy"},
+                "挥手": {"emotion": "happy"},
+                "打招呼": {"emotion": "happy"},
+                "打个招呼": {"emotion": "happy"},
+                "点个头": {"emotion": "happy"},
+                "点头": {"emotion": "happy"},
+                "happy": {"emotion": "happy"},
+                "wave": {"emotion": "happy"},
+                "nod": {"emotion": "happy"},
+                "say hello": {"emotion": "happy"},
+                "中性情绪": {"emotion": "neutral"},
+                "中性姿态": {"emotion": "neutral"},
+                "情绪待机": {"emotion": "neutral"},
+                "neutral": {"emotion": "neutral"},
+            },
             name="B601 情绪肢体表达",
             description=(
                 "基于 Seeed reBot B601-DM/RS 仿真校验的 Format 3 30Hz 烘焙情绪动作库，直播 8 种拟人情绪肢体语言："
@@ -202,7 +264,7 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
 
     @staticmethod
     def _effective_velocity_cap(ctx: SkillContext, effective_speed_scale: float) -> float | None:
-        if ctx.robot.is_simulation:
+        if not ctx.robot.uses_realtime_dynamics:
             return None
         eff_fn = getattr(ctx.robot, "_effective_joint_vel", None)
         if callable(eff_fn):
@@ -542,8 +604,8 @@ class EmotionPlaySkill(BaseSkill[EmotionPlayInput, EmotionPlayOutput]):
                         first_motion_at = res.first_motion_at
                     frames_executed += 1
 
-                    # Real-hardware velocity-bounded pacing; zero artificial wall-clock sleep in simulation
-                    if not ctx.robot.is_simulation:
+                    # Real-time velocity-bounded pacing (real hardware & physics sims); zero sleep in unit-test mock
+                    if ctx.robot.uses_realtime_dynamics:
                         eff_vlim = self._effective_velocity_cap(ctx, verdict.effective_speed_scale)
                         target_dt = compute_frame_pacing_dt(
                             q_prev,

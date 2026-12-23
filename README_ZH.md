@@ -140,15 +140,51 @@ uv run rebot-agent voice-channel --agent-url http://127.0.0.1:8002
 uv run rebot-agent chat --gateway-url http://127.0.0.1:8002
 ```
 
+### 方式 D：无实机 MuJoCo B601-DM 物理仿真调试（可选 `--extra sim`，真机部署零依赖）
+
+当本机没有真实 B601 机械臂与 USB 摄像头时，可将 MuJoCo 作为**独立仿真进程**启动，通过 Web 控制台（`:8000`）、VLM 与全套实机同款 Tool/Skill 进行端到端测试；部署到真机时无需安装 `mujoco`。
+
+```bash
+# 终端 1 — 安装并启动独立 MuJoCo B601-DM 3D 物理仿真窗口 + 多相机监控页 (http://127.0.0.1:8765)
+uv run --extra sim rebot-agent sim-mujoco
+# 无显示器服务器可加 --headless（仅 EGL 离屏渲染 + 浏览器监控页）：
+# uv run --extra sim rebot-agent sim-mujoco --headless
+
+# 终端 2 — 启动完整 ReBot Agent 框架 + Web 控制台 (http://localhost:8000，主进程零 mujoco 依赖)
+uv run rebot-agent serve --config configs/sim_mujoco_b601_dm.yaml
+```
+
+### 常见问题：清理占用串口 / 端口的残留 `rebot-agent` 旧进程
+
+如果之前用 `Ctrl+Z` 挂起（而非 `Ctrl+C` 正常退出）了 `rebot-agent`，残留的挂起进程（状态为 `T`/`Tl`）会继续占住旧的 `/dev/ttyACM*` 串口句柄或 `8000`/`8001` 端口，导致设备号漂移（如 `/dev/ttyACM0` → `/dev/ttyACM2`）或重连机械臂通信失败。
+
+```bash
+# 1. 查看全部 rebot-agent 进程（重点留意状态为 T/Tl 的挂起进程）及串口占用
+ps -eo pid,stat,etime,args | grep "[r]ebot-agent"
+lsof /dev/ttyACM* /dev/ttyUSB* 2>/dev/null
+
+# 2. 优先向正常运行的实例发送 Ctrl+C 信号优雅退出（实机会先平滑回停靠位再断力矩）
+pkill -INT -f "[r]ebot-agent"
+
+# 3. 仅强杀被 Ctrl+Z 挂起（状态 T）的残留旧进程，不影响当前正常运行的实例
+ps -eo pid,stat,args | awk '$2 ~ /^T/ && /[r]ebot-agent/ {print $1}' | xargs -r kill -9
+
+# 4. 或手动按 PID 强杀指定旧进程 / 清理全部 rebot-agent 进程
+#    （实机安全提示：确认机械臂已处于安全停靠位、未悬空后再执行 kill -9）
+kill -9 <PID1> <PID2> ...
+# pkill -9 -f "[r]ebot-agent"
+```
+
 ---
 
 ## 配置模板说明
 
 | 配置文件 | 说明 |
 |---|---|
-| `configs/default.yaml` | 默认桌面仿真配置（开箱即用、无需 API Key，含 `hardware.peripherals` 与 `mcp.tool_visibility_policy: hide_not_installed`） |
+| `configs/default.yaml` | 默认轻量模拟配置（开箱即用、无需 API Key，含 `hardware.peripherals` 与 `mcp.tool_visibility_policy: hide_not_installed`） |
+| `configs/sim_mujoco_b601_dm.yaml` | **MuJoCo B601-DM 独立进程物理仿真配置**（对接 `rebot-agent sim-mujoco` HTTP 桥接与腕部/俯视/第三人称仿真相机，主进程零 `mujoco` 依赖） |
 | `configs/workspace_desk.yaml` | 办公桌面物理尺寸、安全工作空间、禁区与互不重叠功能分区 |
-| `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM（24V 达妙电机，1.5kg 额定负载） |
+| `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM（24V 达妙电机，1.5kg 额定负载），PC 端启用 Student6D ONNX 腕部 RGB 单目标抓取，无需手眼标定文件 |
 | `configs/hardware_b601_rs.yaml` | Seeed reBot Arm B601-RS（48V 灵足电机，2.5kg 额定负载） |
 | `configs/rk3588_edge.yaml` | RK3588 / Jetson 边缘低资源部署配置 |
 
@@ -160,10 +196,10 @@ uv run rebot-agent chat --gateway-url http://127.0.0.1:8002
 
 ```bash
 # Python 静态代码检查
-uv run ruff check src tests scripts skill_templates examples
+uv run ruff check src tests scripts examples
 
 # 全量自动化测试（单元 + 集成 + 2A/S1–S9 场景 + 动态硬件门控 + 技能模板）
-uv run pytest tests skill_templates/starter_skill/test_skill.py -v
+uv run pytest tests -v
 
 # 采集 10 项单调时钟核心性能指标基线（输出 data/benchmark_report.json）
 uv run python scripts/run_benchmarks.py
@@ -227,3 +263,15 @@ vibe_rebot/
 - [模型 Provider 开发指南](./docs/model_provider_guide.md)
 - [真实机械臂接入与安全验证指南](./docs/real_hardware_integration.md)
 - [已知限制与后续演进计划](./docs/limitations_and_roadmap.md)
+
+
+## 新增能力
+
+内置 Tool 通过命令创建独立目录，增删后重启。知识或工作流技能在 `skills/builtin/<slug>/SKILL.md` 中声明 `required_tools`。外部插件审计和热安装见[开发指南](docs/skill_sdk_guide.md)。
+
+```bash
+uv run rebot-agent tool init my_tool
+uv run rebot-agent skill init community.my_skill
+uv run rebot-agent skill validate my_skills/community_my_skill
+uv run rebot-agent skill pack my_skills/community_my_skill
+```

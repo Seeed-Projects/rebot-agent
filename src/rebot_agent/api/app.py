@@ -41,7 +41,7 @@ from rebot_agent.core.runtime import AgentRuntime
 from rebot_agent.hardware.mock_robot import MockRobotAdapter
 from rebot_agent.models.presets import LLM_VENDOR_PRESETS, STT_VENDOR_PRESETS, TTS_VENDOR_PRESETS
 from rebot_agent.robot_runtime.lease import CallerContext, LeaseScope
-from rebot_agent.robot_runtime.tools.camera_tools import resolve_captures_dir
+from rebot_agent.robot_runtime.services.captures import resolve_captures_dir
 from rebot_agent.voice.audio_io import list_audio_devices
 from rebot_agent.voice.providers import pcm16_rms
 from rebot_agent.voice.sherpa_kws import (
@@ -544,7 +544,7 @@ class GripperCalibBody(BaseModel):
 
 
 class ArmSpeedBody(BaseModel):
-    default_joint_velocity_rad_s: float = Field(ge=0.05, le=2.0)
+    default_joint_velocity_rad_s: float = Field(ge=0.05, le=3.0)
 
 
 def create_app(

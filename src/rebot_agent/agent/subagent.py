@@ -36,86 +36,19 @@ logger = logging.getLogger("rebot_agent.agent.subagent")
 
 _PASSTHROUGH_VALIDATOR = SchemaValidator({"type": "any"})
 
-_TOOL_LABELS: dict[str, str] = {
-    "arm_control": "控制机械臂动作",
-    "gripper_control": "控制并行夹爪",
-    "play_emotion": "播放肢体情绪动作",
-    "interaction_control": "交互与声源转向",
-    "camera_capture": "抓取实时摄像头画面",
-    "vision_detect": "视觉目标/人脸检测",
-    "vision_segment": "FastSAM 图像实例分割",
-    "vision_inspect": "扫描并分析桌面环境",
-    "track_visual_target": "启动实时视觉跟拍",
-    "tracking_control": "调节实时视觉跟拍",
-    "plan_execute": "提交多步骤任务计划",
-    "skill_manage": "加载/运行技能工作流",
-    "teach_skill": "控制机械臂拖动示教",
-    "drag_mode": "控制机械臂自由拖拽/零重力模式",
-    "landmark_manage": "技能空间地标打点与管理",
-    "wait_for": "精准可取消等待",
-    "replay_learned_skill": "回放已学习的本地技能",
-    "robot_state": "查询机械臂与环境状态",
-    "task_control": "查询/控制设备任务",
-    "memory_manage": "读写长期记忆",
-}
+def _may_move(spec: dict[str, Any], args: dict[str, Any]) -> bool:
+    stationary = set(spec.get("stationary_actions", ())) | set(spec.get("read_only_actions", ()))
+    return (spec.get("safety_level") != "read_only" and "*" not in stationary
+            and args.get("action") not in stationary)
 
 
-_NON_MOTION_SUBAGENT_TOOLS: frozenset[str] = frozenset(
-    {"robot_state", "memory_manage", "camera_capture", "vision_detect", "vision_segment", "landmark_manage"}
-)
-
-
-def _step_invokes_robot_motion(step: SubagentStepTrace) -> bool:
-    """Return True if a Subagent step may have started a physical robot motion task."""
-    tname = step.tool_name
-    if tname in _NON_MOTION_SUBAGENT_TOOLS:
-        return False
-    action = str((step.args or {}).get("action") or "").strip().lower()
-    if tname == "tracking_control":
-        # Lock-free live framing/distance/retarget/pause/resume/status NEVER launches a new arm task;
-        # timing out during LLM reply generation after such an adjustment must NOT kill active tracking!
-        return action == "stop"
-    if tname == "task_control":
-        return action not in ("status", "list")
-    if tname == "skill_manage":
-        return action == "run_workflow"
-    if tname == "interaction_control":
-        return action != "get_sound_direction"
-    if tname == "teach_skill":
-        return action != "status"
-    if tname == "drag_mode":
-        return action != "status"
-    return True
-
-
-def _should_soft_stop_on_timeout(job: SubagentJob) -> bool:
-    """Decide whether a TIMED_OUT Subagent should issue soft_stop_all on the robot.
-
-    Prevents a timed-out read-only or lock-free `tracking_control(adjust)` Subagent from
-    accidentally cancelling an already-running persistent visual tracking session.
-    """
-    return any(_step_invokes_robot_motion(st) for st in job.steps)
-
-
-def _summarize_tool_call(tool_name: str, args: dict[str, Any]) -> str:
-    base = _TOOL_LABELS.get(tool_name, f"调用 {tool_name}")
-    action = args.get("action")
-    if action:
-        detail = f"{base} ({action})"
-    elif tool_name == "play_emotion" and args.get("emotion"):
-        detail = f"{base} ({args['emotion']})"
-    elif tool_name == "vision_detect" and args.get("query"):
-        detail = f"{base} ({args['query']})"
-    elif tool_name == "vision_segment":
-        seg_hint = args.get("query") or args.get("mode")
-        detail = f"{base} ({seg_hint})" if seg_hint else base
-    elif tool_name == "track_visual_target" and args.get("target_query"):
-        detail = f"{base} ({args['target_query']})"
-    elif tool_name == "plan_execute" and args.get("goal"):
-        detail = f"{base}：{str(args['goal'])[:24]}"
-    else:
-        detail = base
-    return detail
+def _summarize_tool_call(spec: dict[str, Any], name: str, args: dict[str, Any]) -> str:
+    title = spec.get("title") or f"调用 {name}"
+    if args.get("dry_run"):
+        return f"{title}试运行（无运动）"
+    detail = next((args[k] for k in ("action", "query", "target_query", "goal", "emotion", "mode")
+                   if args.get(k)), None)
+    return f"{title} ({str(detail)[:24]})" if detail else title
 
 
 def _sanitize_tool_result(result: dict[str, Any]) -> dict[str, Any]:
@@ -618,8 +551,10 @@ class SubagentManager:
                             reply_parts.append(ev.text)
                         elif ev.event_type == "tool_call" and ev.tool_name:
                             job.step_count += 1
-                            summary = _summarize_tool_call(ev.tool_name, ev.tool_args)
+                            spec = context.tool_metadata(ev.tool_name)
+                            summary = _summarize_tool_call(spec, ev.tool_name, ev.tool_args)
                             step = SubagentStepTrace(
+                                may_move=_may_move(spec, ev.tool_args),
                                 seq=job.step_count,
                                 tool_call_id=str(ev.tool_call_id or ""),
                                 tool_name=ev.tool_name,
@@ -631,10 +566,7 @@ class SubagentManager:
                             job.current_phase = f"第 {job.step_count} 步：{summary}"
                             job.updated_at_wall = time.time()
                             job.elapsed_sec = round(max(0.0, time.monotonic() - job.started_at_mono), 1)
-                            if ev.tool_name == "plan_execute" or (
-                                ev.tool_name == "skill_manage"
-                                and str((ev.tool_args or {}).get("action") or "") == "run_workflow"
-                            ):
+                            if context.control_mode(ev.tool_name, ev.tool_args) == "plan_and_execute":
                                 job.control_mode = "plan_and_execute"
                             await self._publish(
                                 "agent.subagent_progress",
@@ -667,9 +599,8 @@ class SubagentManager:
                                     matched.summary = msg_snippet[:80]
                                     job.current_phase = f"第 {matched.seq} 步完成：{msg_snippet[:60]}"
                             if (
-                                ev.tool_name == "skill_manage"
-                                and matched is not None
-                                and str(matched.args.get("action") or "") == "load"
+                                matched is not None
+                                and context.control_mode(matched.tool_name, matched.args) == "load_skill"
                                 and res_dict.get("ok")
                             ):
                                 sname = str((res_dict.get("data") or {}).get("name") or "")
@@ -810,7 +741,7 @@ class SubagentManager:
         # Settle arm if timed out while THIS Subagent may have started a physical motion task.
         # Do NOT kill an unrelated already-running persistent tracking session when a pure
         # read-only or lock-free `tracking_control(adjust)` Subagent times out!
-        if job.state == SubagentState.TIMED_OUT and _should_soft_stop_on_timeout(job):
+        if job.state == SubagentState.TIMED_OUT and any(step.may_move for step in job.steps):
             with contextlib.suppress(Exception):
                 await self._gateway.trigger_local_soft_stop(reason=job.error or "Subagent timed out")
 
@@ -1011,206 +942,3 @@ class ForegroundSubagentToolset(AbstractToolset[Any]):
         # action == "status"
         snap = self._manager.context_snapshot()
         return {"ok": True, "status": "success", "data": snap}
-
-
-class ForegroundTeachToolset(AbstractToolset[Any]):
-    """Scoped teaching toolset injected ONLY into Layer-1 Foreground Agent (`PydanticAIAdapter`).
-
-    Permits synchronous start/control/finish of kinesthetic gravity-compensation teaching
-    (which locks out autonomous motion via `SafetySupervisor.enter_teach_mode`), without
-    ever exposing arbitrary arm motion write tools to Layer 1.
-    """
-
-    def __init__(self, gateway: AgentGateway, *, session_id: str, tracker: dict[str, Any] | None = None) -> None:
-        self._gateway = gateway
-        self._session_id = session_id
-        self._tracker = tracker if tracker is not None else {}
-
-    @property
-    def id(self) -> str:
-        return "rebot-foreground-teach"
-
-    async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
-        schema: dict[str, Any] = {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "start",
-                        "status",
-                        "gripper",
-                        "mark_step",
-                        "mark_anchor",
-                        "mark_landmark",
-                        "stage_approach",
-                        "begin_tool_step",
-                        "end_tool_step",
-                        "insert_tool_step",
-                        "add_wait",
-                        "pause",
-                        "resume",
-                        "finish",
-                        "cancel",
-                        "optimize",
-                        "refine",
-                        "re_teach_segment",
-                        "rollback_refine",
-                    ],
-                    "description": (
-                        "start: 进入重力补偿示教模式（可选 teach_mode='auto'|'waypoint'）；status: 查询示教进度；"
-                        "gripper: 示教期间开合夹爪（保压防掉落）；mark_step: 标记当前步骤；"
-                        "mark_anchor: 记录 L2 视觉锚点；mark_landmark: 记录归属本技能的 6-DoF 空间地标；"
-                        "stage_approach: 暂存双点无碰撞进出预备位；"
-                        "begin_tool_step / end_tool_step: 方式2手拖占位自动裁剪（占位区间帧替换为声明式 Tool）；"
-                        "insert_tool_step: 零跨度插入 Tool 步骤；add_wait: 插入参数化等待段；"
-                        "pause/resume: 暂停锁稳或继续拖动；finish: 结束示教并编译保存；cancel: 放弃；"
-                        "optimize / refine / re_teach_segment / rollback_refine: 优化与微调已学技能。"
-                    ),
-                },
-                "goal": {"type": "string", "description": "[start] 要学习的动作目标名，如「泡咖啡」。"},
-                "teach_mode": {
-                    "type": "string",
-                    "enum": ["auto", "trajectory", "waypoint"],
-                    "description": "[start] 示教模式：auto（默认统一入口）| waypoint（纯打点+Tool 编排，不录废轨迹）。",
-                },
-                "compile_mode": {
-                    "type": "string",
-                    "enum": ["auto", "trajectory", "waypoint"],
-                    "description": "[finish] 可选在保存时覆盖编译模式。",
-                },
-                "skill_name": {"type": "string", "description": "[start/finish/optimize/refine/re_teach_segment/rollback_refine] 技能英文 slug。"},
-                "landmark_name": {"type": "string", "description": "[mark_landmark] 地标名称，如「咖啡机出水口」。"},
-                "landmark_kind": {
-                    "type": "string",
-                    "enum": ["pose", "place_zone", "recess_target", "press_target", "grasp_point", "waypoint"],
-                },
-                "landmark_phase": {
-                    "type": "string",
-                    "enum": ["approach_then_target", "target", "approach", "retract"],
-                },
-                "tool_name": {"type": "string", "description": "[begin_tool_step/insert_tool_step] Tool/Skill 名（如 'pick_object'）。"},
-                "tool_params": {"type": "object", "description": "[begin_tool_step/insert_tool_step] Tool 默认参数。"},
-                "param_bindings": {"type": "object", "description": "[begin_tool_step/insert_tool_step] 参数模板映射。"},
-                "gripper_action": {
-                    "type": "string",
-                    "enum": ["open", "close", "half", "set", "release"],
-                    "description": "[gripper] 夹爪动作：open/close/half/set/release（释放手掰柔顺态）。",
-                },
-                "open_ratio": {"type": "number", "description": "[gripper] action='set' 时的开合比例 0..1。"},
-                "step_label": {"type": "string", "description": "[mark_step/mark_anchor/add_wait/gripper] 步骤语义标注。"},
-                "target_query": {"type": "string", "description": "[mark_anchor/refine] L2 视觉锚点目标物体名。"},
-                "wait_sec": {"type": "number", "description": "[add_wait] 等待秒数。"},
-                "overwrite": {"type": "boolean", "default": True, "description": "[finish] 同名技能是否覆盖更新。"},
-                "segment_id": {"type": "string", "description": "[optimize/refine/re_teach_segment] 步骤段 ID、序号或中文名。"},
-                "optimize_mode": {"type": "string", "enum": ["simplify_transit", "direct_transit", "smooth_all"]},
-                "drop_short_waits_sec": {"type": "number", "description": "[optimize] 可选删减短于该秒数的误录停顿。"},
-                "offset_xyz_m": {"type": "array", "items": {"type": "number"}, "description": "[refine] [dx,dy,dz] 米制增量偏置。"},
-                "offset_yaw_deg": {"type": "number", "description": "[refine] 偏航角增量（度）。"},
-                "speed_scale": {"type": "number", "description": "[refine] 单段或全局回放速度倍率 0.1..1.0。"},
-                "apply_speed_globally": {"type": "boolean", "description": "[refine] 是否应用为默认全局速度。"},
-                "wait_overrides": {"type": "object", "description": "[refine] 更新等待段时长字典。"},
-                "visual_alignment_mode": {"type": "string", "enum": ["auto", "required", "off"]},
-                "verify_mode": {"type": "string", "enum": ["auto", "proprioceptive", "vlm", "off"]},
-                "trigger_phrases": {"type": "array", "items": {"type": "string"}, "description": "[finish/refine] 触发语列表。"},
-                "delete_segment_id": {"type": "string", "description": "[refine] 删除指定多余步骤段。"},
-                "revision_id": {"type": "string", "description": "[rollback_refine] 指定回滚版本号（可选）。"},
-            },
-            "required": ["action"],
-        }
-        tool_def = ToolDefinition(
-            name="teach_control",
-            description=(
-                "控制机械臂重力补偿拖动示教流程（进入示教、控夹爪、步骤标注、加等待、保存为本地 skill 或取消）。"
-                "当用户要求打开示教功能或正在示教过程中时调用。"
-            ),
-            parameters_json_schema=schema,
-        )
-        drag_schema: dict[str, Any] = {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "enter",
-                        "exit",
-                        "pause",
-                        "resume",
-                        "set_payload",
-                        "weigh_payload",
-                        "clear_payload",
-                        "release_gripper",
-                        "status",
-                    ],
-                    "description": (
-                        "自由拖拽/零重力模式（无超时限制，不录制技能，支持带重物补偿）："
-                        "enter（进入零重力自由拖拽；带重物时传 payload_kg 或 auto_weigh=true，自动保持夹爪夹紧）| "
-                        "exit（安全退出并清零负载补偿）| pause（原地锁稳暂停）| resume（恢复零重力拖拽）| "
-                        "weigh_payload（松手 0.5s 自动称重并补偿）| set_payload（手动设 payload_kg 负载）| "
-                        "clear_payload（清零负载补偿）| release_gripper（仅释放夹爪为无阻力手掰态，非电动张开；"
-                        "电动打开/张开/关闭夹爪应使用 gripper_control）| status（查状态）。"
-                    ),
-                },
-                "park_first": {
-                    "type": "boolean",
-                    "default": True,
-                    "description": "[enter] 进入前是否先回停靠位 park（默认 true）。",
-                },
-                "payload_kg": {
-                    "type": "number",
-                    "description": "[enter/set_payload] 夹爪所携重物重量（kg，0.0~1.20，保守防上飘补偿，松爪自动清零）。",
-                },
-                "auto_weigh": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "[enter] 是否启用 0.5s 静止自动称重补偿重物。",
-                },
-                "keep_gripper_locked": {
-                    "type": "boolean",
-                    "description": "[enter] 是否保持夹爪夹紧防掉重物（夹持物体或带负载时默认 true）。",
-                },
-                "kp": {"type": "number", "description": "[enter] 可选柔顺刚度 kp。"},
-                "kd": {"type": "number", "description": "[enter] 可选柔顺阻尼 kd。"},
-            },
-            "required": ["action"],
-        }
-        drag_def = ToolDefinition(
-            name="drag_mode",
-            description=(
-                "控制机械臂进入、暂停、恢复或退出自由拖拽/零重力模式（MIT 重力补偿），"
-                "无超时时间限制且不录制技能。当用户只想手动拖动/摆姿或开启零重力模式（而非录制示教技能）时调用。"
-            ),
-            parameters_json_schema=drag_schema,
-        )
-        return {
-            "teach_control": ToolsetTool(
-                toolset=self,
-                tool_def=tool_def,
-                max_retries=0,
-                args_validator=_PASSTHROUGH_VALIDATOR,
-            ),
-            "drag_mode": ToolsetTool(
-                toolset=self,
-                tool_def=drag_def,
-                max_retries=0,
-                args_validator=_PASSTHROUGH_VALIDATOR,
-            ),
-        }
-
-    async def call_tool(
-        self,
-        name: str,
-        tool_args: dict[str, Any],
-        ctx: RunContext[Any],
-        tool: ToolsetTool[Any],
-    ) -> Any:
-        payload = dict(tool_args or {})
-        if name == "drag_mode":
-            res = await self._gateway.invoke_drag_mode_action(payload, session_id=self._session_id)
-            self._tracker["drag_mode_action"] = str(payload.get("action") or "status")
-            self._tracker["drag_mode_result"] = res
-            return res
-        res = await self._gateway.invoke_teaching_action(payload, session_id=self._session_id)
-        self._tracker["teaching_action"] = str(payload.get("action") or "status")
-        self._tracker["teaching_result"] = res
-        return res

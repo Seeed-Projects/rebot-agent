@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from rebot_agent.core.config import AppConfig
 
 BUNDLED_TRACKING_ASSETS_DIR = (
-    Path(__file__).resolve().parents[1] / "skills" / "builtin" / "tracking" / "assets"
+    Path(__file__).resolve().parent / "tracking" / "assets"
 )
 
 
