@@ -442,6 +442,13 @@ class MujocoSimEngine:
         self._gripper_max_torque_nm = 0.90
         self._torque_enabled = True
         self._gravity_comp_active = False
+        self._gc_payload_kg = 0.0
+        self._gc_gripper_compliant = False
+        self._gc_drag_target: np.ndarray | None = None
+        self._gc_drag_until = 0.0
+        self._drag_kp = np.array([28.0, 34.0, 28.0, 12.0, 10.0, 8.0], dtype=np.float64)
+        self._drag_kd = np.array([4.5, 5.5, 4.5, 1.8, 1.5, 1.2], dtype=np.float64)
+        self._gc_damping = np.array([0.55, 0.70, 0.55, 0.25, 0.20, 0.15], dtype=np.float64)
         self._estop_active = False
         self._estop_reason = ""
         self._soft_stop_requested = False
@@ -565,9 +572,17 @@ class MujocoSimEngine:
                 self._gravity_comp_active = False
         return {"ok": True, "torque_enabled": self._torque_enabled}
 
-    def set_gravity_comp(self, active: bool) -> dict[str, Any]:
+    def set_gravity_comp(
+        self,
+        active: bool,
+        *,
+        payload_kg: float | None = None,
+        keep_gripper_locked: bool | None = None,
+    ) -> dict[str, Any]:
         with self._cmd_lock:
             self._gravity_comp_active = bool(active)
+            self._gc_drag_target = None
+            self._gc_drag_until = 0.0
             if not active:
                 snap = self.get_state_snapshot()
                 cur_q = np.asarray(snap.get("qpos") or self._home_q, dtype=np.float64)
@@ -575,7 +590,64 @@ class MujocoSimEngine:
                 self._q_cmd = cur_q.copy()
                 self._qd_cmd = np.zeros(6, dtype=np.float64)
                 self._qd_ff = np.zeros(6, dtype=np.float64)
-        return {"ok": True, "gravity_comp_active": self._gravity_comp_active}
+                self._gc_gripper_compliant = False
+                if payload_kg is not None:
+                    self._gc_payload_kg = max(0.0, min(1.20, float(payload_kg)))
+                else:
+                    self._gc_payload_kg = 0.0
+            else:
+                if payload_kg is not None:
+                    self._gc_payload_kg = max(0.0, min(1.20, float(payload_kg)))
+                if keep_gripper_locked is not None:
+                    self._gc_gripper_compliant = not bool(keep_gripper_locked)
+                else:
+                    self._gc_gripper_compliant = True
+            self._state_seq += 1
+            seq = self._state_seq
+            gc_now = self._gravity_comp_active
+            gc_payload = self._gc_payload_kg
+            gc_grip = self._gc_gripper_compliant
+        with self._state_lock:
+            self._snapshot["gravity_comp_active"] = gc_now
+            self._snapshot["gc_payload_kg"] = round(gc_payload, 4)
+            self._snapshot["gripper_compliant"] = gc_grip
+            self._snapshot["state_seq"] = seq
+        return {
+            "ok": True,
+            "gravity_comp_active": gc_now,
+            "payload_kg": round(gc_payload, 4),
+            "gripper_compliant": gc_grip,
+            "state_seq": seq,
+        }
+
+    def apply_drag_target(
+        self,
+        *,
+        joints_rad: list[float] | None = None,
+        gripper_open_ratio: float | None = None,
+    ) -> dict[str, Any]:
+        """Compliant virtual hand-drag target (ONLY permitted while gravity_comp_active is True)."""
+        with self._cmd_lock:
+            if self._estop_active:
+                return {"ok": False, "message": "MuJoCo 处于急停状态，拒绝拖拽操作。"}
+            if not self._gravity_comp_active:
+                return {
+                    "ok": False,
+                    "message": "当前未处于重力补偿/示教拖拽模式；请先开启自由拖拽或示教模式。",
+                }
+            if joints_rad is not None and len(joints_rad) >= 6:
+                q = np.clip(np.asarray(joints_rad[:6], dtype=np.float64), self._arm_jmin, self._arm_jmax)
+                self._gc_drag_target = q
+                self._gc_drag_until = time.monotonic() + 0.55
+            if gripper_open_ratio is not None:
+                self._gripper_target_ratio = max(0.0, min(1.0, float(gripper_open_ratio)))
+        return {"ok": True}
+
+    def release_drag_target(self) -> dict[str, Any]:
+        with self._cmd_lock:
+            self._gc_drag_target = None
+            self._gc_drag_until = 0.0
+        return {"ok": True}
 
     def request_stop(self, *, mode: str = "soft", reason: str = "") -> dict[str, Any]:
         ts = time.monotonic()
@@ -762,10 +834,14 @@ class MujocoSimEngine:
             self._estop_reason = ""
             self._soft_stop_requested = False
             self._gravity_comp_active = False
+            self._gc_payload_kg = 0.0
+            self._gc_gripper_compliant = False
+            self._gc_drag_target = None
+            self._gc_drag_until = 0.0
             self._torque_enabled = True
             self._reset_requested = False
 
-    def _step_physics_on_sim_thread(self, n_substeps: int = 1) -> None:
+    def _step_physics_on_sim_thread(self, n_substeps: int = 1, viewer_handle: Any = None) -> None:
         dt = float(self._model.opt.timestep)
         with self._cmd_lock:
             if self._reset_requested:
@@ -779,6 +855,8 @@ class MujocoSimEngine:
             g_max_torque = self._gripper_max_torque_nm
             torque_enabled = self._torque_enabled
             gc_active = self._gravity_comp_active
+            gc_drag_target = self._gc_drag_target.copy() if self._gc_drag_target is not None else None
+            gc_drag_until = self._gc_drag_until
             estop = self._estop_active
 
         # Scale gripper force limit from configured motor torque ceiling (0.15..2.20 Nm -> 6..40 N)
@@ -786,6 +864,8 @@ class MujocoSimEngine:
         # 15 ms first-order LPF matches real DM CAN motor current-loop filtering while preserving
         # >95% step response within 45 ms (faster than SafetySupervisor's 50 ms 3-tick debounce).
         alpha_tau = dt / (0.015 + dt)
+        now_mono = time.monotonic()
+        drag_ctrl_cap = np.array([14.0, 14.0, 14.0, 4.8, 4.8, 4.8], dtype=np.float64)
 
         for _ in range(max(1, n_substeps)):
             q_cur = np.array([float(self._data.qpos[a]) for a in self._arm_qpos_adr], dtype=np.float64)
@@ -804,7 +884,16 @@ class MujocoSimEngine:
             elif gc_active:
                 self._q_cmd = q_cur.copy()
                 self._qd_cmd = np.zeros(6, dtype=np.float64)
-                tau_arm = np.clip(bias - 0.35 * qd_cur, self._arm_ctrl_lo, self._arm_ctrl_hi)
+                if gc_drag_target is not None and now_mono <= gc_drag_until:
+                    # Compliant virtual hand-drag spring (gentle & force-bounded, respects physics/limits)
+                    drag_delta = np.clip(gc_drag_target - q_cur, -0.35, 0.35)
+                    tau_arm = bias + self._drag_kp * drag_delta - self._drag_kd * qd_cur
+                    tau_arm = np.clip(tau_arm, -drag_ctrl_cap, drag_ctrl_cap)
+                else:
+                    # Pure zero-gravity float with light smooth damping (for 3D viewer Ctrl+drag)
+                    tau_arm = np.clip(
+                        bias - self._gc_damping * qd_cur, self._arm_ctrl_lo, self._arm_ctrl_hi
+                    )
             else:
                 # C1 velocity + acceleration bounded reference tracker (eliminates 40Hz/30Hz
                 # derivative-kick spikes while anti-windup lead clamp preserves real collision detection).
@@ -844,6 +933,11 @@ class MujocoSimEngine:
                     vel_m = float(self._data.qvel[self._finger_dof_adr[i]])
                     f_cmd = self._gripper_kp * (tgt_m - cur_m) - self._gripper_kd * vel_m
                     self._data.ctrl[act_id] = float(np.clip(f_cmd, -g_force_lim, g_force_lim))
+
+            # Apply native 3D viewer mouse perturbation force (double-click body + Ctrl+right/left drag)
+            self._data.xfrc_applied[:] = 0.0
+            if viewer_handle is not None:
+                self._mj.mjv_applyPerturbForce(self._model, self._data, viewer_handle.perturb)
 
             self._mj.mj_step(self._model, self._data)
             qfrc_raw = np.array([float(self._data.qfrc_actuator[a]) for a in self._arm_dof_adr], dtype=np.float64)
@@ -910,6 +1004,8 @@ class MujocoSimEngine:
             estop_reason = self._estop_reason
             torque_enabled = self._torque_enabled
             gc_active = self._gravity_comp_active
+            gc_payload_kg = self._gc_payload_kg
+            gc_gripper_compliant = self._gc_gripper_compliant
             soft_stop = self._soft_stop_requested
             g_max_torque = self._gripper_max_torque_nm
             state_seq = self._state_seq
@@ -968,6 +1064,12 @@ class MujocoSimEngine:
             "estop_reason": estop_reason,
             "torque_enabled": torque_enabled,
             "gravity_comp_active": gc_active,
+            "gc_payload_kg": round(gc_payload_kg, 4),
+            "gripper_compliant": gc_gripper_compliant,
+            "joint_limits": {
+                "min_rad": [round(float(v), 4) for v in self._arm_jmin],
+                "max_rad": [round(float(v), 4) for v in self._arm_jmax],
+            },
         }
         with self._state_lock:
             self._snapshot = snap
@@ -1053,7 +1155,11 @@ class MujocoSimEngine:
                     self._stop_event.set()
                     break
 
-                self._step_physics_on_sim_thread(n_substeps=substeps)
+                if viewer_handle is not None:
+                    with viewer_handle.lock():
+                        self._step_physics_on_sim_thread(n_substeps=substeps, viewer_handle=viewer_handle)
+                else:
+                    self._step_physics_on_sim_thread(n_substeps=substeps)
                 self._publish_snapshot()
                 self._service_renders_on_sim_thread()
 
@@ -1112,15 +1218,27 @@ _DASHBOARD_HTML = """<!doctype html>
   button:hover { background:#334155; }
   .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap:12px; padding:14px 20px; }
   .card { background:#111827; border:1px solid #1e293b; border-radius:10px; overflow:hidden; }
-  .card h2 { margin:0; padding:8px 12px; font-size:13px; background:#0f172a; border-bottom:1px solid #1e293b; color:#94a3b8; }
+  .card h2 { margin:0; padding:8px 12px; font-size:13px; background:#0f172a; border-bottom:1px solid #1e293b; color:#94a3b8; display:flex; justify-content:space-between; align-items:center; }
   .card img { width:100%; display:block; background:#020617; }
-  pre { margin:0; padding:12px; font-size:12px; color:#cbd5e1; overflow:auto; max-height:280px; }
+  pre { margin:0; padding:12px; font-size:12px; color:#cbd5e1; overflow:auto; max-height:310px; }
+  .drag-body { padding:12px 14px; font-size:12px; }
+  .tip { background:#0f172a; border:1px solid #1e293b; border-radius:8px; padding:8px 10px; margin-bottom:10px; color:#94a3b8; line-height:1.5; }
+  .tip b { color:#e2e8f0; }
+  .pill { padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; }
+  .pill-on { background:#064e3b; color:#6ee7b7; border:1px solid #10b981; }
+  .pill-off { background:#1e293b; color:#94a3b8; border:1px solid #334155; }
+  .row { display:grid; grid-template-columns: 44px 1fr 94px; align-items:center; gap:8px; margin:7px 0; }
+  .row label { color:#cbd5e1; font-weight:600; }
+  .row input[type=range] { width:100%; accent-color:#38bdf8; }
+  .row input[type=range]:disabled { opacity:0.4; cursor:not-allowed; }
+  .row span { font-family:ui-monospace, monospace; font-size:11.5px; color:#94a3b8; text-align:right; }
 </style>
 </head>
 <body>
 <header>
   <h1>Seeed reBot Arm B601-DM · MuJoCo 独立仿真器</h1>
   <div class="btns">
+    <button id="btn-gc" onclick="toggleGc()">切换重力补偿拖拽</button>
     <button onclick="fetch('/api/sim/command/reset',{method:'POST'})">重置桌面场景</button>
     <button onclick="fetch('/api/sim/command/clear_estop',{method:'POST'})">清除急停</button>
   </div>
@@ -1131,16 +1249,118 @@ _DASHBOARD_HTML = """<!doctype html>
   <div class="card"><h2>俯视桌面视角 (overhead_rgb)</h2><img src="/api/sim/camera/stream?camera=overhead_rgb&width=640&height=420&fps=15"/></div>
 </div>
 <div class="grid">
+  <div class="card">
+    <h2>示教 / 自由拖拽虚拟操控台 <span id="gc-badge" class="pill pill-off">位置锁稳中</span></h2>
+    <div class="drag-body">
+      <div class="tip">
+        <b>方式 A（原生 3D 窗口物理手拖）</b>：进入自由拖拽或示教录制后，在 3D 窗<b>双击</b>夹爪或连杆，按住 <b>Ctrl + 右键</b>平移拖拽 / <b>Ctrl + 左键</b>旋转拖拽。<br/>
+        <b>方式 B（本页面虚拟滑块，支持 --headless）</b>：在重力补偿拖拽态下直接拖动下方滑块，即可柔顺带动机械臂并被 <code>teach_skill</code> 25Hz 录制或 <code>landmark_manage</code> 采点。
+      </div>
+      <div id="sliders"></div>
+      <div class="row">
+        <label>夹爪</label>
+        <input id="sl-grip" type="range" min="0" max="1" step="0.02" value="1" disabled oninput="onGripInput(this.value)"/>
+        <span id="val-grip">100%</span>
+      </div>
+    </div>
+  </div>
   <div class="card"><h2>实时关节与夹爪物理遥测</h2><pre id="telemetry">Loading...</pre></div>
 </div>
 <script>
+const J_MIN = [-2.80, -3.14, -3.14, -1.87, -1.57, -3.14];
+const J_MAX = [ 2.80,  0.00,  0.00,  1.57,  1.57,  3.14];
+let curQ = [0, -0.45, -0.55, 0.2, 0, 0];
+let gcActive = false;
+let dragging = false;
+let lastSend = 0;
+
+function initSliders() {
+  const wrap = document.getElementById('sliders');
+  wrap.innerHTML = '';
+  for (let i = 0; i < 6; i++) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.innerHTML = `<label>J${i+1}</label><input id="sl-j${i}" type="range" min="${J_MIN[i]}" max="${J_MAX[i]}" step="0.01" value="${curQ[i]}" disabled /><span id="val-j${i}">0.0°</span>`;
+    wrap.appendChild(row);
+    const inp = row.querySelector('input');
+    inp.addEventListener('pointerdown', () => { dragging = true; });
+    inp.addEventListener('input', () => {
+      curQ[i] = parseFloat(inp.value);
+      updateLabel(i, curQ[i]);
+      sendDrag(false);
+    });
+    const finish = () => { dragging = false; sendDrag(true); fetch('/api/sim/command/drag_release', {method:'POST'}).catch(()=>{}); };
+    inp.addEventListener('pointerup', finish);
+    inp.addEventListener('change', finish);
+  }
+}
+function updateLabel(i, rad) {
+  const el = document.getElementById('val-j' + i);
+  if (el) el.textContent = `${(rad * 180 / Math.PI).toFixed(1)}° (${rad.toFixed(2)})`;
+}
+function sendDrag(force) {
+  if (!gcActive) return;
+  const now = performance.now();
+  if (!force && now - lastSend < 30) return;
+  lastSend = now;
+  fetch('/api/sim/command/drag', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({joints_rad: curQ})
+  }).catch(() => {});
+}
+function onGripInput(val) {
+  const r = parseFloat(val);
+  document.getElementById('val-grip').textContent = `${Math.round(r * 100)}%`;
+  if (!gcActive) return;
+  fetch('/api/sim/command/drag', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({gripper_open_ratio: r})
+  }).catch(() => {});
+}
+async function toggleGc() {
+  await fetch('/api/sim/command/gravity_comp', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({active: !gcActive})
+  });
+  poll();
+}
+initSliders();
 async function poll() {
   try {
     const r = await fetch('/api/sim/state');
     const d = await r.json();
+    gcActive = Boolean(d.gravity_comp_active);
+    const badge = document.getElementById('gc-badge');
+    badge.textContent = gcActive ? '重力补偿拖拽中（可拖动）' : '位置锁稳中';
+    badge.className = 'pill ' + (gcActive ? 'pill-on' : 'pill-off');
+    if (Array.isArray(d.qpos) && d.qpos.length >= 6) {
+      for (let i = 0; i < 6; i++) {
+        const inp = document.getElementById('sl-j' + i);
+        if (inp) {
+          inp.disabled = !gcActive;
+          if (!dragging) {
+            curQ[i] = d.qpos[i];
+            inp.value = d.qpos[i];
+            updateLabel(i, d.qpos[i]);
+          }
+        }
+      }
+    }
+    const gInp = document.getElementById('sl-grip');
+    if (gInp && d.gripper) {
+      gInp.disabled = !gcActive;
+      if (!dragging) {
+        gInp.value = d.gripper.open_ratio;
+        document.getElementById('val-grip').textContent = `${Math.round(d.gripper.open_ratio * 100)}%`;
+      }
+    }
     document.getElementById('telemetry').textContent = JSON.stringify({
       sim_time: d.sim_time,
       estop_active: d.estop_active,
+      gravity_comp_active: d.gravity_comp_active,
       is_moving: d.is_moving,
       qpos_rad: d.qpos,
       qvel_rad_s: d.qvel,
@@ -1151,7 +1371,7 @@ async function poll() {
     }, null, 2);
   } catch (e) {}
 }
-setInterval(poll, 350);
+setInterval(poll, 250);
 poll();
 </script>
 </body>
@@ -1318,8 +1538,24 @@ class MujocoSimHttpServer:
                     return
 
                 if path == "/api/sim/command/gravity_comp":
-                    res = engine.set_gravity_comp(bool(body.get("active", False)))
+                    res = engine.set_gravity_comp(
+                        bool(body.get("active", False)),
+                        payload_kg=body.get("payload_kg"),
+                        keep_gripper_locked=body.get("keep_gripper_locked"),
+                    )
                     self._send_json(res)
+                    return
+
+                if path == "/api/sim/command/drag":
+                    res = engine.apply_drag_target(
+                        joints_rad=body.get("joints_rad"),
+                        gripper_open_ratio=body.get("gripper_open_ratio"),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/sim/command/drag_release":
+                    self._send_json(engine.release_drag_target())
                     return
 
                 if path == "/api/sim/command/stop":

@@ -351,3 +351,117 @@ def test_mujoco_isolated_egl_render_subprocess_and_v2_bracket_mesh() -> None:
                 assert len(resp.content) > 4000
     finally:
         srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_mujoco_kinesthetic_drag_mode_and_teach_skill_replay(tmp_path: Path) -> None:
+    """Verify free drag_mode (enter/drag/pause/resume/payload/exit) & teach_skill + replay in MuJoCo."""
+    pytest.importorskip("mujoco")
+    import asyncio
+
+    import httpx
+
+    from rebot_agent.sim.mujoco_server import MujocoSimEngine, MujocoSimHttpServer
+
+    engine = MujocoSimEngine(
+        model_variant="b601_dm",
+        xml_path=REPO_ROOT / "assets/mujoco/b601_dm_desk.xml",
+        root_dir=REPO_ROOT,
+    )
+    server = MujocoSimHttpServer(engine, host="127.0.0.1", port=0)
+    sim_url = server.start_background()
+
+    cfg = load_config("configs/sim_mujoco_b601_dm.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "mj_drag.db")
+    cfg.skills.installed_dir = str(tmp_path / "data" / "installed")
+    cfg.teaching.park_before_teach = False
+    cfg.hardware.transport["sim_server_url"] = sim_url
+
+    rt = RobotRuntime(config=cfg, root_dir=REPO_ROOT)
+    try:
+        await rt.start()
+        with httpx.Client(base_url=sim_url, timeout=5.0) as sim_http:
+            # 1. Virtual drag is strictly rejected while NOT in gravity-comp mode
+            rej = sim_http.post("/api/sim/command/drag", json={"joints_rad": [0.2, -0.5, -0.6, 0.2, 0.0, 0.0]}).json()
+            assert rej["ok"] is False
+
+            # 2. Enter unlimited free drag mode
+            ent = await rt.call_tool("drag_mode", {"action": "enter", "park_first": False})
+            assert ent.ok is True, ent.message
+            assert rt.robot.is_gravity_comp_active is True
+            assert rt.safety.is_teach_mode is True
+
+            # Autonomous motion MUST stay blocked while dragging
+            blocked = await rt.call_tool("arm_control", {"action": "home", "wait": True})
+            assert blocked.ok is False
+
+            # Drag via compliant virtual spring moves joints physically & updates telemetry
+            drag_q = [0.35, -0.65, -0.95, 0.35, 0.0, 0.0]
+            for _ in range(8):
+                ok_d = sim_http.post("/api/sim/command/drag", json={"joints_rad": drag_q, "gripper_open_ratio": 0.4}).json()
+                assert ok_d["ok"] is True
+                await asyncio.sleep(0.08)
+            sim_http.post("/api/sim/command/drag_release", json={})
+            await asyncio.sleep(0.15)
+            q_dragged = rt.robot.read_arm_state().joint_positions_rad
+            assert abs(q_dragged[0] - 0.35) < 0.12
+            assert abs(q_dragged[2] - (-0.95)) < 0.15
+
+            # Pause locks posture & blocks drag; resume re-enables drag; payload/weigh/release/exit succeed
+            p_res = await rt.call_tool("drag_mode", {"action": "pause"})
+            assert p_res.ok is True and rt.robot.is_gravity_comp_active is False
+            rej_paused = sim_http.post("/api/sim/command/drag", json={"joints_rad": [0.0, -0.5, -0.5, 0.2, 0.0, 0.0]}).json()
+            assert rej_paused["ok"] is False
+
+            r_res = await rt.call_tool("drag_mode", {"action": "resume"})
+            assert r_res.ok is True and rt.robot.is_gravity_comp_active is True
+            sp_res = await rt.call_tool("drag_mode", {"action": "set_payload", "payload_kg": 0.4})
+            assert sp_res.ok is True and rt.robot.gravity_comp_payload_kg > 0.0
+            wp_res = await rt.call_tool("drag_mode", {"action": "weigh_payload"})
+            assert wp_res.ok is True
+            rg_res = await rt.call_tool("drag_mode", {"action": "release_gripper"})
+            assert rg_res.ok is True and rt.robot.gravity_comp_payload_kg == 0.0
+            ex_res = await rt.call_tool("drag_mode", {"action": "exit"})
+            assert ex_res.ok is True and rt.robot.is_gravity_comp_active is False
+            assert rt.safety.state == SafetyState.SAFE_IDLE
+
+            # 3. Full teach_skill drag recording -> compile -> replay_learned_skill on live MuJoCo arm
+            st_res = await rt.call_tool(
+                "teach_skill",
+                {"action": "start", "skill_name": "mj-wave-demo", "goal": "MuJoCo 拖拽招手示教"},
+            )
+            assert st_res.ok is True, st_res.message
+            assert rt.robot.is_gravity_comp_active is True
+
+            waypoints = [
+                [0.25, -0.55, -0.80, 0.25, 0.0, 0.0],
+                [-0.25, -0.55, -0.80, 0.25, 0.0, 0.0],
+                [0.0, -0.45, -0.55, 0.20, 0.0, 0.0],
+            ]
+            for wp in waypoints:
+                for _ in range(5):
+                    sim_http.post("/api/sim/command/drag", json={"joints_rad": wp})
+                    await asyncio.sleep(0.08)
+            sim_http.post("/api/sim/command/drag_release", json={})
+
+            fin_res = await rt.call_tool("teach_skill", {"action": "finish"})
+            assert fin_res.ok is True, fin_res.message
+            assert rt.robot.is_gravity_comp_active is False
+            assert rt.safety.state == SafetyState.SAFE_IDLE
+
+            # Replay the compiled MuJoCo learned skill cleanly!
+            rep_res = await rt.call_tool(
+                "replay_learned_skill",
+                {"skill_name": "mj-wave-demo", "speed_scale": 0.9, "wait": True},
+            )
+            assert rep_res.ok is True, rep_res.message
+            # Wait briefly for final deceleration tick to settle SAFE_ACTIVE -> SAFE_IDLE
+            for _ in range(25):
+                if rt.safety.state == SafetyState.SAFE_IDLE:
+                    break
+                await asyncio.sleep(0.05)
+            assert rt.safety.state == SafetyState.SAFE_IDLE
+    finally:
+        await rt.stop()
+        server.stop()

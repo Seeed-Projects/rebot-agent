@@ -62,6 +62,8 @@ class MujocoB601Adapter(RobotAdapter):
         self._min_state_seq = 0
         self._torque_enabled = True
         self._gravity_comp_active = False
+        self._gc_payload_kg = 0.0
+        self._gripper_compliant = False
         self._connect_error: str | None = None
 
         self._peripherals: list[PeripheralConfig] = [
@@ -127,6 +129,16 @@ class MujocoB601Adapter(RobotAdapter):
     def is_gravity_comp_active(self) -> bool:
         with self._lock:
             return self._gravity_comp_active
+
+    @property
+    def is_gripper_compliant(self) -> bool:
+        with self._lock:
+            return self._gripper_compliant
+
+    @property
+    def gravity_comp_payload_kg(self) -> float:
+        with self._lock:
+            return self._gc_payload_kg
 
     def _transport(self) -> dict[str, Any]:
         return dict(self._config.hardware.transport or {})
@@ -260,9 +272,13 @@ class MujocoB601Adapter(RobotAdapter):
             if payload_seq >= self._min_state_seq:
                 self._estop_latched = bool(data.get("estop_active", False))
                 self._hw_estop_active = bool(data.get("hw_estop_active", False))
+                self._gravity_comp_active = bool(data.get("gravity_comp_active", False))
+                if "gc_payload_kg" in data:
+                    self._gc_payload_kg = float(data.get("gc_payload_kg") or 0.0)
+                if "gripper_compliant" in data:
+                    self._gripper_compliant = bool(data.get("gripper_compliant", False))
                 self._min_state_seq = payload_seq
             self._torque_enabled = bool(data.get("torque_enabled", True))
-            self._gravity_comp_active = bool(data.get("gravity_comp_active", False))
             self._last_state_mono = now
 
     def _poll_loop(self) -> None:
@@ -837,23 +853,163 @@ class MujocoB601Adapter(RobotAdapter):
             "message": "MuJoCo 电机力矩已切换。" if res.get("ok") else str(res.get("message", "操作失败")),
         }
 
-    def enter_gravity_compensation(self, **kwargs: Any) -> dict[str, Any]:
-        _ = kwargs
-        res = self._post("/api/sim/command/gravity_comp", {"active": True})
+    def enter_gravity_compensation(
+        self,
+        *,
+        kp: float | None = None,
+        kd: float | None = None,
+        tau_scale: list[float] | None = None,
+        transition_duration: float | None = None,
+        park_first: bool = True,
+        payload_kg: float = 0.0,
+        keep_gripper_locked: bool = False,
+    ) -> dict[str, Any]:
+        _ = (kp, kd, tau_scale, transition_duration, park_first)
+        eff_payload = max(0.0, min(1.20, float(payload_kg or 0.0)))
+        res = self._post(
+            "/api/sim/command/gravity_comp",
+            {
+                "active": True,
+                "payload_kg": eff_payload,
+                "keep_gripper_locked": bool(keep_gripper_locked),
+            },
+        )
         ok = bool(res.get("ok"))
+        seq = int(res.get("state_seq", 0)) if isinstance(res, dict) else 0
         if ok:
             with self._lock:
                 self._gravity_comp_active = True
+                self._gc_payload_kg = eff_payload
+                self._gripper_compliant = not bool(keep_gripper_locked)
+                if seq > self._min_state_seq:
+                    self._min_state_seq = seq
         return {
             "ok": ok,
             "gravity_comp_active": ok,
-            "message": "MuJoCo 已切入重力补偿示教模式。" if ok else str(res.get("message", "切换失败")),
+            "payload_kg": eff_payload,
+            "gripper_compliant": (not bool(keep_gripper_locked)) if ok else False,
+            "message": (
+                "MuJoCo 已切入重力补偿示教模式（可在 3D 窗口双击连杆 + Ctrl+右键拖拽，或在 :8765 监控页拖动滑块）。"
+                if ok
+                else str(res.get("message", "切换失败"))
+            ),
+        }
+
+    def pause_gravity_compensation(self) -> dict[str, Any]:
+        with self._lock:
+            payload_now = self._gc_payload_kg
+        res = self._post(
+            "/api/sim/command/gravity_comp",
+            {"active": False, "payload_kg": payload_now},
+        )
+        ok = bool(res.get("ok"))
+        seq = int(res.get("state_seq", 0)) if isinstance(res, dict) else 0
+        if ok:
+            with self._lock:
+                self._gravity_comp_active = False
+                self._gripper_compliant = False
+                if seq > self._min_state_seq:
+                    self._min_state_seq = seq
+        return {
+            "ok": ok,
+            "gravity_comp_active": False,
+            "message": "MuJoCo 已原地锁稳当前姿态（暂停拖拽）。" if ok else str(res.get("message", "暂停失败")),
+        }
+
+    def resume_gravity_compensation(self) -> dict[str, Any]:
+        with self._lock:
+            payload_now = self._gc_payload_kg
+            keep_locked = not self._gripper_compliant
+        return self.enter_gravity_compensation(
+            payload_kg=payload_now,
+            keep_gripper_locked=keep_locked,
+            park_first=False,
+        )
+
+    def set_gravity_comp_payload(
+        self,
+        payload_kg: float,
+        *,
+        ramp_duration: float = 0.40,
+        apply_safety_scale: bool = True,
+    ) -> dict[str, Any]:
+        _ = ramp_duration
+        raw = float(payload_kg)
+        if not math.isfinite(raw) or raw < 0.0 or raw > 1.20:
+            return {"ok": False, "payload_kg": self._gc_payload_kg, "message": "payload_kg 必须在 0.0~1.20 kg 之间。"}
+        eff = round(raw * 0.85, 4) if (apply_safety_scale and raw > 0.0) else round(raw, 4)
+        with self._lock:
+            gc_active = self._gravity_comp_active
+            keep_locked = not self._gripper_compliant
+        res = self._post(
+            "/api/sim/command/gravity_comp",
+            {"active": gc_active, "payload_kg": eff, "keep_gripper_locked": keep_locked},
+        )
+        ok = bool(res.get("ok"))
+        seq = int(res.get("state_seq", 0)) if isinstance(res, dict) else 0
+        if ok:
+            with self._lock:
+                self._gc_payload_kg = eff
+                if seq > self._min_state_seq:
+                    self._min_state_seq = seq
+        return {
+            "ok": ok,
+            "payload_kg": eff,
+            "message": f"MuJoCo 末端负载补偿已更新为 {eff:.2f} kg。" if ok else str(res.get("message", "更新失败")),
+        }
+
+    def estimate_payload_kg(
+        self,
+        *,
+        sample_duration_sec: float = 0.45,
+        apply_compensation: bool = True,
+        resume_after: bool = True,
+    ) -> dict[str, Any]:
+        _ = sample_duration_sec
+        with self._lock:
+            held_id = self._gripper_state.get("held_object_hint")
+            objs = list(self._objects)
+        est_kg = 0.0
+        if held_id:
+            for item in objs:
+                if item.get("object_id") == held_id:
+                    est_kg = float(item.get("mass_kg") or 0.0)
+                    break
+        applied_kg = round(est_kg * 0.85, 4) if est_kg >= 0.02 else 0.0
+        if apply_compensation:
+            self.set_gravity_comp_payload(applied_kg, apply_safety_scale=False)
+            if resume_after and not self._gravity_comp_active:
+                self.resume_gravity_compensation()
+        return {
+            "ok": True,
+            "estimated_payload_kg": round(est_kg, 4),
+            "applied_payload_kg": applied_kg,
+            "message": f"MuJoCo 仿真称重完成：估测负载 {est_kg:.3f} kg，保守补偿 {applied_kg:.3f} kg。",
+        }
+
+    def release_gripper_compliant(self) -> dict[str, Any]:
+        with self._lock:
+            gc_active = self._gravity_comp_active
+        self._post("/api/sim/command/gravity_comp", {"active": gc_active, "payload_kg": 0.0, "keep_gripper_locked": False})
+        with self._lock:
+            self._gc_payload_kg = 0.0
+            self._gripper_compliant = True
+        return {
+            "ok": True,
+            "gripper_compliant": True,
+            "payload_kg": 0.0,
+            "message": "MuJoCo 夹爪已释放为可手掰柔顺态，负载补偿已清零。",
         }
 
     def exit_gravity_compensation(self) -> dict[str, Any]:
-        res = self._post("/api/sim/command/gravity_comp", {"active": False})
+        res = self._post("/api/sim/command/gravity_comp", {"active": False, "payload_kg": 0.0})
+        seq = int(res.get("state_seq", 0)) if isinstance(res, dict) else 0
         with self._lock:
             self._gravity_comp_active = False
+            self._gc_payload_kg = 0.0
+            self._gripper_compliant = False
+            if seq > self._min_state_seq:
+                self._min_state_seq = seq
         return {
             "ok": bool(res.get("ok")),
             "gravity_comp_active": False,
