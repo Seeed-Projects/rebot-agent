@@ -68,6 +68,8 @@ class CalibrationTransform(BaseModel):
     hand_eye_matrix_4x4: list[list[float]] | None = None
     calibration_source: str = "config"  # charuco_calibrated | nominal_cad | config
     intrinsics_k: list[list[float]] | None = None
+    joint_zero_offsets_rad: list[float] = Field(default_factory=list)
+    tcp_offset_xyz_rpy: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 
     def hand_eye_matrix(self) -> np.ndarray:
         """Return 4x4 rigid transform (`T_ee_cam` for eye_in_hand, `T_base_cam` for eye_to_hand)."""
@@ -92,9 +94,22 @@ class CalibrationTransform(BaseModel):
                 raise ValueError(
                     "eye_in_hand calibration requires synchronized arm end-effector pose `ee_pose`."
                 )
-            t_be = np.eye(4, dtype=np.float64)
-            t_be[:3, :3] = _rpy_to_rotmat(ee_pose.roll, ee_pose.pitch, ee_pose.yaw)
-            t_be[:3, 3] = [ee_pose.x, ee_pose.y, ee_pose.z]
+            t_bt = np.eye(4, dtype=np.float64)
+            t_bt[:3, :3] = _rpy_to_rotmat(ee_pose.roll, ee_pose.pitch, ee_pose.yaw)
+            t_bt[:3, 3] = [ee_pose.x, ee_pose.y, ee_pose.z]
+            # If a non-zero TCP offset is active on the arm (`T_base_tcp = T_base_ee @ T_ee_tcp`),
+            # strip `T_ee_tcp` so wrist-mounted `T_ee_cam` stays invariant across finger-pad/tool swaps.
+            off = self.tcp_offset_xyz_rpy or [0.0] * 6
+            if len(off) >= 6 and any(abs(float(v)) > 1e-9 for v in off[:6]):
+                r_et = _rpy_to_rotmat(float(off[3]), float(off[4]), float(off[5]))
+                p_et = np.array([float(off[0]), float(off[1]), float(off[2])], dtype=np.float64)
+                r_be = t_bt[:3, :3] @ r_et.T
+                p_be = t_bt[:3, 3] - r_be @ p_et
+                t_be = np.eye(4, dtype=np.float64)
+                t_be[:3, :3] = r_be
+                t_be[:3, 3] = p_be
+            else:
+                t_be = t_bt
             return t_be @ t_he
         return t_he
 

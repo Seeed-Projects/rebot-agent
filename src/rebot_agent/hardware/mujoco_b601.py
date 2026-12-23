@@ -29,7 +29,11 @@ from rebot_agent.hardware.base import (
     DEFAULT_PARK_JOINTS_RAD,
     MotionResult,
     RobotAdapter,
+    compose_tcp_pose,
+    normalize_joint_zero_offsets,
+    normalize_tcp_offset,
     resolve_gripper_torque_limit_nm,
+    strip_tcp_pose,
 )
 from rebot_agent.hardware.kinematics import B601Kinematics, minimum_jerk_points
 from rebot_agent.world.models import (
@@ -105,6 +109,13 @@ class MujocoB601Adapter(RobotAdapter):
 
         self._kin: B601Kinematics | None = None
         self._init_kinematics()
+        self._dof = int(self._config.hardware.arm_limits.dof)
+        self._joint_zero_offsets_rad: list[float] = normalize_joint_zero_offsets(
+            self._config.calibration.joint_zero_offsets_rad, dof=self._dof
+        )
+        self._tcp_offset_xyz_rpy: list[float] = normalize_tcp_offset(
+            self._config.calibration.tcp_offset_xyz_rpy
+        )
 
     # --- Properties & Config ---
 
@@ -395,34 +406,113 @@ class MujocoB601Adapter(RobotAdapter):
 
     # --- Telemetry Reads ---
 
+    def forward_kinematics(self, joints_rad: list[float]) -> Pose3D | None:
+        if self._kin is None:
+            return None
+        try:
+            xyz, rpy = self._kin.fk([float(v) for v in joints_rad[: self._dof]])
+            return Pose3D(
+                x=float(xyz[0]),
+                y=float(xyz[1]),
+                z=float(xyz[2]),
+                roll=float(rpy[0]),
+                pitch=float(rpy[1]),
+                yaw=float(rpy[2]),
+                frame_id="base_link",
+                unit="m",
+                source="mujoco_fk",
+            )
+        except Exception:
+            return None
+
+    def calibratable_zero_offset_joint_indices(self) -> list[int]:
+        return [i for i in range(1, min(4, self._dof))] if self._kin is not None else []
+
+    def get_joint_zero_offsets(self) -> list[float]:
+        with self._lock:
+            return list(self._joint_zero_offsets_rad)
+
+    def set_joint_zero_offsets(self, offsets_rad: list[float]) -> list[float]:
+        clean = normalize_joint_zero_offsets(offsets_rad, dof=self._dof)
+        with self._lock:
+            self._joint_zero_offsets_rad = clean
+        return list(clean)
+
+    def get_tcp_offset(self) -> list[float]:
+        with self._lock:
+            return list(self._tcp_offset_xyz_rpy)
+
+    def set_tcp_offset(self, xyz_rpy: list[float]) -> list[float]:
+        clean = normalize_tcp_offset(xyz_rpy)
+        with self._lock:
+            self._tcp_offset_xyz_rpy = clean
+        return list(clean)
+
     def read_arm_state(self) -> ArmState:
         with self._lock:
-            ee = self._ee_pose
+            ee = dict(self._ee_pose)
+            q_cur = list(self._q)
+            qd_cur = list(self._qd)
+            qfrc_cur = list(self._qfrc)
+            dq = list(self._joint_zero_offsets_rad)
+            tcp_off = list(self._tcp_offset_xyz_rpy)
             g_open = float(self._gripper_state.get("open_ratio", 1.0))
-            return ArmState(
-                joint_positions_rad=list(self._q),
-                joint_velocities_rad_s=list(self._qd),
-                joint_torques_nm=list(self._qfrc),
-                ee_pose=Pose3D(
-                    x=round(ee["x"], 5),
-                    y=round(ee["y"], 5),
-                    z=round(ee["z"], 5),
-                    roll=round(ee["roll"], 5),
-                    pitch=round(ee["pitch"], 5),
-                    yaw=round(ee["yaw"], 5),
-                    frame_id="base_link",
-                    unit="m",
-                    sampled_at=self._last_state_mono,
-                    source="mujoco_fk",
-                    calibration_version=self._config.calibration.camera_to_base_version,
-                ),
-                gripper_open_ratio=g_open,
-                is_moving=self._is_moving,
-                controller_stopped=self._controller_stopped,
-                mode="mujoco_simulation",
-                sampled_at=self._last_state_mono,
-                source="mujoco_sim",
+            is_moving = self._is_moving
+            ctrl_stopped = self._controller_stopped
+            sampled_at = self._last_state_mono
+
+        if self._kin is not None and any(abs(v) > 1e-9 for v in dq):
+            try:
+                ee_xyz, ee_rpy = self._kin.fk([q_cur[i] + dq[i] for i in range(len(q_cur))])
+                ee = {
+                    "x": ee_xyz[0],
+                    "y": ee_xyz[1],
+                    "z": ee_xyz[2],
+                    "roll": ee_rpy[0],
+                    "pitch": ee_rpy[1],
+                    "yaw": ee_rpy[2],
+                }
+            except Exception:
+                pass
+        if any(abs(v) > 1e-9 for v in tcp_off):
+            txyz, trpy = compose_tcp_pose(
+                [ee["x"], ee["y"], ee["z"]],
+                [ee["roll"], ee["pitch"], ee["yaw"]],
+                tcp_off,
             )
+            ee = {
+                "x": txyz[0],
+                "y": txyz[1],
+                "z": txyz[2],
+                "roll": trpy[0],
+                "pitch": trpy[1],
+                "yaw": trpy[2],
+            }
+
+        return ArmState(
+            joint_positions_rad=q_cur,
+            joint_velocities_rad_s=qd_cur,
+            joint_torques_nm=qfrc_cur,
+            ee_pose=Pose3D(
+                x=round(ee["x"], 5),
+                y=round(ee["y"], 5),
+                z=round(ee["z"], 5),
+                roll=round(ee["roll"], 5),
+                pitch=round(ee["pitch"], 5),
+                yaw=round(ee["yaw"], 5),
+                frame_id="base_link",
+                unit="m",
+                sampled_at=sampled_at,
+                source="mujoco_fk",
+                calibration_version=self._config.calibration.camera_to_base_version,
+            ),
+            gripper_open_ratio=g_open,
+            is_moving=is_moving,
+            controller_stopped=ctrl_stopped,
+            mode="mujoco_simulation",
+            sampled_at=sampled_at,
+            source="mujoco_sim",
+        )
 
     def _expose_ground_truth_objects(self) -> bool:
         """Whether MuJoCo may expose simulator ground-truth object poses / held hints.
@@ -735,15 +825,25 @@ class MujocoB601Adapter(RobotAdapter):
         if self._kin is None:
             return MotionResult(ok=False, message="B601 kinematics URDF not initialized for move_pose IK")
         with self._lock:
-            q_seed = list(self._q)
+            q_seed_raw = list(self._q)
+            dq = list(self._joint_zero_offsets_rad)
+            tcp_off = list(self._tcp_offset_xyz_rpy)
+        q_seed_kin = [q_seed_raw[i] + dq[i] for i in range(len(q_seed_raw))]
         use_rpy = abs(pose.roll) > 1e-5 or abs(pose.pitch) > 1e-5 or abs(pose.yaw) > 1e-5
-        rpy = [pose.roll, pose.pitch, pose.yaw] if use_rpy else None
-        ok_ik, q_sol, err = self._kin.ik([pose.x, pose.y, pose.z], rpy, q_seed)
+        rpy: list[float] | None = [pose.roll, pose.pitch, pose.yaw] if use_rpy else None
+        target_xyz = [pose.x, pose.y, pose.z]
+        if any(abs(v) > 1e-9 for v in tcp_off):
+            if rpy is None:
+                cur_ee_xyz, cur_ee_rpy = self._kin.fk(q_seed_kin)
+                _, rpy = compose_tcp_pose(cur_ee_xyz, cur_ee_rpy, tcp_off)
+            target_xyz, rpy = strip_tcp_pose(target_xyz, rpy, tcp_off)
+        ok_ik, q_kin_sol, err = self._kin.ik(target_xyz, rpy, q_seed_kin)
         if not ok_ik:
             return MotionResult(
                 ok=False,
                 message=f"B601 IK failed to reach ({pose.x:.3f}, {pose.y:.3f}, {pose.z:.3f})m (err={err:.4f})",
             )
+        q_sol = [float(q_kin_sol[i]) - dq[i] for i in range(len(q_kin_sol))]
         return self._execute_joint_trajectory(q_sol, speed_scale=speed_scale, cancel_event=cancel_event)
 
     def stream_joint_target(

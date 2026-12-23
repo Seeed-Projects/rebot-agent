@@ -653,3 +653,221 @@ def test_mean_rotation_so3_is_order_invariant_and_unbiased():
     r_mean_rev = _mean_rotation_so3(list(reversed(rots)))
     errs_rev = [_rotation_angle_deg(r_mean_rev, r) for r in reversed(rots)]
     assert float(np.mean(errs_rev)) == pytest.approx(float(np.mean(errs)), abs=1e-6)
+
+
+def test_tcp_offset_preserves_wrist_hand_eye_and_b601_fk_ik_symmetry(tmp_path: Path):
+    """Verify:
+    1. Adding a +25mm TCP finger-pad offset leaves `CalibrationTransform.camera_to_base_matrix()` invariant
+       (no camera re-calibration needed after swapping finger pads).
+    2. ReBotB601Adapter applies `joint_zero_offsets_rad` and `tcp_offset_xyz_rpy` symmetrically in FK/IK
+       while keeping `joint_positions_rad` raw and `park()` at physical motor zero `[0]*6`.
+    """
+    from rebot_agent.hardware.base import compose_tcp_pose, strip_tcp_pose
+    from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
+
+    # 1. TCP compose/strip round-trip & CalibrationTransform eye-in-hand invariance
+    ee_xyz = [0.26, -0.02, 0.22]
+    ee_rpy = [0.12, 1.15, -0.25]
+    tcp_off = [0.025, -0.005, 0.010, 0.0, 0.0, 0.0]
+    tcp_xyz, tcp_rpy = compose_tcp_pose(ee_xyz, ee_rpy, tcp_off)
+    back_xyz, back_rpy = strip_tcp_pose(tcp_xyz, tcp_rpy, tcp_off)
+    assert np.allclose(back_xyz, ee_xyz, atol=1e-6)
+    assert np.allclose(back_rpy, ee_rpy, atol=1e-5)
+
+    t_ee_cam = MockDepthCameraAdapter.DEFAULT_T_EE_CAM.tolist()
+    cal_no_tcp = CalibrationTransform(
+        version="c1", hand_eye_mode="eye_in_hand", hand_eye_matrix_4x4=t_ee_cam, valid=True
+    )
+    cal_with_tcp = CalibrationTransform(
+        version="c1",
+        hand_eye_mode="eye_in_hand",
+        hand_eye_matrix_4x4=t_ee_cam,
+        tcp_offset_xyz_rpy=tcp_off,
+        valid=True,
+    )
+    p_ee = Pose3D(x=ee_xyz[0], y=ee_xyz[1], z=ee_xyz[2], roll=ee_rpy[0], pitch=ee_rpy[1], yaw=ee_rpy[2])
+    p_tcp = Pose3D(x=tcp_xyz[0], y=tcp_xyz[1], z=tcp_xyz[2], roll=tcp_rpy[0], pitch=tcp_rpy[1], yaw=tcp_rpy[2])
+    assert np.allclose(
+        cal_no_tcp.camera_to_base_matrix(ee_pose=p_ee),
+        cal_with_tcp.camera_to_base_matrix(ee_pose=p_tcp),
+        atol=1e-5,
+    )
+
+    # 2. Stateless FK + symmetrical zero-offset & TCP compensation on ReBotB601Adapter (real DM URDF)
+    cfg = load_config("configs/hardware_b601_dm_wrist_d405.yaml", root_dir=ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.hardware.layer1_safety_record.verified = True
+    adapter = ReBotB601Adapter(cfg, root_dir=ROOT)
+
+    q_raw = [0.0, -0.80, -0.90, 0.70, 0.10, -0.15]
+    p_nom = adapter.forward_kinematics(q_raw)
+    if p_nom is None:
+        pytest.skip("Pinocchio URDF not available in environment")
+
+    dq = [0.0, -0.045, 0.025, 0.035, 0.0, 0.0]
+    adapter.set_joint_zero_offsets(dq)
+    adapter.set_tcp_offset([0.020, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert adapter.get_joint_zero_offsets() == pytest.approx(dq, abs=1e-5)
+    assert adapter.get_tcp_offset()[:3] == pytest.approx([0.020, 0.0, 0.0], abs=1e-5)
+
+    # Verify read_arm_state keeps raw motor angles while ee_pose reflects FK(q_raw + dq) @ T_ee_tcp
+    adapter._q_meas = np.asarray(q_raw, dtype=np.float64)
+    st = adapter.read_arm_state()
+    assert st.joint_positions_rad == pytest.approx(q_raw, abs=1e-6)
+    p_kin = adapter.forward_kinematics([q_raw[i] + dq[i] for i in range(6)])
+    assert p_kin is not None
+    exp_xyz, _ = compose_tcp_pose(
+        [p_kin.x, p_kin.y, p_kin.z], [p_kin.roll, p_kin.pitch, p_kin.yaw], [0.020, 0.0, 0.0, 0.0, 0.0, 0.0]
+    )
+    assert [st.ee_pose.x, st.ee_pose.y, st.ee_pose.z] == pytest.approx(exp_xyz, abs=1e-4)
+
+
+@pytest.mark.asyncio
+async def test_universal_joint_zero_offset_hand_eye_calibration_and_tcp_persistence(tmp_path: Path):
+    """End-to-end test of robot-agnostic joint zero-offset + hand-eye co-calibration & TCP persistence:
+    Injects a real 3.5 deg J2 + 2.5 deg J4 zero-point offset into raw joint telemetry, verifies the generic
+    FK-based solver identifies and compensates it (slashing RMS from >6mm to <1.5mm), and persists both
+    joint zero offsets and TCP offset cleanly across restart.
+    """
+    from rebot_agent.calibration.camera import (
+        StereoCameraManager,
+        euler_rpy_to_matrix,
+        make_transform_4x4,
+    )
+    from rebot_agent.calibration.models import (
+        ArucoDictionaryName,
+        CalibrationSession,
+        CameraMode,
+        CapturedSampleRecord,
+        HandEyeMode,
+        StereoCameraSourceType,
+    )
+    from rebot_agent.calibration.service import generate_multi_angle_poses
+    from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
+
+    hw_cfg = load_config("configs/hardware_b601_dm_wrist_d405.yaml", root_dir=ROOT)
+    b601 = ReBotB601Adapter(hw_cfg, root_dir=ROOT)
+    if b601.forward_kinematics([0.0] * 6) is None:
+        pytest.skip("Pinocchio URDF not available in environment")
+
+    cfg = _build_wrist_rgbd_config(tmp_path, mount_mode="eye_in_hand", allow_nominal=False, hardware_mode=False)
+    rt = RobotRuntime(config=cfg, root_dir=ROOT)
+    await rt.start()
+    try:
+        # Plug generic FK hook onto mock robot (proving solver is completely robot-agnostic!)
+        rt.robot.forward_kinematics = b601.forward_kinematics  # type: ignore[method-assign]
+        rt.robot.calibratable_zero_offset_joint_indices = lambda: [1, 2, 3]  # type: ignore[method-assign]
+
+        st_sum = rt.calibration.status_summary()
+        assert st_sum["supports_joint_zero_calibration"] is True
+        assert st_sum["calibratable_joint_indices"] == [1, 2, 3]
+
+        # Synthesize 10 multi-angle B601 poses with TRUE kinematic q_true, while encoder reports q_raw = q_true - dq_true
+        dq_true = np.array([0.0, math.radians(-3.5), 0.0, math.radians(2.5), 0.0, 0.0], dtype=np.float64)
+        cam_adapt = rt.depth_cameras.get_source("camera")
+        assert cam_adapt is not None
+        intr = cam_adapt.get_intrinsics()
+        assert intr is not None
+
+        sim_mgr = StereoCameraManager(rt.robot)
+        sim_mgr.MOCK_K_LEFT = np.array(
+            [[intr.fx, 0.0, intr.cx], [0.0, intr.fy, intr.cy], [0.0, 0.0, 1.0]], dtype=np.float64
+        )
+        sim_mgr.MOCK_DIST_LEFT = np.zeros(5, dtype=np.float64)
+        sim_mgr.MOCK_T_EE_CAM = np.array(hw_cfg.calibration.nominal_hand_eye_matrix_4x4, dtype=np.float64)
+        # Fixed board face-up on desk at (0.24, 0.0, 0.005)
+        sim_mgr.MOCK_T_BASE_BOARD = make_transform_4x4(
+            euler_rpy_to_matrix(math.pi, 0.0, 0.0), np.array([0.24, 0.0, 0.005], dtype=np.float64)
+        )
+        sim_mgr.update_config(
+            {
+                "camera_mode": "monocular",
+                "source_type": "mock_mono",
+                "width": intr.width,
+                "height": intr.height,
+                "square_size_m": 0.025,
+                "marker_size_m": 0.018,
+            }
+        )
+
+        poses = generate_multi_angle_poses(
+            hw_cfg, num_samples=10, hand_eye_mode=HandEyeMode.EYE_IN_HAND, board_center_x_m=0.24
+        )
+        sess = CalibrationSession(
+            name="joint_zero_test",
+            camera_mode=CameraMode.MONOCULAR,
+            squares_x=7,
+            squares_y=5,
+            square_size_m=0.025,
+            marker_size_m=0.018,
+            aruco_dict=ArucoDictionaryName.DICT_5X5_100,
+            hand_eye_mode=HandEyeMode.EYE_IN_HAND,
+            source_type=StereoCameraSourceType.MOCK_RGBD,
+            status="ready",
+        )
+        sdir = rt.calibration.storage.session_dir(sess.session_id)
+        q_seed = np.array(hw_cfg.hardware.transport["home_joints_rad"], dtype=np.float64)
+        for idx, pose in enumerate(poses):
+            ok_ik, q_true_list, _ = b601._kin.ik([pose.x, pose.y, pose.z], [pose.roll, pose.pitch, pose.yaw], q_seed)
+            assert ok_ik
+            q_true = np.asarray(q_true_list, dtype=np.float64)
+            q_seed = q_true
+            p_true = b601.forward_kinematics(q_true.tolist())
+            assert p_true is not None
+            # Render image at TRUE physical camera pose `FK(q_true) @ T_ee_cam`
+            sim_mgr._override_ee_pose = (p_true.x, p_true.y, p_true.z, p_true.roll, p_true.pitch, p_true.yaw)
+            img_l, _, _ = sim_mgr.capture_frames()
+            # Corrupt encoder reading by subtracting dq_true (`q_true = q_raw + dq_true`)
+            q_raw = (q_true - dq_true).tolist()
+            p_raw = b601.forward_kinematics(q_raw)
+            assert p_raw is not None
+            fname = f"sample_{idx + 1:03d}_mono.jpg"
+            cv2.imwrite(str(sdir / fname), img_l)
+            sess.samples.append(
+                CapturedSampleRecord(
+                    index=idx + 1,
+                    left_image_file=fname,
+                    left_corners_found=True,
+                    left_corners_count=20,
+                    arm_ee_pose={
+                        "x": p_raw.x, "y": p_raw.y, "z": p_raw.z,
+                        "roll": p_raw.roll, "pitch": p_raw.pitch, "yaw": p_raw.yaw,
+                    },
+                    arm_joints_rad=q_raw,
+                )
+            )
+        rt.calibration.storage.save_session(sess)
+
+        # Solve WITH universal joint zero-offset co-calibration!
+        res = await rt.calibration.run_hand_eye_calibration(
+            sess.session_id,
+            method="PARK",
+            use_factory_intrinsics=True,
+            optimize_joint_zero_offsets=True,
+        )
+        he = res["hand_eye"]
+        assert he["passed"] is True
+        assert he["uncompensated_translation_consistency_mm"] > 5.0
+        assert he["translation_consistency_mm"] < 1.5
+        assert he["rotation_consistency_deg"] < 0.5
+        assert any(abs(v) > 0.01 for v in he["joint_zero_offsets_rad"])
+
+        # Configure TCP offset & activate calibration -> persists across restart
+        applied_tcp = rt.calibration.update_tcp_offset([0.018, 0.0, 0.0, 0.0, 0.0, 0.0])
+        assert applied_tcp[:3] == pytest.approx([0.018, 0.0, 0.0], abs=1e-6)
+        act = await rt.calibration.activate_calibration(sess.session_id, version_override="cal-joint-zero-v1")
+        assert act["ok"] is True
+        assert rt.robot.get_joint_zero_offsets() == pytest.approx(he["joint_zero_offsets_rad"], abs=1e-5)
+        assert rt.world.calibration.tcp_offset_xyz_rpy[:3] == pytest.approx([0.018, 0.0, 0.0], abs=1e-6)
+    finally:
+        await rt.stop()
+
+    # Restart fresh runtime on same tmp_path -> both joint zero offsets and TCP offset auto-restore!
+    rt2 = RobotRuntime(config=_build_wrist_rgbd_config(tmp_path, mount_mode="eye_in_hand", allow_nominal=False, hardware_mode=False), root_dir=ROOT)
+    await rt2.start()
+    try:
+        assert rt2.world.calibration.version == "cal-joint-zero-v1"
+        assert rt2.robot.get_tcp_offset()[:3] == pytest.approx([0.018, 0.0, 0.0], abs=1e-6)
+        assert any(abs(v) > 0.01 for v in rt2.robot.get_joint_zero_offsets())
+    finally:
+        await rt2.stop()

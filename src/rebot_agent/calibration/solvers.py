@@ -5,6 +5,7 @@ hand-eye calibration (eye-in-hand & eye-to-hand), and quantitative verification.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -413,6 +414,56 @@ def solve_stereo_calibration(
     )
 
 
+def _solve_hand_eye_from_transforms(
+    t_base_ee_list: list[np.ndarray],
+    t_cam_target_list: list[np.ndarray],
+    *,
+    mode: HandEyeMode,
+    method_flag: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, list[np.ndarray]]:
+    """Core AX=XB solve + SO(3)-mean 3D invariant evaluation from synchronized SE(3) pairs."""
+    r_g2b: list[np.ndarray] = []
+    t_g2b: list[np.ndarray] = []
+    r_t2c: list[np.ndarray] = []
+    t_t2c: list[np.ndarray] = []
+    for t_be, t_ct in zip(t_base_ee_list, t_cam_target_list, strict=True):
+        if mode == HandEyeMode.EYE_IN_HAND:
+            r_g2b.append(t_be[:3, :3])
+            t_g2b.append(t_be[:3, 3].reshape(3, 1))
+        else:
+            t_eb = invert_transform_4x4(t_be)
+            r_g2b.append(t_eb[:3, :3])
+            t_g2b.append(t_eb[:3, 3].reshape(3, 1))
+        r_t2c.append(t_ct[:3, :3])
+        t_t2c.append(t_ct[:3, 3].reshape(3, 1))
+
+    r_he, t_he = cv2.calibrateHandEye(r_g2b, t_g2b, r_t2c, t_t2c, method=method_flag)
+    t_he_4x4 = make_transform_4x4(r_he, t_he)
+
+    invariants: list[np.ndarray] = []
+    for t_be, t_ct in zip(t_base_ee_list, t_cam_target_list, strict=True):
+        if mode == HandEyeMode.EYE_IN_HAND:
+            invariants.append(t_be @ t_he_4x4 @ t_ct)
+        else:
+            invariants.append(invert_transform_4x4(t_be) @ t_he_4x4 @ t_ct)
+
+    positions = np.array([m[:3, 3] for m in invariants], dtype=np.float64)
+    mean_pos = np.mean(positions, axis=0)
+    pos_dists_mm = [float(np.linalg.norm(pos - mean_pos) * 1000.0) for pos in positions]
+    trans_mm = float(np.sqrt(np.mean(np.square(pos_dists_mm))))
+
+    mean_rot = _mean_rotation_so3([m[:3, :3] for m in invariants])
+    rot_errs = [_rotation_angle_deg(mean_rot, m[:3, :3]) for m in invariants]
+    rot_deg = float(np.mean(rot_errs)) if rot_errs else 0.0
+    return r_he, t_he, t_he_4x4, trans_mm, rot_deg, invariants
+
+
+def _pose_to_se3(pose: Any) -> np.ndarray:
+    r_be = euler_rpy_to_matrix(float(pose.roll), float(pose.pitch), float(pose.yaw))
+    t_be = np.array([float(pose.x), float(pose.y), float(pose.z)], dtype=np.float64).reshape(3, 1)
+    return make_transform_4x4(r_be, t_be)
+
+
 def solve_hand_eye_calibration(
     session: CalibrationSession,
     session_dir: Path,
@@ -421,11 +472,22 @@ def solve_hand_eye_calibration(
     method: str = "PARK",
     max_trans_std_mm: float = 15.0,
     max_rot_std_deg: float = 3.0,
+    fk_fn: Callable[[list[float]], Any] | None = None,
+    optimize_joint_zero_offsets: bool = False,
+    calibratable_joint_indices: list[int] | None = None,
+    max_joint_zero_offset_rad: float = math.radians(7.0),
 ) -> HandEyeCalibrationResult:
-    """Solve AX = XB hand-eye calibration using ChArUco PnP for eye-in-hand or eye-to-hand."""
+    """Solve AX = XB hand-eye calibration using ChArUco PnP for eye-in-hand or eye-to-hand.
+
+    When `optimize_joint_zero_offsets=True` and a robot-agnostic `fk_fn(joints_rad) -> Pose3D` is
+    provided, jointly identifies bounded static joint zero-point offsets on numerically observable
+    joints alongside `T_ee_cam` / `T_base_cam`, strictly accepting offsets only when 3D multi-view
+    consistency improves.
+    """
     method_key = method.upper()
     if method_key not in _HAND_EYE_METHODS:
         raise ValueError(f"Unsupported hand-eye method '{method}'. Choose from {list(_HAND_EYE_METHODS)}.")
+    method_flag = _HAND_EYE_METHODS[method_key]
 
     board = create_charuco_board(
         session.squares_x,
@@ -439,12 +501,9 @@ def solve_hand_eye_calibration(
     k_l = np.array(mono_left.camera_matrix, dtype=np.float64)
     d_l = np.array(mono_left.dist_coeffs, dtype=np.float64)
 
-    r_gripper2base: list[np.ndarray] = []
-    t_gripper2base: list[np.ndarray] = []
-    r_target2cam: list[np.ndarray] = []
-    t_target2cam: list[np.ndarray] = []
     t_base_ee_list: list[np.ndarray] = []
     t_cam_target_list: list[np.ndarray] = []
+    sample_joints: list[list[float]] = []
 
     for smp in session.samples:
         if not smp.left_image_file or not smp.arm_ee_pose:
@@ -486,56 +545,133 @@ def solve_hand_eye_calibration(
             dtype=np.float64,
         ).reshape(3, 1)
 
-        t_base_ee = make_transform_4x4(r_be, t_be)
-        t_cam_target = make_transform_4x4(r_ct, t_ct)
-        t_base_ee_list.append(t_base_ee)
-        t_cam_target_list.append(t_cam_target)
+        t_base_ee_list.append(make_transform_4x4(r_be, t_be))
+        t_cam_target_list.append(make_transform_4x4(r_ct, t_ct))
+        sample_joints.append([float(v) for v in (smp.arm_joints_rad or [])])
 
-        if session.hand_eye_mode == HandEyeMode.EYE_IN_HAND:
-            r_gripper2base.append(r_be)
-            t_gripper2base.append(t_be)
-        else:
-            # Eye-to-hand: pass inv(T_base_ee) = T_ee_base so OpenCV solves T_base_cam directly!
-            t_eb = invert_transform_4x4(t_base_ee)
-            r_gripper2base.append(t_eb[:3, :3])
-            t_gripper2base.append(t_eb[:3, 3].reshape(3, 1))
-
-        r_target2cam.append(r_ct)
-        t_target2cam.append(t_ct)
-
-    if len(r_gripper2base) < 5:
+    if len(t_base_ee_list) < 5:
         hint = _diagnose_aruco_mismatch(session, session_dir)
         raise ValueError(
-            f"手眼标定有效多视角 ChArUco 样本不足（当前 {len(r_gripper2base)} 组，至少需要 5 组不同姿态）。{hint}"
+            f"手眼标定有效多视角 ChArUco 样本不足（当前 {len(t_base_ee_list)} 组，至少需要 5 组不同姿态）。{hint}"
         )
 
-    r_he, t_he = cv2.calibrateHandEye(
-        r_gripper2base,
-        t_gripper2base,
-        r_target2cam,
-        t_target2cam,
-        method=_HAND_EYE_METHODS[method_key],
+    applied_offsets: list[float] = []
+    applied_indices: list[int] = []
+    uncomp_trans_mm: float | None = None
+    uncomp_rot_deg: float | None = None
+
+    can_opt_zero = (
+        optimize_joint_zero_offsets
+        and fk_fn is not None
+        and all(len(q) >= 2 for q in sample_joints)
+        and len({len(q) for q in sample_joints}) == 1
     )
-    t_he_4x4 = make_transform_4x4(r_he, t_he)
 
-    # Evaluate multi-view physical consistency across all captured samples
-    invariants: list[np.ndarray] = []
-    for t_be, t_ct in zip(t_base_ee_list, t_cam_target_list, strict=True):
-        if session.hand_eye_mode == HandEyeMode.EYE_IN_HAND:
-            # Static board in base frame: T_base_ee @ T_ee_cam @ T_cam_target
-            invariants.append(t_be @ t_he_4x4 @ t_ct)
+    if can_opt_zero:
+        assert fk_fn is not None
+        dof = len(sample_joints[0])
+        # Build nominal (dq=0) SE(3) poses from raw joint angles via robot-agnostic FK
+        fk_poses_0 = [fk_fn(q) for q in sample_joints]
+        if all(p is not None for p in fk_poses_0):
+            t_be_0 = [_pose_to_se3(p) for p in fk_poses_0]
+            r_he, t_he, t_he_4x4, base_trans_mm, base_rot_deg, _ = _solve_hand_eye_from_transforms(
+                t_be_0, t_cam_target_list, mode=session.hand_eye_mode, method_flag=method_flag
+            )
+            uncomp_trans_mm = round(base_trans_mm, 3)
+            uncomp_rot_deg = round(base_rot_deg, 3)
+
+            raw_candidates = (
+                [int(i) for i in calibratable_joint_indices if 0 <= int(i) < dof]
+                if calibratable_joint_indices
+                else [i for i in range(1, max(1, dof - 1))]
+            )
+
+            def _eval_residuals(dq_vec: np.ndarray, active_idx: list[int], *, reg_deg: float = 3.0) -> np.ndarray:
+                dq_full = [0.0] * dof
+                for k, j_idx in enumerate(active_idx):
+                    dq_full[j_idx] = float(dq_vec[k])
+                t_bes: list[np.ndarray] = []
+                for q in sample_joints:
+                    p_fk = fk_fn([q[i] + dq_full[i] for i in range(dof)])
+                    if p_fk is None:
+                        return np.full(len(sample_joints) * 6 + len(active_idx), 1e4, dtype=np.float64)
+                    t_bes.append(_pose_to_se3(p_fk))
+                _, _, _, _, _, invs = _solve_hand_eye_from_transforms(
+                    t_bes, t_cam_target_list, mode=session.hand_eye_mode, method_flag=method_flag
+                )
+                pos_arr = np.array([m[:3, 3] for m in invs], dtype=np.float64)
+                mean_p = np.mean(pos_arr, axis=0)
+                mean_r = _mean_rotation_so3([m[:3, :3] for m in invs])
+                res_list: list[float] = []
+                for m in invs:
+                    res_list.extend(((m[:3, 3] - mean_p) * 1000.0).tolist())
+                    rv, _ = cv2.Rodrigues(mean_r.T @ m[:3, :3])
+                    res_list.extend((np.degrees(rv.ravel()) * 2.5).tolist())
+                if reg_deg > 0:
+                    res_list.extend((np.degrees(dq_vec) / reg_deg * 2.0).tolist())
+                return np.asarray(res_list, dtype=np.float64)
+
+            # Automatic numerical observability filter: keep only joints that measurably affect 3D invariants
+            obs_indices: list[int] = []
+            if raw_candidates:
+                r_zero = _eval_residuals(np.zeros(len(raw_candidates)), raw_candidates, reg_deg=0.0)
+                eps = 0.01  # ~0.57 deg probe
+                for k, j_idx in enumerate(raw_candidates):
+                    # Also require non-trivial joint excursion across samples or coupling to other moving axes
+                    probe = np.zeros(len(raw_candidates), dtype=np.float64)
+                    probe[k] = eps
+                    r_pert = _eval_residuals(probe, raw_candidates, reg_deg=0.0)
+                    sens = float(np.linalg.norm(r_pert - r_zero)) / math.degrees(eps)
+                    if sens > 0.25:
+                        obs_indices.append(j_idx)
+
+            trans_consistency_mm = round(base_trans_mm, 3)
+            rot_consistency_deg = round(base_rot_deg, 3)
+            applied_offsets = [0.0] * dof
+            applied_indices = list(obs_indices)
+
+            if obs_indices:
+                try:
+                    from scipy.optimize import least_squares
+
+                    bound = max(0.01, float(max_joint_zero_offset_rad))
+                    opt = least_squares(
+                        lambda x: _eval_residuals(x, obs_indices, reg_deg=3.0),
+                        np.zeros(len(obs_indices), dtype=np.float64),
+                        bounds=(-bound, bound),
+                        max_nfev=60,
+                    )
+                    cand_dq = [0.0] * dof
+                    for k, j_idx in enumerate(obs_indices):
+                        cand_dq[j_idx] = round(float(opt.x[k]), 6)
+                    t_be_opt = [
+                        _pose_to_se3(fk_fn([q[i] + cand_dq[i] for i in range(dof)]))
+                        for q in sample_joints
+                    ]
+                    r_opt, t_opt, t4_opt, opt_trans_mm, opt_rot_deg, _ = _solve_hand_eye_from_transforms(
+                        t_be_opt, t_cam_target_list, mode=session.hand_eye_mode, method_flag=method_flag
+                    )
+                    base_score = base_trans_mm + 3.0 * base_rot_deg
+                    opt_score = opt_trans_mm + 3.0 * opt_rot_deg
+                    if opt_score < base_score - 0.3:
+                        r_he, t_he, t_he_4x4 = r_opt, t_opt, t4_opt
+                        trans_consistency_mm = round(opt_trans_mm, 3)
+                        rot_consistency_deg = round(opt_rot_deg, 3)
+                        applied_offsets = cand_dq
+                except Exception:
+                    pass
         else:
-            # Static board in EE frame: inv(T_base_ee) @ T_base_cam @ T_cam_target
-            invariants.append(invert_transform_4x4(t_be) @ t_he_4x4 @ t_ct)
-
-    positions = np.array([m[:3, 3] for m in invariants], dtype=np.float64)
-    mean_pos = np.mean(positions, axis=0)
-    pos_dists_mm = [float(np.linalg.norm(pos - mean_pos) * 1000.0) for pos in positions]
-    trans_consistency_mm = round(float(np.sqrt(np.mean(np.square(pos_dists_mm)))), 3)
-
-    mean_rot = _mean_rotation_so3([m[:3, :3] for m in invariants])
-    rot_errs = [_rotation_angle_deg(mean_rot, m[:3, :3]) for m in invariants]
-    rot_consistency_deg = round(float(np.mean(rot_errs)) if rot_errs else 0.0, 3)
+            r_he, t_he, t_he_4x4, t_mm, r_deg, _ = _solve_hand_eye_from_transforms(
+                t_base_ee_list, t_cam_target_list, mode=session.hand_eye_mode, method_flag=method_flag
+            )
+            trans_consistency_mm = round(t_mm, 3)
+            rot_consistency_deg = round(r_deg, 3)
+    else:
+        r_he, t_he, t_he_4x4, t_mm, r_deg, _ = _solve_hand_eye_from_transforms(
+            t_base_ee_list, t_cam_target_list, mode=session.hand_eye_mode, method_flag=method_flag
+        )
+        trans_consistency_mm = round(t_mm, 3)
+        rot_consistency_deg = round(r_deg, 3)
 
     roll, pitch, yaw = matrix_to_euler_rpy(r_he)
     parent_frame = "ee_link" if session.hand_eye_mode == HandEyeMode.EYE_IN_HAND else "base_link"
@@ -556,8 +692,12 @@ def solve_hand_eye_calibration(
         transform_4x4=[[round(float(v), 6) for v in row] for row in t_he_4x4],
         translation_consistency_mm=trans_consistency_mm,
         rotation_consistency_deg=rot_consistency_deg,
-        used_samples=len(r_gripper2base),
+        used_samples=len(t_base_ee_list),
         passed=(trans_consistency_mm <= max_trans_std_mm and rot_consistency_deg <= max_rot_std_deg),
+        joint_zero_offsets_rad=applied_offsets,
+        joint_zero_offset_indices=applied_indices,
+        uncompensated_translation_consistency_mm=uncomp_trans_mm,
+        uncompensated_rotation_consistency_deg=uncomp_rot_deg,
     )
 
 

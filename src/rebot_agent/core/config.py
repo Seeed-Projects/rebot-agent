@@ -171,6 +171,8 @@ class CalibrationConfig(BaseModel):
     nominal_hand_eye_xyz_m: list[float] | None = None
     nominal_hand_eye_rpy_rad: list[float] | None = None
     nominal_hand_eye_matrix_4x4: list[list[float]] | None = None
+    joint_zero_offsets_rad: list[float] = Field(default_factory=list)
+    tcp_offset_xyz_rpy: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 
 
 class SafetyConfig(BaseModel):

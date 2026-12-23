@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from abc import ABC, abstractmethod
 from enum import StrEnum
 from typing import Any, Literal
 
+import numpy as np
 from pydantic import BaseModel, Field
 
 from rebot_agent.world.models import (
@@ -67,6 +69,115 @@ def resolve_gripper_torque_limit_nm(
     if clamp_to_safe:
         target = max(DEFAULT_GRIPPER_MIN_TORQUE_NM, min(max_safe, target))
     return round(target, 3), round(max_safe, 3)
+
+
+MAX_JOINT_ZERO_OFFSET_RAD = 0.14  # +/- ~8.0 deg safety bound for software zero-offset compensation
+MAX_TCP_OFFSET_M = 0.30
+
+
+def _rpy_to_rot(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]], dtype=np.float64)
+    ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=np.float64)
+    rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return rz @ ry @ rx
+
+
+def _rot_to_rpy(rot: np.ndarray) -> tuple[float, float, float]:
+    sy = math.sqrt(float(rot[0, 0] ** 2 + rot[1, 0] ** 2))
+    if sy >= 1e-6:
+        roll = math.atan2(float(rot[2, 1]), float(rot[2, 2]))
+        pitch = math.atan2(float(-rot[2, 0]), sy)
+        yaw = math.atan2(float(rot[1, 0]), float(rot[0, 0]))
+    else:
+        roll = math.atan2(float(-rot[1, 2]), float(rot[1, 1]))
+        pitch = math.atan2(float(-rot[2, 0]), sy)
+        yaw = 0.0
+    return float(roll), float(pitch), float(yaw)
+
+
+def normalize_joint_zero_offsets(
+    offsets_rad: list[float] | tuple[float, ...] | None,
+    dof: int = 6,
+    *,
+    max_abs_rad: float = MAX_JOINT_ZERO_OFFSET_RAD,
+) -> list[float]:
+    """Validate and safely clamp per-joint kinematic zero offsets (rad) to length `dof`."""
+    out = [0.0] * max(1, int(dof))
+    if not offsets_rad:
+        return out
+    for i in range(min(len(out), len(offsets_rad))):
+        v = float(offsets_rad[i])
+        if not math.isfinite(v):
+            v = 0.0
+        out[i] = round(max(-max_abs_rad, min(max_abs_rad, v)), 6)
+    return out
+
+
+def normalize_tcp_offset(
+    xyz_rpy: list[float] | tuple[float, ...] | None,
+    *,
+    max_xyz_m: float = MAX_TCP_OFFSET_M,
+) -> list[float]:
+    """Validate and safely clamp generic TCP offset [x, y, z, roll, pitch, yaw] in end_link frame."""
+    out = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if not xyz_rpy:
+        return out
+    for i in range(min(6, len(xyz_rpy))):
+        v = float(xyz_rpy[i])
+        if not math.isfinite(v):
+            v = 0.0
+        lim = max_xyz_m if i < 3 else math.pi
+        out[i] = round(max(-lim, min(lim, v)), 6)
+    return out
+
+
+def compose_tcp_pose(
+    ee_xyz: list[float] | tuple[float, float, float],
+    ee_rpy: list[float] | tuple[float, float, float],
+    tcp_offset_xyz_rpy: list[float] | tuple[float, ...] | None,
+) -> tuple[list[float], list[float]]:
+    """Map flange/end_link pose in base_link to physical TCP pose (`T_base_tcp = T_base_ee @ T_ee_tcp`)."""
+    if not tcp_offset_xyz_rpy or all(abs(float(v)) < 1e-9 for v in tcp_offset_xyz_rpy[:6]):
+        return [float(ee_xyz[0]), float(ee_xyz[1]), float(ee_xyz[2])], [
+            float(ee_rpy[0]),
+            float(ee_rpy[1]),
+            float(ee_rpy[2]),
+        ]
+    off = normalize_tcp_offset(tcp_offset_xyz_rpy)
+    r_be = _rpy_to_rot(float(ee_rpy[0]), float(ee_rpy[1]), float(ee_rpy[2]))
+    r_et = _rpy_to_rot(off[3], off[4], off[5])
+    p_be = np.array([float(ee_xyz[0]), float(ee_xyz[1]), float(ee_xyz[2])], dtype=np.float64)
+    p_et = np.array([off[0], off[1], off[2]], dtype=np.float64)
+    p_bt = p_be + r_be @ p_et
+    r_bt = r_be @ r_et
+    rr, rp, ry = _rot_to_rpy(r_bt)
+    return [float(p_bt[0]), float(p_bt[1]), float(p_bt[2])], [rr, rp, ry]
+
+
+def strip_tcp_pose(
+    tcp_xyz: list[float] | tuple[float, float, float],
+    tcp_rpy: list[float] | tuple[float, float, float],
+    tcp_offset_xyz_rpy: list[float] | tuple[float, ...] | None,
+) -> tuple[list[float], list[float]]:
+    """Map desired TCP pose in base_link back to flange/end_link pose (`T_base_ee = T_base_tcp @ inv(T_ee_tcp)`)."""
+    if not tcp_offset_xyz_rpy or all(abs(float(v)) < 1e-9 for v in tcp_offset_xyz_rpy[:6]):
+        return [float(tcp_xyz[0]), float(tcp_xyz[1]), float(tcp_xyz[2])], [
+            float(tcp_rpy[0]),
+            float(tcp_rpy[1]),
+            float(tcp_rpy[2]),
+        ]
+    off = normalize_tcp_offset(tcp_offset_xyz_rpy)
+    r_bt = _rpy_to_rot(float(tcp_rpy[0]), float(tcp_rpy[1]), float(tcp_rpy[2]))
+    r_et = _rpy_to_rot(off[3], off[4], off[5])
+    p_bt = np.array([float(tcp_xyz[0]), float(tcp_xyz[1]), float(tcp_xyz[2])], dtype=np.float64)
+    p_et = np.array([off[0], off[1], off[2]], dtype=np.float64)
+    r_be = r_bt @ r_et.T
+    p_be = p_bt - r_be @ p_et
+    rr, rp, ry = _rot_to_rpy(r_be)
+    return [float(p_be[0]), float(p_be[1]), float(p_be[2])], [rr, rp, ry]
 
 
 class MotionCommandType(StrEnum):
@@ -304,6 +415,51 @@ class RobotAdapter(ABC):
     @abstractmethod
     def clear_estop_latch(self) -> None:
         ...
+
+    # --- Optional Robot-Agnostic Kinematics, Joint Zero-Offset & TCP Offset Hooks ---
+
+    def forward_kinematics(self, joints_rad: list[float]) -> Pose3D | None:
+        """Evaluate stateless nominal URDF/kinematic FK (`base_link -> end_link`, excluding TCP offset).
+
+        Adapters that expose their kinematic model automatically unlock generic joint zero-offset
+        co-calibration during hand-eye calibration without hard-coding robot-specific math.
+        """
+        _ = joints_rad
+        return None
+
+    def calibratable_zero_offset_joint_indices(self) -> list[int]:
+        """Return candidate 0-based joint indices whose static zero offsets may be co-calibrated.
+
+        Base yaw (index 0) is typically unobservable from a single stationary calibration board.
+        The solver additionally runs numerical observability filtering before accepting any offset.
+        """
+        return []
+
+    def get_joint_zero_offsets(self) -> list[float]:
+        """Return active software kinematic joint zero offsets (rad): `q_kin = q_motor + offset`."""
+        cfg = getattr(self, "_config", None)
+        dof = int(getattr(getattr(getattr(cfg, "hardware", None), "arm_limits", None), "dof", 6))
+        raw = getattr(self, "_joint_zero_offsets_rad", None)
+        return normalize_joint_zero_offsets(raw, dof=dof)
+
+    def set_joint_zero_offsets(self, offsets_rad: list[float]) -> list[float]:
+        """Apply software kinematic joint zero offsets symmetrically in FK/IK (never shifts hard-stop `park`)."""
+        cfg = getattr(self, "_config", None)
+        dof = int(getattr(getattr(getattr(cfg, "hardware", None), "arm_limits", None), "dof", 6))
+        clean = normalize_joint_zero_offsets(offsets_rad, dof=dof)
+        self._joint_zero_offsets_rad = clean
+        return list(clean)
+
+    def get_tcp_offset(self) -> list[float]:
+        """Return active tool-center-point offset `[x, y, z, roll, pitch, yaw]` (m / rad) in `end_link`."""
+        raw = getattr(self, "_tcp_offset_xyz_rpy", None)
+        return normalize_tcp_offset(raw)
+
+    def set_tcp_offset(self, xyz_rpy: list[float]) -> list[float]:
+        """Set tool-center-point offset `[x, y, z, roll, pitch, yaw]` (m / rad) relative to `end_link`."""
+        clean = normalize_tcp_offset(xyz_rpy)
+        self._tcp_offset_xyz_rpy = clean
+        return list(clean)
 
     # --- Optional Per-Motor Diagnostics, Free-Drive & Zero Calibration Hooks ---
 

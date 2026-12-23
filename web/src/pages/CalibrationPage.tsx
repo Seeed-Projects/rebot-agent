@@ -82,6 +82,8 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
   const [speedScale, setSpeedScale] = useState(0.45);
   const [handEyeMethod, setHandEyeMethod] = useState("PARK");
   const [useFactoryIntrinsics, setUseFactoryIntrinsics] = useState(true);
+  const [optimizeJointZeroOffsets, setOptimizeJointZeroOffsets] = useState(true);
+  const [tcpMmDeg, setTcpMmDeg] = useState<[number, number, number, number, number, number]>([0, 0, 0, 0, 0, 0]);
   const [versionOverride, setVersionOverride] = useState("");
   const [notes, setNotes] = useState("");
 
@@ -90,6 +92,17 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
       const data = await api.getCalibrationStatus();
       setStatus(data);
       setCamCfg(data.camera_config);
+      if (data.tcp_offset_xyz_rpy && data.tcp_offset_xyz_rpy.length >= 6) {
+        const t = data.tcp_offset_xyz_rpy;
+        setTcpMmDeg([
+          Number((t[0] * 1000).toFixed(2)),
+          Number((t[1] * 1000).toFixed(2)),
+          Number((t[2] * 1000).toFixed(2)),
+          Number(((t[3] * 180) / Math.PI).toFixed(2)),
+          Number(((t[4] * 180) / Math.PI).toFixed(2)),
+          Number(((t[5] * 180) / Math.PI).toFixed(2)),
+        ]);
+      }
     } catch (err) {
       setBanner({ kind: "err", text: `加载标定状态失败：${String(err)}` });
     }
@@ -264,6 +277,22 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
     camCfg.source_type === "usb_sbs" ||
     camCfg.source_type === "usb_dual";
   const hasFactoryIntrinsics = Boolean(status?.has_factory_intrinsics && status?.factory_intrinsics);
+  const supportsJointZeroCal = Boolean(status?.supports_joint_zero_calibration);
+
+  const handleSaveTcpOffset = async (vals: [number, number, number, number, number, number]) => {
+    const xyzRpy = [
+      vals[0] / 1000,
+      vals[1] / 1000,
+      vals[2] / 1000,
+      (vals[3] * Math.PI) / 180,
+      (vals[4] * Math.PI) / 180,
+      (vals[5] * Math.PI) / 180,
+    ];
+    await runAction(
+      () => api.updateCalibrationTcpOffset(xyzRpy),
+      `已保存通用 TCP 偏移：(${vals[0].toFixed(1)}, ${vals[1].toFixed(1)}, ${vals[2].toFixed(1)}) mm`
+    );
+  };
 
   return (
     <div className="space-y-5 text-xs">
@@ -943,6 +972,19 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
                   使用深度相机出厂内参（免单目标定）
                 </label>
               )}
+              {supportsJointZeroCal && (
+                <label
+                  title="利用通用机械臂正运动学 (FK) 与手眼样本联合辨识可观测关节的静态零点微差（限幅 ±7°），不影响 park 折叠限位。"
+                  className="inline-flex items-center gap-1.5 rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-1.5 text-[11px] text-sky-200"
+                >
+                  <input
+                    type="checkbox"
+                    checked={optimizeJointZeroOffsets}
+                    onChange={(e) => setOptimizeJointZeroOffsets(e.target.checked)}
+                  />
+                  联合补偿关节零点偏置 (通用 FK · ±7°)
+                </label>
+              )}
               <select
                 value={handEyeMethod}
                 onChange={(e) => setHandEyeMethod(e.target.value)}
@@ -957,8 +999,16 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
                 disabled={busy || !matchedSession}
                 onClick={() =>
                   void runAction(
-                    () => api.solveHandEye(matchedSession?.session_id, handEyeMethod, useFactoryIntrinsics),
-                    `手眼标定 (${handEyeMethod}${hasFactoryIntrinsics && useFactoryIntrinsics ? " · 出厂内参" : ""}) 计算完成！`
+                    () =>
+                      api.solveHandEye(
+                        matchedSession?.session_id,
+                        handEyeMethod,
+                        useFactoryIntrinsics,
+                        supportsJointZeroCal && optimizeJointZeroOffsets
+                      ),
+                    `手眼标定 (${handEyeMethod}${hasFactoryIntrinsics && useFactoryIntrinsics ? " · 出厂内参" : ""}${
+                      supportsJointZeroCal && optimizeJointZeroOffsets ? " · 联合零点补偿" : ""
+                    }) 计算完成！`
                   )
                 }
                 className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
@@ -1011,12 +1061,96 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
                 欧拉角 [roll, pitch, yaw] (rad): [
                 {workingBundle.hand_eye.rotation_rpy_rad.map((v) => v.toFixed(4)).join(", ")}]
               </div>
+              {workingBundle.hand_eye.joint_zero_offsets_rad &&
+                workingBundle.hand_eye.joint_zero_offsets_rad.some((v) => Math.abs(v) > 1e-5) && (
+                  <div className="rounded border border-sky-500/30 bg-sky-500/10 p-2.5 text-sky-200 space-y-1">
+                    <div className="font-sans font-medium">
+                      关节零点偏置联合补偿已辨识（保存激活后在 FK/IK 中对称生效，不影响 park 折叠限位）：
+                    </div>
+                    <div>
+                      偏置 (°): [
+                      {workingBundle.hand_eye.joint_zero_offsets_rad
+                        .map((v, idx) => `J${idx + 1}:${((v * 180) / Math.PI >= 0 ? "+" : "")}${((v * 180) / Math.PI).toFixed(2)}°`)
+                        .join("  ")}
+                      ]
+                    </div>
+                    {workingBundle.hand_eye.uncompensated_translation_consistency_mm != null && (
+                      <div className="text-emerald-300">
+                        补偿前 → 补偿后：{workingBundle.hand_eye.uncompensated_translation_consistency_mm} mm /{" "}
+                        {workingBundle.hand_eye.uncompensated_rotation_consistency_deg}° →{" "}
+                        {workingBundle.hand_eye.translation_consistency_mm} mm /{" "}
+                        {workingBundle.hand_eye.rotation_consistency_deg}°
+                      </div>
+                    )}
+                  </div>
+                )}
             </div>
           ) : (
             <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-slate-500">
               尚未求解手眼外参，请选择算法并点击“运行手眼标定”。
             </div>
           )}
+
+          {/* Generic Configurable Tool Center Point (TCP) Offset */}
+          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold text-slate-200">
+                  通用工具中心点 (TCP) 偏移（相对末端 end_link，原装夹爪默认全 0）
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  更换加长指垫、防滑胶套或吸盘时填写相对偏置即可立即在 FK/IK 中生效，且不会破坏腕部手眼标定。
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  disabled={busy}
+                  onClick={() => {
+                    const zeros: [number, number, number, number, number, number] = [0, 0, 0, 0, 0, 0];
+                    setTcpMmDeg(zeros);
+                    void handleSaveTcpOffset(zeros);
+                  }}
+                  className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                >
+                  清零
+                </button>
+                <button
+                  disabled={busy}
+                  onClick={() => void handleSaveTcpOffset(tcpMmDeg)}
+                  className="rounded bg-slate-700 px-3 py-1 text-[11px] font-medium text-white hover:bg-slate-600 disabled:opacity-50"
+                >
+                  应用 TCP 偏移
+                </button>
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-2 md:grid-cols-6 text-[11px]">
+              {(
+                [
+                  ["X (mm)", 0],
+                  ["Y (mm)", 1],
+                  ["Z (mm)", 2],
+                  ["Roll (°)", 3],
+                  ["Pitch (°)", 4],
+                  ["Yaw (°)", 5],
+                ] as const
+              ).map(([lbl, idx]) => (
+                <label key={lbl} className="space-y-1">
+                  <span className="text-slate-400">{lbl}</span>
+                  <input
+                    type="number"
+                    step={idx < 3 ? 0.5 : 0.5}
+                    value={tcpMmDeg[idx]}
+                    onChange={(e) => {
+                      const next = [...tcpMmDeg] as [number, number, number, number, number, number];
+                      next[idx] = Number(e.target.value);
+                      setTcpMmDeg(next);
+                    }}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono"
+                  />
+                </label>
+              ))}
+            </div>
+          </div>
         </div>
       )}
 

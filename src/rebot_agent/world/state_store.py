@@ -46,6 +46,8 @@ class WorldStateStore:
                 if config.calibration.hand_eye_matrix_4x4 is not None
                 else None
             ),
+            joint_zero_offsets_rad=[float(v) for v in (config.calibration.joint_zero_offsets_rad or [])],
+            tcp_offset_xyz_rpy=[float(v) for v in (config.calibration.tcp_offset_xyz_rpy or [0.0] * 6)],
             calibration_source="config",
         )
         # Per-camera / per-mount calibration registry so wrist (eye_in_hand) and global (eye_to_hand)
@@ -112,6 +114,8 @@ class WorldStateStore:
         hand_eye_matrix_4x4: list[list[float]] | None = None,
         calibration_source: str | None = None,
         intrinsics_k: list[list[float]] | None = None,
+        joint_zero_offsets_rad: list[float] | None = None,
+        tcp_offset_xyz_rpy: list[float] | None = None,
         camera_id: str | None = None,
         set_as_primary: bool = True,
     ) -> CalibrationTransform:
@@ -138,6 +142,10 @@ class WorldStateStore:
                 updates["calibration_source"] = calibration_source
             if intrinsics_k is not None:
                 updates["intrinsics_k"] = [list(r) for r in intrinsics_k]
+            if joint_zero_offsets_rad is not None:
+                updates["joint_zero_offsets_rad"] = [float(v) for v in joint_zero_offsets_rad]
+            if tcp_offset_xyz_rpy is not None:
+                updates["tcp_offset_xyz_rpy"] = [float(v) for v in tcp_offset_xyz_rpy]
             updated = base_cal.model_copy(update=updates)
             if set_as_primary:
                 self._calibration = updated

@@ -273,6 +273,11 @@ class SolveCalibrationBody(BaseModel):
     eye: str = "both"
     method: str = "PARK"
     use_factory_intrinsics: bool = True
+    optimize_joint_zero_offsets: bool = False
+
+
+class TcpOffsetUpdateBody(BaseModel):
+    tcp_offset_xyz_rpy: list[float] = Field(min_length=6, max_length=6)
 
 
 class ActivateCalibrationBody(BaseModel):
@@ -2784,8 +2789,17 @@ def create_app(
                 body.session_id,
                 method=body.method,
                 use_factory_intrinsics=body.use_factory_intrinsics,
+                optimize_joint_zero_offsets=body.optimize_joint_zero_offsets,
             )
         except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/v1/calibration/tcp")
+    async def update_calibration_tcp_offset(body: TcpOffsetUpdateBody) -> dict[str, Any]:
+        try:
+            applied = rt.calibration.update_tcp_offset(body.tcp_offset_xyz_rpy)
+            return {"ok": True, "tcp_offset_xyz_rpy": applied}
+        except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/calibration/verify")

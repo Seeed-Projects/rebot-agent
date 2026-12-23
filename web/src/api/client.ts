@@ -184,6 +184,10 @@ export interface HandEyeResult {
   rotation_consistency_deg: number;
   used_samples: number;
   passed: boolean;
+  joint_zero_offsets_rad?: number[];
+  joint_zero_offset_indices?: number[];
+  uncompensated_translation_consistency_mm?: number | null;
+  uncompensated_rotation_consistency_deg?: number | null;
 }
 
 export interface CalibrationVerification {
@@ -222,6 +226,7 @@ export interface CalibrationBundle {
   stereo: StereoResult | null;
   hand_eye: HandEyeResult | null;
   verification: CalibrationVerification | null;
+  tcp_offset_xyz_rpy?: number[];
   is_calibrated: boolean;
   notes: string;
 }
@@ -327,6 +332,10 @@ export interface CalibrationStatusPayload {
     dist_coeffs: number[];
     distortion_model?: string;
   } | null;
+  supports_joint_zero_calibration?: boolean;
+  calibratable_joint_indices?: number[];
+  active_joint_zero_offsets_rad?: number[];
+  tcp_offset_xyz_rpy?: number[];
   active_bundle: CalibrationBundle | null;
   stages: CalibrationStages;
   capturing: boolean;
@@ -1184,7 +1193,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ session_id }),
     }),
-  solveHandEye: (session_id?: string, method = "PARK", use_factory_intrinsics = true) =>
+  solveHandEye: (
+    session_id?: string,
+    method = "PARK",
+    use_factory_intrinsics = true,
+    optimize_joint_zero_offsets = false
+  ) =>
     request<{
       ok: boolean;
       used_factory_intrinsics?: boolean;
@@ -1192,7 +1206,17 @@ export const api = {
       hand_eye: HandEyeResult;
     }>("/api/v1/calibration/solve/hand-eye", {
       method: "POST",
-      body: JSON.stringify({ session_id, method, use_factory_intrinsics }),
+      body: JSON.stringify({
+        session_id,
+        method,
+        use_factory_intrinsics,
+        optimize_joint_zero_offsets,
+      }),
+    }),
+  updateCalibrationTcpOffset: (tcp_offset_xyz_rpy: number[]) =>
+    request<{ ok: boolean; tcp_offset_xyz_rpy: number[] }>("/api/v1/calibration/tcp", {
+      method: "PUT",
+      body: JSON.stringify({ tcp_offset_xyz_rpy }),
     }),
   verifyCalibration: (session_id?: string) =>
     request<{ ok: boolean; verification: CalibrationVerification }>("/api/v1/calibration/verify", {

@@ -308,6 +308,10 @@ class HandEyeCalibrationResult(BaseModel):
     rotation_consistency_deg: float
     used_samples: int
     passed: bool
+    joint_zero_offsets_rad: list[float] = Field(default_factory=list)
+    joint_zero_offset_indices: list[int] = Field(default_factory=list)
+    uncompensated_translation_consistency_mm: float | None = None
+    uncompensated_rotation_consistency_deg: float | None = None
     calibrated_at: float = Field(default_factory=time.time)
 
 
@@ -349,6 +353,7 @@ class CalibrationBundle(BaseModel):
     stereo: StereoCalibrationResult | None = None
     hand_eye: HandEyeCalibrationResult | None = None
     verification: CalibrationVerificationReport | None = None
+    tcp_offset_xyz_rpy: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     is_calibrated: bool = False
     notes: str = ""
 

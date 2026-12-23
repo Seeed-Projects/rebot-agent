@@ -41,7 +41,11 @@ from rebot_agent.hardware.base import (
     DEFAULT_PARK_JOINTS_RAD,
     MotionResult,
     RobotAdapter,
+    compose_tcp_pose,
+    normalize_joint_zero_offsets,
+    normalize_tcp_offset,
     resolve_gripper_torque_limit_nm,
+    strip_tcp_pose,
 )
 from rebot_agent.world.models import (
     ArmState,
@@ -741,6 +745,12 @@ class ReBotB601Adapter(RobotAdapter):
         self._controller_stopped = True
 
         self._dof = int(self._config.hardware.arm_limits.dof)
+        self._joint_zero_offsets_rad: list[float] = normalize_joint_zero_offsets(
+            self._config.calibration.joint_zero_offsets_rad, dof=self._dof
+        )
+        self._tcp_offset_xyz_rpy: list[float] = normalize_tcp_offset(
+            self._config.calibration.tcp_offset_xyz_rpy
+        )
         self._arm_sdk: Any | None = None
         self._kin: Any | None = None
         self._zero_poll_stop = threading.Event()
@@ -772,7 +782,7 @@ class ReBotB601Adapter(RobotAdapter):
         self._qd_ff_target = np.zeros(self._dof, dtype=np.float64)
         self._qd_ff_active: bool = False
         self._qd_ff_updated_at: float = 0.0
-        self._fk_cache_q: tuple[float, ...] | None = None
+        self._fk_cache_q: tuple[Any, ...] | None = None
         self._fk_cache_val: tuple[list[float], list[float]] | None = None
         self._gripper_target_rad: float = 0.0
         self._gripper_cmd_rad: float = 0.0
@@ -1800,6 +1810,63 @@ class ReBotB601Adapter(RobotAdapter):
             return 0.0
         return max(0.0, min(1.0, (pos_rad - closed) / span))
 
+    def forward_kinematics(self, joints_rad: list[float]) -> Pose3D | None:
+        """Stateless nominal URDF FK (`base_link -> end_link`, excluding TCP offset)."""
+        with self._lock:
+            kin = self._kin
+        if kin is None:
+            sdk_root = _ensure_sdk_on_path(
+                Path(str(self._transport()["sdk_dir"])) if self._transport().get("sdk_dir") else None
+            )
+            self._init_kinematics_if_needed(sdk_root)
+            with self._lock:
+                kin = self._kin
+        if kin is None:
+            return None
+        try:
+            xyz, rpy = kin.fk([float(v) for v in joints_rad[: self._dof]])
+            return Pose3D(
+                x=float(xyz[0]),
+                y=float(xyz[1]),
+                z=float(xyz[2]),
+                roll=float(rpy[0]),
+                pitch=float(rpy[1]),
+                yaw=float(rpy[2]),
+                frame_id=self._config.workspace.frame_id,
+                unit="m",
+                source="b601_fk",
+            )
+        except Exception as exc:
+            logger.debug("Pinocchio stateless FK failed: %s", exc)
+            return None
+
+    def calibratable_zero_offset_joint_indices(self) -> list[int]:
+        return [i for i in range(1, min(4, self._dof))]
+
+    def get_joint_zero_offsets(self) -> list[float]:
+        with self._lock:
+            return list(self._joint_zero_offsets_rad)
+
+    def set_joint_zero_offsets(self, offsets_rad: list[float]) -> list[float]:
+        clean = normalize_joint_zero_offsets(offsets_rad, dof=self._dof)
+        with self._lock:
+            self._joint_zero_offsets_rad = clean
+            self._fk_cache_q = None
+            self._fk_cache_val = None
+        return list(clean)
+
+    def get_tcp_offset(self) -> list[float]:
+        with self._lock:
+            return list(self._tcp_offset_xyz_rpy)
+
+    def set_tcp_offset(self, xyz_rpy: list[float]) -> list[float]:
+        clean = normalize_tcp_offset(xyz_rpy)
+        with self._lock:
+            self._tcp_offset_xyz_rpy = clean
+            self._fk_cache_q = None
+            self._fk_cache_val = None
+        return list(clean)
+
     def read_arm_state(self) -> ArmState:
         with self._lock:
             q_list = [float(x) for x in self._q_meas]
@@ -1810,17 +1877,25 @@ class ReBotB601Adapter(RobotAdapter):
             is_moving = self._is_moving
             ctrl_stopped = self._controller_stopped
             kin = self._kin
+            dq = list(self._joint_zero_offsets_rad)
+            tcp_off = list(self._tcp_offset_xyz_rpy)
 
         xyz, rpy = [0.26, 0.0, 0.19], [0.0, 0.0, 0.0]
         if kin is not None:
-            q_key = tuple(round(v, 5) for v in q_list)
+            q_key = (
+                tuple(round(v, 5) for v in q_list),
+                tuple(round(v, 5) for v in dq),
+                tuple(round(v, 5) for v in tcp_off),
+            )
             with self._lock:
                 cached_fk = self._fk_cache_val if self._fk_cache_q == q_key else None
             if cached_fk is not None:
                 xyz, rpy = cached_fk
             else:
                 try:
-                    xyz, rpy = kin.fk(q_list)
+                    q_kin = [q_list[i] + dq[i] for i in range(len(q_list))]
+                    ee_xyz, ee_rpy = kin.fk(q_kin)
+                    xyz, rpy = compose_tcp_pose(ee_xyz, ee_rpy, tcp_off)
                     with self._lock:
                         self._fk_cache_q = q_key
                         self._fk_cache_val = (list(xyz), list(rpy))
@@ -2331,25 +2406,36 @@ class ReBotB601Adapter(RobotAdapter):
         self._assert_layer1_verified()
         with self._lock:
             kin = self._kin
-            q_seed = self._q_meas.copy()
+            q_seed_raw = self._q_meas.copy()
+            dq = list(self._joint_zero_offsets_rad)
+            tcp_off = list(self._tcp_offset_xyz_rpy)
         if kin is None:
             return MotionResult(
                 ok=False,
                 message="Pinocchio kinematics model is unavailable; cannot solve IK for move_pose.",
             )
 
-        # Preserve current EE orientation when caller leaves RPY at default zero
+        q_seed_kin = [float(q_seed_raw[i]) + dq[i] for i in range(self._dof)]
+        # Preserve current TCP orientation when caller leaves RPY at default zero
         use_rpy: list[float] | None
         if abs(pose.roll) < 1e-6 and abs(pose.pitch) < 1e-6 and abs(pose.yaw) < 1e-6:
             try:
-                _, cur_rpy = kin.fk(q_seed)
-                use_rpy = cur_rpy
+                cur_ee_xyz, cur_ee_rpy = kin.fk(q_seed_kin)
+                _, cur_tcp_rpy = compose_tcp_pose(cur_ee_xyz, cur_ee_rpy, tcp_off)
+                use_rpy = cur_tcp_rpy
             except Exception:
                 use_rpy = None
         else:
             use_rpy = [pose.roll, pose.pitch, pose.yaw]
 
-        ok_ik, q_sol, err = kin.ik([pose.x, pose.y, pose.z], use_rpy, q_seed)
+        target_xyz = [pose.x, pose.y, pose.z]
+        target_rpy = use_rpy
+        if any(abs(v) > 1e-9 for v in tcp_off):
+            if target_rpy is None:
+                target_rpy = [0.0, 0.0, 0.0]
+            target_xyz, target_rpy = strip_tcp_pose(target_xyz, target_rpy, tcp_off)
+
+        ok_ik, q_kin_sol, err = kin.ik(target_xyz, target_rpy, q_seed_kin)
         if not ok_ik:
             return MotionResult(
                 ok=False,
@@ -2360,6 +2446,7 @@ class ReBotB601Adapter(RobotAdapter):
                 details={"ik_error": err},
             )
 
+        q_sol = [float(q_kin_sol[i]) - dq[i] for i in range(self._dof)]
         try:
             self._assert_within_joint_limits(q_sol)
         except ValueError as exc:

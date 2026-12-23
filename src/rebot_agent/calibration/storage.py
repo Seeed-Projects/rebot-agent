@@ -21,6 +21,7 @@ class CalibrationStorage:
         self._history_dir = self._root / "history"
         self._active_file = self._root / "active_calibration.json"
         self._camera_config_file = self._root / "camera_config.json"
+        self._tcp_offset_file = self._root / "tcp_offset.json"
         self._sessions_dir.mkdir(parents=True, exist_ok=True)
         self._history_dir.mkdir(parents=True, exist_ok=True)
 
@@ -42,6 +43,24 @@ class CalibrationStorage:
             )
         except Exception:
             return None
+
+    def save_tcp_offset(self, xyz_rpy: list[float]) -> Path:
+        self._root.mkdir(parents=True, exist_ok=True)
+        payload = {"tcp_offset_xyz_rpy": [round(float(v), 6) for v in xyz_rpy[:6]]}
+        self._tcp_offset_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return self._tcp_offset_file
+
+    def load_tcp_offset(self) -> list[float] | None:
+        if not self._tcp_offset_file.exists():
+            return None
+        try:
+            raw = json.loads(self._tcp_offset_file.read_text(encoding="utf-8"))
+            vals = raw.get("tcp_offset_xyz_rpy")
+            if isinstance(vals, list) and len(vals) >= 6:
+                return [float(v) for v in vals[:6]]
+        except Exception:
+            return None
+        return None
 
     def session_dir(self, session_id: str) -> Path:
         d = self._sessions_dir / session_id

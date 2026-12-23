@@ -442,7 +442,7 @@ class CalibrationService:
     # --- Lifecycle & Persistence Sync ---
 
     def load_persisted_calibration(self) -> CalibrationBundle | None:
-        """Restore persisted calibration bundle on startup and sync to WorldStateStore.
+        """Restore persisted calibration bundle & TCP offset on startup and sync to RobotAdapter + WorldStateStore.
 
         Precedence:
         1. Active verified ChArUco calibration bundle on disk (`active_calibration.json`) ALWAYS wins.
@@ -450,11 +450,17 @@ class CalibrationService:
            explicitly True, populate nominal CAD / simulator hand-eye extrinsics tagged honestly as
            `calibration_source="nominal_cad"`.
         """
+        saved_tcp = self._storage.load_tcp_offset()
+        if saved_tcp is not None:
+            applied_tcp = self._robot.set_tcp_offset(saved_tcp)
+            self._config.calibration.tcp_offset_xyz_rpy = list(applied_tcp)
+            self._world.set_calibration(tcp_offset_xyz_rpy=applied_tcp)
+
         bundle = self._storage.load_active_bundle()
         with self._lock:
             self._active_bundle = bundle
         if bundle is not None and bundle.is_calibrated:
-            self._apply_bundle_to_world(bundle)
+            self._apply_bundle_to_world(bundle, preserve_explicit_tcp=(saved_tcp is not None))
             logger.info(
                 "Loaded persisted active calibration '%s' (camera_mode=%s, hand_eye=%s, verified=%s)",
                 bundle.calibration_version,
@@ -536,19 +542,57 @@ class CalibrationService:
         )
         return True
 
-    def _apply_bundle_to_world(self, bundle: CalibrationBundle) -> None:
+    def _supports_joint_zero_calibration(self) -> bool:
+        """Return True iff the active RobotAdapter exposes a usable stateless FK model."""
+        dof = int(self._config.hardware.arm_limits.dof)
+        try:
+            pose = self._robot.forward_kinematics([0.0] * dof)
+            return pose is not None
+        except Exception:
+            return False
+
+    def update_tcp_offset(self, tcp_offset_xyz_rpy: list[float]) -> list[float]:
+        """Update and persist generic TCP offset `[x, y, z, roll, pitch, yaw]` (m / rad) onto RobotAdapter + WorldState."""
+        applied = self._robot.set_tcp_offset(tcp_offset_xyz_rpy)
+        self._storage.save_tcp_offset(applied)
+        self._config.calibration.tcp_offset_xyz_rpy = list(applied)
+        self._world.set_calibration(tcp_offset_xyz_rpy=applied)
+        with self._lock:
+            if self._active_bundle is not None:
+                self._active_bundle.tcp_offset_xyz_rpy = list(applied)
+        return applied
+
+    def _apply_bundle_to_world(
+        self,
+        bundle: CalibrationBundle,
+        *,
+        preserve_explicit_tcp: bool = False,
+    ) -> None:
         trans = [0.0, 0.0, 0.0]
         rpy = [0.0, 0.0, 0.0]
         mat_4x4: list[list[float]] | None = None
         intr_k: list[list[float]] | None = None
+        dof = int(self._config.hardware.arm_limits.dof)
+        joint_offsets = [0.0] * dof
         # Store full 6-DoF SE(3) hand-eye transform for BOTH eye_to_hand (T_base_cam) AND eye_in_hand (T_ee_cam)
         if bundle.hand_eye is not None:
             trans = list(bundle.hand_eye.translation_m)
             rpy = list(bundle.hand_eye.rotation_rpy_rad)
             if bundle.hand_eye.transform_4x4:
                 mat_4x4 = [list(r) for r in bundle.hand_eye.transform_4x4]
+            if bundle.hand_eye.joint_zero_offsets_rad:
+                joint_offsets = list(bundle.hand_eye.joint_zero_offsets_rad)
         if bundle.mono_left is not None and bundle.mono_left.camera_matrix:
             intr_k = [list(r) for r in bundle.mono_left.camera_matrix]
+
+        applied_offsets = self._robot.set_joint_zero_offsets(joint_offsets)
+        if preserve_explicit_tcp:
+            applied_tcp = self._robot.get_tcp_offset()
+        elif bundle.tcp_offset_xyz_rpy and any(abs(v) > 1e-9 for v in bundle.tcp_offset_xyz_rpy):
+            applied_tcp = self._robot.set_tcp_offset(bundle.tcp_offset_xyz_rpy)
+        else:
+            applied_tcp = self._robot.get_tcp_offset()
+
         cam_id = (
             self._camera.config.depth_camera_id
             if bundle.hand_eye_mode == HandEyeMode.EYE_IN_HAND
@@ -563,12 +607,16 @@ class CalibrationService:
             hand_eye_matrix_4x4=mat_4x4,
             calibration_source="charuco_calibrated",
             intrinsics_k=intr_k,
+            joint_zero_offsets_rad=applied_offsets,
+            tcp_offset_xyz_rpy=applied_tcp,
             camera_id=cam_id or None,
         )
         self._config.calibration.camera_to_base_version = bundle.calibration_version
         self._config.calibration.translation_m = trans
         self._config.calibration.rotation_rpy_rad = rpy
         self._config.calibration.hand_eye_matrix_4x4 = mat_4x4
+        self._config.calibration.joint_zero_offsets_rad = list(applied_offsets)
+        self._config.calibration.tcp_offset_xyz_rpy = list(applied_tcp)
         self._config.calibration.valid = bundle.is_calibrated
         self._config.calibration.hand_eye_mode = bundle.hand_eye_mode.value
 
@@ -594,6 +642,10 @@ class CalibrationService:
             "board_type": "charuco",
             "has_factory_intrinsics": factory_intr is not None,
             "factory_intrinsics": factory_intr.model_dump() if factory_intr is not None else None,
+            "supports_joint_zero_calibration": self._supports_joint_zero_calibration(),
+            "calibratable_joint_indices": list(self._robot.calibratable_zero_offset_joint_indices()),
+            "active_joint_zero_offsets_rad": list(self._robot.get_joint_zero_offsets()),
+            "tcp_offset_xyz_rpy": list(self._robot.get_tcp_offset()),
             "active_bundle": active.model_dump() if active else None,
             "stages": {
                 "camera_mode": stage_mode.value,
@@ -1204,6 +1256,7 @@ class CalibrationService:
         *,
         method: str = "PARK",
         use_factory_intrinsics: bool = True,
+        optimize_joint_zero_offsets: bool = False,
     ) -> dict[str, Any]:
         session = self.get_session(session_id)
         sdir = self._storage.session_dir(session.session_id)
@@ -1240,10 +1293,24 @@ class CalibrationService:
             used_factory = bundle.mono_left.camera_role == "factory_rgbd"
         assert bundle.mono_left is not None
 
+        fk_fn = self._robot.forward_kinematics if optimize_joint_zero_offsets else None
+        cand_indices = (
+            self._robot.calibratable_zero_offset_joint_indices()
+            if optimize_joint_zero_offsets
+            else None
+        )
         he: HandEyeCalibrationResult = await asyncio.to_thread(
-            solve_hand_eye_calibration, session, sdir, bundle.mono_left, method=method
+            solve_hand_eye_calibration,
+            session,
+            sdir,
+            bundle.mono_left,
+            method=method,
+            fk_fn=fk_fn,
+            optimize_joint_zero_offsets=optimize_joint_zero_offsets,
+            calibratable_joint_indices=cand_indices,
         )
         bundle.hand_eye = he
+        bundle.tcp_offset_xyz_rpy = list(self._robot.get_tcp_offset())
         bundle.updated_at = time.time()
         self._storage.save_session(session)
         return {
@@ -1314,6 +1381,7 @@ class CalibrationService:
         if version_override and version_override.strip():
             bundle.calibration_version = version_override.strip()
         bundle.notes = notes
+        bundle.tcp_offset_xyz_rpy = list(self._robot.get_tcp_offset())
         bundle.is_calibrated = True
         bundle.updated_at = time.time()
         session.status = "calibrated"
