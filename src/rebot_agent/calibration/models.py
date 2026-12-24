@@ -215,10 +215,10 @@ class CalibrationCaptureRequest(BaseModel):
     camera_mode: CameraMode | None = None
     hand_eye_mode: HandEyeMode = HandEyeMode.EYE_IN_HAND
     board_center_x_m: float = Field(
-        default=0.22,
+        default=0.32,
         ge=0.14,
         le=0.45,
-        description="眼在手上模式下，标定板中心相对机械臂基座的前向距离 X (m，默认 0.22m 即 22cm)",
+        description="眼在手上模式下，标定板中心相对机械臂基座的前向距离 X (m，默认 0.32m 即 32cm，与 MuJoCo 仿真桌面标定板位置一致)",
     )
     board_center_y_m: float = Field(
         default=0.0,

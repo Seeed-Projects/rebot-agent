@@ -107,6 +107,13 @@ SIM_MODEL_PRESETS: dict[str, dict[str, Any]] = {
                 "mass_kg": 0.450,
                 "fragile": False,
             },
+            "pen_holder": {
+                "category": "pen_holder",
+                "label": "木色笔筒",
+                "dimensions_m": [0.072, 0.072, 0.105],
+                "mass_kg": 0.174,
+                "fragile": False,
+            },
         },
     },
     "b601_rs": {

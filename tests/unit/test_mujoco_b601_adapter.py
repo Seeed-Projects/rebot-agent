@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from rebot_agent.calibration.models import StereoCameraSourceType
+from rebot_agent.calibration.models import CameraMode, StereoCameraSourceType
 from rebot_agent.core.config import load_config
 from rebot_agent.hardware.mujoco_b601 import MujocoB601Adapter
 from rebot_agent.robot_runtime.runtime import RobotRuntime
@@ -589,4 +589,146 @@ async def test_mujoco_profile_isolation_and_honest_ground_truth_gating(tmp_path:
     assert objs[0].object_id == "red_cube"
     assert objs[0].source == "mujoco_scene"
     assert rt.robot.read_gripper_feedback().held_object_hint == "red_cube"
+
+
+@pytest.mark.asyncio
+async def test_mujoco_scene_charuco_board_and_simulation_calibration(tmp_path: Path) -> None:
+    """MuJoCo desk carries a fixed ChArUco board visible to wrist/overhead cameras and completes
+    the full Auto-Capture -> Mono Intrinsics -> Hand-Eye -> Verify -> Activate simulation calibration.
+    """
+    pytest.importorskip("mujoco")
+    import numpy as np
+
+    from rebot_agent.calibration.charuco import detect_charuco_board
+    from rebot_agent.calibration.models import CalibrationCaptureRequest, HandEyeMode
+    from rebot_agent.sim.mujoco_server import MujocoSimEngine, MujocoSimHttpServer
+
+    engine = MujocoSimEngine(
+        model_variant="b601_dm",
+        xml_path=REPO_ROOT / "assets/mujoco/b601_dm_desk.xml",
+        root_dir=REPO_ROOT,
+    )
+    # Settle the desk scene and verify the board body exists at the calibration default center (0.32, 0.0)
+    engine._apply_reset_on_sim_thread()
+    for _ in range(250):
+        engine._step_physics_on_sim_thread(1)
+    board_bid = engine._mj.mj_name2id(engine._model, engine._mj.mjtObj.mjOBJ_BODY, "charuco_board")
+    assert board_bid >= 0
+    board_xyz = engine._data.xpos[board_bid]
+    assert board_xyz[0] == pytest.approx(0.32, abs=1e-3)
+    assert abs(float(board_xyz[1])) < 1e-3
+
+    # Board footprint (x 0.209..0.431, y -0.081..0.081) must stay clear of all free desktop objects
+    board_xmin, board_xmax = 0.32 - 0.111, 0.32 + 0.111
+    board_ymin, board_ymax = -0.081, 0.081
+    object_clearance_radius = {
+        "block_1": 0.029,
+        "red_cube": 0.032,
+        "cup_1": 0.026,
+        "pen_1": 0.063,
+        "green_cylinder": 0.021,
+        "white_box": 0.063,
+        "pen_holder": 0.036,
+    }
+    for name, radius in object_clearance_radius.items():
+        bid = engine._mj.mj_name2id(engine._model, engine._mj.mjtObj.mjOBJ_BODY, name)
+        assert bid >= 0, f"Missing scene object {name}"
+        pos = engine._data.xpos[bid]
+        dx = max(board_xmin - float(pos[0]), 0.0, float(pos[0]) - board_xmax)
+        dy = max(board_ymin - float(pos[1]), 0.0, float(pos[1]) - board_ymax)
+        assert math.hypot(dx, dy) > radius, f"{name} overlaps ChArUco board footprint at {pos}"
+
+    server = MujocoSimHttpServer(engine, host="127.0.0.1", port=0)
+    sim_url = server.start_background()
+    cfg = load_config("configs/sim_mujoco_b601_dm_wrist_rgbd.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "mj_calib.db")
+    cfg.skills.installed_dir = str(tmp_path / "data" / "installed")
+    cfg.hardware.transport["sim_server_url"] = sim_url
+
+    rt = RobotRuntime(config=cfg, root_dir=REPO_ROOT)
+    try:
+        await rt.start()
+        cam_cfg = rt.calibration.camera.config
+        assert cam_cfg.source_type == StereoCameraSourceType.MUJOCO_WRIST_RGBD
+        assert cam_cfg.camera_mode == CameraMode.MONOCULAR
+
+        # 1. Overhead camera (arm at home) detects the simulated board unobstructed
+        rt.calibration.update_camera_config({"source_type": StereoCameraSourceType.MUJOCO_OVERHEAD.value})
+        overhead_frame, _, _ = rt.calibration.camera.capture_frames()
+        det_overhead = detect_charuco_board(
+            overhead_frame,
+            squares_x=7,
+            squares_y=5,
+            square_size_m=0.030,
+            marker_size_m=0.022,
+            aruco_dict=cam_cfg.aruco_dict,
+            min_corners=cam_cfg.min_charuco_corners,
+        )
+        assert det_overhead.valid is True, f"overhead_rgb failed to detect ChArUco board: {det_overhead}"
+        assert det_overhead.corners_count >= 10
+        rt.calibration.update_camera_config({"source_type": StereoCameraSourceType.MUJOCO_WRIST_RGBD.value})
+
+        # 2. Wrist camera at look_desk also clearly detects the simulated board
+        res_desk = await rt.call_tool("arm_control", {"action": "look_desk", "speed_scale": 0.8, "wait": True})
+        assert res_desk.ok is True, res_desk.message
+        wrist_frame, _, _ = rt.calibration.camera.capture_frames()
+        det_wrist = detect_charuco_board(
+            wrist_frame,
+            squares_x=7,
+            squares_y=5,
+            square_size_m=0.030,
+            marker_size_m=0.022,
+            aruco_dict=cam_cfg.aruco_dict,
+            min_corners=cam_cfg.min_charuco_corners,
+        )
+        assert det_wrist.valid is True, f"wrist_rgb failed to detect ChArUco board: {det_wrist}"
+        assert det_wrist.corners_count >= 8
+
+        # 2. Default capture request targets the simulated board center (0.32, 0.0)
+        req = CalibrationCaptureRequest(
+            num_samples=6,
+            hand_eye_mode=HandEyeMode.EYE_IN_HAND,
+            settle_wait_sec=0.01,
+            speed_scale=0.8,
+        )
+        assert req.board_center_x_m == pytest.approx(0.32, abs=1e-6)
+        assert req.board_center_y_m == pytest.approx(0.0, abs=1e-6)
+
+        await rt.calibration.start_auto_capture(req)
+        sess = await rt.calibration.wait_for_capture(timeout=120.0)
+        assert sess.status == "ready", sess.message
+        assert len(sess.samples) == 6
+        assert all(s.left_corners_found for s in sess.samples)
+        assert min(s.left_corners_count for s in sess.samples) >= 8
+
+        # 3. Mono intrinsics recover MuJoCo pinhole fy (≈552 px at 640x480, fovy 47°)
+        mono = await rt.calibration.run_monocular_calibration(sess.session_id)
+        assert mono["mono_left"]["passed"] is True
+        assert 480.0 < mono["mono_left"]["fx"] < 630.0
+        assert mono["mono_left"]["reprojection_error_px"] < 1.0
+
+        # 4. Hand-eye recovers the MuJoCo analytical T_ee_cam (≈ [-0.106, 0.0, 0.097] m)
+        he = await rt.calibration.run_hand_eye_calibration(sess.session_id, method="PARK")
+        assert he["hand_eye"]["passed"] is True
+        assert he["hand_eye"]["translation_consistency_mm"] < 3.0
+        assert he["hand_eye"]["rotation_consistency_deg"] < 1.0
+        tx, ty, tz = he["hand_eye"]["translation_m"]
+        trans_err_mm = math.sqrt((tx + 0.106) ** 2 + ty ** 2 + (tz - 0.097) ** 2) * 1000.0
+        assert trans_err_mm < 10.0, f"Recovered T_ee_cam translation error too large: {trans_err_mm:.2f}mm"
+
+        # 5. Verification passes & activation persists a real ChArUco bundle (not nominal CAD)
+        ver = await rt.calibration.run_verification(sess.session_id)
+        assert ver["verification"]["passed"] is True
+        act = await rt.calibration.activate_calibration(
+            sess.session_id, version_override="sim-mujoco-charuco-v1.0", notes="MuJoCo simulation calibration"
+        )
+        assert act["ok"] is True
+        assert rt.calibration.status_summary()["is_calibrated"] is True
+        assert rt.world.calibration.version == "sim-mujoco-charuco-v1.0"
+        assert rt.world.calibration.calibration_source == "charuco_calibrated"
+        assert np.array(rt.world.calibration.hand_eye_matrix_4x4).shape == (4, 4)
+    finally:
+        await rt.stop()
+        server.stop()
 

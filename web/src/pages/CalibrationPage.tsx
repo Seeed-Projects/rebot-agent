@@ -76,7 +76,7 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
   // Capture parameters (user configurable)
   const [numSamples, setNumSamples] = useState(12);
   const [handEyeMode, setHandEyeMode] = useState<"eye_in_hand" | "eye_to_hand">("eye_in_hand");
-  const [boardCenterXCm, setBoardCenterXCm] = useState(22);
+  const [boardCenterXCm, setBoardCenterXCm] = useState(32);
   const [boardCenterYCm, setBoardCenterYCm] = useState(0);
   const [settleWaitSec, setSettleWaitSec] = useState(0.2);
   const [speedScale, setSpeedScale] = useState(0.45);

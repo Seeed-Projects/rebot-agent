@@ -1,5 +1,5 @@
 <mujoco model="b601_dm_desk">
-  <compiler angle="radian" coordinate="local" eulerseq="xyz" meshdir="../../third_party/reBotArm_control_py/urdf/DM/meshes" autolimits="true"/>
+  <compiler angle="radian" coordinate="local" eulerseq="xyz" meshdir="../../third_party/reBotArm_control_py/urdf/DM/meshes" texturedir="../../assets/mujoco/textures" autolimits="true"/>
   <option timestep="0.002" gravity="0 0 -9.81" iterations="80" noslip_iterations="15" integrator="implicitfast"/>
 
   <visual>
@@ -82,6 +82,9 @@
     <material name="camera_pcb_mat" rgba="0.06 0.18 0.10 1" specular="0.30" shininess="0.40" metallic="0.15" roughness="0.45"/>
     <material name="camera_lens_mat" rgba="0.04 0.22 0.38 1" specular="0.9" shininess="0.9"/>
 
+    <texture name="charuco_board_tex" type="2d" file="charuco_board_7x5_30mm_22mm_5x5_100.png"/>
+    <material name="charuco_board_mat" texture="charuco_board_tex" texrepeat="1 1" texuniform="false" specular="0.10" shininess="0.25" roughness="0.88"/>
+
     <texture name="sky_tex" type="skybox" builtin="gradient" rgb1="0.35 0.45 0.58" rgb2="0.08 0.10 0.14" width="256" height="256"/>
     <texture name="desk_wood_tex" type="2d" builtin="checker" rgb1="0.62 0.56 0.48" rgb2="0.58 0.52 0.44" width="512" height="512"/>
     <material name="desk_mat" texture="desk_wood_tex" texrepeat="10 6" texuniform="true" specular="0.12" roughness="0.72"/>
@@ -99,6 +102,7 @@
     <material name="obj_pen_mat" rgba="0.12 0.14 0.18 1" specular="0.45" roughness="0.30"/>
     <material name="obj_green_mat" rgba="0.16 0.72 0.42 1" specular="0.35" roughness="0.38"/>
     <material name="obj_white_box_mat" rgba="0.90 0.88 0.84 1" specular="0.20" roughness="0.55"/>
+    <material name="obj_pen_holder_mat" rgba="0.62 0.38 0.18 1" specular="0.28" roughness="0.48"/>
   </asset>
 
   <worldbody>
@@ -123,14 +127,15 @@
       <geom name="zone_work_center" class="visual" type="box" pos="0.020 0.000 0.0156" size="0.055 0.140 0.0005" material="zone_center_mat"/>
     </body>
 
-    <!-- Graspable desktop objects (aligned to workspace_desk.yaml & recognizable by VLM/YOLO/FastSAM) -->
-    <body name="block_1" pos="0.31 0.08 0.021">
+    <!-- Graspable desktop objects (aligned to workspace_desk.yaml & recognizable by VLM/YOLO/FastSAM)
+         Laid out to keep the central ChArUco calibration board footprint (x 0.209..0.431, y -0.081..0.081) clear. -->
+    <body name="block_1" pos="0.365 0.13 0.021">
       <freejoint name="block_1_joint"/>
       <geom name="block_1_visual" class="visual" type="box" size="0.020 0.020 0.020" material="obj_blue_mat"/>
       <geom name="block_1_col" class="collision" type="box" size="0.020 0.020 0.020" mass="0.065" friction="1.8 0.06 0.01"/>
     </body>
 
-    <body name="red_cube" pos="0.34 -0.05 0.023">
+    <body name="red_cube" pos="0.39 -0.15 0.023">
       <freejoint name="red_cube_joint"/>
       <geom name="red_cube_visual" class="visual" type="box" size="0.022 0.022 0.022" material="obj_red_mat"/>
       <geom name="red_cube_col" class="collision" type="box" size="0.022 0.022 0.022" mass="0.070" friction="1.8 0.06 0.01"/>
@@ -142,23 +147,79 @@
       <geom name="cup_1_col" class="collision" type="cylinder" size="0.026 0.040" mass="0.140" friction="1.6 0.05 0.01"/>
     </body>
 
-    <body name="pen_1" pos="0.29 0.16 0.010">
+    <body name="pen_1" pos="0.24 0.20 0.010">
       <freejoint name="pen_1_joint"/>
       <geom name="pen_1_visual" class="visual" type="capsule" fromto="-0.055 0 0 0.055 0 0" size="0.008" material="obj_pen_mat"/>
       <geom name="pen_1_col" class="collision" type="capsule" fromto="-0.055 0 0 0.055 0 0" size="0.008" mass="0.025" friction="1.5 0.05 0.02"/>
     </body>
 
-    <body name="green_cylinder" pos="0.41 0.02 0.031">
+    <body name="green_cylinder" pos="0.47 0.04 0.031">
       <freejoint name="green_cylinder_joint"/>
       <geom name="green_cylinder_visual" class="visual" type="cylinder" size="0.020 0.030" material="obj_green_mat"/>
       <geom name="green_cylinder_col" class="collision" type="cylinder" size="0.020 0.030" mass="0.055" friction="1.8 0.06 0.01"/>
     </body>
 
     <!-- Stable desktop target placement box (8.8cm x 8.8cm x 3.2cm) visible to both wrist and overhead cameras -->
-    <body name="white_box" pos="0.23 -0.09 0.016">
+    <body name="white_box" pos="0.22 -0.16 0.016">
       <freejoint name="white_box_joint"/>
       <geom name="white_box_visual" class="visual" type="box" size="0.044 0.044 0.016" material="obj_white_box_mat"/>
       <geom name="white_box_col" class="collision" type="box" size="0.044 0.044 0.016" mass="0.450" friction="2.2 0.08 0.02"/>
+    </body>
+
+    <!-- Desktop pen holder (hollow cylinder: outer radius 36mm, wall 4mm, height 105mm) in stationery zone -->
+    <body name="pen_holder" pos="0.450 0.150 0.001">
+      <freejoint name="pen_holder_joint"/>
+      <inertial pos="0 0 0.045" mass="0.174" diaginertia="0.00022 0.00022 0.00012"/>
+      <geom name="pen_holder_bottom_vis" class="visual" type="cylinder" pos="0 0 0.003" size="0.036 0.003" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_bottom_col" class="collision" type="cylinder" pos="0 0 0.003" size="0.036 0.003" mass="0.030" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_00" class="visual" type="box" pos="0.03400 0.00000 0.05550" quat="1.00000 0 0 0.00000" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_00" class="collision" type="box" pos="0.03400 0.00000 0.05550" quat="1.00000 0 0 0.00000" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_01" class="visual" type="box" pos="0.03234 0.01051 0.05550" quat="0.98769 0 0 0.15643" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_01" class="collision" type="box" pos="0.03234 0.01051 0.05550" quat="0.98769 0 0 0.15643" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_02" class="visual" type="box" pos="0.02751 0.01998 0.05550" quat="0.95106 0 0 0.30902" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_02" class="collision" type="box" pos="0.02751 0.01998 0.05550" quat="0.95106 0 0 0.30902" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_03" class="visual" type="box" pos="0.01998 0.02751 0.05550" quat="0.89101 0 0 0.45399" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_03" class="collision" type="box" pos="0.01998 0.02751 0.05550" quat="0.89101 0 0 0.45399" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_04" class="visual" type="box" pos="0.01051 0.03234 0.05550" quat="0.80902 0 0 0.58779" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_04" class="collision" type="box" pos="0.01051 0.03234 0.05550" quat="0.80902 0 0 0.58779" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_05" class="visual" type="box" pos="0.00000 0.03400 0.05550" quat="0.70711 0 0 0.70711" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_05" class="collision" type="box" pos="0.00000 0.03400 0.05550" quat="0.70711 0 0 0.70711" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_06" class="visual" type="box" pos="-0.01051 0.03234 0.05550" quat="0.58779 0 0 0.80902" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_06" class="collision" type="box" pos="-0.01051 0.03234 0.05550" quat="0.58779 0 0 0.80902" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_07" class="visual" type="box" pos="-0.01998 0.02751 0.05550" quat="0.45399 0 0 0.89101" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_07" class="collision" type="box" pos="-0.01998 0.02751 0.05550" quat="0.45399 0 0 0.89101" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_08" class="visual" type="box" pos="-0.02751 0.01998 0.05550" quat="0.30902 0 0 0.95106" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_08" class="collision" type="box" pos="-0.02751 0.01998 0.05550" quat="0.30902 0 0 0.95106" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_09" class="visual" type="box" pos="-0.03234 0.01051 0.05550" quat="0.15643 0 0 0.98769" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_09" class="collision" type="box" pos="-0.03234 0.01051 0.05550" quat="0.15643 0 0 0.98769" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_10" class="visual" type="box" pos="-0.03400 0.00000 0.05550" quat="0.00000 0 0 1.00000" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_10" class="collision" type="box" pos="-0.03400 0.00000 0.05550" quat="0.00000 0 0 1.00000" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_11" class="visual" type="box" pos="-0.03234 -0.01051 0.05550" quat="-0.15643 0 0 0.98769" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_11" class="collision" type="box" pos="-0.03234 -0.01051 0.05550" quat="-0.15643 0 0 0.98769" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_12" class="visual" type="box" pos="-0.02751 -0.01998 0.05550" quat="-0.30902 0 0 0.95106" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_12" class="collision" type="box" pos="-0.02751 -0.01998 0.05550" quat="-0.30902 0 0 0.95106" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_13" class="visual" type="box" pos="-0.01998 -0.02751 0.05550" quat="-0.45399 0 0 0.89101" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_13" class="collision" type="box" pos="-0.01998 -0.02751 0.05550" quat="-0.45399 0 0 0.89101" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_14" class="visual" type="box" pos="-0.01051 -0.03234 0.05550" quat="-0.58779 0 0 0.80902" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_14" class="collision" type="box" pos="-0.01051 -0.03234 0.05550" quat="-0.58779 0 0 0.80902" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_15" class="visual" type="box" pos="-0.00000 -0.03400 0.05550" quat="-0.70711 0 0 0.70711" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_15" class="collision" type="box" pos="-0.00000 -0.03400 0.05550" quat="-0.70711 0 0 0.70711" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_16" class="visual" type="box" pos="0.01051 -0.03234 0.05550" quat="-0.80902 0 0 0.58779" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_16" class="collision" type="box" pos="0.01051 -0.03234 0.05550" quat="-0.80902 0 0 0.58779" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_17" class="visual" type="box" pos="0.01998 -0.02751 0.05550" quat="-0.89101 0 0 0.45399" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_17" class="collision" type="box" pos="0.01998 -0.02751 0.05550" quat="-0.89101 0 0 0.45399" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_18" class="visual" type="box" pos="0.02751 -0.01998 0.05550" quat="-0.95106 0 0 0.30902" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_18" class="collision" type="box" pos="0.02751 -0.01998 0.05550" quat="-0.95106 0 0 0.30902" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+      <geom name="pen_holder_wall_vis_19" class="visual" type="box" pos="0.03234 -0.01051 0.05550" quat="-0.98769 0 0 0.15643" size="0.0020 0.00587 0.04950" material="obj_pen_holder_mat"/>
+      <geom name="pen_holder_wall_col_19" class="collision" type="box" pos="0.03234 -0.01051 0.05550" quat="-0.98769 0 0 0.15643" size="0.0020 0.00587 0.04950" mass="0.0072" friction="1.2 0.06 0.02"/>
+    </body>
+
+    <!-- ChArUco calibration board (7x5 squares, 30mm square / 22mm marker, DICT_5X5_100) fixed on desk.
+         Board center at (0.32, 0.0) m in base_link; texture file = assets/mujoco/textures/charuco_board_7x5_30mm_22mm_5x5_100.png
+         (matches calibration defaults: board_center_x_m=0.32, board_center_y_m=0.0, 30mm square, 22mm marker, DICT_5X5_100). -->
+    <body name="charuco_board" pos="0.32 0.0 0.0">
+      <geom name="charuco_board_visual" class="visual" type="box" pos="0 0 0.0015" size="0.111 0.081 0.0015" material="charuco_board_mat"/>
+      <geom name="charuco_board_col" class="collision" type="box" pos="0 0 0.0015" size="0.111 0.081 0.0015" mass="0.10" friction="1.2 0.05 0.01" rgba="0.82 0.78 0.70 0.35"/>
     </body>
 
     <!-- Seeed Studio reBot Arm B601-DM (6-DOF + parallel gripper + wrist camera) -->

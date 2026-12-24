@@ -71,7 +71,7 @@ def generate_multi_angle_poses(
     *,
     num_samples: int,
     hand_eye_mode: HandEyeMode,
-    board_center_x_m: float = 0.22,
+    board_center_x_m: float = 0.32,
     board_center_y_m: float = 0.0,
     board_center_z_m: float = 0.005,
 ) -> list[Pose3D]:
