@@ -977,3 +977,482 @@ def test_place_rgbd_shortest_yaw_and_safe_transit_lift_guardrails():
     assert io_tall.moves[0].x == pytest.approx(0.25, abs=1e-4)
     assert io_tall.moves[0].y == pytest.approx(-0.05, abs=1e-4)
     assert io_tall.moves[0].z >= 0.195
+
+
+def test_vertical_insert_and_stand_upright_reorientation():
+    """Verify vertical placement (`insert_vertical` and `stand_upright`):
+    1. Lifts to safe high altitude BEFORE rotating pitch 90 -> 0 so hanging tube tip never sweeps rack.
+    2. Rotates wrist to horizontal (`pitch=0`, strict `require_orientation=True`), descends purely vertically,
+       opens jaws, then backs out HORIZONTALLY along `-X_end` before lifting up (never snags tube cap!).
+    3. Automatically searches sideways approach yaw when radial yaw=0 is unreachable at low Z, and
+       fails cleanly with `IK_UNREACHABLE` when NO yaw is 6-DoF reachable.
+    """
+    import threading
+    from types import SimpleNamespace
+
+    from rebot_agent.core.config import RgbdGraspConfig
+    from rebot_agent.manipulation.models import RgbdPlaceRequest
+    from rebot_agent.manipulation.rgbd_place import Rgbd3DPlaceBackend
+
+    class _VerticalRecordingIO:
+        def __init__(self, cur_ee: Pose3D, reachable_fn=None) -> None:
+            self.cur_ee = cur_ee
+            self.moves: list[tuple[Pose3D, bool]] = []
+            self.holding = True
+            self._reachable_fn = reachable_fn
+
+        def calibration_transform(self) -> CalibrationTransform:
+            return CalibrationTransform(version="v1", hand_eye_mode="eye_in_hand", valid=True)
+
+        def workspace_bounds(self):
+            return None
+
+        def read_arm_state(self) -> ArmState:
+            return ArmState(ee_pose=self.cur_ee)
+
+        def read_telemetry(self):
+            return SimpleNamespace(is_holding_detected=self.holding)
+
+        def check_pose_reachable(self, pose: Pose3D, *, require_orientation: bool = False) -> bool:
+            if self._reachable_fn is None:
+                return True
+            return bool(self._reachable_fn(pose, require_orientation))
+
+        def move_to_pose(
+            self,
+            pose: Pose3D,
+            *,
+            speed_scale: float = 0.5,
+            requires_calibration_check: bool = True,
+            require_orientation: bool = False,
+        ):
+            self.moves.append((pose, require_orientation))
+            self.cur_ee = pose
+            return True, "OK", "ok", 0.0
+
+        def set_gripper(self, open_ratio: float):
+            if open_ratio > 0.5:
+                self.holding = False
+            return True, "OK", "ok", 0.0
+
+    backend = Rgbd3DPlaceBackend(RgbdGraspConfig(mount_mode="eye_in_hand", approach_offset_z_m=0.07))
+    cancel = threading.Event()
+
+    # Case 1: Centrifuge tube (11.5cm long, grasped near blue cap -> lower overhang 8.6cm)
+    # inserted 3.5cm into orange rack hole (rim z = 0.080m)
+    io_ins = _VerticalRecordingIO(Pose3D(x=0.225, y=0.0, z=0.135, roll=0.0, pitch=math.pi / 2.0, yaw=1.1))
+    out_ins = backend.execute(
+        RgbdPlaceRequest(
+            target_pose_base={"x": 0.371, "y": 0.0185, "z": 0.080},
+            placement_mode="insert_vertical",
+            object_height_m=0.024,
+            object_length_m=0.115,
+            upright_lower_overhang_m=0.086,
+            insert_depth_m=0.035,
+            retreat_backoff_m=0.07,
+        ),
+        io_ins,
+        cancel,
+    )
+    assert out_ins.ok is True
+    assert out_ins.metadata["vertical_reorientation"] is True
+    # Moves: transit_lift (pitch=pi/2) -> approach (pitch=0, strict) -> N Cartesian vertical descent waypoints
+    # (each <= 2.0 cm to eliminate joint-space lateral bulge!) -> horizontal backoff -> final lift
+    assert len(io_ins.moves) >= 7
+    p_lift, _req_lift = io_ins.moves[0]
+    p_app, req_app = io_ins.moves[1]
+    desc_moves = io_ins.moves[2:-2]
+    p_ins, req_ins = desc_moves[-1]
+    p_back, _ = io_ins.moves[-2]
+    p_up, _ = io_ins.moves[-1]
+    assert p_lift.pitch == pytest.approx(math.pi / 2.0, abs=1e-3)
+    assert p_lift.z >= 0.205  # Clears rack rim + lower overhang before flipping!
+    assert req_app is True and p_app.pitch == pytest.approx(0.0, abs=1e-6) and p_app.roll == pytest.approx(0.0, abs=1e-6)
+    assert req_ins is True and p_ins.pitch == pytest.approx(0.0, abs=1e-6)
+    prev_z = p_app.z
+    for wp, wp_req in desc_moves:
+        assert wp_req is True
+        assert wp.x == pytest.approx(p_app.x, abs=1e-5) and wp.y == pytest.approx(p_app.y, abs=1e-5)
+        assert wp.pitch == pytest.approx(0.0, abs=1e-6) and wp.roll == pytest.approx(0.0, abs=1e-6)
+        assert 0.0 < (prev_z - wp.z) <= 0.0205
+        prev_z = wp.z
+    assert p_ins.z == pytest.approx(0.080 + 0.086 - 0.035, abs=1e-4)  # 0.131m -> tip 3.5cm inside hole!
+    # Horizontal backoff pulls straight back along -X_end by 7cm at same Z before lifting
+    backoff_dist = math.hypot(p_back.x - p_ins.x, p_back.y - p_ins.y)
+    assert backoff_dist == pytest.approx(0.07, abs=1e-3)
+    assert p_back.z == pytest.approx(p_ins.z, abs=1e-4)
+    assert p_up.z > p_back.z + 0.04
+
+    # Case 2: stand_upright on desk (z=0.0) with flip_vertical_end=True -> roll=3.10, z = overhang + clearance
+    io_up = _VerticalRecordingIO(Pose3D(x=0.25, y=0.0, z=0.14, roll=0.0, pitch=math.pi / 2.0, yaw=0.0))
+    out_up = backend.execute(
+        RgbdPlaceRequest(
+            target_pose_base={"x": 0.38, "y": 0.0, "z": 0.0},
+            placement_mode="stand_upright",
+            object_length_m=0.12,
+            release_clearance_m=0.006,
+            flip_vertical_end=True,
+        ),
+        io_up,
+        cancel,
+    )
+    assert out_up.ok is True
+    assert out_up.placed_pose["pitch"] == pytest.approx(0.0, abs=1e-6)
+    assert out_up.placed_pose["roll"] == pytest.approx(3.10, abs=1e-4)
+    assert out_up.placed_pose["z"] == pytest.approx(0.066, abs=1e-4)
+
+    # Case 3: Radial yaw=0 blocked at low Z, sideways yaw (+60 deg) succeeds!
+    io_side = _VerticalRecordingIO(
+        Pose3D(x=0.225, y=0.0, z=0.14, roll=0.0, pitch=math.pi / 2.0, yaw=0.0),
+        reachable_fn=lambda p, req_o: (not req_o) or abs(p.yaw) >= math.radians(50.0),
+    )
+    out_side = backend.execute(
+        RgbdPlaceRequest(
+            target_pose_base={"x": 0.371, "y": 0.0, "z": 0.080},
+            placement_mode="insert_vertical",
+            object_length_m=0.115,
+            insert_depth_m=0.035,
+        ),
+        io_side,
+        cancel,
+    )
+    assert out_side.ok is True
+    assert abs(out_side.placed_pose["yaw"]) >= math.radians(55.0)
+
+    # Case 4: Unreachable at every yaw -> fails closed with IK_UNREACHABLE (never silently tilts!)
+    io_fail = _VerticalRecordingIO(
+        Pose3D(x=0.225, y=0.0, z=0.14, roll=0.0, pitch=math.pi / 2.0, yaw=0.0),
+        reachable_fn=lambda p, req_o: not req_o,
+    )
+    out_fail = backend.execute(
+        RgbdPlaceRequest(
+            target_pose_base={"x": 0.20, "y": 0.0, "z": 0.02},
+            placement_mode="insert_vertical",
+            object_length_m=0.115,
+        ),
+        io_fail,
+        cancel,
+    )
+    assert out_fail.ok is False
+    assert out_fail.error_code == "IK_UNREACHABLE"
+    assert len(io_fail.moves) == 0
+
+
+def test_directed_axis_and_grasp_along_axis_ratio_for_tube():
+    """Verify `top_end_point_norm` locks +Z_end toward the cap end and `grasp_along_axis_ratio`
+    shifts grasp toward the cap while `Rgbd3DGraspBackend` preserves the directed yaw without flipping 180 deg.
+    """
+    import threading
+
+    from rebot_agent.core.config import RgbdGraspConfig
+    from rebot_agent.hardware.cameras.base import RgbdFramePacket
+    from rebot_agent.manipulation.models import GraspTarget, RgbdGraspRequest
+    from rebot_agent.manipulation.rgbd_grasp import Rgbd3DGraspBackend
+    from rebot_agent.manipulation.rgbd_perception import localize_target_in_rgbd
+
+    w, h = 320, 240
+    fx = fy = 300.0
+    cx, cy = 160.0, 120.0
+    K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+    # Fixed top-down camera at (0.30, 0.0, 0.40) looking straight down:
+    # +X_cam -> +X_base, +Y_cam -> -Y_base, +Z_cam -> -Z_base
+    T_base_cam = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.30],
+            [0.0, -1.0, 0.0, 0.00],
+            [0.0, 0.0, -1.0, 0.40],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    calib = CalibrationTransform(
+        version="test-v1",
+        hand_eye_mode="eye_to_hand",
+        hand_eye_matrix_4x4=T_base_cam.tolist(),
+        valid=True,
+    )
+
+    # Render a horizontal 12cm tube lying along Y_base (x in [0.288, 0.312], y in [-0.06, +0.06], z = 0.025)
+    rgb = np.full((h, w, 3), 40, dtype=np.uint8)
+    depth = np.full((h, w), 0.40, dtype=np.float32)  # desk at z=0
+    # Tube pixel region: x_c in [-0.012, 0.012] -> u in [150, 170]; y_c in [-0.06, 0.06] -> v in [72, 168]
+    # Note: +Y_cam = -Y_base, so v=75 is Y_base=+0.056 (top-of-image), v=165 is Y_base=-0.056 (bottom-of-image)
+    depth[72:168, 150:170] = 0.375  # z = 0.40 - 0.375 = 0.025m
+    rgb[72:168, 150:170] = (200, 180, 60)
+    frame = RgbdFramePacket(
+        rgb_bgr=rgb,
+        depth_m=depth,
+        intrinsics_k=K,
+        dist_coeffs=np.zeros(5),
+        timestamp_monotonic=1.0,
+        camera_frame="camera_color_optical_frame",
+    )
+    bbox = [146 / w, 68 / h, 174 / w, 172 / h]
+    arm_state = ArmState(ee_pose=Pose3D(x=0.25, y=0.0, z=0.20, roll=0.0, pitch=math.pi / 2.0, yaw=0.0))
+
+    # Cap at +Y_base (v=75/240 -> 0.31) with ratio=+0.25 -> +Z_end = (0, +1, 0), yaw = +pi/2, grasp_y > 0.02
+    loc_pos, _ = localize_target_in_rgbd(
+        frame,
+        GraspTarget(bbox_norm=bbox, top_end_point_norm=[160 / w, 75 / h], grasp_along_axis_ratio=0.25, label="离心管"),
+        arm_state=arm_state,
+        calibration=calib,
+    )
+    assert loc_pos.directed_axis is True
+    assert math.cos(loc_pos.yaw_rad) == pytest.approx(0.0, abs=0.1)
+    assert math.sin(loc_pos.yaw_rad) > 0.95  # +Z_end strictly toward +Y_base!
+    assert loc_pos.grasp_pose_base["y"] > 0.020  # Shifted toward the +Y cap!
+    assert loc_pos.upright_lower_overhang_m == pytest.approx(0.75 * loc_pos.length_m, abs=0.002)
+    assert loc_pos.upright_lower_overhang_m > 0.060
+
+    # Cap at -Y_base (v=165/240 -> 0.69) -> +Z_end strictly toward -Y_base (yaw = -pi/2), grasp_y < -0.02
+    loc_neg, _ = localize_target_in_rgbd(
+        frame,
+        GraspTarget(bbox_norm=bbox, top_end_point_norm=[160 / w, 165 / h], grasp_along_axis_ratio=0.25, label="离心管"),
+        arm_state=arm_state,
+        calibration=calib,
+    )
+    assert loc_neg.directed_axis is True
+    assert math.sin(loc_neg.yaw_rad) < -0.95  # +Z_end strictly toward -Y_base!
+    assert loc_neg.grasp_pose_base["y"] < -0.020
+
+    # Rgbd3DGraspBackend dry_run MUST NOT flip directed yaw by 180 deg even when cur_ee.yaw is opposite!
+    class _DryIO:
+        def calibration_transform(self):
+            return calib
+
+        def workspace_bounds(self):
+            return None
+
+        def read_arm_state(self):
+            return ArmState(ee_pose=Pose3D(x=0.25, y=0.0, z=0.20, roll=0.0, pitch=math.pi / 2.0, yaw=-math.pi / 2.0))
+
+    grasp_backend = Rgbd3DGraspBackend(RgbdGraspConfig(mount_mode="eye_to_hand"))
+    out_g = grasp_backend.execute(
+        RgbdGraspRequest(
+            target=GraspTarget(label="离心管"),
+            target_pose_base=loc_pos.grasp_pose_base,
+            dry_run=True,
+        ),
+        _DryIO(),
+        threading.Event(),
+    )
+    assert out_g.ok is True
+    assert out_g.metadata["directed_axis"] is True
+    assert math.sin(out_g.metadata["grasp_pose_base"]["yaw"]) > 0.95  # Kept +pi/2 instead of flipping to -pi/2!
+
+    # Regression for task_3caa8a3735: LLM manually copies xyz/rpy dict WITHOUT `directed_axis` key,
+    # while passing `top_end_point_norm` / `grasp_along_axis_ratio` -> MUST STILL preserve directed yaw!
+    stripped_pose = {k: loc_pos.grasp_pose_base[k] for k in ("x", "y", "z", "roll", "pitch", "yaw")}
+    out_g2 = grasp_backend.execute(
+        RgbdGraspRequest(
+            target=GraspTarget(
+                label="离心管",
+                top_end_point_norm=[160 / w, 75 / h],
+                grasp_along_axis_ratio=0.25,
+            ),
+            target_pose_base=stripped_pose,
+            dry_run=True,
+        ),
+        _DryIO(),
+        threading.Event(),
+    )
+    assert out_g2.ok is True
+    assert out_g2.metadata["directed_axis"] is True
+    assert math.sin(out_g2.metadata["grasp_pose_base"]["yaw"]) > 0.95  # Never flipped 180 deg!
+
+    # Regression for sub_cce272d765 (task_886f4005fb):
+    # 1. At B601 `look_desk`, pitch crosses 90 deg -> gimbal-locked Euler `(roll=-3.122, pitch=1.503, yaw=-3.123)`
+    #    whose true physical `+Z_end` heading is `0.0 rad`, NOT `-3.123 rad`!
+    # 2. Even if LLM strips BOTH `directed_axis` AND `top_end_point_norm` and passes ONLY `{x,y,z,roll,pitch,yaw}`,
+    #    `Rgbd3DGraspBackend` MUST preserve explicit `yaw=+0.4637` verbatim (never flipping to `-2.6779`)!
+    class _GimbalLockLookDeskIO:
+        def calibration_transform(self):
+            return calib
+
+        def workspace_bounds(self):
+            return None
+
+        def read_arm_state(self):
+            return ArmState(
+                ee_pose=Pose3D(
+                    x=0.247, y=0.0, z=0.163, roll=-3.122248, pitch=1.502700, yaw=-3.122869
+                )
+            )
+
+    from rebot_agent.manipulation.rgbd_grasp import _ee_top_down_heading_yaw
+
+    assert abs(_ee_top_down_heading_yaw(_GimbalLockLookDeskIO().read_arm_state().ee_pose)) < 0.02
+    out_g3 = grasp_backend.execute(
+        RgbdGraspRequest(
+            target=GraspTarget(label="离心管"),
+            target_pose_base={
+                "x": 0.27516,
+                "y": 0.04643,
+                "z": 0.01616,
+                "roll": 0.0,
+                "pitch": 1.570796,
+                "yaw": 0.463715,
+            },
+            dry_run=True,
+        ),
+        _GimbalLockLookDeskIO(),
+        threading.Event(),
+    )
+    assert out_g3.ok is True
+    assert out_g3.metadata["grasp_pose_base"]["yaw"] == pytest.approx(0.463715, abs=1e-4)
+
+
+def test_b601_kinematics_multiseed_strict_6dof_vertical_insertion():
+    """Verify B601Kinematics multi-seed 6-DoF IK on real ReBot_Arm_DM.urdf for vertical insertion:
+    - Reaches horizontal side-hold (`pitch=0`) at rack hole for both `roll=0` and `roll=3.10` from `look_desk` seed.
+    - Reaches low insertion height (`z=0.10m`) with sideways approach yaw (`+60 deg`).
+    - Rejects unreachable orientation cleanly when `require_orientation=True` instead of silently tilting.
+    """
+    from pathlib import Path
+
+    from rebot_agent.hardware.kinematics import B601Kinematics
+    from rebot_agent.vision.kinematics import rpy_to_matrix
+
+    urdf = Path("third_party/reBotArm_control_py/urdf/DM/urdf/ReBot_Arm_DM.urdf")
+    if not urdf.is_file():
+        pytest.skip("ReBot_Arm_DM.urdf submodule not present")
+    kin = B601Kinematics(urdf, ee_frame="end_link", dof=6)
+    q_look = [0.0, -1.55, -1.45, 1.47, 0.0, 0.0]
+
+    # 1. Straight radial vertical insertion at z=0.15m for both roll=0 (+Z up) and roll=3.10 (+Z down)
+    yaw_rad = math.atan2(0.0185, 0.371)
+    for roll_val, expected_z_sign in ((0.0, +1.0), (3.10, -1.0)):
+        ok, q_sol, _ = kin.ik([0.371, 0.0185, 0.15], [roll_val, 0.0, yaw_rad], q_look, require_orientation=True)
+        assert ok is True
+        fk_xyz, fk_rpy = kin.fk(q_sol)
+        assert np.linalg.norm(np.array(fk_xyz) - np.array([0.371, 0.0185, 0.15])) < 0.005
+        R_fk = rpy_to_matrix(fk_rpy)
+        assert R_fk[2, 2] * expected_z_sign > 0.99
+
+    # 2. Low vertical insertion z=0.10m using sideways wrist yaw (+60 deg)
+    ok_low, q_low, _ = kin.ik(
+        [0.371, 0.0185, 0.10], [0.0, 0.0, yaw_rad + math.radians(60.0)], q_look, require_orientation=True
+    )
+    assert ok_low is True
+    fk_xyz_low, fk_rpy_low = kin.fk(q_low)
+    assert np.linalg.norm(np.array(fk_xyz_low) - np.array([0.371, 0.0185, 0.10])) < 0.005
+    assert rpy_to_matrix(fk_rpy_low)[2, 2] > 0.99
+
+    # 3. Unreachable close-to-base low horizontal pose MUST fail closed under require_orientation=True
+    ok_bad, _, _ = kin.ik([0.22, 0.0, 0.08], [0.0, 0.0, 0.0], q_look, require_orientation=True)
+    assert ok_bad is False
+
+
+def test_place_rgbd_intent_parses_vertical_insertion_and_upright():
+    from rebot_agent.tools.builtin.place_rgbd.intent import _parse_pick_and_place
+
+    p_ins = _parse_pick_and_place("把蓝盖离心管垂直插入橙色管架孔里")
+    assert p_ins is not None
+    assert p_ins[0] == "蓝盖离心管"
+    assert p_ins[1] == "橙色管架"
+    assert p_ins[2] == "insert_vertical"
+
+    p_up = _parse_pick_and_place("把绿色水笔竖直放到白色盒子上面")
+    assert p_up is not None
+    assert p_up[2] == "stand_upright"
+
+
+def test_recessed_hole_cavity_rim_height_detection():
+    """Regression for sub_628a1aecf2:
+    When FastSAM segments ONLY the recessed inner pit of a tube-rack hole (z ~ 2.0cm) while the
+    surrounding orange rack rim sits at z = 7.8cm, `localize_target_in_rgbd` MUST:
+    1. Automatically detect `is_cavity=True` from the enclosing rim collar, keep dead-center hole XY,
+       and report `place_top_pose_base.z ~= 0.078m` (rim height, NOT 2.0cm pit bottom!).
+    2. NOT falsely trigger `is_cavity=True` for a solid 3cm wooden block sitting right next to an 8cm box!
+    """
+    from types import SimpleNamespace
+
+    from rebot_agent.hardware.cameras.base import RgbdFramePacket
+    from rebot_agent.manipulation.models import GraspTarget
+    from rebot_agent.manipulation.rgbd_perception import localize_target_in_rgbd
+
+    w, h = 320, 240
+    fx = fy = 300.0
+    cx, cy = 160.0, 120.0
+    K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    T_base_cam = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.35],
+            [0.0, -1.0, 0.0, 0.00],
+            [0.0, 0.0, -1.0, 0.40],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    calib = CalibrationTransform(
+        version="test-v1",
+        hand_eye_mode="eye_to_hand",
+        hand_eye_matrix_4x4=T_base_cam.tolist(),
+        valid=True,
+    )
+    arm_state = ArmState(ee_pose=Pose3D(x=0.25, y=0.0, z=0.20, roll=0.0, pitch=math.pi / 2.0, yaw=0.0))
+
+    # Case 1: Tube-rack block (z=0.078m -> d=0.322m) with circular recessed hole pit (z=0.020m -> d=0.380m)
+    rgb = np.full((h, w, 3), 40, dtype=np.uint8)
+    depth = np.full((h, w), 0.40, dtype=np.float32)  # desk z=0
+    depth[70:170, 110:210] = 0.322  # orange rack top z = 0.078m
+    yy, xx = np.ogrid[:h, :w]
+    hole_mask = (xx - 160) ** 2 + (yy - 120) ** 2 <= 16**2
+    depth[hole_mask] = 0.380  # recessed hole pit z = 0.020m
+    frame = RgbdFramePacket(
+        rgb_bgr=rgb,
+        depth_m=depth,
+        intrinsics_k=K,
+        dist_coeffs=np.zeros(5),
+        timestamp_monotonic=1.0,
+        camera_frame="camera_color_optical_frame",
+    )
+
+    class _PitFastSAM:
+        def segment(self, _img, **_kw):
+            return SimpleNamespace(ok=True), [hole_mask]
+
+    loc_hole, _ = localize_target_in_rgbd(
+        frame,
+        GraspTarget(bbox_norm=[140 / w, 100 / h, 180 / w, 140 / h], label="管架空孔"),
+        arm_state=arm_state,
+        calibration=calib,
+        segmenter=_PitFastSAM(),
+    )
+    assert loc_hole.is_cavity is True
+    assert loc_hole.place_top_pose_base["is_cavity"] is True
+    assert loc_hole.place_top_pose_base["z"] == pytest.approx(0.078, abs=0.004)
+    assert loc_hole.top_surface_z_m == pytest.approx(0.078, abs=0.004)
+    assert loc_hole.cavity_bottom_z_m == pytest.approx(0.020, abs=0.004)
+    assert loc_hole.place_top_pose_base["x"] == pytest.approx(0.35, abs=0.005)
+    assert loc_hole.place_top_pose_base["y"] == pytest.approx(0.0, abs=0.005)
+
+    # Case 2: Solid 3cm block sitting right next to an 8cm tall box on its right -> MUST NOT trigger is_cavity!
+    depth2 = np.full((h, w), 0.40, dtype=np.float32)  # desk z=0
+    block_mask = np.zeros((h, w), dtype=bool)
+    block_mask[105:135, 145:175] = True
+    depth2[block_mask] = 0.370  # 3cm block
+    depth2[90:150, 177:230] = 0.320  # 8cm tall box touching right side
+    frame2 = RgbdFramePacket(
+        rgb_bgr=rgb,
+        depth_m=depth2,
+        intrinsics_k=K,
+        dist_coeffs=np.zeros(5),
+        timestamp_monotonic=1.0,
+        camera_frame="camera_color_optical_frame",
+    )
+
+    class _BlockFastSAM:
+        def segment(self, _img, **_kw):
+            return SimpleNamespace(ok=True), [block_mask]
+
+    loc_blk, _ = localize_target_in_rgbd(
+        frame2,
+        GraspTarget(bbox_norm=[142 / w, 102 / h, 178 / w, 138 / h], label="绿色木块"),
+        arm_state=arm_state,
+        calibration=calib,
+        segmenter=_BlockFastSAM(),
+    )
+    assert loc_blk.is_cavity is False
+    assert loc_blk.place_top_pose_base["z"] == pytest.approx(0.030, abs=0.004)

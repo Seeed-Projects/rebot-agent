@@ -815,21 +815,25 @@ class MujocoB601Adapter(RobotAdapter):
     ) -> MotionResult:
         return self._execute_joint_trajectory(joints_rad, speed_scale=speed_scale, cancel_event=cancel_event)
 
-    def move_pose(
+    def _solve_pose_ik(
         self,
         pose: Pose3D,
         *,
-        speed_scale: float = 1.0,
-        cancel_event: threading.Event | None = None,
-    ) -> MotionResult:
+        require_orientation: bool = False,
+    ) -> tuple[bool, list[float], float, str]:
         if self._kin is None:
-            return MotionResult(ok=False, message="B601 kinematics URDF not initialized for move_pose IK")
+            return False, [], float("inf"), "B601 kinematics URDF not initialized for move_pose IK"
         with self._lock:
             q_seed_raw = list(self._q)
             dq = list(self._joint_zero_offsets_rad)
             tcp_off = list(self._tcp_offset_xyz_rpy)
         q_seed_kin = [q_seed_raw[i] + dq[i] for i in range(len(q_seed_raw))]
-        use_rpy = abs(pose.roll) > 1e-5 or abs(pose.pitch) > 1e-5 or abs(pose.yaw) > 1e-5
+        use_rpy = (
+            require_orientation
+            or abs(pose.roll) > 1e-5
+            or abs(pose.pitch) > 1e-5
+            or abs(pose.yaw) > 1e-5
+        )
         rpy: list[float] | None = [pose.roll, pose.pitch, pose.yaw] if use_rpy else None
         target_xyz = [pose.x, pose.y, pose.z]
         if any(abs(v) > 1e-9 for v in tcp_off):
@@ -837,13 +841,45 @@ class MujocoB601Adapter(RobotAdapter):
                 cur_ee_xyz, cur_ee_rpy = self._kin.fk(q_seed_kin)
                 _, rpy = compose_tcp_pose(cur_ee_xyz, cur_ee_rpy, tcp_off)
             target_xyz, rpy = strip_tcp_pose(target_xyz, rpy, tcp_off)
-        ok_ik, q_kin_sol, err = self._kin.ik(target_xyz, rpy, q_seed_kin)
+        ok_ik, q_kin_sol, err = self._kin.ik(
+            target_xyz, rpy, q_seed_kin, require_orientation=require_orientation
+        )
         if not ok_ik:
-            return MotionResult(
-                ok=False,
-                message=f"B601 IK failed to reach ({pose.x:.3f}, {pose.y:.3f}, {pose.z:.3f})m (err={err:.4f})",
+            mode_tag = "6-DoF orientation " if require_orientation else ""
+            return (
+                False,
+                [],
+                err,
+                f"B601 {mode_tag}IK failed to reach ({pose.x:.3f}, {pose.y:.3f}, {pose.z:.3f})m (err={err:.4f})",
             )
         q_sol = [float(q_kin_sol[i]) - dq[i] for i in range(len(q_kin_sol))]
+        limits = self._config.hardware.arm_limits
+        for i, qv in enumerate(q_sol):
+            if i < len(limits.joint_min_rad) and i < len(limits.joint_max_rad):
+                if qv < float(limits.joint_min_rad[i]) - 0.02 or qv > float(limits.joint_max_rad[i]) + 0.02:
+                    return False, [], err, f"Solved IK joint{i + 1}={qv:.3f} violates limits"
+        return True, q_sol, err, "OK"
+
+    def check_pose_reachable(
+        self,
+        pose: Pose3D,
+        *,
+        require_orientation: bool = False,
+    ) -> bool:
+        ok, _q, _err, _msg = self._solve_pose_ik(pose, require_orientation=require_orientation)
+        return ok
+
+    def move_pose(
+        self,
+        pose: Pose3D,
+        *,
+        speed_scale: float = 1.0,
+        cancel_event: threading.Event | None = None,
+        require_orientation: bool = False,
+    ) -> MotionResult:
+        ok_ik, q_sol, _err, err_msg = self._solve_pose_ik(pose, require_orientation=require_orientation)
+        if not ok_ik:
+            return MotionResult(ok=False, message=err_msg)
         return self._execute_joint_trajectory(q_sol, speed_scale=speed_scale, cancel_event=cancel_event)
 
     def stream_joint_target(

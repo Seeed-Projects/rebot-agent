@@ -28,6 +28,8 @@ class GraspTarget(BaseModel):
     point_norm: list[float] | None = None
     fg_points_norm: list[list[float]] = Field(default_factory=list)
     bg_points_norm: list[list[float]] = Field(default_factory=list)
+    top_end_point_norm: list[float] | None = None
+    grasp_along_axis_ratio: float = Field(default=0.0, ge=-0.42, le=0.42)
     label: str | None = None
     object_id: str | None = None
 
@@ -41,6 +43,8 @@ class GraspTarget(BaseModel):
         points = [*self.fg_points_norm, *self.bg_points_norm]
         if self.point_norm is not None:
             points.append(self.point_norm)
+        if self.top_end_point_norm is not None:
+            points.append(self.top_end_point_norm)
         if any(len(p) != 2 or not all(0 <= v <= 1 for v in p) for p in points):
             raise ValueError("Expected normalized [u, v] points")
 
@@ -108,14 +112,19 @@ class RgbdGraspRequest(BaseModel):
 
 
 class RgbdPlaceRequest(BaseModel):
-    """Execution request for depth-based 3D placement backends (on top of or inside a target box/zone)."""
+    """Execution request for depth-based 3D placement backends (on top, inside, or vertical reorientation)."""
 
     target: GraspTarget | None = None
     target_pose_base: dict[str, Any] | None = None
     target_zone: str | None = None
-    placement_mode: Literal["on_top", "inside"] = "on_top"
+    placement_mode: Literal["on_top", "inside", "insert_vertical", "stand_upright"] = "on_top"
     object_height_m: float = Field(default=0.04, ge=0.005, le=0.25)
-    grasp_offset_from_bottom_m: float | None = Field(default=None, ge=0.0, le=0.20)
+    object_length_m: float | None = Field(default=None, ge=0.015, le=0.35)
+    grasp_offset_from_bottom_m: float | None = Field(default=None, ge=0.0, le=0.25)
+    upright_lower_overhang_m: float | None = Field(default=None, ge=0.005, le=0.30)
+    insert_depth_m: float = Field(default=0.025, ge=0.0, le=0.15)
+    flip_vertical_end: bool = False
+    retreat_backoff_m: float = Field(default=0.07, ge=0.02, le=0.18)
     approach_offset_z_m: float = Field(default=0.08, ge=0.02, le=0.25)
     release_clearance_m: float = Field(default=0.008, ge=0.0, le=0.05)
     retract_height_m: float = Field(default=0.10, ge=0.02, le=0.25)

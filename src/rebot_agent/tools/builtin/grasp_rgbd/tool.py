@@ -54,6 +54,18 @@ class RgbdGraspInput(BaseModel):
     )
     fg_points_norm: list[list[float]] = Field(default_factory=list, description="可选前景提示点列表。")
     bg_points_norm: list[list[float]] = Field(default_factory=list, description="可选背景提示点列表。")
+    top_end_point_norm: list[float] | None = Field(
+        default=None,
+        min_length=2,
+        max_length=2,
+        description="可选细长物体朝上端（如离心管蓝盖）归一化点 [u, v]，锁定有向抓取朝向以便后续垂直插入时盖子朝上。",
+    )
+    grasp_along_axis_ratio: float = Field(
+        default=0.0,
+        ge=-0.42,
+        le=0.42,
+        description="沿长轴偏移抓点比例（-0.42~+0.42，如 0.25 靠近朝上端抓握）。",
+    )
     object_id: str | None = Field(default=None, description="可选 WorldState 物体 ID（用于后置核验关联）。")
     target_pose_base: dict[str, Any] | None = Field(
         default=None,
@@ -97,7 +109,10 @@ class RgbdGraspOutput(BaseModel):
     grasp_pose_base: dict[str, Any] | None = None
     object_dimensions_m: list[float] | None = None
     object_height_m: float | None = None
+    object_length_m: float | None = None
     grasp_offset_from_bottom_m: float | None = None
+    upright_lower_overhang_m: float | None = None
+    directed_axis: bool = False
     trace_dir: str | None = None
 
 
@@ -222,6 +237,8 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
                 point_norm=params.point_norm,
                 fg_points_norm=params.fg_points_norm,
                 bg_points_norm=params.bg_points_norm,
+                top_end_point_norm=params.top_end_point_norm,
+                grasp_along_axis_ratio=params.grasp_along_axis_ratio,
                 label=label,
                 object_id=params.object_id,
             )
@@ -282,7 +299,10 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
                 grasp_pose_base=meta_out.get("grasp_pose_base"),
                 object_dimensions_m=meta_out.get("object_dimensions_m"),
                 object_height_m=meta_out.get("object_height_m"),
+                object_length_m=meta_out.get("object_length_m"),
                 grasp_offset_from_bottom_m=meta_out.get("grasp_offset_from_bottom_m"),
+                upright_lower_overhang_m=meta_out.get("upright_lower_overhang_m"),
+                directed_axis=bool(meta_out.get("directed_axis", False)),
                 trace_dir=outcome.trace_dir,
             )
             self._last_status = "success" if outcome.ok else "error"

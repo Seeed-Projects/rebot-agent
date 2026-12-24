@@ -297,8 +297,22 @@ class RobotAdapter(ABC):
         *,
         speed_scale: float = 1.0,
         cancel_event: threading.Event | None = None,
+        require_orientation: bool = False,
     ) -> MotionResult:
         ...
+
+    def check_pose_reachable(
+        self,
+        pose: Pose3D,
+        *,
+        require_orientation: bool = False,
+    ) -> bool:
+        """Read-only kinematics reachability check (zero physical motion).
+
+        Adapters without an internal IK solver return True by default.
+        """
+        _ = (pose, require_orientation)
+        return True
 
     @abstractmethod
     def move_joints(

@@ -98,7 +98,9 @@ class Ros2RobotAdapter(RobotAdapter):
         *,
         speed_scale: float = 1.0,
         cancel_event: threading.Event | None = None,
+        require_orientation: bool = False,
     ) -> MotionResult:
+        _ = require_orientation
         raise NotImplementedError("Invoke ROS 2 MoveToPose service / MoveIt 2 action.")
 
     def move_joints(

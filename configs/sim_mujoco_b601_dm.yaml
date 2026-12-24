@@ -66,7 +66,7 @@ hardware:
     recommended_reach_m: 0.537
     rated_payload_kg: 1.5
     repeatability_mm: 0.2
-    joint_min_rad: [-2.80, -3.14, -3.14, -1.87, -1.57, -3.14]
+    joint_min_rad: [-2.80, -3.14, -3.14, -1.52, -1.57, -3.14]
     joint_max_rad: [2.80, 0.0, 0.0, 1.57, 1.57, 3.14]
     max_joint_velocity_rad_s: 2.5
     max_ee_speed_m_s: 0.70

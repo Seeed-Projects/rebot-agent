@@ -31,6 +31,21 @@ status: active
 2. 直接通过 `vision_localize_3d` 定位木块与盒子 → `grasp_rgbd` → `place_rgbd(placement_mode="on_top")`。
 3. 放置完成后可直接调 `camera_capture` / `vision_inspect` 从全局视角复核木块已稳落在盒子上。
 
+### 场景 C：细长物体横抓 → 垂直插入孔位 / 竖直立放（如离心管插管架、立放笔/瓶）
+当目标物体横躺在桌面上、但需要**竖直立起**插入孔位或立放在平面上时，**严禁**用 `placement_mode="inside"` 平拍到孔口，必须按以下流程触发高空 90° 翻腕重定向：
+1. **空爪找齐双目标铁律（腕部相机严禁先抓管子再找管架！）**：
+   - 若在 `look_desk` 画面中看不到目标管架（例如管架放在 `x ≈ 0.38–0.46m` 较远位置），**必须保持空爪状态**先通过 `arm_control` 略微抬头/前移找到并定位目标空孔的 3D 坐标，再回到能看清离心管的姿态定位离心管；
+   - 切忌先抓起 12 cm 细长管子（抓起后蓝盖会紧贴腕部 D405 镜头严重遮挡下方视野）再满桌找管架。
+2. **看图定位（同时标注朝上端）**：
+   - 在 `camera_capture` 中确定待抓物体整体框 `bbox_norm` 以及**希望朝上那一端（如离心管蓝盖）**的归一化点 `top_end_point_norm=[u_cap, v_cap]`；
+   - 调用 `vision_localize_3d(target_query=..., bbox_norm=..., top_end_point_norm=[u_cap, v_cap], grasp_along_axis_ratio=0.25)`：锁定 `+Z_end` 指向盖子端并靠上 1/4 处抓握（让锥底悬垂更长，插入更深且夹爪不碰孔口）；
+   - 定位目标孔位时，**完整框选目标空孔的圆形孔口外缘**（确保框中心严格落在空孔圆心，不要框到两孔之间的隔梁）。
+3. **串联抓取 + 垂直插入 DAG (`plan_execute`)**：
+   - 抓取步骤：`manipulation.grasp_rgbd(target_pose_base=tube.grasp_pose_base, top_end_point_norm=[u_cap, v_cap], grasp_along_axis_ratio=0.25, post_action="hold")`（优先用 `$ref` 直接透传完整 `grasp_pose_base` 字典，务必保留有向长轴）；
+   - 放置步骤：`manipulation.place_rgbd(target_pose_base=hole.place_top_pose_base, placement_mode="insert_vertical", object_length_m=tube.length_m, upright_lower_overhang_m=tube.upright_lower_overhang_m, insert_depth_m=0.025, post_action="retract")`（若是在桌面/盒面竖直立放，用 `placement_mode="stand_upright"`）。
+   - **禁止中途拆步空转**：用户要求真实执行时，拿到双坐标后直接一次 `plan_execute` 连续执行 `grasp_rgbd → place_rgbd`，**不要**无故调用 `dry_run=true`，也**不要**抓起管子后反复 `camera_capture` / `vision_localize_3d` 定位手里的管子拖到超时。
+   - `place_rgbd` 会自动：高空安全抬升 → 翻腕至水平侧握 `pitch=0°` 严格 6-DoF 对准孔心 → 笛卡尔每 2 cm 笔直分段慢速垂直插入 → 松爪 → 沿 `-X_end` **水平后撤**（防止垂直上抬勾倒管盖）。
+
 ## 推荐 DAG 编排示例 (`plan_execute`)
 使用 `plan_execute(action="submit", wait=true)` 时，可通过 `save_as` 与 `$ref` 串联：
 - `s2_loc_block` (`save_as: "block"`): `vision_localize_3d(target_query="红色木块")`

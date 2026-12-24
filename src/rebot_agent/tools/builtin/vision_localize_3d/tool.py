@@ -56,6 +56,24 @@ class VisionLocalize3DInput(BaseModel):
         description="可选归一化目标点击点 [u, v]（0~1）。",
     )
     fg_points_norm: list[list[float]] = Field(default_factory=list, description="可选前景提示点列表。")
+    top_end_point_norm: list[float] | None = Field(
+        default=None,
+        min_length=2,
+        max_length=2,
+        description=(
+            "可选细长物体“朝上端/盖子端”的归一化点 [u, v]（0~1，如离心管蓝盖位置）。"
+            "提供后会固定长轴有向朝向（+Z_end 指向该端），使后续 insert_vertical / stand_upright 自动保证盖子朝上、底部朝下。"
+        ),
+    )
+    grasp_along_axis_ratio: float = Field(
+        default=0.0,
+        ge=-0.42,
+        le=0.42,
+        description=(
+            "沿物体长轴（+Z_end）偏移抓取点的比例（-0.42~+0.42，默认 0=中心）。"
+            "如插深孔离心管配合 top_end_point_norm 传 0.25，会靠近蓝盖上 1/4 处抓取，使锥底悬垂更长、插入更深且夹爪不碰孔口。"
+        ),
+    )
     camera_id: str | None = Field(
         default=None,
         description="可选指定深度相机外设 ID（留空使用当前配置的 RGB-D 深度相机）。",
@@ -134,6 +152,8 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
             bbox_norm=params.bbox_norm,
             point_norm=params.point_norm,
             fg_points_norm=params.fg_points_norm,
+            top_end_point_norm=params.top_end_point_norm,
+            grasp_along_axis_ratio=params.grasp_along_axis_ratio,
             label=(params.target_query or "").strip() or None,
         )
         if any((target.bbox_norm, target.point_norm, target.fg_points_norm)):

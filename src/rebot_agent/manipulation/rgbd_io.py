@@ -111,6 +111,17 @@ class GuardedRgbdGraspIO:
             return False, "CANCELLED", result.message, result.first_motion_at
         return result.ok, "OK" if result.ok else "HARDWARE_ERROR", result.message, result.first_motion_at
 
+    def check_pose_reachable(
+        self,
+        target_pose: Pose3D,
+        *,
+        require_orientation: bool = False,
+    ) -> bool:
+        fn = getattr(self.ctx.robot, "check_pose_reachable", None)
+        if not callable(fn):
+            return True
+        return bool(fn(target_pose, require_orientation=require_orientation))
+
     def move_to_pose(
         self,
         target_pose: Pose3D,
@@ -118,6 +129,7 @@ class GuardedRgbdGraspIO:
         speed_scale: float,
         estimated_payload_kg: float = 0.0,
         requires_calibration_check: bool = True,
+        require_orientation: bool = False,
     ) -> MotionReply:
         cmd = MotionCommand(
             command_type=MotionCommandType.MOVE_POSE,
@@ -125,14 +137,25 @@ class GuardedRgbdGraspIO:
             speed_scale=speed_scale,
             estimated_payload_kg=estimated_payload_kg,
             requires_calibration_check=requires_calibration_check,
-            metadata={"source": self.source_tag},
+            metadata={"source": self.source_tag, "require_orientation": require_orientation},
         )
-        return self._dispatch(
-            cmd,
-            lambda speed: self.ctx.robot.move_pose(
+
+        def _send(speed: float) -> MotionResult:
+            if require_orientation:
+                try:
+                    return self.ctx.robot.move_pose(
+                        target_pose,
+                        speed_scale=speed,
+                        cancel_event=self.ctx.cancel_event,
+                        require_orientation=True,
+                    )
+                except TypeError:
+                    pass
+            return self.ctx.robot.move_pose(
                 target_pose, speed_scale=speed, cancel_event=self.ctx.cancel_event
-            ),
-        )
+            )
+
+        return self._dispatch(cmd, _send)
 
     def move_to_joints(
         self,

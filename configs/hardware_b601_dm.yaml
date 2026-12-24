@@ -72,14 +72,15 @@ hardware:
     mechanical_limits_verified: false
     tested_stop_time_ms: null
     tested_stop_distance_mm: null
-  # 严格匹配 ReBot_Arm_DM.urdf 机械关节限位（注意 J2/J3 为 [-3.14, 0.0]！）
+  # 严格匹配 ReBot_Arm_DM.urdf 机械关节限位（注意 J2/J3 为 [-3.14, 0.0]！
+  # 实机核验：J4 下限在约 -92° (-1.60 rad) 处触及腕部物理机械止挡，留 5° 余量限位为 -1.52 rad (-87.1°) 防 POS_VEL 积分顶爆力矩）
   arm_limits:
     dof: 6
     max_reach_m: 0.767
     recommended_reach_m: 0.537  # 70% 臂展建议值
     rated_payload_kg: 1.5       # B601-DM 不含夹爪标称负载
     repeatability_mm: 0.2
-    joint_min_rad: [-2.80, -3.14, -3.14, -1.87, -1.57, -3.14]
+    joint_min_rad: [-2.80, -3.14, -3.14, -1.52, -1.57, -3.14]
     joint_max_rad: [2.80, 0.0, 0.0, 1.57, 1.57, 3.14]
     max_joint_velocity_rad_s: 2.0
     max_ee_speed_m_s: 0.55

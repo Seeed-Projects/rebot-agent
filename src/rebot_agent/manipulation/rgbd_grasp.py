@@ -36,6 +36,23 @@ def _pose_from_dict(raw: dict[str, Any], *, calibration_version: str | None) -> 
     )
 
 
+def _ee_top_down_heading_yaw(pose: Pose3D) -> float:
+    """Return gimbal-lock-free horizontal heading (rad) of `+Z_end` in base_link XY.
+
+    Near top-down `pitch ~= +pi/2` (e.g. B601 `look_desk`), `matrixToRpy` flips `(roll, yaw)`
+    by `±pi` when pitch crosses 90 deg (`roll=-3.12, yaw=-3.12` while physical `+Z_end` still
+    points along `+X_base` at `0 rad`). Computing `R[:, 2]` directly eliminates 180-deg flips.
+    """
+    cr, sr = math.cos(float(pose.roll)), math.sin(float(pose.roll))
+    sp = math.sin(float(pose.pitch))
+    cy, sy = math.cos(float(pose.yaw)), math.sin(float(pose.yaw))
+    zx = cy * sp * cr + sy * sr
+    zy = sy * sp * cr - cy * sr
+    if math.hypot(zx, zy) >= 0.20:
+        return float(math.atan2(zy, zx))
+    return float(pose.yaw)
+
+
 def _nearest_equivalent_yaw(
     target_yaw: float,
     reference_yaw: float,
@@ -170,12 +187,30 @@ class Rgbd3DGraspBackend:
         # 2. Resolve 3D grasp pose (either pre-localized target_pose_base OR live RGB-D localization)
         localized: LocalizedObject3D | None = None
         pre_locked_pose = req.target_pose_base is not None
+        directed_axis = False
+        obj_length_m: float | None = None
+        upright_lower_overhang_m: float | None = None
         if req.target_pose_base is not None:
             grasp_pose = _pose_from_dict(req.target_pose_base, calibration_version=calib.version)
             obj_dims = [0.04, 0.04, 0.04]
             obj_height_m = 0.04
             width_along_jaw_m = 0.04
             grasp_offset_from_bottom_m = max(0.01, grasp_pose.z)
+            # Treat yaw as directed whenever explicitly flagged OR caller supplied top-end / axis-offset cues
+            # (prevents 180-deg flip when an LLM manually copies xyz/rpy without copying `directed_axis`).
+            directed_axis = bool(
+                req.target_pose_base.get("directed_axis", False)
+                or req.target.top_end_point_norm is not None
+                or abs(float(req.target.grasp_along_axis_ratio)) > 1e-4
+            )
+            if req.target_pose_base.get("object_length_m") is not None:
+                obj_length_m = max(0.012, float(req.target_pose_base["object_length_m"]))
+                obj_dims[0] = obj_length_m
+            if req.target_pose_base.get("upright_lower_overhang_m") is not None:
+                upright_lower_overhang_m = max(0.01, float(req.target_pose_base["upright_lower_overhang_m"]))
+            elif obj_length_m is not None:
+                ratio = max(-0.42, min(0.42, float(req.target.grasp_along_axis_ratio)))
+                upright_lower_overhang_m = max(0.01, (0.5 + ratio) * obj_length_m)
         else:
             localized, loc_err = self._localize_live(req, io, timeout_s=0.6)
             if localized is None:
@@ -190,8 +225,11 @@ class Rgbd3DGraspBackend:
             grasp_pose = _pose_from_dict(localized.grasp_pose_base, calibration_version=calib.version)
             obj_dims = list(localized.dimensions_m)
             obj_height_m = float(localized.height_m)
+            obj_length_m = float(localized.length_m or (obj_dims[0] if obj_dims else 0.04))
             width_along_jaw_m = float(localized.width_along_jaw_m)
             grasp_offset_from_bottom_m = float(localized.grasp_offset_from_bottom_m)
+            upright_lower_overhang_m = float(localized.upright_lower_overhang_m or 0.5 * obj_length_m)
+            directed_axis = bool(localized.directed_axis)
 
         max_jaw_m = float(self.config.max_jaw_opening_mm) / 1000.0
         if width_along_jaw_m > max_jaw_m + 0.008:
@@ -204,10 +242,17 @@ class Rgbd3DGraspBackend:
                 first_motion_at=first_motion_at,
             )
 
-        # Parallel gripper jaws are strictly 180-deg symmetric around vertical Z: choose the
-        # equivalent yaw closest to current wrist yaw to prevent pointless ~180-deg J6 spins.
+        # Parallel gripper jaws are 180-deg symmetric around vertical Z ONLY for undirected live-localized
+        # grasps. Whenever caller supplied an explicit `target_pose_base` with `yaw` OR locked a directed
+        # long-axis (`directed_axis=True`), strictly preserve the caller's exact yaw modulo 2*pi so an
+        # LLM stripping `directed_axis` from `target_pose_base` NEVER flips a tube upside-down by 180 deg!
         cur_ee_grasp = io.read_arm_state().ee_pose
-        opt_grasp_yaw = _nearest_equivalent_yaw(grasp_pose.yaw, cur_ee_grasp.yaw, symmetry_step_rad=math.pi)
+        cur_heading_yaw = _ee_top_down_heading_yaw(cur_ee_grasp)
+        explicit_yaw_provided = (
+            req.target_pose_base is not None and req.target_pose_base.get("yaw") is not None
+        )
+        yaw_step = 2.0 * math.pi if (directed_axis or explicit_yaw_provided) else math.pi
+        opt_grasp_yaw = _nearest_equivalent_yaw(grasp_pose.yaw, cur_heading_yaw, symmetry_step_rad=yaw_step)
         grasp_pose = _clamp_pose_to_workspace(
             grasp_pose.model_copy(update={"yaw": round(opt_grasp_yaw, 6)}),
             bounds,
@@ -224,14 +269,24 @@ class Rgbd3DGraspBackend:
             floor_z_m=self.config.floor_z_m,
         )
 
+        grasp_pose_meta = grasp_pose.model_dump()
+        grasp_pose_meta["directed_axis"] = directed_axis
+        if obj_length_m is not None:
+            grasp_pose_meta["object_length_m"] = round(obj_length_m, 4)
+        if upright_lower_overhang_m is not None:
+            grasp_pose_meta["upright_lower_overhang_m"] = round(upright_lower_overhang_m, 4)
+
         plan_meta: dict[str, Any] = {
-            "grasp_pose_base": grasp_pose.model_dump(),
+            "grasp_pose_base": grasp_pose_meta,
             "approach_pose_base": approach_pose.model_dump(),
             "lift_pose_base": lift_pose.model_dump(),
             "object_dimensions_m": obj_dims,
             "object_height_m": round(obj_height_m, 4),
+            "object_length_m": round(obj_length_m, 4) if obj_length_m is not None else None,
             "width_along_jaw_m": round(width_along_jaw_m, 4),
             "grasp_offset_from_bottom_m": round(grasp_offset_from_bottom_m, 4),
+            "upright_lower_overhang_m": round(upright_lower_overhang_m, 4) if upright_lower_overhang_m is not None else None,
+            "directed_axis": directed_axis,
             "mount_mode": self.config.mount_mode,
             "calibration_version": calib.version,
             "calibration_source": calib.calibration_source,
