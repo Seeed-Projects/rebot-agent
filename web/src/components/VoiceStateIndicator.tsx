@@ -27,7 +27,8 @@ export function getVoiceStateMeta(
 ): VoiceStateMeta {
   const rawState = !hw || !hw.listening ? "idle" : hw.state || "listening";
   const wake = hw?.wake_word;
-  const isOww = wake?.mode === "openwakeword" || wake?.mode === "sherpa_kws";
+  const isOww =
+    wake?.mode === "openwakeword" || wake?.mode === "sherpa_kws" || wake?.mode === "livekit_kws";
   const awakeSec = wake?.awake_remaining_sec ?? 0;
   const modelsText =
     wakeModelsHint && wakeModelsHint.length > 0
@@ -188,7 +189,10 @@ export const VoiceStateIndicator: React.FC<Props> = ({
     );
   }
 
-  const isAcousticWake = hw?.wake_word?.mode === "openwakeword" || hw?.wake_word?.mode === "sherpa_kws";
+  const isAcousticWake =
+    hw?.wake_word?.mode === "openwakeword" ||
+    hw?.wake_word?.mode === "sherpa_kws" ||
+    hw?.wake_word?.mode === "livekit_kws";
   const awakeSec = hw?.wake_word?.awake_remaining_sec ?? 0;
   const showAwakeBar =
     meta.key === "listening" && isAcousticWake && awakeSec > 0 && sessionTimeoutSec > 0;

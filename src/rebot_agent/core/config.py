@@ -230,7 +230,7 @@ class VoiceConfig(BaseModel):
     vad_auto_download: bool = True
     vad_rms_threshold: float = 450.0
     vad_silence_sec: float = 0.65
-    wake_word_provider: str = "mock_wake"  # mock_wake | openwakeword | sherpa_kws
+    wake_word_provider: str = "mock_wake"  # mock_wake | openwakeword | sherpa_kws | livekit_kws
     wake_words: list[str] = Field(default_factory=lambda: ["小臂", "rebot", "你好机械臂"])
     wake_word_models: list[str] = Field(default_factory=lambda: ["hey_jarvis"])
     wake_word_threshold: float = Field(default=0.5, ge=0.05, le=0.99)
@@ -249,6 +249,11 @@ class VoiceConfig(BaseModel):
     sherpa_kws_score: float = Field(default=1.8, ge=0.1, le=10.0)
     sherpa_kws_threshold: float = Field(default=0.22, ge=0.01, le=0.99)
     sherpa_kws_use_int8: bool = True
+    livekit_kws_models: list[str] = Field(default_factory=list)
+    livekit_kws_models_dir: str = ""
+    livekit_kws_threshold: float = Field(default=0.30, ge=0.01, le=0.99)
+    livekit_kws_model_thresholds: dict[str, float] = Field(default_factory=dict)
+    livekit_kws_num_threads: int = Field(default=1, ge=1, le=8)
     doa_enabled: bool = True
     doa_usb_vid: int = 0x2886
     doa_usb_pid: int | None = None
@@ -271,7 +276,7 @@ class VoiceConfig(BaseModel):
     stt_api_key_ref: str = "VOICE_STT_API_KEY"
     tts_api_key_ref: str = "VOICE_TTS_API_KEY"
     audio_input_device: str = "auto"
-    audio_input_channel: str = "mono"  # mono | left | right (stereo devices: left=nonlinear/AGC, right=linear)
+    audio_input_channel: str = "mono"  # mono | left | right | dual (stereo: left=AGC, right=linear, dual=right->KWS+left->VAD/STT)
     audio_output_device: str = "auto"
     hardware_playback_enabled: bool = True
     playback_volume_percent: int = Field(default=100, ge=0, le=100)

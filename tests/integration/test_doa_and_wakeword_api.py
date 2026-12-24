@@ -469,3 +469,87 @@ def test_sherpa_kws_config_persistence_and_api_test(
         assert reloaded["sherpa_kws_score"] == pytest.approx(2.0)
         assert reloaded["sherpa_kws_threshold"] == pytest.approx(0.2)
         assert reloaded["audio_input_channel"] == "left"
+
+
+def test_livekit_kws_config_persistence_and_api_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rebot_agent.voice.livekit_kws as lk_mod
+
+    app = _make_app(tmp_path)
+    wav_loud = pcm_to_wav_bytes(np.full(4800, 4500, dtype=np.int16).tobytes())
+    wav_quiet = pcm_to_wav_bytes(np.full(4800, 80, dtype=np.int16).tobytes())
+
+    def fake_detect_clip(self, audio_bytes: bytes) -> WakeWordMatch:
+        pcm = audio_bytes[44:] if audio_bytes[:4] == b"RIFF" else audio_bytes
+        arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+        rms = float(np.sqrt(np.mean(arr**2))) if len(arr) else 0.0
+        hit = rms > 1500.0
+        return WakeWordMatch(
+            detected=hit,
+            model_name="ni_hao_moss" if hit else "hello_moss",
+            score=0.93 if hit else 0.03,
+            threshold=self._threshold,
+            scores={"ni_hao_moss": 0.93 if hit else 0.02, "hello_moss": 0.03},
+        )
+
+    monkeypatch.setattr(lk_mod.LiveKitKwsWakeWordProvider, "detect_audio_clip", fake_detect_clip)
+
+    with TestClient(app) as client:
+        # Invalid upload rejected cleanly
+        bad_up = client.post(
+            "/api/v1/voice/wakeword/livekit/upload",
+            files={"file": ("bad.txt", b"not-onnx", "text/plain")},
+        )
+        assert bad_up.status_code == 400
+
+        upd = client.put(
+            "/api/v1/voice/config",
+            json={
+                "wake_word_enabled": True,
+                "wake_word_provider": "livekit_kws",
+                "livekit_kws_models": ["hello_moss", "ni_hao_moss"],
+                "livekit_kws_threshold": 0.30,
+                "livekit_kws_model_thresholds": {"hello_moss": 0.25, "ni_hao_moss": 0.40},
+                "audio_input_channel": "dual",
+            },
+        )
+        assert upd.status_code == 200
+        body = upd.json()
+        assert body["config"]["wake_word_provider"] == "livekit_kws"
+        assert body["config"]["livekit_kws_models"] == ["hello_moss", "ni_hao_moss"]
+        assert body["config"]["livekit_kws_threshold"] == pytest.approx(0.30)
+        assert body["config"]["livekit_kws_model_thresholds"] == {"hello_moss": 0.25, "ni_hao_moss": 0.40}
+        assert body["config"]["audio_input_channel"] == "dual"
+        assert "livekit_kws_catalog" in body
+
+        health = client.get("/api/v1/voice/test").json()
+        assert health["wake_word"]["provider"] == "livekit_kws"
+        assert health["wake_word"]["threshold"] == pytest.approx(0.30)
+
+        t_no = client.post(
+            "/api/v1/voice/wakeword/test",
+            json={"audio_b64": base64.b64encode(wav_quiet).decode("ascii")},
+        ).json()
+        assert t_no["ok"] is True
+        assert t_no["provider"] == "livekit_kws"
+        assert t_no["detected"] is False
+
+        t_yes = client.post(
+            "/api/v1/voice/wakeword/test",
+            json={"audio_b64": base64.b64encode(wav_loud).decode("ascii")},
+        ).json()
+        assert t_yes["ok"] is True
+        assert t_yes["provider"] == "livekit_kws"
+        assert t_yes["detected"] is True
+        assert t_yes["model_name"] == "ni_hao_moss"
+        assert t_yes["score"] == pytest.approx(0.93)
+
+    app2 = _make_app(tmp_path)
+    with TestClient(app2) as client2:
+        reloaded = client2.get("/api/v1/voice/config").json()["config"]
+        assert reloaded["wake_word_provider"] == "livekit_kws"
+        assert reloaded["livekit_kws_models"] == ["hello_moss", "ni_hao_moss"]
+        assert reloaded["livekit_kws_threshold"] == pytest.approx(0.30)
+        assert reloaded["livekit_kws_model_thresholds"] == {"hello_moss": 0.25, "ni_hao_moss": 0.40}
+        assert reloaded["audio_input_channel"] == "dual"

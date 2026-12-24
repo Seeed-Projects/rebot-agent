@@ -32,6 +32,7 @@ from rebot_agent.voice.base import (
     VadProvider,
     WakeWordProvider,
 )
+from rebot_agent.voice.livekit_kws import LiveKitKwsWakeWordProvider, resolve_livekit_models_dir
 from rebot_agent.voice.providers import (
     EdgeTtsProvider,
     EnergyVadProvider,
@@ -177,6 +178,14 @@ class VoicePipeline:
         return self._data_dir / "models" / "sherpa_kws"
 
     @property
+    def livekit_kws_models_dir(self) -> Path:
+        return resolve_livekit_models_dir(
+            models_dir=self._config.livekit_kws_models_dir,
+            default_models_dir=self._data_dir / "models" / "livekit_kws",
+            root_dir=self._root_dir,
+        )
+
+    @property
     def is_speaking(self) -> bool:
         return self._is_speaking
 
@@ -308,6 +317,17 @@ class VoicePipeline:
                 root_dir=self._root_dir,
                 use_int8=self._config.sherpa_kws_use_int8,
                 auto_download=self._config.wake_word_auto_download,
+            )
+        elif self._config.wake_word_provider == "livekit_kws":
+            self._wake = LiveKitKwsWakeWordProvider(
+                models=self._config.livekit_kws_models,
+                threshold=self._config.livekit_kws_threshold,
+                model_thresholds=self._config.livekit_kws_model_thresholds,
+                cooldown_sec=self._config.wake_word_cooldown_sec,
+                models_dir=self._config.livekit_kws_models_dir,
+                default_models_dir=self._data_dir / "models" / "livekit_kws",
+                root_dir=self._root_dir,
+                num_threads=self._config.livekit_kws_num_threads,
             )
         else:
             self._wake = KeywordWakeWordProvider()
@@ -721,10 +741,15 @@ class VoicePipeline:
             "wake_words": list(self._config.wake_words),
             "wake_word_models": list(self._config.wake_word_models),
             "sherpa_kws_keywords": list(self._config.sherpa_kws_keywords),
+            "livekit_kws_models": list(self._config.livekit_kws_models),
             "threshold": (
                 self._config.sherpa_kws_threshold
                 if self._config.wake_word_provider == "sherpa_kws"
-                else self._config.wake_word_threshold
+                else (
+                    self._config.livekit_kws_threshold
+                    if self._config.wake_word_provider == "livekit_kws"
+                    else self._config.wake_word_threshold
+                )
             ),
         }
         vad_health = {

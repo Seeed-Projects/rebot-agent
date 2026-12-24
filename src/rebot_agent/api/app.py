@@ -43,6 +43,12 @@ from rebot_agent.models.presets import LLM_VENDOR_PRESETS, STT_VENDOR_PRESETS, T
 from rebot_agent.robot_runtime.lease import CallerContext, LeaseScope
 from rebot_agent.robot_runtime.services.captures import resolve_captures_dir
 from rebot_agent.voice.audio_io import list_audio_devices
+from rebot_agent.voice.livekit_kws import (
+    LiveKitKwsWakeWordProvider,
+    delete_livekit_kws_model,
+    list_livekit_kws_models,
+    save_livekit_kws_model,
+)
 from rebot_agent.voice.providers import pcm16_rms
 from rebot_agent.voice.sherpa_kws import (
     SherpaKwsWakeWordProvider,
@@ -116,6 +122,11 @@ class VoiceConfigUpdateBody(BaseModel):
     sherpa_kws_score: float | None = Field(default=None, ge=0.1, le=10.0)
     sherpa_kws_threshold: float | None = Field(default=None, ge=0.01, le=0.99)
     sherpa_kws_use_int8: bool | None = None
+    livekit_kws_models: list[str] | None = None
+    livekit_kws_models_dir: str | None = None
+    livekit_kws_threshold: float | None = Field(default=None, ge=0.01, le=0.99)
+    livekit_kws_model_thresholds: dict[str, float] | None = None
+    livekit_kws_num_threads: int | None = Field(default=None, ge=1, le=8)
     doa_enabled: bool | None = None
     doa_usb_vid: int | None = None
     doa_usb_pid: int | None = None
@@ -156,6 +167,7 @@ class WakeWordTestBody(BaseModel):
     keywords: list[str] | None = None
     score: float | None = Field(default=None, ge=0.1, le=10.0)
     threshold: float | None = Field(default=None, ge=0.01, le=0.99)
+    model_thresholds: dict[str, float] | None = None
 
 
 class VoiceTestSttBody(BaseModel):
@@ -925,6 +937,7 @@ def create_app(
                 root_dir=base_dir,
                 use_int8=cfg.sherpa_kws_use_int8,
             ),
+            "livekit_kws_catalog": list_livekit_kws_models(voice.livekit_kws_models_dir),
         }
 
     @app.put("/api/v1/voice/config")
@@ -936,12 +949,23 @@ def create_app(
             updates["vad_neg_threshold"] = None
         stt_key = updates.pop("stt_api_key", None)
         tts_key = updates.pop("tts_api_key", None)
+        prev_cfg = voice.config
         updated = voice.update_config(updates)
         if stt_key is not None and stt_key.strip():
             rt.secrets.set_secret(updated.active_stt_key_ref, stt_key.strip())
         if tts_key is not None and tts_key.strip():
             rt.secrets.set_secret(updated.active_tts_key_ref, tts_key.strip())
         rt.save_voice_config(updated)
+        if audio_hw._listening and (
+            updated.audio_input_device != prev_cfg.audio_input_device
+            or updated.audio_input_channel != prev_cfg.audio_input_channel
+        ):
+            active_sess = audio_hw._session_id or "respeaker_live"
+            try:
+                await voice_channel.stop_hardware_listening()
+                await voice_channel.start_hardware_listening(session_id=active_sess)
+            except Exception as exc:
+                logger.warning("Failed to hot-restart hardware audio capture after device/channel change: %s", exc)
         rt.log_buffer.record(
             level="INFO",
             category="voice",
@@ -949,7 +973,7 @@ def create_app(
                 f"Updated voice config: stt={updated.stt_vendor}/{updated.stt_model}, "
                 f"tts={updated.tts_vendor}/{updated.tts_voice}, vad={updated.vad_provider}, "
                 f"wake={updated.wake_word_provider}(enabled={updated.wake_word_enabled}), "
-                f"doa={updated.doa_enabled}"
+                f"channel={updated.audio_input_channel}, doa={updated.doa_enabled}"
             ),
         )
         return {
@@ -967,6 +991,7 @@ def create_app(
                 root_dir=base_dir,
                 use_int8=updated.sherpa_kws_use_int8,
             ),
+            "livekit_kws_catalog": list_livekit_kws_models(voice.livekit_kws_models_dir),
         }
 
     @app.post("/api/v1/voice/vad/download")
@@ -1020,6 +1045,7 @@ def create_app(
                 root_dir=base_dir,
                 use_int8=cfg.sherpa_kws_use_int8,
             ),
+            "livekit_kws_catalog": list_livekit_kws_models(voice.livekit_kws_models_dir),
         }
 
     @app.post("/api/v1/voice/wakeword/sherpa/download")
@@ -1103,6 +1129,46 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/v1/voice/wakeword/livekit/upload")
+    async def upload_livekit_kws_model_endpoint(
+        file: Annotated[UploadFile, File(...)],
+    ) -> dict[str, Any]:
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="请提供 LiveKit v2 .onnx 唤醒词模型文件。")
+        content = await file.read()
+        try:
+            saved = await asyncio.to_thread(
+                save_livekit_kws_model, voice.livekit_kws_models_dir, file.filename, content
+            )
+            rt.log_buffer.record(
+                level="INFO",
+                category="voice",
+                message=f"Uploaded LiveKit KWS model '{saved['filename']}' ({saved['size_bytes']} bytes)",
+            )
+            return {
+                "ok": True,
+                "model": saved,
+                "catalog": list_livekit_kws_models(voice.livekit_kws_models_dir),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/v1/voice/wakeword/livekit/{filename}")
+    async def delete_livekit_kws_model_endpoint(filename: str) -> dict[str, Any]:
+        try:
+            removed = await asyncio.to_thread(
+                delete_livekit_kws_model, voice.livekit_kws_models_dir, filename
+            )
+            if not removed:
+                raise HTTPException(status_code=404, detail=f"未找到 LiveKit 模型 '{filename}'。")
+            return {
+                "ok": True,
+                "removed": filename,
+                "catalog": list_livekit_kws_models(voice.livekit_kws_models_dir),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/v1/voice/wakeword/test")
     async def test_wakeword_endpoint(body: WakeWordTestBody) -> dict[str, Any]:
         cfg = voice.config
@@ -1113,6 +1179,7 @@ def create_app(
                     duration_sec=body.duration_sec,
                     input_device=cfg.audio_input_device,
                     input_channel=cfg.audio_input_channel,
+                    dual_role="kws",
                 )
                 if cfg.doa_enabled:
                     doa_dump = (await audio_hw.read_doa(cfg=cfg)).model_dump()
@@ -1123,7 +1190,33 @@ def create_app(
 
             rms = round(pcm16_rms(wav_bytes[44:] if wav_bytes[:4] == b"RIFF" else wav_bytes), 1)
             eff_provider = (body.provider or cfg.wake_word_provider or "openwakeword").strip()
-            if eff_provider == "sherpa_kws":
+            if eff_provider == "livekit_kws":
+                models = body.models if body.models is not None else list(cfg.livekit_kws_models)
+                threshold = body.threshold if body.threshold is not None else cfg.livekit_kws_threshold
+                model_thresholds = (
+                    body.model_thresholds
+                    if body.model_thresholds is not None
+                    else dict(cfg.livekit_kws_model_thresholds)
+                )
+                if (
+                    body.models is None
+                    and body.threshold is None
+                    and body.model_thresholds is None
+                    and isinstance(voice.wake_provider, LiveKitKwsWakeWordProvider)
+                ):
+                    detector: Any = voice.wake_provider
+                else:
+                    detector = LiveKitKwsWakeWordProvider(
+                        models=models,
+                        threshold=threshold,
+                        model_thresholds=model_thresholds,
+                        cooldown_sec=cfg.wake_word_cooldown_sec,
+                        models_dir=cfg.livekit_kws_models_dir,
+                        default_models_dir=voice.livekit_kws_models_dir,
+                        root_dir=base_dir,
+                        num_threads=cfg.livekit_kws_num_threads,
+                    )
+            elif eff_provider == "sherpa_kws":
                 keywords = body.keywords if body.keywords is not None else list(cfg.sherpa_kws_keywords)
                 score = body.score if body.score is not None else cfg.sherpa_kws_score
                 threshold = body.threshold if body.threshold is not None else cfg.sherpa_kws_threshold
@@ -1133,7 +1226,7 @@ def create_app(
                     and body.threshold is None
                     and isinstance(voice.wake_provider, SherpaKwsWakeWordProvider)
                 ):
-                    detector: Any = voice.wake_provider
+                    detector = voice.wake_provider
                 else:
                     detector = SherpaKwsWakeWordProvider(
                         keywords=keywords,

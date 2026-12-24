@@ -169,7 +169,7 @@ voice:
   vad_rms_threshold: 450.0
   vad_silence_sec: 0.65
   vad_auto_download: true
-  wake_word_provider: "mock_wake" # mock_wake | openwakeword | sherpa_kws
+  wake_word_provider: "mock_wake" # mock_wake | openwakeword | sherpa_kws | livekit_kws
   wake_words: ["小臂", "rebot", "你好机械臂"]
   wake_word_models: ["hey_jarvis"]
   wake_word_threshold: 0.5
@@ -185,7 +185,12 @@ voice:
   sherpa_kws_score: 1.8
   sherpa_kws_threshold: 0.22
   sherpa_kws_use_int8: true
-  audio_input_channel: "mono" # mono | left | right
+  livekit_kws_models: [] # 留空则自动加载 livekit_kws 目录下的全部 .onnx 模型（优先 .int8.onnx）
+  livekit_kws_models_dir: ""
+  livekit_kws_threshold: 0.30
+  livekit_kws_model_thresholds: {}
+  livekit_kws_num_threads: 1
+  audio_input_channel: "mono" # mono | left | right | dual (ReSpeaker推荐 dual: 右声道唤醒 + 左声道AGC识别)
   doa_enabled: true
   doa_usb_vid: 0x2886
   doa_usb_pid: null

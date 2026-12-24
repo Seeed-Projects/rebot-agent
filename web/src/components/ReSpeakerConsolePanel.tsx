@@ -182,9 +182,16 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
   const activeDoa = hwStatus?.doa?.available ? hwStatus.doa : doaReading;
   const doaAngle = activeDoa?.available ? (activeDoa.adjusted_doa_deg ?? activeDoa.doa_deg ?? null) : null;
   const wakeStatus = hwStatus?.wake_word ?? null;
-  const isAcousticWake = wakeStatus?.mode === "openwakeword" || wakeStatus?.mode === "sherpa_kws";
+  const isAcousticWake =
+    wakeStatus?.mode === "openwakeword" ||
+    wakeStatus?.mode === "sherpa_kws" ||
+    wakeStatus?.mode === "livekit_kws";
   const wakeThresholdVal = Number(
-    wakeStatus?.mode === "sherpa_kws" ? (cfg.sherpa_kws_threshold ?? 0.22) : (cfg.wake_word_threshold ?? 0.5)
+    wakeStatus?.mode === "sherpa_kws"
+      ? (cfg.sherpa_kws_threshold ?? 0.22)
+      : wakeStatus?.mode === "livekit_kws"
+        ? (cfg.livekit_kws_threshold ?? 0.3)
+        : (cfg.wake_word_threshold ?? 0.5)
   );
   const wakePeakVal = Number(wakeStatus?.peak_score ?? 0);
   const wakePeakPct = Math.min(100, Math.round(wakePeakVal * 100));
@@ -194,9 +201,13 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
       ? (Array.isArray(cfg.sherpa_kws_keywords)
           ? cfg.sherpa_kws_keywords.map(String)
           : ["你好MOSS", "Hello MOSS", "Hey MOSS"])
-      : Array.isArray(cfg.wake_word_models)
-        ? cfg.wake_word_models.map(String)
-        : ["hey_jarvis"];
+      : String(cfg.wake_word_provider || "") === "livekit_kws"
+        ? (Array.isArray(cfg.livekit_kws_models) && cfg.livekit_kws_models.length > 0
+            ? cfg.livekit_kws_models.map(String)
+            : ["Hello MOSS", "Hey MOSS", "Hi MOSS", "你好 MOSS"])
+        : Array.isArray(cfg.wake_word_models)
+          ? cfg.wake_word_models.map(String)
+          : ["hey_jarvis"];
 
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 text-xs space-y-3.5">
@@ -306,6 +317,7 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
           >
             <option value="mono">默认单声道</option>
+            <option value="dual">双路分离 (右唤醒 + 左AGC识别 · 推荐)</option>
             <option value="left">左声道 (非线性+AGC)</option>
             <option value="right">右声道 (线性波束)</option>
           </select>
@@ -445,9 +457,11 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
                       ? `已唤醒 (${wakeStatus.last_wake_word})，请说指令 · 剩余 ${wakeStatus.awake_remaining_sec}s`
                       : wakeStatus.last_wake_word
                         ? `待唤醒 · 上次 ${wakeStatus.last_wake_word} (${wakeStatus.last_wake_score.toFixed(2)})`
-                        : wakeStatus.mode === "sherpa_kws"
-                          ? "本地 Sherpa-ONNX 中英多词待唤醒"
-                          : "本地 openWakeWord 待唤醒"}
+                        : wakeStatus.mode === "livekit_kws"
+                          ? "本地 LiveKit KWS (MOSS) 待唤醒"
+                          : wakeStatus.mode === "sherpa_kws"
+                            ? "本地 Sherpa-ONNX 中英多词待唤醒"
+                            : "本地 openWakeWord 待唤醒"}
                 </span>
                 <span className="font-mono text-[10px] opacity-85">
                   累计 {wakeStatus.wake_count ?? 0} 次

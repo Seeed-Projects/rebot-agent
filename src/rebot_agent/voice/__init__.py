@@ -1,5 +1,14 @@
 """Pluggable voice interaction subsystem (VAD, WakeWord/openWakeWord, ReSpeaker DoA, STT, TTS, streaming & barge-in)."""
 
+from rebot_agent.voice.livekit_kws import (
+    LIVEKIT_KWS_FRAME_BYTES,
+    LIVEKIT_KWS_FRAME_SAMPLES,
+    LiveKitKwsWakeWordProvider,
+    delete_livekit_kws_model,
+    list_livekit_kws_models,
+    resolve_livekit_models_dir,
+    save_livekit_kws_model,
+)
 from rebot_agent.voice.respeaker_doa import (
     DEFAULT_VID,
     PARAMETERS,
@@ -38,6 +47,9 @@ from rebot_agent.voice.wakeword import (
 
 __all__ = [
     "DEFAULT_VID",
+    "LIVEKIT_KWS_FRAME_BYTES",
+    "LIVEKIT_KWS_FRAME_SAMPLES",
+    "LiveKitKwsWakeWordProvider",
     "OWW_BUILTIN_MODELS",
     "OpenWakeWordProvider",
     "PARAMETERS",
@@ -53,15 +65,19 @@ __all__ = [
     "SileroVadProvider",
     "compile_sherpa_keywords",
     "delete_custom_wakeword_model",
+    "delete_livekit_kws_model",
     "download_openwakeword_models",
     "download_sherpa_kws_model",
     "download_silero_vad_model",
     "ensure_silero_vad_model",
     "find_respeaker",
     "is_sherpa_onnx_installed",
+    "list_livekit_kws_models",
     "list_openwakeword_models",
+    "resolve_livekit_models_dir",
     "resolve_sherpa_kws_model_dir",
     "resolve_silero_model_path",
     "save_custom_wakeword_model",
+    "save_livekit_kws_model",
     "sherpa_kws_status",
 ]
