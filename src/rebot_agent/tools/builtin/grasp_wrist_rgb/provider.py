@@ -15,6 +15,7 @@ def register(ctx: CapabilityContext) -> None:
             rt.grasp_backends,
             detector=rt.object_detector,
             vision_verifier=rt._vision_verifier,
+            cameras=rt.cameras,
         )
     )
 

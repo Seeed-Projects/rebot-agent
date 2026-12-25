@@ -273,19 +273,33 @@ class RealSenseDepthCameraAdapter(DepthCameraAdapter):
         chosen_whf: tuple[int, int, int] | None = None
         pipeline = rs.pipeline()
 
-        for cw, ch, cfps in self._candidate_profiles():
-            cfg = rs.config()
-            if self._config.serial_number:
-                cfg.enable_device(self._config.serial_number)
-            cfg.enable_stream(rs.stream.depth, cw, ch, rs.format.z16, cfps)
-            cfg.enable_stream(rs.stream.color, cw, ch, rs.format.bgr8, cfps)
-            try:
-                started_profile = pipeline.start(cfg)
-                chosen_whf = (cw, ch, cfps)
+        for attempt in range(3):
+            for cw, ch, cfps in self._candidate_profiles():
+                cfg = rs.config()
+                if self._config.serial_number:
+                    cfg.enable_device(self._config.serial_number)
+                cfg.enable_stream(rs.stream.depth, cw, ch, rs.format.z16, cfps)
+                cfg.enable_stream(rs.stream.color, cw, ch, rs.format.bgr8, cfps)
+                try:
+                    started_profile = pipeline.start(cfg)
+                    chosen_whf = (cw, ch, cfps)
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    logger.debug("RealSense profile %dx%d@%d rejected: %s", cw, ch, cfps, exc)
+            if started_profile is not None:
                 break
-            except Exception as exc:
-                last_exc = exc
-                logger.debug("RealSense profile %dx%d@%d rejected: %s", cw, ch, cfps, exc)
+            err_low = str(last_exc or "").lower()
+            if attempt < 2 and ("busy" in err_low or "errno=16" in err_low):
+                logger.info(
+                    "RealSense '%s' busy during startup (attempt %d/3); retrying after USB release settle...",
+                    self.camera_id,
+                    attempt + 1,
+                )
+                time.sleep(0.45 * (attempt + 1))
+                pipeline = rs.pipeline()
+                continue
+            break
 
         if started_profile is None or chosen_whf is None:
             raise RuntimeError(
@@ -520,7 +534,7 @@ class RealSenseDepthCameraAdapter(DepthCameraAdapter):
                 continue
 
             try:
-                frames = pipe.wait_for_frames(timeout_ms=1000)
+                frames = pipe.wait_for_frames(timeout_ms=500)
                 pkt = self._process_frameset(frames)
                 if pkt is not None:
                     consecutive_errors = 0

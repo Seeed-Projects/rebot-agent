@@ -15,6 +15,7 @@ def register(ctx: CapabilityContext) -> None:
             session=rt.tracking_session,
             default_hfov_deg=rt.config.vision.default_hfov_deg,
             allow_nominal_urdf_fallback=rt.config.vision.allow_nominal_urdf_fallback,
+            cameras=rt.cameras,
         )
     )
 

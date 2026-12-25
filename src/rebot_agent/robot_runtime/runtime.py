@@ -20,7 +20,7 @@ from rebot_agent.core.metrics import MetricsCollector
 from rebot_agent.core.secrets import SecretStore
 from rebot_agent.executor.engine import ReplanCallback, TaskExecutor, TaskRecord
 from rebot_agent.hardware.base import RobotAdapter
-from rebot_agent.hardware.cameras import DepthCameraManager
+from rebot_agent.hardware.cameras import DepthCameraManager, MultiCameraManager
 from rebot_agent.hardware.mock_robot import MockRobotAdapter
 from rebot_agent.hardware.mujoco_b601 import MujocoB601Adapter
 from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
@@ -96,10 +96,11 @@ class RobotRuntime:
             self.config, self.robot, self.world, self.event_bus, self.metrics
         )
 
-        # Multi-vendor Depth / RGB-D Camera Manager (RealSense D405/D4xx, Orbbec, ROS 2, MuJoCo, Mock)
+        # Multi-vendor Depth / RGB-D Camera Manager & Unified MultiCameraManager Hub (RGB + Stereo + RGB-D)
         self.depth_cameras = DepthCameraManager(self.config, self.robot)
+        self.cameras = MultiCameraManager(self.config, self.robot, depth_cameras=self.depth_cameras)
 
-        # Stereo/Monocular & Hand-Eye Calibration Service
+        # Stereo/Monocular & Hand-Eye Calibration Service (multi-camera aware)
         self.calibration = CalibrationService(
             self.config,
             self.robot,
@@ -108,6 +109,7 @@ class RobotRuntime:
             self.event_bus,
             root_dir=self._root_dir,
             depth_cameras=self.depth_cameras,
+            cameras=self.cameras,
         )
 
         # Reusable Vision Detection Engine (YuNet + YOLOv8n + VLM Grounding) & Live Tracking Session Controller
@@ -170,9 +172,10 @@ class RobotRuntime:
             self.event_bus,
             data_dir=self._data_dir,
             depth_cameras=self.depth_cameras,
+            cameras=self.cameras,
         )
-        # Keep DepthCameraManager aligned with final peripherals after HardwareProfileManager loads persisted overrides
-        self.depth_cameras.rebuild_from_config()
+        # Keep DepthCameraManager & MultiCameraManager aligned with final peripherals after persisted overrides
+        self.cameras.rebuild_from_config(rebuild_depth=True)
         self.tool_registry = ToolRegistry(
             self.skills,
             self.event_bus,
@@ -341,7 +344,7 @@ class RobotRuntime:
                     pass
         self.safety.start()
         self.load_persisted_workspace()
-        await asyncio.to_thread(self.depth_cameras.connect_all)
+        await asyncio.to_thread(self.cameras.connect_all)
         self.calibration.load_persisted_calibration()
         loaded_plugins = self.skill_packages.load_installed_skills()
         if loaded_plugins:
@@ -387,6 +390,7 @@ class RobotRuntime:
             pass
         await self._close_providers()
         self.calibration.close()
+        await asyncio.to_thread(self.cameras.close_all)
         await asyncio.to_thread(self.depth_cameras.close_all)
         self.object_detector.close()
         self.segmenter.close()

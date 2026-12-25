@@ -946,6 +946,21 @@ class LearnedTrajectoryReplaySkill(BaseSkill[LearnedReplayInput, LearnedReplayOu
                     return fail(SkillErrorCode.SAFETY_BLOCKED, verdict.reason)
                 if res is None or not res.ok:
                     return fail(SkillErrorCode.HARDWARE_ERROR, res.message if res else "回放后复位失败。")
+                if not ctx.cancel_event.is_set():
+                    has_g_fn = getattr(ctx.robot, "is_peripheral_installed", None)
+                    if not callable(has_g_fn) or bool(has_g_fn("gripper")):
+                        grip_after = ctx.robot.read_gripper_feedback()
+                        if not grip_after.is_holding_detected and grip_after.open_ratio > 0.35:
+                            cmd_rest = MotionCommand(
+                                command_type=MotionCommandType.SET_GRIPPER,
+                                gripper_open_ratio=0.20,
+                                gripper_max_torque_nm=0.40,
+                                metadata={"phase": "learned_home_rest_gripper", "skill_name": traj.skill_name},
+                            )
+                            ctx.safety.execute_guarded_motion(
+                                cmd_rest,
+                                lambda _spd: ctx.robot.set_gripper(0.20, max_torque_nm=0.40),
+                            )
             elif params.return_posture == "park":
                 cmd_park = MotionCommand(
                     command_type=MotionCommandType.PARK,

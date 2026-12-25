@@ -281,6 +281,44 @@ class PeripheralStatus(BaseModel):
     sampled_at: float = Field(default_factory=time.monotonic)
 
 
+class CameraNodeStatus(BaseModel):
+    """Per-camera topology node fusing mount, modality, online status, and independent calibration."""
+
+    camera_id: str
+    label: str = ""
+    mount: str = "wrist"  # wrist | global | observer
+    mount_mode: str = "eye_in_hand"  # eye_in_hand | eye_to_hand | observer
+    modality: str = "rgb"  # rgb | rgbd | stereo
+    driver: str = ""
+    status: str = "online"
+    calibration_valid: bool = False
+    calibration_version: str = ""
+    calibration_source: str = ""
+    hand_eye_mode: str = ""
+    has_depth: bool = False
+    reason: str = ""
+
+
+class TaskCapabilityStatus(BaseModel):
+    """Structured task feasibility verdict for the active camera topology."""
+
+    status: str = "available"  # available | needs_calibration | unsupported
+    reason: str = ""
+    preferred_camera_id: str | None = None
+    refine_camera_id: str | None = None
+
+
+class CameraTopologySnapshot(BaseModel):
+    """Structured multi-camera topology, default routing, and task capability matrix."""
+
+    topology_id: str = "no_camera"
+    topology_label: str = ""
+    cameras: list[CameraNodeStatus] = Field(default_factory=list)
+    routing_defaults: dict[str, str | None] = Field(default_factory=dict)
+    task_capabilities: dict[str, TaskCapabilityStatus] = Field(default_factory=dict)
+    summary_text: str = ""
+
+
 class HardwareStatusSnapshot(BaseModel):
     """Authoritative snapshot of actual robot hardware attachments & live capabilities."""
 
@@ -293,6 +331,7 @@ class HardwareStatusSnapshot(BaseModel):
     available_capabilities: list[str] = Field(default_factory=list)
     unavailable_capabilities: dict[str, dict[str, Any]] = Field(default_factory=dict)
     peripherals: dict[str, PeripheralStatus] = Field(default_factory=dict)
+    camera_topology: CameraTopologySnapshot | None = None
     summary_text: str = ""
     captured_at: float = Field(default_factory=time.monotonic)
     wall_time: float = Field(default_factory=time.time)
@@ -344,6 +383,7 @@ class WorldSnapshot(BaseModel):
     wall_time: float = Field(default_factory=time.time)
     calibration_version: str | None = None
     calibration_valid: bool = True
+    calibrations: dict[str, dict[str, Any]] = Field(default_factory=dict)
     objects: dict[str, PerceivedObject] = Field(default_factory=dict)
     objects_updated_at: float = 0.0
     arm: ArmState = Field(default_factory=ArmState)

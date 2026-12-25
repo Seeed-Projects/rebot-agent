@@ -71,6 +71,10 @@ class RgbdGraspInput(BaseModel):
         default=None,
         description="可选已解析的 base_link 目标 3D 位姿字典 {x, y, z, roll?, pitch?, yaw?}（单位 m / rad）。",
     )
+    camera_id: str | None = Field(
+        default=None,
+        description="可选指定深度相机：auto（默认，双深度自动用全局粗定位+腕部悬停精修）| wrist（腕部深度）| global（全局深度）| 或具体 camera_id。",
+    )
     grasp_mode: Literal["auto", "top_down", "side"] = Field(
         default="auto", description="期望抓取姿态策略：auto | top_down（俯抓）| side（侧抓）。"
     )
@@ -113,6 +117,10 @@ class RgbdGraspOutput(BaseModel):
     grasp_offset_from_bottom_m: float | None = None
     upright_lower_overhang_m: float | None = None
     directed_axis: bool = False
+    dual_rgbd_refined: bool = False
+    coarse_camera_id: str | None = None
+    refine_camera_id: str | None = None
+    refine_delta_m: list[float] | None = None
     trace_dir: str | None = None
 
 
@@ -138,6 +146,7 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
         camera_source: RgbdCameraSource | None = None,
         camera_source_resolver: Callable[[], RgbdCameraSource | None] | None = None,
         detector: Any = None,
+        cameras: Any | None = None,
     ):
         super().__init__()
         self.calibration = calibration
@@ -146,6 +155,48 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
         self.camera_source = camera_source
         self.camera_source_resolver = camera_source_resolver
         self.detector = detector
+        self.cameras = cameras
+
+    def _resolve_camera_pair(
+        self,
+        ctx: SkillContext,
+        requested_camera: str | None = None,
+        *,
+        require_calibrated: bool = True,
+    ) -> tuple[Any | None, Any | None, str, str]:
+        """Resolve `(primary_source, refine_wrist_source, primary_camera_id, primary_mount_mode)`."""
+        req_cam = (requested_camera or "").strip() or "auto"
+        if self.cameras is not None and self.camera_source is None:
+            prim_src, ref_src = self.cameras.resolve_rgbd_pair(
+                req_cam,
+                world=ctx.world,
+                require_calibrated=require_calibrated,
+            )
+            if prim_src is None and require_calibrated:
+                prim_src, ref_src = self.cameras.resolve_rgbd_pair(
+                    req_cam,
+                    world=ctx.world,
+                    require_calibrated=False,
+                )
+            if prim_src is not None and prim_src.depth_adapter is not None:
+                return (
+                    prim_src.depth_adapter,
+                    ref_src.depth_adapter if (ref_src is not None and ref_src.depth_adapter is not None) else None,
+                    prim_src.camera_id,
+                    prim_src.mount_mode,
+                )
+        fallback_src = self.camera_source or (
+            self.camera_source_resolver() if self.camera_source_resolver is not None else None
+        )
+        fb_cid = (
+            getattr(fallback_src, "camera_id", None)
+            or (req_cam if req_cam.lower() not in ("", "auto", "wrist", "global") else self.config.camera_peripheral_id)
+        )
+        fb_mount = (
+            getattr(fallback_src, "mount_mode", None)
+            or (self.config.mount_mode if self.config.mount_mode != "auto" else "eye_to_hand")
+        )
+        return fallback_src, None, str(fb_cid), str(fb_mount)
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
@@ -192,19 +243,27 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
         if not ok_grip:
             return False, grip_msg
         if self.config.require_calibration:
+            _, _, active_cid, active_mount = self._resolve_camera_pair(
+                ctx, params.camera_id, require_calibrated=True
+            )
+            expected_mount = (
+                active_mount
+                if (params.camera_id or self.config.mount_mode == "auto")
+                else self.config.mount_mode
+            )
             get_cal = getattr(ctx.world, "get_calibration", None)
             calib = (
-                get_cal(camera_id=self.config.camera_peripheral_id, mount_mode=self.config.mount_mode)
+                get_cal(camera_id=active_cid, mount_mode=expected_mount)
                 if callable(get_cal)
                 else ctx.world.calibration
             )
             if not calib.valid:
                 return False, "相机-机械臂手眼标定无效或尚未完成，禁止执行 RGB-D 抓取。"
-            if calib.hand_eye_mode and calib.hand_eye_mode != self.config.mount_mode:
+            if calib.hand_eye_mode and expected_mount != "auto" and calib.hand_eye_mode != expected_mount:
                 return (
                     False,
                     f"当前仅完成 {calib.hand_eye_mode} 标定，与 RGB-D 安装模式 "
-                    f"{self.config.mount_mode} 不匹配。",
+                    f"{expected_mount} 不匹配。",
                 )
         return True, "OK"
 
@@ -266,12 +325,18 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
                 post_action=params.post_action,
                 task_id=ctx.task_id,
             )
+            prim_src, refine_src, active_cid, active_mount = self._resolve_camera_pair(
+                ctx, params.camera_id, require_calibrated=self.config.require_calibration
+            )
             io = GuardedRgbdGraspIO(
                 ctx,
-                camera_source=self.camera_source,
-                camera_source_resolver=self.camera_source_resolver,
-                camera_id=c.camera_peripheral_id,
-                mount_mode=c.mount_mode,
+                camera_source=prim_src,
+                camera_source_resolver=self.camera_source_resolver if prim_src is None else None,
+                camera_id=active_cid,
+                mount_mode=active_mount,
+                refine_camera_source=refine_src,
+                refine_camera_id=getattr(refine_src, "camera_id", None) if refine_src is not None else None,
+                refine_mount_mode="eye_in_hand" if refine_src is not None else None,
                 max_torque_nm=torque,
                 dry_run=params.dry_run,
             )
@@ -288,7 +353,7 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
                 object_id=params.object_id,
                 target_label=label,
                 backend_used=outcome.backend_used or backend_name,
-                mount_mode=c.mount_mode,
+                mount_mode=str(meta_out.get("mount_mode") or active_mount),
                 grasp_mode=params.grasp_mode,
                 termination_reason=outcome.termination_reason,
                 steps_executed=outcome.steps_executed,
@@ -303,6 +368,10 @@ class RgbdGraspSkill(BaseSkill[RgbdGraspInput, RgbdGraspOutput]):
                 grasp_offset_from_bottom_m=meta_out.get("grasp_offset_from_bottom_m"),
                 upright_lower_overhang_m=meta_out.get("upright_lower_overhang_m"),
                 directed_axis=bool(meta_out.get("directed_axis", False)),
+                dual_rgbd_refined=bool(meta_out.get("dual_rgbd_refined", False)),
+                coarse_camera_id=meta_out.get("camera_id") or active_cid,
+                refine_camera_id=meta_out.get("refine_camera_id"),
+                refine_delta_m=meta_out.get("refine_delta_m"),
                 trace_dir=outcome.trace_dir,
             )
             self._last_status = "success" if outcome.ok else "error"

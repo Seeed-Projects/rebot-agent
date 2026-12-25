@@ -26,6 +26,10 @@ class GuardedRgbdGraspIO:
         camera_source_resolver: Callable[[], RgbdCameraSource | None] | None = None,
         camera_id: str | None = None,
         mount_mode: str | None = None,
+        refine_camera_source: RgbdCameraSource | None = None,
+        refine_camera_source_resolver: Callable[[], RgbdCameraSource | None] | None = None,
+        refine_camera_id: str | None = None,
+        refine_mount_mode: str | None = None,
         max_torque_nm: float | None = None,
         dry_run: bool = False,
         source_tag: str = "rgbd_grasp",
@@ -35,6 +39,10 @@ class GuardedRgbdGraspIO:
         self._camera_source_resolver = camera_source_resolver
         self.camera_id = camera_id
         self.mount_mode = mount_mode
+        self.refine_camera_source = refine_camera_source
+        self._refine_camera_source_resolver = refine_camera_source_resolver
+        self.refine_camera_id = refine_camera_id
+        self.refine_mount_mode = refine_mount_mode or ("eye_in_hand" if (refine_camera_source or refine_camera_source_resolver or refine_camera_id) else None)
         self.max_torque_nm = max_torque_nm
         self.dry_run = dry_run
         self.source_tag = source_tag
@@ -49,8 +57,30 @@ class GuardedRgbdGraspIO:
             return self._camera_source_resolver()
         return None
 
+    def _active_refine_source(self) -> RgbdCameraSource | None:
+        if self.refine_camera_source is not None:
+            return self.refine_camera_source
+        if self._refine_camera_source_resolver is not None:
+            return self._refine_camera_source_resolver()
+        return None
+
+    def has_refine_camera(self) -> bool:
+        src = self._active_refine_source()
+        if src is None:
+            return False
+        if hasattr(src, "is_online") and not src.is_online():
+            return False
+        cal = self.refine_calibration_transform()
+        return bool(cal is not None and cal.valid)
+
     def read_rgbd(self, timeout_s: float = 0.10) -> RgbdFramePacket | None:
         src = self._active_camera_source()
+        if src is None:
+            return None
+        return src.read_rgbd(timeout_s=timeout_s)
+
+    def read_refine_rgbd(self, timeout_s: float = 0.10) -> RgbdFramePacket | None:
+        src = self._active_refine_source()
         if src is None:
             return None
         return src.read_rgbd(timeout_s=timeout_s)
@@ -62,6 +92,14 @@ class GuardedRgbdGraspIO:
         get_cal = getattr(self.ctx.world, "get_calibration", None)
         if callable(get_cal):
             return get_cal(camera_id=self.camera_id, mount_mode=self.mount_mode)
+        return self.ctx.world.calibration
+
+    def refine_calibration_transform(self) -> CalibrationTransform | None:
+        if not (self.refine_camera_id or self.refine_mount_mode):
+            return None
+        get_cal = getattr(self.ctx.world, "get_calibration", None)
+        if callable(get_cal):
+            return get_cal(camera_id=self.refine_camera_id, mount_mode=self.refine_mount_mode)
         return self.ctx.world.calibration
 
     def resolve_zone_center(self, zone_id: str) -> Pose3D | None:
@@ -137,7 +175,11 @@ class GuardedRgbdGraspIO:
             speed_scale=speed_scale,
             estimated_payload_kg=estimated_payload_kg,
             requires_calibration_check=requires_calibration_check,
-            metadata={"source": self.source_tag, "require_orientation": require_orientation},
+            metadata={
+                "source": self.source_tag,
+                "require_orientation": require_orientation,
+                "allow_grasp_floor_z": self.source_tag in ("rgbd_grasp", "rgbd_place"),
+            },
         )
 
         def _send(speed: float) -> MotionResult:

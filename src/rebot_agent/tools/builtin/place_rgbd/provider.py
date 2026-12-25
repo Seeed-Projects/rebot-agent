@@ -23,6 +23,7 @@ def register(ctx: CapabilityContext) -> None:
             rt.grasp_backends,
             camera_source_resolver=lambda: rt.depth_cameras.get_source(rgbd_cfg.camera_peripheral_id),
             detector=rt.object_detector,
+            cameras=rt.cameras,
         )
     )
 

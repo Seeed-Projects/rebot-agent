@@ -286,6 +286,33 @@ class TeachSessionManager:
             self._samples.append(frame)
             return frame
 
+    def _capture_teaching_jpeg(self, *, jpeg_quality: int = 75) -> bytes | None:
+        if self._calibration is None:
+            return None
+        cameras_hub = getattr(self._calibration, "_cameras", None)
+        cam_mgr = getattr(self._calibration, "camera", None)
+        if (
+            cameras_hub is not None
+            and (cam_mgr is None or not getattr(cam_mgr, "_capture_frames_is_overridden", lambda: False)())
+        ):
+            wrist_src = cameras_hub.resolve_camera("wrist", purpose="teach_anchor")
+            if wrist_src is not None and wrist_src.driver_name not in ("mock_rgb",):
+                raw, _w, _h, _meta = wrist_src.capture_jpeg(
+                    view="primary", max_width=640, jpeg_quality=jpeg_quality
+                )
+                if raw:
+                    return bytes(raw)
+        if cam_mgr is not None:
+            raw, _w, _h, _meta = cam_mgr.capture_frame_jpeg(
+                view="primary",
+                max_width=640,
+                jpeg_quality=jpeg_quality,
+                allow_mock=bool(self._robot.is_simulation),
+            )
+            if raw:
+                return bytes(raw)
+        return None
+
     def _capture_keyframe_sync(self, *, trigger: str, label: str = "") -> KeyframeAnchor | None:
         with self._lock:
             if not self._capture_keyframes:
@@ -302,19 +329,10 @@ class TeachSessionManager:
 
         jpeg_bytes: bytes | None = None
         if self._calibration is not None:
-            cam_mgr = getattr(self._calibration, "camera", None)
-            if cam_mgr is not None:
-                try:
-                    raw, _w, _h, _meta = cam_mgr.capture_frame_jpeg(
-                        view="primary",
-                        max_width=640,
-                        jpeg_quality=75,
-                        allow_mock=bool(self._robot.is_simulation),
-                    )
-                    if raw:
-                        jpeg_bytes = bytes(raw)
-                except Exception as exc:
-                    logger.debug("Optional teaching keyframe camera capture skipped: %s", exc)
+            try:
+                jpeg_bytes = self._capture_teaching_jpeg(jpeg_quality=75)
+            except Exception as exc:
+                logger.debug("Optional teaching keyframe camera capture skipped: %s", exc)
 
         anchor = KeyframeAnchor(
             keyframe_id=kf_id,
@@ -418,12 +436,7 @@ class TeachSessionManager:
                     t_rel = self._rel_time_locked()
                 if st == TeachSessionState.RECORDING:
                     try:
-                        raw, _w, _h, _meta = cam_mgr.capture_frame_jpeg(
-                            view="primary",
-                            max_width=640,
-                            jpeg_quality=72,
-                            allow_mock=bool(self._robot.is_simulation),
-                        )
+                        raw = self._capture_teaching_jpeg(jpeg_quality=72)
                         if raw:
                             arm = self._robot.read_arm_state()
                             rf = RollingCameraFrame(

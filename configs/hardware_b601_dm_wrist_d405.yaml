@@ -126,4 +126,4 @@ grasp:
     default_retract_height_m: 0.08
     refine_at_approach: true       # 悬停于木块上方 ~7-10cm（D405 亚毫米区）自动精修一次
     obs_preset_eye_in_hand: "look_desk"
-    floor_z_m: 0.008
+    floor_z_m: 0.005

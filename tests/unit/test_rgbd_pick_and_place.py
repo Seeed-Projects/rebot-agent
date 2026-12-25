@@ -295,11 +295,14 @@ async def test_agent_end_to_end_pick_block_and_place_on_box_without_grasp_wrist_
         assert real_task is not None and real_task.state.value == "SUCCEEDED", real_task
         assert "已通过 RGB-D 深度视觉完成目标抓取并稳妥放置" in turn["reply"]
 
-        # Verify physical block is now resting on top of the white box and gripper is empty!
+        # Verify physical block is now resting on top of the white box, arm returned home & empty gripper gently closed!
         blk = rt.robot._objects["red_block"]
         box = rt.robot._objects["white_box"]
         assert not blk.held_by_gripper
         assert not rt.robot.read_gripper_feedback().is_holding_detected
+        assert rt.robot.read_gripper_feedback().open_ratio == pytest.approx(0.20, abs=0.02)
+        ee_end = rt.robot.read_arm_state().ee_pose
+        assert abs(ee_end.x - rt.robot._home_pose[0]) < 0.01 and abs(ee_end.z - rt.robot._home_pose[2]) < 0.01
         assert math.hypot(blk.x - box.x, blk.y - box.y) < 0.02
         assert blk.z >= 0.035  # Resting on top of 3.2cm white box!
         # Confirm grasp_wrist_rgb was never registered or invoked
@@ -1456,3 +1459,306 @@ def test_recessed_hole_cavity_rim_height_detection():
     )
     assert loc_blk.is_cavity is False
     assert loc_blk.place_top_pose_base["z"] == pytest.approx(0.030, abs=0.004)
+
+
+def test_thin_pen_grasp_descends_below_workspace_z_min_to_floor_z_safely(tmp_path: Path):
+    """Low-profile items like a ~10mm pen must descend to `grasp.rgbd.floor_z_m` (e.g. 5mm) instead
+    of being clamped up to general `workspace.safe_workspace_bounds.z_min` (20mm), while plain
+    `arm_control` poses without `allow_grasp_floor_z` and poses below `floor_z_m` stay blocked.
+    """
+    import threading
+    import time
+
+    from rebot_agent.core.config import AppConfig, RgbdGraspConfig
+    from rebot_agent.hardware.base import MotionCommand, MotionCommandType
+    from rebot_agent.manipulation.models import RgbdGraspRequest
+    from rebot_agent.manipulation.rgbd_grasp import Rgbd3DGraspBackend, _clamp_pose_to_workspace
+    from rebot_agent.safety.motion_guard import MotionGuard
+    from rebot_agent.safety.states import SafetyState
+    from rebot_agent.world.models import WorldSnapshot
+
+    cfg = AppConfig()
+    cfg.system.mode = "simulation"
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.workspace.safe_workspace_bounds.z_min = 0.020
+    cfg.grasp.rgbd = RgbdGraspConfig(enabled=True, floor_z_m=0.005)
+
+    guard = MotionGuard(cfg)
+    snap = WorldSnapshot(
+        arm=ArmState(sampled_at=time.monotonic()),
+        calibration_valid=True,
+        calibration_version="d405",
+    )
+
+    # 1. _clamp_pose_to_workspace respects floor_z_m (5mm) instead of lifting a 10mm pen grasp to 20mm
+    pen_pose = Pose3D(
+        x=0.205, y=0.023, z=0.008, roll=0.0, pitch=math.pi / 2.0, yaw=0.0,
+        source="rgbd_camera", calibration_version="d405",
+    )
+    clamped = _clamp_pose_to_workspace(pen_pose, cfg.workspace.safe_workspace_bounds, floor_z_m=0.005)
+    assert clamped.z == pytest.approx(0.008, abs=1e-5)
+
+    too_low = pen_pose.model_copy(update={"z": 0.001})
+    assert _clamp_pose_to_workspace(too_low, cfg.workspace.safe_workspace_bounds, floor_z_m=0.005).z == pytest.approx(0.005, abs=1e-5)
+
+    # 2. MotionGuard allows calibrated rgbd_grasp / rgbd_place descent down to floor_z_m (5mm)
+    cmd_grasp = MotionCommand(
+        command_type=MotionCommandType.MOVE_POSE,
+        target_pose=pen_pose,
+        requires_calibration_check=True,
+        metadata={"source": "rgbd_grasp", "allow_grasp_floor_z": True},
+    )
+    assert (
+        guard.validate(
+            cmd_grasp,
+            safety_state=SafetyState.SAFE_IDLE,
+            world=snap,
+            monitor_heartbeat_age_sec=0.05,
+            motion_blocked=False,
+        ).allowed
+        is True
+    )
+
+    # 3. MotionGuard STILL rejects below floor_z_m (e.g. 2mm < 5mm)
+    cmd_below_floor = MotionCommand(
+        command_type=MotionCommandType.MOVE_POSE,
+        target_pose=pen_pose.model_copy(update={"z": 0.002}),
+        requires_calibration_check=True,
+        metadata={"source": "rgbd_grasp", "allow_grasp_floor_z": True},
+    )
+    assert (
+        guard.validate(
+            cmd_below_floor,
+            safety_state=SafetyState.SAFE_IDLE,
+            world=snap,
+            monitor_heartbeat_age_sec=0.05,
+            motion_blocked=False,
+        ).allowed
+        is False
+    )
+
+    # 4. Plain arm_control MOVE_POSE (no allow_grasp_floor_z) STILL enforces z_min = 20mm
+    cmd_plain = MotionCommand(
+        command_type=MotionCommandType.MOVE_POSE,
+        target_pose=pen_pose.model_copy(update={"source": "arm_control"}),
+        metadata={"source": "arm_control"},
+    )
+    assert (
+        guard.validate(
+            cmd_plain,
+            safety_state=SafetyState.SAFE_IDLE,
+            world=snap,
+            monitor_heartbeat_age_sec=0.05,
+            motion_blocked=False,
+        ).allowed
+        is False
+    )
+
+    # 5. Rgbd3DGraspBackend dry_run keeps z=0.01016m (not clamped to 0.020m!)
+    calib = CalibrationTransform(valid=True, version="d405", hand_eye_mode="eye_in_hand")
+    backend = Rgbd3DGraspBackend(cfg.grasp.rgbd)
+
+    class _BoundsIO:
+        mount_mode = "eye_in_hand"
+        camera_id = "camera"
+
+        def calibration_transform(self):
+            return calib
+
+        def workspace_bounds(self):
+            return cfg.workspace.safe_workspace_bounds
+
+        def read_arm_state(self):
+            return ArmState(ee_pose=Pose3D(x=0.24, y=0.0, z=0.16, roll=0.0, pitch=math.pi / 2.0, yaw=0.0))
+
+    out = backend.execute(
+        RgbdGraspRequest(
+            target=GraspTarget(label="中性笔"),
+            target_pose_base={"x": 0.18741, "y": -0.00925, "z": 0.01016, "roll": 0.0, "pitch": math.pi / 2.0, "yaw": -2.068},
+            dry_run=True,
+        ),
+        _BoundsIO(),
+        threading.Event(),
+    )
+    assert out.ok is True
+    assert out.metadata["grasp_pose_base"]["z"] == pytest.approx(0.01016, abs=1e-4)
+
+
+def test_single_wrist_refine_reprojects_3d_instead_of_reusing_stale_bbox():
+    """Regression for single-wrist `refine_at_approach=True` with explicit `bbox_norm`:
+    1. After moving from `look_desk` to `approach_pose`, the old `bbox_norm` points at shifted pixels
+       (empty desk!). Refinement MUST reproject the 3D target into the moved wrist frame instead of
+       reusing the stale `bbox_norm`, and on ultra-thin pens without elevated depth contrast must
+       keep the accurate initial FastSAM/bbox pose rather than drifting onto empty desk.
+    2. When `grasp_along_axis_ratio != 0`, hover refinement MUST NOT re-center onto the object center
+       and undo the caller's intentional off-center offset.
+    """
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from rebot_agent.core.config import BoundingBox3D, RgbdGraspConfig
+    from rebot_agent.hardware.cameras.base import RgbdFramePacket
+    from rebot_agent.manipulation.models import RgbdGraspRequest
+    from rebot_agent.manipulation.rgbd_grasp import Rgbd3DGraspBackend
+
+    w, h = 320, 240
+    K = np.array([[300.0, 0.0, 160.0], [0.0, 300.0, 120.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    # Eye-in-hand camera directly below EE optical axis pointing straight along +X_ee (down when pitch=+pi/2)
+    # T_ee_cam: X_cam = +Y_ee, Y_cam = -Z_ee, Z_cam = +X_ee (zero translation for clean analytical projection)
+    t_ee_cam = [
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    calib = CalibrationTransform(
+        valid=True,
+        version="d405",
+        hand_eye_mode="eye_in_hand",
+        hand_eye_matrix_4x4=t_ee_cam,
+    )
+    rgb = np.full((h, w, 3), 40, dtype=np.uint8)
+    bounds = BoundingBox3D(x_min=0.10, x_max=0.55, y_min=-0.35, y_max=0.35, z_min=0.02, z_max=0.55)
+
+    # Initial look_desk at (0.24, 0.0, 0.30); thin 10mm pen at (0.20, 0.02, z=0..0.010)
+    # At ee=(0.24, 0.0, 0.30), pitch=+pi/2, yaw=0:
+    #   R_base_ee: X_ee=(0,0,-1), Y_ee=(0,1,0), Z_ee=(1,0,0)
+    #   R_base_cam = R_base_ee @ R_ee_cam: X_cam=(0,1,0), Y_cam=(-1,0,0), Z_cam=(0,0,-1)
+    #   So u = 160 + 300 * (y - ee_y) / (ee_z - z), v = 120 - 300 * (x - ee_x) / (ee_z - z)
+    def _render_pen_frame(ee: Pose3D, *, pen_xy=(0.20, 0.02), pen_z=0.010) -> RgbdFramePacket:
+        depth = np.full((h, w), max(0.06, ee.z), dtype=np.float32)  # flat desk at z=0
+        # Project pen rectangle (length 12cm along X, width 1cm along Y) into current camera frame
+        t_bc = calib.camera_to_base_matrix(ee_pose=ee)
+        r_bc, p_bc = t_bc[:3, :3], t_bc[:3, 3]
+        for dx in np.linspace(-0.06, 0.06, 49):
+            for dy in np.linspace(-0.005, 0.005, 7):
+                pt_b = np.array([pen_xy[0] + dx, pen_xy[1] + dy, pen_z], dtype=np.float64)
+                pt_c = r_bc.T @ (pt_b - p_bc)
+                if pt_c[2] <= 0.05:
+                    continue
+                u = int(round(K[0, 0] * pt_c[0] / pt_c[2] + K[0, 2]))
+                v = int(round(K[1, 1] * pt_c[1] / pt_c[2] + K[1, 2]))
+                if 1 <= u < w - 1 and 1 <= v < h - 1:
+                    depth[v - 1 : v + 2, u - 1 : u + 2] = float(pt_c[2])
+        return RgbdFramePacket(
+            rgb_bgr=rgb,
+            depth_m=depth,
+            intrinsics_k=K,
+            dist_coeffs=np.zeros(5),
+            timestamp_monotonic=time.monotonic(),
+            camera_frame="camera_color_optical_frame",
+            meta={"min_depth_m": 0.05, "max_depth_m": 0.60},
+        )
+
+    class _SimWristIO:
+        mount_mode = "eye_in_hand"
+        camera_id = "camera"
+
+        def __init__(self) -> None:
+            self.ee = Pose3D(x=0.24, y=0.0, z=0.30, roll=0.0, pitch=math.pi / 2.0, yaw=0.0)
+            self.moved_poses: list[Pose3D] = []
+
+        def calibration_transform(self):
+            return calib
+
+        def workspace_bounds(self):
+            return bounds
+
+        def read_arm_state(self):
+            return ArmState(ee_pose=self.ee)
+
+        def read_rgbd(self, timeout_s: float = 0.5):
+            _ = timeout_s
+            return _render_pen_frame(self.ee)
+
+        def set_gripper(self, open_ratio: float, **_kw):
+            _ = open_ratio
+            return True, "OK", "ok", time.monotonic()
+
+        def move_to_pose(self, pose: Pose3D, **_kw):
+            self.ee = pose
+            self.moved_poses.append(pose)
+            return True, "OK", "ok", time.monotonic()
+
+        def read_telemetry(self):
+            return SimpleNamespace(
+                is_holding_detected=True,
+                opening_m=0.009,
+                torques_nm=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.7]),
+            )
+
+    cfg = RgbdGraspConfig(enabled=True, floor_z_m=0.005, refine_at_approach=True, min_depth_m=0.05, max_depth_m=0.60)
+    backend = Rgbd3DGraspBackend(cfg)
+
+    # At ee=(0.24, 0.0, 0.30), pen (0.20, 0.02, 0.01) projects to u≈181, v≈161 (off-center bottom-right!).
+    # Once arm moves to approach above (0.20, 0.02), that old bbox [0.54, 0.48, 0.60, 0.85] would cover
+    # EMPTY DESK shifted +4cm away in X/Y if reused!
+    io1 = _SimWristIO()
+    out1 = backend.execute(
+        RgbdGraspRequest(
+            target=GraspTarget(bbox_norm=[170 / w, 98 / h, 192 / w, 224 / h], label="中性笔"),
+            move_to_obs_first=False,
+            refine_at_approach=True,
+            approach_offset_z_m=0.08,
+            lift_height_m=0.10,
+        ),
+        io1,
+        threading.Event(),
+    )
+    assert out1.ok is True
+    # Final grasp pose must stay right on the pen (0.20, 0.02, ~0.005..0.007), NOT drifted onto stale bbox desk!
+    gp = out1.metadata["grasp_pose_base"]
+    assert abs(gp["x"] - 0.20) < 0.012
+    assert abs(gp["y"] - 0.02) < 0.010
+    assert 0.005 <= gp["z"] <= 0.010
+
+    # Case 2: With grasp_along_axis_ratio=0.25, hover refine must NOT recenter and destroy the axis offset
+    io2 = _SimWristIO()
+    out2 = backend.execute(
+        RgbdGraspRequest(
+            target=GraspTarget(
+                bbox_norm=[170 / w, 98 / h, 192 / w, 224 / h],
+                top_end_point_norm=[181 / w, 102 / h],
+                grasp_along_axis_ratio=0.25,
+                label="中性笔",
+            ),
+            move_to_obs_first=False,
+            refine_at_approach=True,
+            approach_offset_z_m=0.08,
+            lift_height_m=0.10,
+        ),
+        io2,
+        threading.Event(),
+    )
+    assert out2.ok is True
+    assert not out2.metadata.get("refined_at_approach")
+    # Shifted ~0.25 * 0.12m = +0.03m along +X toward top_end_point_norm (0.20 + 0.03 = 0.23m)
+    assert out2.metadata["grasp_pose_base"]["x"] == pytest.approx(0.23, abs=0.012)
+
+
+def test_b601_gripper_thin_pen_hold_detection_threshold(tmp_path: Path):
+    """Slim pen tips / compressed rubber pads (~2.3mm gap, ratio=0.04) with real clamping torque
+    should report `is_holding_detected=True`, while an empty closed jaw (ratio=0.01) stays False.
+    """
+    from rebot_agent.core.config import AppConfig
+    from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
+
+    cfg = AppConfig()
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.hardware.transport.update(gripper_open_rad=-4.5, gripper_closed_rad=0.0)
+    adapter = ReBotB601Adapter(cfg, root_dir=tmp_path)
+
+    # Empty closed jaw (ratio=0.01, < 0.03) -> MUST stay False even under closing torque
+    adapter._gripper_pos_rad = -0.045
+    adapter._gripper_torq_nm = 0.80
+    assert adapter.read_gripper_feedback().is_holding_detected is False
+
+    # Slim pen (~2.3mm gap, ratio=0.04, > 0.03) under real clamping torque -> True
+    adapter._gripper_pos_rad = -0.18
+    adapter._gripper_torq_nm = 0.80
+    assert adapter.read_gripper_feedback().is_holding_detected is True
+
+    # Slim gap without torque (no physical contact force) -> False
+    adapter._gripper_torq_nm = 0.05
+    assert adapter.read_gripper_feedback().is_holding_detected is False

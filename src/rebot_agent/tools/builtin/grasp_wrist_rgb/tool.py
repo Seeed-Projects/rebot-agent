@@ -82,10 +82,12 @@ class WristRgbGraspSkill(BaseSkill[WristRgbGraspInput, WristRgbGraspOutput]):
         *,
         detector: Any = None,
         vision_verifier: Callable[[Any, str, Any | None], Awaitable[dict[str, Any] | None]] | None = None,
+        cameras: Any | None = None,
     ):
         super().__init__()
         self.calibration, self.config, self.backends = calibration, config, backends
         self.detector, self.vision_verifier = detector, vision_verifier
+        self.cameras = cameras
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
@@ -105,7 +107,7 @@ class WristRgbGraspSkill(BaseSkill[WristRgbGraspInput, WristRgbGraspOutput]):
                 "无需相机手眼外参或放置工具。试运行用 dry_run=true，等待结果用 wait=true。"
             ),
             required_resources=[HardwareResource.ARM_MOTION, HardwareResource.GRIPPER],
-            required_hardware=["arm", "gripper", "wrist_camera", "rgb_camera"],
+            required_hardware=["arm", "gripper", "wrist_camera", "rgb_camera", "wrist_rgb_camera"],
             preconditions=["safety_ready", "gripper_empty"],
             expected_postconditions=["holding_object"],
             safety_level=SafetyLevel.MEDIUM_RISK,
@@ -156,8 +158,16 @@ class WristRgbGraspSkill(BaseSkill[WristRgbGraspInput, WristRgbGraspOutput]):
         self._dispatch_count += 1
         self._last_status = "running"
         c = self.config
+        cam_backend: Any = self.calibration.camera
+        if (
+            self.cameras is not None
+            and not getattr(self.calibration.camera, "_capture_frames_is_overridden", lambda: False)()
+        ):
+            wrist_src = self.cameras.resolve_camera("wrist", purpose="grasp_wrist_rgb")
+            if wrist_src is not None and wrist_src.driver_name not in ("mock_rgb",):
+                cam_backend = wrist_src
         source = StereoCameraFrameSource(
-            self.calibration.camera,
+            cam_backend,
             crop_zoom=c.crop_zoom,
             crop_y_bias=c.crop_y_bias,
             rotate_180=c.rotate_180,

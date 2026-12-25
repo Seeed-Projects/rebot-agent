@@ -712,6 +712,205 @@ async def localize_target_in_rgbd_async(
     return await asyncio.to_thread(_finish)
 
 
+def project_base_point_to_camera_uv(
+    point_base_m: list[float] | tuple[float, float, float] | np.ndarray,
+    *,
+    arm_state: ArmState,
+    calibration: CalibrationTransform,
+    intrinsics_k: np.ndarray,
+    width: int,
+    height: int,
+    dist_coeffs: np.ndarray | None = None,
+    margin_norm: float = 0.04,
+) -> tuple[float, float] | None:
+    """Project a 3D `base_link` point into a camera's normalized image coordinates `[u_norm, v_norm]`.
+
+    Used by Dual RGB-D coarse-to-fine handoff to associate a global-camera 3D target unambiguously
+    inside the close-range wrist D405 image at approach hover without extra LLM calls.
+    Returns `None` if the point lies behind the camera or outside the safe inner FOV margin.
+    """
+    if width <= 0 or height <= 0 or not calibration.valid:
+        return None
+    try:
+        t_bc = calibration.camera_to_base_matrix(ee_pose=arm_state.ee_pose)
+    except Exception:
+        return None
+    r_bc = t_bc[:3, :3]
+    p_bc = t_bc[:3, 3]
+    pt_b = np.asarray(point_base_m, dtype=np.float64).reshape(3)
+    pt_c = r_bc.T @ (pt_b - p_bc)
+    if not np.isfinite(pt_c).all() or float(pt_c[2]) <= 0.03:
+        return None
+
+    k = np.asarray(intrinsics_k, dtype=np.float64).reshape(3, 3)
+    if dist_coeffs is not None and np.any(np.abs(np.asarray(dist_coeffs, dtype=np.float64)) > 1e-9):
+        img_pts, _ = cv2.projectPoints(
+            pt_c.reshape(1, 1, 3),
+            np.zeros((3, 1), dtype=np.float64),
+            np.zeros((3, 1), dtype=np.float64),
+            k,
+            np.asarray(dist_coeffs, dtype=np.float64),
+        )
+        u_px, v_px = float(img_pts[0, 0, 0]), float(img_pts[0, 0, 1])
+    else:
+        fx, fy, cx, cy = float(k[0, 0]), float(k[1, 1]), float(k[0, 2]), float(k[1, 2])
+        if fx <= 1e-6 or fy <= 1e-6:
+            return None
+        u_px = fx * (float(pt_c[0]) / float(pt_c[2])) + cx
+        v_px = fy * (float(pt_c[1]) / float(pt_c[2])) + cy
+
+    u_norm = u_px / float(width)
+    v_norm = v_px / float(height)
+    lo = max(0.0, float(margin_norm))
+    hi = min(1.0, 1.0 - lo)
+    if not (lo <= u_norm <= hi and lo <= v_norm <= hi):
+        return None
+    return (round(u_norm, 5), round(v_norm, 5))
+
+
+def localize_foreground_near_point_in_rgbd(
+    frame: RgbdFramePacket,
+    point_norm: list[float] | tuple[float, float],
+    *,
+    arm_state: ArmState,
+    calibration: CalibrationTransform,
+    segmenter: Any = None,
+    label: str = "",
+    min_depth_m: float = 0.05,
+    max_depth_m: float = 2.00,
+    floor_z_m: float = 0.005,
+    height_above_floor_m: float = 0.008,
+    max_search_dist_norm: float = 0.22,
+) -> tuple[LocalizedObject3D, np.ndarray]:
+    """Segment & localize the foreground object nearest a reprojected normalized point.
+
+    Designed for Dual RGB-D wrist hover refinement:
+    1. If a FastSAM segmenter is available, tries point-prompted segmentation first.
+    2. Otherwise computes exact `z_base` above the tabletop from metric depth + extrinsics
+       and picks the elevated connected component containing (or closest to) `point_norm`.
+       This recovers the true object centroid even when the global coarse estimate is
+       biased by 1-2cm and reprojects off-center on the object (or just beside its edge).
+    3. Falls back cleanly to standard `localize_target_in_rgbd(..., point_norm=...)` for
+       ultra-thin flat items (< `height_above_floor_m` above desk).
+    """
+    h, w = frame.depth_m.shape[:2]
+    pt = [float(point_norm[0]), float(point_norm[1])]
+    cx = max(0, min(w - 1, int(round(pt[0] * w))))
+    cy = max(0, min(h - 1, int(round(pt[1] * h))))
+    max_area = int(0.45 * h * w)
+
+    # 1. Optional FastSAM point-prompted mask
+    if segmenter is not None and hasattr(segmenter, "segment"):
+        try:
+            seg_res, masks = segmenter.segment(
+                frame.rgb_bgr,
+                prompt_mode="point",
+                points=[(pt[0], pt[1])],
+                point_labels=[1],
+                max_masks=3,
+                include_polygon=False,
+            )
+            if seg_res is not None and getattr(seg_res, "ok", False) and masks:
+                m0 = np.asarray(masks[0], dtype=bool)
+                if m0.shape != (h, w):
+                    m0 = cv2.resize(m0.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+                area = int(np.count_nonzero(m0))
+                if 16 <= area <= max_area:
+                    ys, xs = np.nonzero(m0)
+                    bbox = [
+                        float(xs.min()) / float(w),
+                        float(ys.min()) / float(h),
+                        float(xs.max() + 1) / float(w),
+                        float(ys.max() + 1) / float(h),
+                    ]
+                    loc = _compute_localized_object_from_mask(
+                        frame,
+                        m0,
+                        arm_state=arm_state,
+                        calibration=calibration,
+                        label=label,
+                        bbox_norm=bbox,
+                        point_norm=pt,
+                        method="wrist_refine_fastsam",
+                        min_depth_m=min_depth_m,
+                        max_depth_m=max_depth_m,
+                        floor_z_m=floor_z_m,
+                    )
+                    return loc, m0
+        except Exception:
+            pass
+
+    # 2. Metric depth height-above-table connected component around reprojected point
+    depth = np.asarray(frame.depth_m, dtype=np.float64)
+    k = np.asarray(frame.intrinsics_k, dtype=np.float64).reshape(3, 3)
+    fx, fy, kcx, kcy = float(k[0, 0]), float(k[1, 1]), float(k[0, 2]), float(k[1, 2])
+    if fx > 1e-6 and fy > 1e-6 and calibration.valid:
+        t_bc = calibration.camera_to_base_matrix(ee_pose=arm_state.ee_pose)
+        valid = np.isfinite(depth) & (depth >= min_depth_m) & (depth <= max_depth_m)
+        uu, vv = np.meshgrid(np.arange(w, dtype=np.float64), np.arange(h, dtype=np.float64))
+        x_cam = (uu - kcx) / fx * depth
+        y_cam = (vv - kcy) / fy * depth
+        z_base = t_bc[2, 0] * x_cam + t_bc[2, 1] * y_cam + t_bc[2, 2] * depth + t_bc[2, 3]
+        fg = valid & (z_base >= (float(floor_z_m) + float(height_above_floor_m)))
+        num_labels, labels, stats, _centroids = cv2.connectedComponentsWithStats(
+            fg.astype(np.uint8), connectivity=8
+        )
+        chosen_lbl = 0
+        seed_lbl = int(labels[cy, cx])
+        if seed_lbl > 0:
+            area = int(stats[seed_lbl, cv2.CC_STAT_AREA])
+            if 16 <= area <= max_area:
+                chosen_lbl = seed_lbl
+        if chosen_lbl == 0 and num_labels > 1:
+            max_dist_px = float(max_search_dist_norm) * float(min(w, h))
+            best_d2 = max_dist_px * max_dist_px
+            for lbl in range(1, num_labels):
+                area = int(stats[lbl, cv2.CC_STAT_AREA])
+                if not (16 <= area <= max_area):
+                    continue
+                ys, xs = np.nonzero(labels == lbl)
+                d2 = float(np.min((xs - cx) ** 2 + (ys - cy) ** 2))
+                if d2 <= best_d2:
+                    best_d2 = d2
+                    chosen_lbl = lbl
+        if chosen_lbl > 0:
+            comp_mask = labels == chosen_lbl
+            ys, xs = np.nonzero(comp_mask)
+            bbox = [
+                float(xs.min()) / float(w),
+                float(ys.min()) / float(h),
+                float(xs.max() + 1) / float(w),
+                float(ys.max() + 1) / float(h),
+            ]
+            loc = _compute_localized_object_from_mask(
+                frame,
+                comp_mask,
+                arm_state=arm_state,
+                calibration=calibration,
+                label=label,
+                bbox_norm=bbox,
+                point_norm=pt,
+                method="wrist_refine_depth_cc",
+                min_depth_m=min_depth_m,
+                max_depth_m=max_depth_m,
+                floor_z_m=floor_z_m,
+            )
+            return loc, comp_mask
+
+    # 3. Fallback for ultra-thin flat objects (< height_above_floor_m)
+    return localize_target_in_rgbd(
+        frame,
+        GraspTarget(point_norm=pt, label=label),
+        arm_state=arm_state,
+        calibration=calibration,
+        detector=None,
+        segmenter=None,
+        min_depth_m=min_depth_m,
+        max_depth_m=max_depth_m,
+        floor_z_m=floor_z_m,
+    )
+
+
 def draw_localized_rgbd_preview(
     frame: RgbdFramePacket,
     localized: LocalizedObject3D,

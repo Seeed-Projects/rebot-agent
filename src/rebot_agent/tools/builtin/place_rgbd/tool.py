@@ -63,6 +63,10 @@ class PlaceRgbdInput(BaseModel):
             "腕部相机推荐空爪时先调 vision_localize_3d 定位盒子，再通过此字段或 $ref 传入，彻底规避抓物遮挡。"
         ),
     )
+    camera_id: str | None = Field(
+        default=None,
+        description="可选指定深度相机：auto（默认，双深度优先全局防持物遮挡）| wrist | global | 或具体 camera_id。",
+    )
     target_zone: str | None = Field(
         default=None,
         description="可选桌面命名区域 ID（如 left_storage / stationery_zone）。",
@@ -125,7 +129,10 @@ class PlaceRgbdInput(BaseModel):
     dry_run: bool = Field(default=False, description="仅规划放置位姿，不下发物理运动。")
     speed_scale: float | None = Field(default=None, ge=0.05, le=1.0)
     timeout_sec: float | None = Field(default=None, ge=3.0, le=120.0)
-    post_action: Literal["retract", "look_desk", "home"] = "retract"
+    post_action: Literal["retract", "look_desk", "home"] = Field(
+        default="home",
+        description="松爪撤退后的收尾姿态：home（默认安全撤退后回 home 待机位并将空夹爪轻度闭合至约 20%）| retract（原地安全撤退）| look_desk（回俯视桌面位）。",
+    )
     backend: str | None = None
 
 
@@ -162,6 +169,7 @@ class PlaceRgbdSkill(BaseSkill[PlaceRgbdInput, PlaceRgbdOutput]):
         camera_source: RgbdCameraSource | None = None,
         camera_source_resolver: Callable[[], RgbdCameraSource | None] | None = None,
         detector: Any = None,
+        cameras: Any | None = None,
     ):
         super().__init__()
         self.calibration = calibration
@@ -170,6 +178,45 @@ class PlaceRgbdSkill(BaseSkill[PlaceRgbdInput, PlaceRgbdOutput]):
         self.camera_source = camera_source
         self.camera_source_resolver = camera_source_resolver
         self.detector = detector
+        self.cameras = cameras
+
+    def _resolve_camera(
+        self,
+        ctx: SkillContext,
+        requested_camera: str | None = None,
+        *,
+        require_calibrated: bool = True,
+    ) -> tuple[Any | None, str, str]:
+        req_cam = (requested_camera or "").strip() or "auto"
+        if self.cameras is not None and self.camera_source is None:
+            src = self.cameras.resolve_camera(
+                req_cam,
+                purpose="place_rgbd",
+                require_depth=True,
+                require_calibrated=require_calibrated,
+                world=ctx.world,
+            )
+            if src is None and require_calibrated:
+                src = self.cameras.resolve_camera(
+                    req_cam,
+                    purpose="place_rgbd",
+                    require_depth=True,
+                    require_calibrated=False,
+                )
+            if src is not None and src.depth_adapter is not None:
+                return src.depth_adapter, src.camera_id, src.mount_mode
+        fb = self.camera_source or (
+            self.camera_source_resolver() if self.camera_source_resolver is not None else None
+        )
+        fb_cid = (
+            getattr(fb, "camera_id", None)
+            or (req_cam if req_cam.lower() not in ("", "auto", "wrist", "global") else self.config.camera_peripheral_id)
+        )
+        fb_mount = (
+            getattr(fb, "mount_mode", None)
+            or (self.config.mount_mode if self.config.mount_mode != "auto" else "eye_to_hand")
+        )
+        return fb, str(fb_cid), str(fb_mount)
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
@@ -218,18 +265,26 @@ class PlaceRgbdSkill(BaseSkill[PlaceRgbdInput, PlaceRgbdOutput]):
         if not params.dry_run and not ctx.world.snapshot().gripper_feedback.is_holding_detected:
             return False, "夹爪当前未夹持物体，无法执行放置动作。"
         if self.config.require_calibration and not (params.target_zone and not params.target_pose_base and not params.target_query):
+            _, active_cid, active_mount = self._resolve_camera(
+                ctx, params.camera_id, require_calibrated=True
+            )
+            expected_mount = (
+                active_mount
+                if (params.camera_id or self.config.mount_mode == "auto")
+                else self.config.mount_mode
+            )
             get_cal = getattr(ctx.world, "get_calibration", None)
             calib = (
-                get_cal(camera_id=self.config.camera_peripheral_id, mount_mode=self.config.mount_mode)
+                get_cal(camera_id=active_cid, mount_mode=expected_mount)
                 if callable(get_cal)
                 else ctx.world.calibration
             )
             if not calib.valid:
                 return False, "相机-机械臂手眼标定无效或尚未完成，禁止执行 RGB-D 放置。"
-            if calib.hand_eye_mode and calib.hand_eye_mode != self.config.mount_mode:
+            if calib.hand_eye_mode and expected_mount != "auto" and calib.hand_eye_mode != expected_mount:
                 return (
                     False,
-                    f"当前仅完成 {calib.hand_eye_mode} 标定，与 RGB-D 安装模式 {self.config.mount_mode} 不匹配。",
+                    f"当前仅完成 {calib.hand_eye_mode} 标定，与 RGB-D 安装模式 {expected_mount} 不匹配。",
                 )
         return True, "OK"
 
@@ -293,12 +348,15 @@ class PlaceRgbdSkill(BaseSkill[PlaceRgbdInput, PlaceRgbdOutput]):
                 post_action=params.post_action,
                 task_id=ctx.task_id,
             )
+            prim_src, active_cid, active_mount = self._resolve_camera(
+                ctx, params.camera_id, require_calibrated=self.config.require_calibration
+            )
             io = GuardedRgbdGraspIO(
                 ctx,
-                camera_source=self.camera_source,
-                camera_source_resolver=self.camera_source_resolver,
-                camera_id=c.camera_peripheral_id,
-                mount_mode=c.mount_mode,
+                camera_source=prim_src,
+                camera_source_resolver=self.camera_source_resolver if prim_src is None else None,
+                camera_id=active_cid,
+                mount_mode=active_mount,
                 dry_run=params.dry_run,
                 source_tag="rgbd_place",
             )
@@ -316,7 +374,7 @@ class PlaceRgbdSkill(BaseSkill[PlaceRgbdInput, PlaceRgbdOutput]):
                 destination_label=dest_label,
                 placement_mode=params.placement_mode,
                 backend_used=outcome.backend_used or backend_name,
-                mount_mode=c.mount_mode,
+                mount_mode=active_mount,
                 termination_reason=outcome.termination_reason,
                 steps_executed=outcome.steps_executed,
                 released=outcome.released,

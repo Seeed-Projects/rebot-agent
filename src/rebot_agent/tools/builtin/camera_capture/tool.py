@@ -33,9 +33,20 @@ from rebot_agent.robot_runtime.services.captures import _save_snapshot_jpeg, res
 
 
 class CameraCaptureInput(BaseModel):
+    camera: str = Field(
+        default="auto",
+        description=(
+            "要抓拍的摄像头：auto（自动路由，有全局摄像头时优先全局视角，无全局时用腕部）| "
+            "wrist（强制腕部摄像头）| global（强制全局固定摄像头）| 或具体外设 camera_id。"
+        ),
+    )
     view: Literal["primary", "left", "right", "stereo"] = Field(
         default="primary",
         description="画面视角：primary（主/左目）、left（左目）、right（右目，仅双目）、stereo（左右并排双目）。",
+    )
+    include_depth_preview: bool = Field(
+        default=False,
+        description="若目标摄像头具备深度能力（RGB-D），是否同时附带一张深度伪彩预览图。",
     )
     device: int | None = Field(
         default=None,
@@ -75,17 +86,66 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
     async def _camera_capture(args: dict[str, Any], _caller: Any) -> ToolCallResult:
         params = CameraCaptureInput.model_validate(args)
         allow_mock = bool(rt.robot.is_simulation)
-        jpeg_bytes, width, height, meta = await asyncio.to_thread(
-            rt.calibration.camera.capture_frame_jpeg,
-            view=params.view,
-            max_width=params.max_width,
-            jpeg_quality=params.jpeg_quality,
-            device=params.device,
-            draw_corners=params.draw_corners_overlay,
-            allow_mock=allow_mock,
-        )
-        usb_devices = await asyncio.to_thread(list_usb_video_devices)
         cam_cfg = rt.calibration.camera.config
+        cameras_hub = getattr(rt, "cameras", None)
+        explicit_cam = (params.camera or "auto").strip()
+        cam_override = rt.calibration.camera._capture_frames_is_overridden()
+        use_hub = (
+            params.device is None
+            and cameras_hub is not None
+            and not cam_override
+            and (
+                explicit_cam.lower() not in ("", "auto")
+                or (
+                    len(cameras_hub.list_camera_ids()) > 1
+                    and not params.draw_corners_overlay
+                )
+            )
+        )
+
+        selected_src = None
+        if use_hub and cameras_hub is not None:
+            selected_src = cameras_hub.resolve_camera(explicit_cam, purpose="inspect")
+            if selected_src is None:
+                avail = cameras_hub.list_camera_ids()
+                return ToolCallResult(
+                    ok=False,
+                    status="failed",
+                    error_code="HARDWARE_UNAVAILABLE",
+                    message=f"未找到匹配的摄像头 '{params.camera}'（当前已装配：{', '.join(avail) if avail else '无'}）。",
+                    data={"requested_camera": params.camera, "available_cameras": avail},
+                )
+            if params.draw_corners_overlay:
+                jpeg_bytes, meta = await asyncio.to_thread(
+                    rt.calibration.render_preview_jpeg,
+                    camera_id=selected_src.camera_id,
+                    draw_corners=True,
+                )
+                width, height = int(meta.get("actual_width") or 640), int(meta.get("actual_height") or 480)
+            else:
+                jpeg_bytes, width, height, meta = await asyncio.to_thread(
+                    selected_src.capture_jpeg,
+                    view=params.view,
+                    max_width=params.max_width,
+                    jpeg_quality=params.jpeg_quality,
+                )
+                if not allow_mock and str(meta.get("source", "")).startswith("mock_"):
+                    jpeg_bytes = b""
+                    meta["live"] = False
+                    meta["error"] = "当前摄像头仍为仿真模式（mock），请先切换到真实设备。"
+        else:
+            jpeg_bytes, width, height, meta = await asyncio.to_thread(
+                rt.calibration.camera.capture_frame_jpeg,
+                view=params.view,
+                max_width=params.max_width,
+                jpeg_quality=params.jpeg_quality,
+                device=params.device,
+                draw_corners=params.draw_corners_overlay,
+                allow_mock=allow_mock,
+            )
+            if cameras_hub is not None:
+                selected_src = cameras_hub.resolve_camera(explicit_cam, purpose="inspect")
+        usb_devices = await asyncio.to_thread(list_usb_video_devices)
 
         if not jpeg_bytes:
             err_msg = str(meta.get("error") or "摄像头抓拍失败，请检查 USB 摄像头连接或设备号配置。")
@@ -95,6 +155,8 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
                 error_code="CAMERA_CAPTURE_FAILED",
                 message=err_msg,
                 data={
+                    "camera_id": selected_src.camera_id if selected_src else None,
+                    "requested_camera": params.camera,
                     "source": meta.get("source", cam_cfg.source_type.value),
                     "camera_mode": meta.get("camera_mode", cam_cfg.camera_mode.value),
                     "configured_device": cam_cfg.left_device,
@@ -118,7 +180,47 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
         if used_device is None and cam_cfg.source_type.value.startswith("usb"):
             used_device = cam_cfg.left_device
 
+        cam_id_used = str(
+            meta.get("camera_id") or (selected_src.camera_id if selected_src else "camera")
+        )
+        mount_used = str(
+            meta.get("mount_mode") or (selected_src.mount_mode if selected_src else "eye_in_hand")
+        )
+        modality_used = str(
+            meta.get("modality") or (selected_src.modality if selected_src else "rgb")
+        )
+        media_list = [
+            ToolMediaAttachment(
+                mime_type="image/jpeg",
+                data_base64=b64_data,
+                label=f"camera_{cam_id_used}_{params.view}",
+            )
+        ]
+        depth_preview_url: str | None = None
+        if params.include_depth_preview and selected_src is not None and selected_src.has_depth:
+            d_bytes, _d_meta = await asyncio.to_thread(
+                selected_src.render_depth_preview_jpeg,
+                max_width=params.max_width,
+                jpeg_quality=params.jpeg_quality,
+            )
+            if d_bytes:
+                if params.save_snapshot:
+                    captures_dir = resolve_captures_dir(rt)
+                    _, d_fname = await asyncio.to_thread(_save_snapshot_jpeg, captures_dir, d_bytes)
+                    depth_preview_url = f"/api/v1/hardware/camera/captures/{d_fname}"
+                media_list.append(
+                    ToolMediaAttachment(
+                        mime_type="image/jpeg",
+                        data_base64=base64.b64encode(d_bytes).decode("ascii"),
+                        label=f"camera_{cam_id_used}_depth",
+                    )
+                )
+
         data: dict[str, Any] = {
+            "camera_id": cam_id_used,
+            "mount_mode": mount_used,
+            "modality": modality_used,
+            "available_cameras": cameras_hub.list_camera_ids() if cameras_hub is not None else [cam_id_used],
             "source": meta.get("source", cam_cfg.source_type.value),
             "camera_mode": meta.get("camera_mode", cam_cfg.camera_mode.value),
             "view": meta.get("view", params.view),
@@ -139,6 +241,7 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
             "saved_path": saved_path,
             "filename": filename,
             "preview_url": preview_url,
+            "depth_preview_url": depth_preview_url,
             "has_mcp_image": True,
         }
         if "charuco_valid" in meta:
@@ -153,20 +256,14 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
         return ToolCallResult(
             ok=True,
             status="success",
-            message=f"已获取摄像头实时画面（{width}×{height}, {dev_desc}, {len(jpeg_bytes)} bytes）。",
+            message=f"已获取摄像头 [{cam_id_used}/{mount_used}] 实时画面（{width}×{height}, {dev_desc}, {len(jpeg_bytes)} bytes）。",
             data=data,
-            media=[
-                ToolMediaAttachment(
-                    mime_type="image/jpeg",
-                    data_base64=b64_data,
-                    label=f"camera_{params.view}",
-                )
-            ],
+            media=media_list,
         )
 
     registry.register_native(
         ToolSpec(
-            guidance='- `camera_capture(view="primary|left|right|stereo", ...)`：直接抓取 USB 摄像头实时画面（通过 MCP ImageContent 原生返回图像）',
+            guidance='- `camera_capture(camera="auto|wrist|global|<id>", view="primary|left|right|stereo", ...)`：直接抓取实时摄像头画面（支持指定腕部或全局视角，通过 MCP ImageContent 原生返回图像）',
             workflow_allowed=True,
             name="camera_capture",
             canonical_id="runtime.camera_capture",

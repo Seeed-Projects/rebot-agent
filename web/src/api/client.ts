@@ -61,6 +61,26 @@ export interface SystemOverview {
 }
 
 export type CameraMode = "monocular" | "stereo";
+export type EyeToHandBoardOrientation = "face_left" | "face_right" | "keep_current";
+
+export interface EyeToHandBoardActionResult {
+  ok: boolean;
+  action: "prepare_load" | "clamp_board" | "preview_face_up" | "release_board";
+  stage: "ready_to_insert" | "clamped_let_go" | "preview_ready" | "released";
+  camera_id?: string;
+  board_orientation?: EyeToHandBoardOrientation;
+  gripper_open_ratio?: number;
+  gripper_torque_nm?: number | null;
+  gripper_max_torque_nm?: number | null;
+  is_holding_detected?: boolean;
+  roll_deg?: number;
+  preview_pose?: Record<string, unknown>;
+  detected_valid?: boolean;
+  corners_count?: number;
+  markers_count?: number;
+  camera_live?: boolean;
+  message: string;
+}
 export type CameraSourceType =
   | "mock_stereo"
   | "usb_sbs"
@@ -258,6 +278,7 @@ export interface UsbVideoDevice {
   path: string;
   name?: string;
   is_capture?: boolean;
+  is_depth_camera?: boolean;
   label: string;
 }
 
@@ -317,8 +338,168 @@ export interface CameraCaptureToolResponse {
   };
 }
 
+export interface CameraNodeStatus {
+  camera_id: string;
+  label: string;
+  mount: string;
+  mount_mode: string;
+  modality: string;
+  driver: string;
+  status: string;
+  calibration_valid: boolean;
+  calibration_version: string;
+  calibration_source: string;
+  hand_eye_mode: string;
+  has_depth: boolean;
+  reason?: string;
+}
+
+export interface TaskCapabilityStatus {
+  status: "available" | "needs_calibration" | "unsupported";
+  reason: string;
+  preferred_camera_id?: string | null;
+  refine_camera_id?: string | null;
+}
+
+export interface CameraTopologySnapshot {
+  topology_id: string;
+  topology_label: string;
+  cameras: CameraNodeStatus[];
+  routing_defaults: Record<string, string | null>;
+  task_capabilities: Record<string, TaskCapabilityStatus>;
+  summary_text: string;
+}
+
+export interface CameraTopologyPreset {
+  preset_id: string;
+  label: string;
+  description: string;
+  wrist: { installed: boolean; modality: string; driver_hw: string; driver_sim: string };
+  global: { installed: boolean; modality: string; driver_hw: string; driver_sim: string };
+}
+
+export interface CameraConflictWarning {
+  code: string;
+  severity: "error" | "warning";
+  camera_ids: string[];
+  device?: number;
+  serial_number?: string;
+  vendor?: string;
+  message: string;
+}
+
+export interface MultiCameraLiveStats {
+  camera_id?: string;
+  driver?: string;
+  mount_mode?: string;
+  modality?: string;
+  online?: boolean;
+  configured_width?: number;
+  configured_height?: number;
+  configured_fps?: number;
+  actual_width?: number;
+  actual_height?: number;
+  has_live_frame?: boolean;
+  reported_fps?: number;
+  measured_fps?: number;
+  fourcc?: string;
+  stream_active?: boolean;
+  device?: number | null;
+  right_device?: number | null;
+  serial_number?: string;
+  min_depth_m?: number;
+  max_depth_m?: number;
+}
+
+export interface MultiHardwareCameraEntry {
+  camera_id: string;
+  label: string;
+  mount_mode: string;
+  mount_role: string;
+  modality: string;
+  driver: string;
+  has_depth: boolean;
+  is_stereo?: boolean;
+  online: boolean;
+  is_simulation: boolean;
+  descriptor?: {
+    device_index?: number | null;
+    right_device_index?: number | null;
+    serial_number?: string;
+    camera_name?: string;
+    width?: number;
+    height?: number;
+    fps?: number;
+    metadata?: Record<string, unknown>;
+  };
+  stats?: MultiCameraLiveStats;
+  health?: {
+    sensor_id?: string;
+    status?: string;
+    fps?: number;
+    error_message?: string;
+  };
+}
+
+export interface MultiCameraProviderSync {
+  activated: string[];
+  enabled: string[];
+  disabled: string[];
+}
+
+export interface MultiHardwareCamerasPayload {
+  camera_topology: CameraTopologySnapshot | null;
+  cameras: Record<string, MultiHardwareCameraEntry>;
+  peripherals: Array<{
+    peripheral_id: string;
+    label: string;
+    installed: boolean;
+    driver: string;
+    capabilities: string[];
+    metadata: Record<string, unknown>;
+  }>;
+  presets: CameraTopologyPreset[];
+  usb_devices: UsbVideoDevice[];
+  depth_cameras: DepthCameraDeviceInfo[];
+  depth_status?: {
+    primary_camera_id?: string | null;
+    registered_drivers?: DepthCameraDriverSpec[];
+  };
+  conflicts?: CameraConflictWarning[];
+  is_simulation: boolean;
+}
+
+export interface CalibrationCameraItem {
+  camera_id: string;
+  label: string;
+  mount_mode: "eye_in_hand" | "eye_to_hand" | "observer";
+  mount_role: string;
+  modality: string;
+  driver: string;
+  has_depth: boolean;
+  online: boolean;
+  calibration_valid: boolean;
+  calibration_version: string;
+  calibration_source: string;
+  hand_eye_mode: string;
+  has_charuco_bundle: boolean;
+}
+
+export interface CrossCameraConsistencyReport {
+  ok: boolean;
+  passed: boolean;
+  camera_a_id: string;
+  camera_b_id: string;
+  translation_diff_mm: number;
+  rotation_diff_deg: number;
+  summary: string;
+}
+
 export interface CalibrationStatusPayload {
   is_calibrated: boolean;
+  selected_camera_id?: string;
+  cameras?: CalibrationCameraItem[];
+  active_bundles_by_camera?: Record<string, CalibrationBundle>;
   camera_mode: CameraMode;
   board_type: string;
   has_factory_intrinsics?: boolean;
@@ -1131,7 +1312,10 @@ export const api = {
   },
 
   // Monocular / Stereo Camera & ChArUco Hand-Eye Calibration
-  getCalibrationStatus: () => request<CalibrationStatusPayload>("/api/v1/calibration/status"),
+  getCalibrationStatus: (camera_id?: string) => {
+    const qs = camera_id ? `?camera_id=${encodeURIComponent(camera_id)}` : "";
+    return request<CalibrationStatusPayload>(`/api/v1/calibration/status${qs}`);
+  },
   updateCalibrationCamera: (payload: Partial<CameraStreamConfig>) =>
     request<{ ok: boolean; camera_config: CameraStreamConfig }>("/api/v1/calibration/camera/config", {
       method: "PUT",
@@ -1139,6 +1323,7 @@ export const api = {
     }),
   startAutoCapture: (payload: {
     num_samples: number;
+    camera_id?: string;
     camera_mode?: CameraMode;
     squares_x: number;
     squares_y: number;
@@ -1147,6 +1332,7 @@ export const api = {
     aruco_dict: string;
     min_charuco_corners?: number;
     hand_eye_mode: "eye_in_hand" | "eye_to_hand";
+    board_orientation?: EyeToHandBoardOrientation;
     board_center_x_m?: number;
     board_center_y_m?: number;
     settle_wait_sec: number;
@@ -1157,12 +1343,26 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  eyeToHandBoardAction: (payload: {
+    action: "prepare_load" | "clamp_board" | "preview_face_up" | "release_board";
+    camera_id?: string;
+    board_orientation?: EyeToHandBoardOrientation;
+    board_center_x_m?: number;
+    board_center_y_m?: number;
+    speed_scale?: number;
+    confirm_holding_board?: boolean;
+  }) =>
+    request<EyeToHandBoardActionResult>("/api/v1/calibration/eye-to-hand/board-action", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   cancelAutoCapture: () =>
     request<{ ok: boolean; session: CalibrationSession | null }>("/api/v1/calibration/capture/cancel", {
       method: "POST",
     }),
   captureSingleSample: (payload: {
     session_id?: string;
+    camera_id?: string;
     camera_mode?: CameraMode;
     squares_x: number;
     squares_y: number;
@@ -1223,16 +1423,41 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ session_id }),
     }),
-  activateCalibration: (payload: { session_id?: string; version_override?: string; notes?: string }) =>
-    request<{ ok: boolean; saved_path: string; bundle: CalibrationBundle }>("/api/v1/calibration/activate", {
+  activateCalibration: (payload: {
+    session_id?: string;
+    camera_id?: string;
+    version_override?: string;
+    notes?: string;
+  }) =>
+    request<{ ok: boolean; camera_id?: string; saved_path: string; bundle: CalibrationBundle }>(
+      "/api/v1/calibration/activate",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+  clearCameraCalibration: (camera_id: string) =>
+    request<{ ok: boolean; camera_id: string; removed: boolean }>(
+      `/api/v1/calibration/active/${encodeURIComponent(camera_id)}`,
+      { method: "DELETE" }
+    ),
+  verifyCrossCameraCalibration: (payload: {
+    camera_a_id: string;
+    camera_b_id: string;
+    max_translation_diff_mm?: number;
+    max_rotation_diff_deg?: number;
+  }) =>
+    request<CrossCameraConsistencyReport>("/api/v1/calibration/verify-cross-camera", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  activateHistoryCalibration: (version: string) =>
-    request<{ ok: boolean; bundle: CalibrationBundle }>(
-      `/api/v1/calibration/history/${encodeURIComponent(version)}/activate`,
+  activateHistoryCalibration: (version: string, camera_id?: string) => {
+    const qs = camera_id ? `?camera_id=${encodeURIComponent(camera_id)}` : "";
+    return request<{ ok: boolean; camera_id?: string; bundle: CalibrationBundle }>(
+      `/api/v1/calibration/history/${encodeURIComponent(version)}/activate${qs}`,
       { method: "POST" }
-    ),
+    );
+  },
 
   // --- Pluggable Agent Harness, MCP Server, Context Builder, Tools & SKILL.md ---
   getAgentConfig: () => request<AgentConfigPayload>("/api/v1/agent/config"),
@@ -1417,14 +1642,57 @@ export const api = {
       body: JSON.stringify({ default_joint_velocity_rad_s }),
     }),
   getHardwareCamera: () => request<HardwareCameraStatus>("/api/v1/hardware/camera"),
+  getHardwareCameras: () => request<MultiHardwareCamerasPayload>("/api/v1/hardware/cameras"),
+  updateHardwareCameraById: (
+    camera_id: string,
+    payload: {
+      label?: string;
+      installed?: boolean;
+      mount?: string;
+      modality?: string;
+      driver?: string;
+      device?: number;
+      right_device?: number;
+      serial_number?: string;
+      camera_name?: string;
+      width?: number;
+      height?: number;
+      fps?: number;
+      min_depth_m?: number;
+      max_depth_m?: number;
+    }
+  ) =>
+    request<
+      MultiHardwareCamerasPayload & {
+        ok: boolean;
+        camera_id: string;
+        provider_sync?: MultiCameraProviderSync;
+      }
+    >(`/api/v1/hardware/cameras/${encodeURIComponent(camera_id)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  applyHardwareCameraPreset: (preset_id: string) =>
+    request<
+      MultiHardwareCamerasPayload & {
+        ok: boolean;
+        preset_id: string;
+        provider_sync?: MultiCameraProviderSync;
+      }
+    >("/api/v1/hardware/cameras/apply-preset", {
+      method: "POST",
+      body: JSON.stringify({ preset_id }),
+    }),
   updateHardwareCamera: (payload: Partial<CameraStreamConfig>) =>
     request<HardwareCameraStatus & { ok: boolean }>("/api/v1/hardware/camera", {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
   captureHardwareCamera: (payload?: {
+    camera?: string;
     view?: "primary" | "left" | "right" | "stereo";
     device?: number | null;
+    include_depth_preview?: boolean;
     max_width?: number;
     jpeg_quality?: number;
     save_snapshot?: boolean;

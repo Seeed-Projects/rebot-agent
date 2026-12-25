@@ -312,7 +312,9 @@ class AgentRuntime:
 
     # --- Vision Inspector & Dynamic Replan Hooks ---
 
-    async def _inspect_desk_with_camera_and_vlm(self, query: str) -> dict[str, Any] | None:
+    async def _inspect_desk_with_camera_and_vlm(
+        self, query: str, *, camera: str = "auto"
+    ) -> dict[str, Any] | None:
         cap: ModelCapability | None = None
         for cand_cap in (ModelCapability.VISION_SEMANTIC, ModelCapability.VISION_LOCAL):
             prov = self.models.primary_provider(cand_cap)
@@ -322,10 +324,26 @@ class AgentRuntime:
         if cap is None:
             return None
 
-        jpeg_bytes, meta = await asyncio.to_thread(self.calibration.camera.capture_single_frame_jpeg)
+        cameras_hub = getattr(self.robot_runtime, "cameras", None)
+        cam_override = self.calibration.camera._capture_frames_is_overridden()
+        jpeg_bytes = b""
+        meta: dict[str, Any] = {}
+        cam_id_used: str | None = None
+        mount_used: str | None = None
+
+        if cameras_hub is not None and not cam_override:
+            src = cameras_hub.resolve_camera(camera or "auto", purpose="inspect")
+            if src is not None and src.driver_name not in ("mock_rgb",):
+                jpeg_bytes, _w, _h, meta = await asyncio.to_thread(src.capture_jpeg, max_width=640, jpeg_quality=80)
+                cam_id_used = src.camera_id
+                mount_used = src.mount_mode
+
+        if not jpeg_bytes:
+            jpeg_bytes, meta = await asyncio.to_thread(self.calibration.camera.capture_single_frame_jpeg)
         if not jpeg_bytes:
             return None
 
+        view_hint = "全局固定俯视摄像头" if mount_used == "eye_to_hand" else "腕部摄像头"
         img_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
         resp = await self.models.complete(
             ModelRequest(
@@ -334,7 +352,7 @@ class AgentRuntime:
                     ChatMessage(
                         role="system",
                         content=(
-                            "你正在通过桌面机械臂的摄像头实时观察桌面。"
+                            f"你正在通过桌面机械臂的{view_hint}实时观察桌面。"
                             "请用1到2句简洁自然的中文口语直接说出画面里桌面上有哪些物品及大致位置，"
                             "不要使用Markdown符号或列表。"
                         ),
@@ -354,6 +372,8 @@ class AgentRuntime:
             "description": desc,
             "model_name": resp.model_name,
             "camera_source": meta.get("source"),
+            "camera_id": cam_id_used,
+            "mount_mode": mount_used,
         }
 
     async def _ground_object_with_vlm(self, frame_bgr: Any, query: str) -> dict[str, Any] | None:

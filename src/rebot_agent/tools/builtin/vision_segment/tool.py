@@ -30,6 +30,10 @@ if TYPE_CHECKING:
 
 
 class VisionSegmentInput(BaseModel):
+    camera: str = Field(
+        default="auto",
+        description="实时分割所用摄像头：auto（自动路由）| wrist（腕部）| global（全局）| 或具体 camera_id（传 image_path 时忽略）。",
+    )
     mode: Literal["auto", "everything", "point", "box", "text"] = Field(
         default="auto",
         description=(
@@ -150,6 +154,8 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
         params = VisionSegmentInput.model_validate(args)
 
         # 1. Acquire image frame (existing capture snapshot OR live camera)
+        cam_id_used: str | None = None
+        mount_used: str | None = None
         if params.image_path:
             frame, source, path_err = await asyncio.to_thread(_load_capture_frame, rt, params.image_path)
             if frame is None:
@@ -160,8 +166,43 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
                     message=path_err,
                 )
         else:
-            frame, _, meta = await asyncio.to_thread(rt.calibration.camera.capture_frames)
-            source = str(meta.get("source", ""))
+            cameras_hub = getattr(rt, "cameras", None)
+            cam_override = rt.calibration.camera._capture_frames_is_overridden()
+            explicit_cam = (params.camera or "auto").strip()
+            if (
+                cameras_hub is not None
+                and not cam_override
+                and (explicit_cam.lower() not in ("", "auto") or len(cameras_hub.list_camera_ids()) > 1)
+            ):
+                src = cameras_hub.resolve_camera(explicit_cam, purpose="segment")
+                if src is None:
+                    return ToolCallResult(
+                        ok=False,
+                        status="failed",
+                        error_code="HARDWARE_UNAVAILABLE",
+                        message=f"未找到匹配的摄像头 '{params.camera}'。",
+                    )
+                pkt = await asyncio.to_thread(src.read_rgb, timeout_s=0.35)
+                if pkt is None or pkt.rgb_bgr is None or pkt.rgb_bgr.size == 0:
+                    return ToolCallResult(
+                        ok=False,
+                        status="failed",
+                        error_code="CAMERA_CAPTURE_FAILED",
+                        message=src.read_sensor_health().error_message or f"无法获取摄像头 '{src.camera_id}' 实时画面。",
+                    )
+                frame = pkt.rgb_bgr
+                meta = {**pkt.meta, "live": True}
+                source = str(meta.get("source", src.driver_name))
+                cam_id_used = src.camera_id
+                mount_used = src.mount_mode
+            else:
+                frame, _, meta = await asyncio.to_thread(rt.calibration.camera.capture_frames)
+                source = str(meta.get("source", ""))
+                if cameras_hub is not None:
+                    src = cameras_hub.resolve_camera(explicit_cam, purpose="segment")
+                    if src is not None:
+                        cam_id_used = src.camera_id
+                        mount_used = src.mount_mode
             if not meta.get("live") or (source.startswith("mock_") and not rt.robot.is_simulation):
                 return ToolCallResult(
                     ok=False,
@@ -321,6 +362,8 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
         payload = seg_res.model_dump()
         payload.update(
             {
+                "camera_id": cam_id_used,
+                "mount_mode": mount_used,
                 "camera_source": source,
                 "captured_at": round(time.time(), 3),
                 "saved_path": saved_path,

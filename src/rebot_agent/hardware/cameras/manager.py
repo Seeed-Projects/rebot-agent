@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any
 
 from rebot_agent.core.config import AppConfig, PeripheralConfig
@@ -106,9 +107,14 @@ class DepthCameraManager:
         )
 
     def rebuild_from_config(self) -> None:
-        """Instantiate adapters for all installed depth-capable camera peripherals."""
-        new_adapters: dict[str, DepthCameraAdapter] = {}
+        """Instantiate or reuse adapters for all installed depth-capable camera peripherals.
+
+        Unchanged live adapters (identical `DepthCameraConfig`) are preserved in-place so modifying
+        an unrelated USB camera never tears down an active RealSense/Orbbec USB pipeline.
+        Removed or reconfigured adapters are cleanly closed BEFORE new instances are created.
+        """
         preferred_id = self._config.grasp.rgbd.camera_peripheral_id
+        desired_cfgs: dict[str, DepthCameraConfig] = {}
 
         for periph in self._config.hardware.peripherals or []:
             if not periph.installed or not is_depth_camera_peripheral(periph, self._registry):
@@ -119,19 +125,51 @@ class DepthCameraManager:
             # Keep pure RGB wrist cameras (without depth_camera capability & using usb_camera/mujoco_camera) untouched
             if "depth_camera" not in (periph.capabilities or []) and not self._registry.supports_driver(periph.driver):
                 continue
-            cfg = self._build_camera_config(periph, driver)
+            desired_cfgs[periph.peripheral_id] = self._build_camera_config(periph, driver)
+
+        with self._lock:
+            old_adapters = dict(self._adapters)
+
+        to_close: list[DepthCameraAdapter] = []
+        reused: dict[str, DepthCameraAdapter] = {}
+        to_create: dict[str, DepthCameraConfig] = {}
+
+        for pid, old_adapter in old_adapters.items():
+            target_cfg = desired_cfgs.get(pid)
+            if target_cfg is not None and old_adapter.config == target_cfg:
+                reused[pid] = old_adapter
+            else:
+                to_close.append(old_adapter)
+
+        for pid, cfg in desired_cfgs.items():
+            if pid not in reused:
+                to_create[pid] = cfg
+
+        # Close removed/reconfigured adapters FIRST so Linux UVC / pyrealsense2 releases V4L2 cleanly
+        closed_hw = False
+        for adapter in to_close:
             try:
-                new_adapters[periph.peripheral_id] = self._registry.create(cfg, robot=self._robot)
+                if not adapter.is_simulation:
+                    closed_hw = True
+                adapter.close()
+            except Exception:
+                pass
+        if closed_hw and to_create:
+            time.sleep(0.25)
+
+        new_adapters: dict[str, DepthCameraAdapter] = dict(reused)
+        for pid, cfg in to_create.items():
+            try:
+                new_adapters[pid] = self._registry.create(cfg, robot=self._robot)
             except Exception as exc:
                 logger.warning(
                     "Could not create depth camera adapter for peripheral '%s' (driver=%s): %s",
-                    periph.peripheral_id,
-                    driver,
+                    pid,
+                    cfg.driver,
                     exc,
                 )
 
         with self._lock:
-            old = self._adapters
             self._adapters = new_adapters
             if preferred_id in new_adapters:
                 self._primary_camera_id = preferred_id
@@ -141,12 +179,6 @@ class DepthCameraManager:
                 self._primary_camera_id = next(iter(new_adapters))
             else:
                 self._primary_camera_id = None
-
-        for adapter in old.values():
-            try:
-                adapter.close()
-            except Exception:
-                pass
 
     def register_adapter(
         self,
@@ -204,6 +236,15 @@ class DepthCameraManager:
             updates["camera_name"] = camera_name
 
         new_cfg = base_cfg.model_copy(update=updates)
+        if existing is not None and existing.config == new_cfg:
+            return existing
+        if existing is not None:
+            try:
+                existing.close()
+                if not existing.is_simulation:
+                    time.sleep(0.25)
+            except Exception:
+                pass
         adapter = self._registry.create(new_cfg, robot=self._robot)
         self.register_adapter(camera_id, adapter, make_primary=True)
         return adapter

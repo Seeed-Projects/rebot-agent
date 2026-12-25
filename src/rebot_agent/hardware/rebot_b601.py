@@ -1966,7 +1966,7 @@ class ReBotB601Adapter(RobotAdapter):
         contact_n = abs(torq_nm) * 10.0
         transport = self._transport()
         holding = (
-            float(transport.get("gripper_hold_min_ratio", 0.06))
+            float(transport.get("gripper_hold_min_ratio", 0.03))
             < ratio < float(transport.get("gripper_hold_max_ratio", 0.90))
             and abs(torq_nm) > float(transport.get("gripper_hold_min_torque_nm", 0.15))
         )

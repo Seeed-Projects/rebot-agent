@@ -1,0 +1,92 @@
+# Seeed Studio reBot Arm B601-DM MuJoCo 双相机（腕部 RGB-D + 全局俯视 RGB-D）物理仿真配置
+#
+# 启动后即可在 Web 控制台「设备硬件」页一键切换全部 5 种摄像头拓扑（腕部RGB-D+全局RGB、腕部RGB+全局RGB-D、
+# 双RGB、仅腕部RGB、双RGB-D），无实机即可端到端验证多相机路由、分相机独立标定与双深度粗精协同。
+#
+# 启动方式：
+#   终端 1: uv run --extra sim rebot-agent sim-mujoco
+#   终端 2: uv run rebot-agent serve --config configs/sim_mujoco_b601_dm_dual_cameras.yaml
+extends: "configs/sim_mujoco_b601_dm.yaml"
+
+system:
+  name: "rebot-agent-mujoco-b601-dm-dual-cameras"
+
+hardware:
+  transport:
+    default_camera_source: "mujoco_overhead_rgbd"
+    expose_ground_truth_objects: false
+  peripherals:
+    - peripheral_id: "arm"
+      kind: "arm"
+      label: "6-DOF 机械臂本体 (MuJoCo B601-DM)"
+      installed: true
+      safety_critical: true
+      capabilities: ["arm", "arm_motion"]
+      sensor_id: "arm_controller"
+      driver: "mujoco_b601_dm"
+    - peripheral_id: "gripper"
+      kind: "gripper"
+      label: "并行夹爪 (MuJoCo 物理接触)"
+      installed: true
+      safety_critical: false
+      capabilities: ["gripper"]
+      driver: "mujoco_gripper"
+    - peripheral_id: "camera"
+      kind: "camera"
+      label: "腕部仿真 RGB-D 深度摄像头 (MuJoCo wrist_rgb)"
+      installed: true
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "depth_camera", "wrist_camera"]
+      sensor_id: "rgbd_camera"
+      driver: "mujoco_rgbd"
+      auto_probe: false
+      metadata:
+        mount: "wrist"
+        camera_name: "wrist_rgb"
+        width: 640
+        height: 480
+        fps: 30
+        min_depth_m: 0.06
+        max_depth_m: 1.20
+    - peripheral_id: "desk_rgbd_camera"
+      kind: "camera"
+      label: "全局俯视仿真 RGB-D 深度摄像头 (MuJoCo overhead_rgb)"
+      installed: true
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "depth_camera", "fixed_camera"]
+      sensor_id: "desk_rgbd_camera"
+      driver: "mujoco_rgbd"
+      auto_probe: false
+      metadata:
+        mount: "fixed"
+        camera_name: "overhead_rgb"
+        width: 640
+        height: 480
+        fps: 30
+        min_depth_m: 0.15
+        max_depth_m: 2.00
+
+calibration:
+  hand_eye_mode: "eye_to_hand"
+  valid: false
+  allow_nominal_extrinsics: true
+
+grasp:
+  enabled: true
+  preferred_strategy: "auto"
+  strategy_priority:
+    - "manipulation.grasp_rgbd"
+    - "manipulation.grasp_wrist_rgb"
+  rgbd:
+    enabled: true
+    backend: "rgbd_3d"
+    place_backend: "rgbd_place_3d"
+    camera_peripheral_id: "desk_rgbd_camera"
+    mount_mode: "auto"
+    preferred_mount: "auto"
+    dual_rgbd_wrist_refine: true
+    require_calibration: true
+    min_depth_m: 0.06
+    max_depth_m: 2.00
+    refine_at_approach: true
+    floor_z_m: 0.008

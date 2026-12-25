@@ -76,7 +76,7 @@ class VisionLocalize3DInput(BaseModel):
     )
     camera_id: str | None = Field(
         default=None,
-        description="可选指定深度相机外设 ID（留空使用当前配置的 RGB-D 深度相机）。",
+        description="可选指定深度相机：auto（自动选已标定在线深度相机，双深度默认优先全局）| wrist（腕部深度）| global（全局深度）| 或具体 camera_id。",
     )
     surface_mode: Literal["auto", "grasp", "place_top"] = Field(
         default="auto",
@@ -105,14 +105,43 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
                 message="vision_localize_3d 需要提供 target_query、bbox_norm、point_norm 或 fg_points_norm。",
             )
 
-        cam_id = (params.camera_id or "").strip() or rt.config.grasp.rgbd.camera_peripheral_id or "camera"
-        depth_src = rt.depth_cameras.get_source(cam_id)
+        requested_cam = (params.camera_id or "").strip() or "auto"
+        cameras_hub = getattr(rt, "cameras", None)
+        depth_src = None
+        cam_id = ""
+        if cameras_hub is not None:
+            resolved_src = cameras_hub.resolve_camera(
+                requested_cam,
+                purpose="localize_3d",
+                require_depth=True,
+                require_calibrated=True,
+                world=rt.world,
+            )
+            if resolved_src is None:
+                # Check if an uncalibrated depth camera exists so we return exact CALIBRATION_INVALID
+                resolved_src = cameras_hub.resolve_camera(
+                    requested_cam,
+                    purpose="localize_3d",
+                    require_depth=True,
+                    require_calibrated=False,
+                )
+            if resolved_src is not None and resolved_src.depth_adapter is not None:
+                depth_src = resolved_src.depth_adapter
+                cam_id = resolved_src.camera_id
+        if depth_src is None:
+            fallback_id = (
+                requested_cam
+                if requested_cam.lower() not in ("", "auto", "wrist", "global")
+                else (rt.config.grasp.rgbd.camera_peripheral_id or "camera")
+            )
+            depth_src = rt.depth_cameras.get_source(fallback_id)
+            cam_id = depth_src.camera_id if depth_src is not None else fallback_id
         if depth_src is None:
             return ToolCallResult(
                 ok=False,
                 status="failed",
                 error_code="HARDWARE_UNAVAILABLE",
-                message=f"未找到可用的深度相机驱动（camera_id='{cam_id}'）。请确认深度相机已装配并在线。",
+                message=f"未找到可用的深度相机驱动（camera_id='{requested_cam}'）。请确认深度相机已装配并在线。",
             )
 
         mount_mode = depth_src.mount_mode
@@ -268,7 +297,7 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
             safety_level=SafetyLevel.READ_ONLY,
             side_effect_level=SideEffectLevel.NONE,
             required_resources=[HardwareResource.RGBD_CAMERA],
-            required_hardware=["depth_camera", "camera_calibrated"],
+            required_hardware=["depth_camera", "depth_camera_calibrated"],
             timeout_sec=15.0,
             tags=["vision", "rgbd", "depth", "localize", "3d"],
         ),

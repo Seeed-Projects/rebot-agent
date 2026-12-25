@@ -141,36 +141,10 @@ def _open_usb_capture(
 
 
 def list_usb_video_devices() -> list[dict[str, Any]]:
-    """Enumerate available Linux /dev/video* devices without grabbing active streams."""
-    devices: list[dict[str, Any]] = []
-    dev_root = Path("/dev")
-    if dev_root.exists():
-        for p in sorted(dev_root.glob("video*"), key=lambda item: int(item.name.removeprefix("video")) if item.name.removeprefix("video").isdigit() else 9999):
-            suffix = p.name.removeprefix("video")
-            if not suffix.isdigit():
-                continue
-            idx = int(suffix)
-            sys_dir = Path(f"/sys/class/video4linux/{p.name}")
-            sys_name_file = sys_dir / "name"
-            sys_idx_file = sys_dir / "index"
-            raw_name = sys_name_file.read_text(encoding="utf-8").strip() if sys_name_file.exists() else p.name
-            is_capture = True
-            if sys_idx_file.exists():
-                try:
-                    is_capture = int(sys_idx_file.read_text(encoding="utf-8").strip()) == 0
-                except ValueError:
-                    is_capture = True
-            tag = "" if is_capture else " [metadata]"
-            devices.append(
-                {
-                    "index": idx,
-                    "path": str(p),
-                    "name": raw_name,
-                    "is_capture": is_capture,
-                    "label": f"{p} ({raw_name}){tag}",
-                }
-            )
-    return devices
+    """Enumerate available Linux /dev/video* devices (tagging metadata & depth-camera nodes)."""
+    from rebot_agent.hardware.cameras.sources import list_usb_video_devices as _list_usb
+
+    return _list_usb()
 
 
 class StereoCameraManager:
@@ -442,7 +416,9 @@ class StereoCameraManager:
         with self._lock:
             self._override_ee_pose = pose_6d
 
-    def update_config(self, updates: dict[str, Any]) -> CameraStreamConfig:
+    def update_config(
+        self, updates: dict[str, Any], *, reconfigure_depth: bool = True
+    ) -> CameraStreamConfig:
         old_thread: threading.Thread | None = None
         with self._lock:
             merged = {**self._config.model_dump(), **updates}
@@ -495,7 +471,7 @@ class StereoCameraManager:
 
         if need_reopen:
             self._teardown_usb_grabber_and_captures(old_thread)
-            if mgr is not None and cfg_copy.source_type in DEPTH_SOURCE_TYPES:
+            if reconfigure_depth and mgr is not None and cfg_copy.source_type in DEPTH_SOURCE_TYPES:
                 drv_map = {
                     StereoCameraSourceType.REALSENSE_RGBD: cfg_copy.depth_driver or "realsense",
                     StereoCameraSourceType.DEPTH_CAMERA: cfg_copy.depth_driver or "realsense",

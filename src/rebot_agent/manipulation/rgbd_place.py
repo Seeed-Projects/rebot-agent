@@ -20,6 +20,9 @@ from rebot_agent.world.models import Pose3D
 
 logger = logging.getLogger("rebot_agent.manipulation.rgbd_place")
 
+IDLE_HOME_GRIPPER_OPEN_RATIO = 0.20
+IDLE_HOME_GRIPPER_TORQUE_NM = 0.40
+
 
 def _ee_top_down_heading_yaw(pose: Pose3D) -> float:
     """Return gimbal-lock-free horizontal heading (rad) of `+Z_end` in base_link XY."""
@@ -54,11 +57,12 @@ def _clamp_pose_to_workspace(pose: Pose3D, bounds: Any | None, *, floor_z_m: flo
     z = max(float(floor_z_m), float(pose.z))
     if bounds is None:
         return pose.model_copy(update={"z": round(z, 5)})
+    eff_z_min = min(float(bounds.z_min), float(floor_z_m))
     return pose.model_copy(
         update={
             "x": round(max(float(bounds.x_min), min(float(bounds.x_max), float(pose.x))), 5),
             "y": round(max(float(bounds.y_min), min(float(bounds.y_max), float(pose.y))), 5),
-            "z": round(max(float(bounds.z_min), min(float(bounds.z_max), z)), 5),
+            "z": round(max(eff_z_min, min(float(bounds.z_max), z)), 5),
         }
     )
 
@@ -111,7 +115,12 @@ class Rgbd3DPlaceBackend:
         first_motion_at: float | None = None
         calib = io.calibration_transform()
         bounds = io.workspace_bounds() if hasattr(io, "workspace_bounds") else None
-        is_eye_in_hand = self.config.mount_mode == "eye_in_hand"
+        active_mount_mode = str(
+            getattr(io, "mount_mode", None) or calib.hand_eye_mode or self.config.mount_mode or "eye_to_hand"
+        )
+        if active_mount_mode == "auto":
+            active_mount_mode = calib.hand_eye_mode or "eye_to_hand"
+        is_eye_in_hand = active_mount_mode == "eye_in_hand"
 
         if cancel_event.is_set():
             return self._fail("CANCELLED", "cancelled", "放置已在开始前取消。")
@@ -582,14 +591,7 @@ class Rgbd3DPlaceBackend:
         if not ok:
             return self._fail(code, "retract_failed", f"释放后垂直撤退失败：{msg}", steps=steps, first_motion_at=first_motion_at, metadata=plan_meta)
 
-        # 9. Optional post_action
-        if req.post_action == "look_desk":
-            io.move_to_preset("look_desk", speed_scale=req.speed_scale)
-            steps += 1
-        elif req.post_action == "home":
-            io.move_to_preset("home", speed_scale=req.speed_scale)
-            steps += 1
-
+        # 9. Verify object actually released BEFORE moving away or gently closing idle jaws
         time.sleep(0.03)
         tel = io.read_telemetry()
         if tel.is_holding_detected:
@@ -602,19 +604,43 @@ class Rgbd3DPlaceBackend:
                 metadata=plan_meta,
             )
 
+        # 10. Optional post_action (default via MCP tool is `home`: return home & gently close empty gripper)
+        homed_with_rest_gripper = False
+        if req.post_action == "look_desk":
+            io.move_to_preset("look_desk", speed_scale=req.speed_scale)
+            steps += 1
+        elif req.post_action == "home":
+            ok_home, _code_h, _msg_h, _ = io.move_to_preset("home", speed_scale=req.speed_scale)
+            steps += 1
+            if ok_home and not cancel_event.is_set():
+                try:
+                    ok_g, _, _, _ = io.set_gripper(
+                        IDLE_HOME_GRIPPER_OPEN_RATIO,
+                        max_torque_nm=IDLE_HOME_GRIPPER_TORQUE_NM,
+                    )
+                except TypeError:
+                    ok_g, _, _, _ = io.set_gripper(IDLE_HOME_GRIPPER_OPEN_RATIO)
+                steps += 1
+                homed_with_rest_gripper = bool(ok_g)
+
         mode_cn = {
             "on_top": f"放置在「{dest_label}」上",
             "inside": f"放置在「{dest_label}」内",
             "insert_vertical": f"垂直插入「{dest_label}」中",
             "stand_upright": f"竖直立放在「{dest_label}」上",
         }.get(req.placement_mode, f"放置在「{dest_label}」")
+        tail_cn = (
+            "，已回到 home 待机位并轻闭夹爪。"
+            if req.post_action == "home" and homed_with_rest_gripper
+            else ("并已回到 home 待机位。" if req.post_action == "home" else "并安全撤退。")
+        )
         return PlaceOutcome(
             ok=True,
             error_code="OK",
-            termination_reason="placed_and_retracted",
+            termination_reason="placed_and_homed" if req.post_action == "home" else "placed_and_retracted",
             message=(
                 f"已将物体稳妥{mode_cn} "
-                f"({place_pose.x:.3f}, {place_pose.y:.3f}, {place_pose.z:.3f})m 并安全撤退。"
+                f"({place_pose.x:.3f}, {place_pose.y:.3f}, {place_pose.z:.3f})m{tail_cn}"
             ),
             backend_used=self.name,
             steps_executed=steps,

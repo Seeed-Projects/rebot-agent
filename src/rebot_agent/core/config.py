@@ -171,6 +171,7 @@ class CalibrationConfig(BaseModel):
     nominal_hand_eye_xyz_m: list[float] | None = None
     nominal_hand_eye_rpy_rad: list[float] | None = None
     nominal_hand_eye_matrix_4x4: list[list[float]] | None = None
+    per_camera: dict[str, dict[str, Any]] = Field(default_factory=dict)
     joint_zero_offsets_rad: list[float] = Field(default_factory=list)
     tcp_offset_xyz_rpy: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 
@@ -492,13 +493,15 @@ class TeachingConfig(BaseModel):
 
 
 class RgbdGraspConfig(BaseModel):
-    """Configuration for RGB-D depth-based 3D grasping & placement (wrist eye_in_hand & global eye_to_hand)."""
+    """Configuration for RGB-D depth-based 3D grasping & placement (wrist, global, and dual RGB-D)."""
 
     enabled: bool = False
     backend: str = "rgbd_3d"
     place_backend: str = "rgbd_place_3d"
     camera_peripheral_id: str = "desk_rgbd_camera"
-    mount_mode: Literal["eye_in_hand", "eye_to_hand"] = "eye_to_hand"
+    mount_mode: Literal["eye_in_hand", "eye_to_hand", "auto"] = "eye_to_hand"
+    preferred_mount: Literal["auto", "eye_to_hand", "eye_in_hand"] = "auto"
+    dual_rgbd_wrist_refine: bool = True
     require_calibration: bool = True
     min_depth_m: float = Field(default=0.15, ge=0.05, le=1.0)
     max_depth_m: float = Field(default=1.50, ge=0.30, le=5.0)
@@ -520,14 +523,23 @@ class RgbdGraspConfig(BaseModel):
     max_jaw_opening_mm: float = Field(default=80.0, ge=25.0, le=120.0)
 
     def required_hardware(self) -> list[str]:
+        if self.mount_mode == "auto":
+            caps = ["arm", "gripper", "depth_camera"]
+            if self.require_calibration:
+                caps.append("depth_camera_calibrated")
+            return caps
         mount_cap = "wrist_camera" if self.mount_mode == "eye_in_hand" else "fixed_camera"
-        caps = ["arm", "gripper", mount_cap, "depth_camera"]
+        depth_mount_cap = (
+            "wrist_depth_camera" if self.mount_mode == "eye_in_hand" else "fixed_depth_camera"
+        )
+        caps = ["arm", "gripper", mount_cap, "depth_camera", depth_mount_cap]
         if self.require_calibration:
             caps.append(
                 "eye_in_hand_calibrated"
                 if self.mount_mode == "eye_in_hand"
                 else "eye_to_hand_calibrated"
             )
+            caps.append("depth_camera_calibrated")
         return caps
 
 

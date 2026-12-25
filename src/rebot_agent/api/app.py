@@ -13,7 +13,17 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -26,6 +36,7 @@ from rebot_agent.calibration.models import (
     ArucoDictionaryName,
     CalibrationCaptureRequest,
     CameraMode,
+    EyeToHandBoardOrientation,
     HandEyeMode,
 )
 from rebot_agent.core.config import (
@@ -247,8 +258,10 @@ class CameraConfigUpdateBody(BaseModel):
 
 
 class CameraCaptureBody(BaseModel):
+    camera: str = "auto"
     view: str = "primary"
     device: int | None = Field(default=None, ge=0, le=64)
+    include_depth_preview: bool = False
     max_width: int = Field(default=640, ge=160, le=1920)
     jpeg_quality: int = Field(default=80, ge=30, le=95)
     save_snapshot: bool = True
@@ -256,8 +269,37 @@ class CameraCaptureBody(BaseModel):
     draw_corners_overlay: bool = False
 
 
+class MultiCameraUpdateBody(BaseModel):
+    label: str | None = None
+    installed: bool | None = None
+    mount: str | None = None  # wrist | fixed | observer
+    modality: str | None = None  # rgb | rgbd | stereo
+    driver: str | None = None
+    device: int | None = Field(default=None, ge=0, le=64)
+    right_device: int | None = Field(default=None, ge=0, le=64)
+    serial_number: str | None = None
+    camera_name: str | None = None
+    width: int | None = Field(default=None, ge=160, le=3840)
+    height: int | None = Field(default=None, ge=120, le=2160)
+    fps: int | None = Field(default=None, ge=1, le=90)
+    min_depth_m: float | None = Field(default=None, ge=0.02, le=5.0)
+    max_depth_m: float | None = Field(default=None, ge=0.10, le=15.0)
+
+
+class CameraPresetApplyBody(BaseModel):
+    preset_id: str
+
+
+class CrossCameraVerifyBody(BaseModel):
+    camera_a_id: str
+    camera_b_id: str
+    max_translation_diff_mm: float = Field(default=8.0, ge=1.0, le=50.0)
+    max_rotation_diff_deg: float = Field(default=3.5, ge=0.5, le=25.0)
+
+
 class SingleCaptureBody(BaseModel):
     session_id: str | None = None
+    camera_id: str | None = None
     squares_x: int = 7
     squares_y: int = 5
     square_size_m: float = 0.030
@@ -266,6 +308,16 @@ class SingleCaptureBody(BaseModel):
     min_charuco_corners: int = 6
     camera_mode: CameraMode | None = None
     hand_eye_mode: HandEyeMode = HandEyeMode.EYE_IN_HAND
+
+
+class EyeToHandBoardActionBody(BaseModel):
+    action: str  # prepare_load | clamp_board | preview_face_up | release_board
+    camera_id: str | None = None
+    board_orientation: EyeToHandBoardOrientation = EyeToHandBoardOrientation.FACE_LEFT
+    board_center_x_m: float = Field(default=0.34, ge=0.18, le=0.45)
+    board_center_y_m: float = Field(default=0.0, ge=-0.20, le=0.20)
+    speed_scale: float = Field(default=0.35, ge=0.15, le=0.6)
+    confirm_holding_board: bool = False
 
 
 class SolveCalibrationBody(BaseModel):
@@ -282,6 +334,7 @@ class TcpOffsetUpdateBody(BaseModel):
 
 class ActivateCalibrationBody(BaseModel):
     session_id: str | None = None
+    camera_id: str | None = None
     version_override: str | None = None
     notes: str = ""
 
@@ -1471,6 +1524,9 @@ def create_app(
     @app.post("/api/v1/hardware/profile/reset")
     async def reset_hardware_profile() -> dict[str, Any]:
         snap = rt.hardware_profile.reset_to_default()
+        await asyncio.to_thread(rt.robot_runtime.cameras.connect_all)
+        rt.robot_runtime.capabilities.sync_dynamic_providers()
+        rt.skill_manager.refresh(notify=True)
         return {
             "ok": True,
             "hardware_profile": snap.model_dump(),
@@ -1680,16 +1736,397 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def _sync_legacy_calibration_camera(preferred_camera_id: str | None = None) -> None:
+        """Keep legacy `StereoCameraManager` aligned with the primary installed camera peripheral."""
+        periphs = [p for p in rt.hardware_profile.list_peripheral_configs() if p.kind == "camera" and p.installed]
+        if not periphs:
+            return
+        target = None
+        if preferred_camera_id:
+            target = next((p for p in periphs if p.peripheral_id == preferred_camera_id), None)
+        if target is None:
+            target = next((p for p in periphs if p.peripheral_id == "camera"), periphs[0])
+        if preferred_camera_id and target.peripheral_id != preferred_camera_id:
+            return
+        # Only sync legacy camera_config when modifying the primary wrist/default camera (or when it's the sole camera)
+        if preferred_camera_id and preferred_camera_id != "camera" and len(periphs) > 1:
+            return
+
+        meta = dict(target.metadata or {})
+        caps = set(target.capabilities or [])
+        drv = (target.driver or "").strip().lower()
+        mount = str(meta.get("mount") or ("fixed" if "fixed_camera" in caps and "wrist_camera" not in caps else "wrist")).strip().lower()
+        is_depth = "depth_camera" in caps or any(
+            tok in drv for tok in ("realsense", "orbbec", "ros2_rgbd", "mujoco_rgbd", "mock_rgbd", "rgbd_camera")
+        )
+        updates: dict[str, Any] = {
+            "width": int(meta.get("width", 640)),
+            "height": int(meta.get("height", 480)),
+            "fps": max(1, min(60, int(meta.get("fps", 30)))),
+        }
+        if is_depth:
+            if drv == "mujoco_wrist_rgbd" or (drv == "mujoco_rgbd" and mount == "wrist"):
+                src_type = "mujoco_wrist_rgbd"
+            elif drv == "mujoco_overhead_rgbd" or (drv == "mujoco_rgbd" and mount != "wrist"):
+                src_type = "mujoco_overhead_rgbd"
+            elif drv == "mock_rgbd":
+                src_type = "mock_rgbd"
+            elif "realsense" in drv or drv == "rgbd_camera":
+                src_type = "realsense_rgbd"
+            else:
+                src_type = "depth_camera"
+            updates.update(
+                {
+                    "source_type": src_type,
+                    "camera_mode": "monocular",
+                    "depth_camera_id": target.peripheral_id,
+                    "depth_driver": drv or "realsense_d405",
+                    "depth_serial": str(meta.get("serial_number") or ""),
+                }
+            )
+        else:
+            if drv in ("usb_sbs", "stereo_sbs"):
+                src_type = "usb_sbs"
+            elif drv in ("usb_dual", "stereo_dual"):
+                src_type = "usb_dual"
+            elif drv == "mujoco_wrist" or (drv == "mujoco_camera" and mount == "wrist"):
+                src_type = "mujoco_wrist"
+            elif drv == "mujoco_overhead" or (drv == "mujoco_camera" and mount != "wrist"):
+                src_type = "mujoco_overhead"
+            elif drv == "mujoco_side":
+                src_type = "mujoco_side"
+            elif drv == "mock_stereo":
+                src_type = "mock_stereo"
+            elif drv in ("mock_mono", "mock_rgb"):
+                src_type = "mock_mono"
+            else:
+                src_type = "usb_mono"
+            updates["source_type"] = src_type
+            updates["camera_mode"] = "stereo" if src_type in ("usb_sbs", "usb_dual", "mock_stereo") else "monocular"
+            if meta.get("device") is not None and str(meta.get("device")).strip() != "":
+                updates["left_device"] = int(meta["device"])
+            if meta.get("right_device") is not None and str(meta.get("right_device")).strip() != "":
+                updates["right_device"] = int(meta["right_device"])
+        try:
+            rt.calibration.update_camera_config(updates, reconfigure_depth=False)
+        except Exception as exc:
+            logger.debug("Legacy calibration camera sync skipped: %s", exc)
+
+    async def _build_hardware_cameras_payload() -> dict[str, Any]:
+        from rebot_agent.robot_runtime.hardware_profile import CAMERA_TOPOLOGY_PRESETS
+
+        hw_snap = rt.hardware_profile.refresh_world_snapshot()
+        usb_devices = await asyncio.to_thread(list_usb_video_devices)
+        depth_devices = await asyncio.to_thread(rt.robot_runtime.depth_cameras.discover_devices)
+        hub_snap = rt.robot_runtime.cameras.status_snapshot()
+        cam_periphs = [
+            p.model_dump()
+            for p in rt.hardware_profile.list_peripheral_configs()
+            if p.kind == "camera"
+        ]
+        conflicts = rt.hardware_profile.detect_camera_conflicts()
+        return {
+            "camera_topology": hw_snap.camera_topology.model_dump() if hw_snap.camera_topology else None,
+            "cameras": hub_snap["cameras"],
+            "peripherals": cam_periphs,
+            "presets": CAMERA_TOPOLOGY_PRESETS,
+            "usb_devices": usb_devices,
+            "depth_cameras": [d.model_dump() for d in depth_devices],
+            "depth_status": hub_snap["depth"],
+            "conflicts": conflicts,
+            "is_simulation": bool(rt.robot.is_simulation),
+        }
+
+    @app.get("/api/v1/hardware/cameras")
+    async def list_hardware_cameras() -> dict[str, Any]:
+        return await _build_hardware_cameras_payload()
+
+    @app.put("/api/v1/hardware/cameras/{camera_id}")
+    async def update_single_hardware_camera(
+        camera_id: str, body: MultiCameraUpdateBody
+    ) -> dict[str, Any]:
+        existing = next(
+            (p for p in rt.hardware_profile.list_peripheral_configs() if p.peripheral_id == camera_id),
+            None,
+        )
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Camera peripheral '{camera_id}' not found.")
+
+        was_depth = "depth_camera" in (existing.capabilities or [])
+        was_installed = bool(existing.installed)
+        meta = dict(existing.metadata or {})
+        caps = [c for c in (existing.capabilities or []) if c not in ("wrist_camera", "fixed_camera", "depth_camera", "stereo_camera")]
+        if "camera" not in caps:
+            caps.append("camera")
+        if "rgb_camera" not in caps:
+            caps.append("rgb_camera")
+
+        mount = (body.mount or str(meta.get("mount") or ("fixed" if "fixed_camera" in existing.capabilities else "wrist"))).strip().lower()
+        meta["mount"] = mount
+        if mount == "wrist":
+            caps.append("wrist_camera")
+        elif mount in ("fixed", "global", "overhead", "desk"):
+            caps.append("fixed_camera")
+
+        modality = (body.modality or ("rgbd" if was_depth else "rgb")).strip().lower()
+        if modality == "rgbd":
+            caps.append("depth_camera")
+        elif modality == "stereo":
+            caps.append("stereo_camera")
+
+        if body.device is not None:
+            meta["device"] = int(body.device)
+        if body.right_device is not None:
+            meta["right_device"] = int(body.right_device)
+        if body.serial_number is not None:
+            meta["serial_number"] = body.serial_number.strip()
+        if body.camera_name is not None:
+            meta["camera_name"] = body.camera_name.strip()
+        if body.width is not None:
+            meta["width"] = int(body.width)
+        if body.height is not None:
+            meta["height"] = int(body.height)
+        if body.fps is not None:
+            meta["fps"] = int(body.fps)
+        if body.min_depth_m is not None:
+            meta["min_depth_m"] = round(float(body.min_depth_m), 3)
+        if body.max_depth_m is not None:
+            meta["max_depth_m"] = round(float(body.max_depth_m), 3)
+        if (
+            meta.get("min_depth_m") is not None
+            and meta.get("max_depth_m") is not None
+            and float(meta["max_depth_m"]) <= float(meta["min_depth_m"])
+        ):
+            raise HTTPException(status_code=400, detail="最大深度量程 max_depth_m 必须大于最小深度量程 min_depth_m。")
+
+        update_row: dict[str, Any] = {
+            "peripheral_id": camera_id,
+            "kind": "camera",
+            "capabilities": list(dict.fromkeys(caps)),
+            "metadata": meta,
+        }
+        if body.label is not None:
+            update_row["label"] = body.label
+        if body.installed is not None:
+            update_row["installed"] = bool(body.installed)
+        if body.driver is not None:
+            update_row["driver"] = body.driver.strip()
+
+        modality_or_install_changed = (was_depth != (modality == "rgbd")) or (
+            body.installed is not None and bool(body.installed) != was_installed
+        )
+        try:
+            rt.hardware_profile.update_peripherals(
+                [update_row],
+                replace_all=False,
+                sync_grasp_overrides=modality_or_install_changed,
+            )
+            await asyncio.to_thread(rt.robot_runtime.cameras.connect_all)
+            _sync_legacy_calibration_camera(camera_id)
+            provider_sync = (
+                rt.robot_runtime.capabilities.sync_dynamic_providers()
+                if modality_or_install_changed
+                else {"activated": [], "enabled": [], "disabled": []}
+            )
+            if not rt.robot.is_simulation:
+                await asyncio.to_thread(
+                    rt.hardware_profile.probe_peripherals,
+                    camera_manager=rt.calibration.camera,
+                    voice_config=voice.config,
+                )
+            rt.skill_manager.refresh(notify=True)
+            payload = await _build_hardware_cameras_payload()
+            rt.log_buffer.record(
+                level="INFO",
+                category="hardware",
+                message=(
+                    f"Updated camera '{camera_id}': modality={modality}, driver={update_row.get('driver', existing.driver)}, "
+                    f"device={meta.get('device')}, serial={meta.get('serial_number') or 'auto'}, "
+                    f"{meta.get('width', 640)}x{meta.get('height', 480)}@{meta.get('fps', 30)}fps"
+                ),
+            )
+            return {
+                "ok": True,
+                "camera_id": camera_id,
+                "provider_sync": provider_sync,
+                **payload,
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/hardware/cameras/apply-preset")
+    async def apply_hardware_camera_preset(body: CameraPresetApplyBody) -> dict[str, Any]:
+        try:
+            rt.hardware_profile.apply_camera_topology_preset(body.preset_id)
+            await asyncio.to_thread(rt.robot_runtime.cameras.connect_all)
+            _sync_legacy_calibration_camera()
+            provider_sync = rt.robot_runtime.capabilities.sync_dynamic_providers()
+            if rt.config.calibration.allow_nominal_extrinsics:
+                rt.calibration.load_persisted_calibration()
+            if not rt.robot.is_simulation:
+                await asyncio.to_thread(
+                    rt.hardware_profile.probe_peripherals,
+                    camera_manager=rt.calibration.camera,
+                    voice_config=voice.config,
+                )
+            rt.skill_manager.refresh(notify=True)
+            payload = await _build_hardware_cameras_payload()
+            rt.log_buffer.record(
+                level="INFO",
+                category="hardware",
+                message=(
+                    f"Applied camera topology preset: {body.preset_id} "
+                    f"(activated={provider_sync['activated']}, enabled={provider_sync['enabled']}, disabled={provider_sync['disabled']})"
+                ),
+            )
+            return {
+                "ok": True,
+                "preset_id": body.preset_id,
+                "provider_sync": provider_sync,
+                **payload,
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    _active_mjpeg_streams: dict[str, asyncio.Event] = {}
+
+    def _claim_mjpeg_channel(channel: str) -> asyncio.Event:
+        prev = _active_mjpeg_streams.get(channel)
+        if prev is not None:
+            prev.set()
+        stop_evt = asyncio.Event()
+        _active_mjpeg_streams[channel] = stop_evt
+        return stop_evt
+
+    def _release_mjpeg_channel(channel: str, stop_evt: asyncio.Event) -> None:
+        if _active_mjpeg_streams.get(channel) is stop_evt:
+            _active_mjpeg_streams.pop(channel, None)
+
+    def _render_offline_stream_jpeg(camera_id: str, reason: str) -> bytes:
+        import cv2
+        import numpy as np
+
+        canvas = np.full((360, 640, 3), 20, dtype=np.uint8)
+        cv2.putText(
+            canvas,
+            f"Camera '{camera_id or 'auto'}' Offline",
+            (28, 150),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.85,
+            (96, 165, 250),
+            2,
+            cv2.LINE_AA,
+        )
+        msg = (reason or "No live frame available").encode("ascii", errors="ignore").decode("ascii").strip()
+        if not msg:
+            msg = "Check USB /dev/videoN or RealSense connection"
+        cv2.putText(
+            canvas,
+            msg[:76],
+            (28, 200),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (180, 195, 210),
+            1,
+            cv2.LINE_AA,
+        )
+        ok, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+        return buf.tobytes() if ok else b""
+
+    @app.get("/api/v1/hardware/camera/stream")
+    async def stream_hardware_camera_by_id(
+        request: Request,
+        camera_id: str | None = None,
+        fps: int = Query(default=15, ge=1, le=30),
+        max_frames: int | None = Query(default=None, ge=1, le=1000),
+    ) -> StreamingResponse:
+        channel = f"hardware:{(camera_id or 'auto').strip()}"
+        stop_evt = _claim_mjpeg_channel(channel)
+
+        async def _mjpeg_gen():
+            frames_sent = 0
+            try:
+                while not stop_evt.is_set():
+                    if await request.is_disconnected():
+                        break
+                    t_frame = time.monotonic()
+                    src = (
+                        rt.robot_runtime.cameras.resolve_camera(camera_id or "auto", purpose="inspect")
+                        if camera_id
+                        else None
+                    )
+                    live = False
+                    err_reason = ""
+                    if src is not None:
+                        jpeg, _w, _h, meta = await asyncio.to_thread(
+                            src.capture_jpeg, max_width=640, jpeg_quality=78
+                        )
+                        live = bool(jpeg and meta.get("live", True))
+                        err_reason = str(meta.get("error") or "")
+                    else:
+                        jpeg, meta = await asyncio.to_thread(
+                            rt.calibration.camera.render_preview_jpeg, draw_corners=False
+                        )
+                        live = bool(jpeg and meta.get("live", False))
+                        err_reason = str(meta.get("error") or "")
+                    if stop_evt.is_set() or await request.is_disconnected():
+                        break
+                    if not jpeg:
+                        jpeg = await asyncio.to_thread(
+                            _render_offline_stream_jpeg, camera_id or "camera", err_reason
+                        )
+                    if jpeg:
+                        yield (
+                            b"--frame\r\n"
+                            b"Content-Type: image/jpeg\r\n"
+                            + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                            + jpeg
+                            + b"\r\n"
+                        )
+                        frames_sent += 1
+                        if max_frames is not None and frames_sent >= max_frames:
+                            break
+                    elapsed = time.monotonic() - t_frame
+                    target_wait = (1.0 / max(1, fps)) if live else 0.85
+                    wait_sec = max(0.02, target_wait - elapsed)
+                    try:
+                        await asyncio.wait_for(stop_evt.wait(), timeout=wait_sec)
+                        break
+                    except TimeoutError:
+                        pass
+            except asyncio.CancelledError:
+                return
+            finally:
+                _release_mjpeg_channel(channel, stop_evt)
+
+        return StreamingResponse(
+            _mjpeg_gen(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no"},
+        )
+
     @app.get("/api/v1/hardware/camera/depth-preview")
     async def get_hardware_camera_depth_preview(
         camera_id: str | None = None,
         max_width: int = 640,
     ) -> Response:
-        jpeg_bytes, meta = await asyncio.to_thread(
-            rt.calibration.camera.render_depth_preview_jpeg,
-            camera_id=camera_id,
-            max_width=max(160, min(1280, int(max_width))),
-        )
+        jpeg_bytes = b""
+        meta: dict[str, Any] = {}
+        if camera_id:
+            src = rt.robot_runtime.cameras.resolve_camera(camera_id, purpose="localize_3d", require_depth=True)
+            if src is not None:
+                jpeg_bytes, meta = await asyncio.to_thread(
+                    src.render_depth_preview_jpeg,
+                    max_width=max(160, min(1280, int(max_width))),
+                )
+        if not jpeg_bytes:
+            jpeg_bytes, meta = await asyncio.to_thread(
+                rt.calibration.camera.render_depth_preview_jpeg,
+                camera_id=camera_id,
+                max_width=max(160, min(1280, int(max_width))),
+            )
         if not jpeg_bytes:
             raise HTTPException(
                 status_code=503,
@@ -1715,7 +2152,11 @@ def create_app(
             ),
         )
         out = res.model_dump()
-        out["camera_stats"] = rt.calibration.camera.get_live_stream_stats()
+        cam_key = str(payload.get("camera") or "auto")
+        src = rt.robot_runtime.cameras.resolve_camera(cam_key, purpose="inspect")
+        out["camera_stats"] = (
+            src.get_live_stream_stats() if src is not None else rt.calibration.camera.get_live_stream_stats()
+        )
         return out
 
     @app.get("/api/v1/hardware/camera/captures/{filename}")
@@ -2648,8 +3089,8 @@ def create_app(
     # --- 7.5 Monocular/Stereo Camera Preview & ChArUco Intrinsics / Stereo / Hand-Eye Calibration ---
 
     @app.get("/api/v1/calibration/status")
-    async def get_calibration_status() -> dict[str, Any]:
-        return rt.calibration.status_summary()
+    async def get_calibration_status(camera_id: str | None = None) -> dict[str, Any]:
+        return rt.calibration.status_summary(camera_id=camera_id)
 
     @app.put("/api/v1/calibration/camera/config")
     async def update_calibration_camera_config(body: CameraConfigUpdateBody) -> dict[str, Any]:
@@ -2673,35 +3114,95 @@ def create_app(
         )
 
     @app.get("/api/v1/calibration/camera/frame")
-    async def get_calibration_camera_frame(overlay: bool | None = None) -> Response:
-        jpeg, _ = await asyncio.to_thread(rt.calibration.camera.render_preview_jpeg, draw_corners=overlay)
+    async def get_calibration_camera_frame(
+        overlay: bool | None = None, camera_id: str | None = None
+    ) -> Response:
+        jpeg, _ = await asyncio.to_thread(
+            rt.calibration.render_preview_jpeg, camera_id=camera_id, draw_corners=overlay
+        )
         return Response(content=jpeg, media_type="image/jpeg")
 
     @app.get("/api/v1/calibration/camera/stream")
-    async def stream_calibration_camera(overlay: bool | None = None) -> StreamingResponse:
+    async def stream_calibration_camera(
+        request: Request,
+        overlay: bool | None = None,
+        camera_id: str | None = None,
+        max_frames: int | None = Query(default=None, ge=1, le=1000),
+    ) -> StreamingResponse:
+        channel = "calibration:preview"
+        stop_evt = _claim_mjpeg_channel(channel)
+
         async def _mjpeg_gen():
+            frames_sent = 0
             try:
-                while True:
+                while not stop_evt.is_set():
+                    if await request.is_disconnected():
+                        break
                     t_frame = time.monotonic()
-                    fps = max(1, min(60, rt.calibration.camera.config.fps))
-                    jpeg, _ = await asyncio.to_thread(
-                        rt.calibration.camera.render_preview_jpeg, draw_corners=overlay
+                    fps = max(1, min(15, rt.calibration.camera.config.fps))
+                    jpeg, meta = await asyncio.to_thread(
+                        rt.calibration.render_preview_jpeg,
+                        camera_id=camera_id,
+                        draw_corners=overlay,
                     )
+                    if stop_evt.is_set() or await request.is_disconnected():
+                        break
                     if jpeg:
                         yield (
                             b"--frame\r\n"
-                            b"Content-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+                            b"Content-Type: image/jpeg\r\n"
+                            + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                            + jpeg
+                            + b"\r\n"
                         )
+                        frames_sent += 1
+                        if max_frames is not None and frames_sent >= max_frames:
+                            break
                     elapsed = time.monotonic() - t_frame
-                    await asyncio.sleep(max(0.001, (1.0 / fps) - elapsed))
+                    target_wait = (1.0 / fps) if meta.get("live", False) else 0.75
+                    wait_sec = max(0.02, target_wait - elapsed)
+                    try:
+                        await asyncio.wait_for(stop_evt.wait(), timeout=wait_sec)
+                        break
+                    except TimeoutError:
+                        pass
             except asyncio.CancelledError:
                 return
+            finally:
+                _release_mjpeg_channel(channel, stop_evt)
 
         return StreamingResponse(
             _mjpeg_gen(),
             media_type="multipart/x-mixed-replace; boundary=frame",
-            headers={"Cache-Control": "no-cache"},
+            headers={"Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no"},
         )
+
+    @app.post("/api/v1/calibration/eye-to-hand/board-action")
+    async def eye_to_hand_board_action(body: EyeToHandBoardActionBody) -> dict[str, Any]:
+        try:
+            res = await rt.calibration.eye_to_hand_board_action(
+                action=body.action,
+                camera_id=body.camera_id,
+                board_orientation=body.board_orientation,
+                board_center_x_m=body.board_center_x_m,
+                board_center_y_m=body.board_center_y_m,
+                speed_scale=body.speed_scale,
+                confirm_holding_board=body.confirm_holding_board,
+            )
+            rt.log_buffer.record(
+                level="INFO",
+                category="system",
+                message=(
+                    f"Eye-to-Hand board action '{body.action}' completed "
+                    f"(camera={res.get('camera_id')}, orientation={body.board_orientation.value}, "
+                    f"stage={res.get('stage')})"
+                ),
+            )
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/v1/calibration/capture/auto")
     async def start_auto_calibration_capture(body: CalibrationCaptureRequest) -> dict[str, Any]:
@@ -2729,6 +3230,7 @@ def create_app(
         try:
             sess, sample = await rt.calibration.capture_single_sample(
                 session_id=body.session_id,
+                camera_id=body.camera_id,
                 squares_x=body.squares_x,
                 squares_y=body.squares_y,
                 square_size_m=body.square_size_m,
@@ -2813,21 +3315,59 @@ def create_app(
     async def activate_calibration_endpoint(body: ActivateCalibrationBody) -> dict[str, Any]:
         try:
             res = await rt.calibration.activate_calibration(
-                body.session_id, version_override=body.version_override, notes=body.notes
+                body.session_id,
+                camera_id=body.camera_id,
+                version_override=body.version_override,
+                notes=body.notes,
             )
+            rt.hardware_profile.refresh_world_snapshot()
             rt.log_buffer.record(
                 level="INFO",
                 category="system",
-                message=f"Activated calibration '{res['bundle']['calibration_version']}'",
+                message=f"Activated calibration '{res['bundle']['calibration_version']}' for camera '{res.get('camera_id')}'",
             )
             return res
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/v1/calibration/history/{version}/activate")
-    async def activate_history_calibration(version: str) -> dict[str, Any]:
+    @app.delete("/api/v1/calibration/active/{camera_id}")
+    async def clear_camera_calibration_endpoint(camera_id: str) -> dict[str, Any]:
         try:
-            return await rt.calibration.activate_history_version(version)
+            res = await rt.calibration.clear_camera_calibration(camera_id)
+            rt.hardware_profile.refresh_world_snapshot()
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/calibration/verify-cross-camera")
+    async def verify_cross_camera_calibration_endpoint(body: CrossCameraVerifyBody) -> dict[str, Any]:
+        try:
+            return await rt.calibration.verify_cross_camera_consistency(
+                body.camera_a_id,
+                body.camera_b_id,
+                max_translation_diff_mm=body.max_translation_diff_mm,
+                max_rotation_diff_deg=body.max_rotation_diff_deg,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/calibration/history/{version}/activate")
+    async def activate_history_calibration(
+        version: str, camera_id: str | None = None
+    ) -> dict[str, Any]:
+        try:
+            res = await rt.calibration.activate_history_version(version, camera_id=camera_id)
+            rt.hardware_profile.refresh_world_snapshot()
+            rt.skill_manager.refresh(notify=True)
+            rt.log_buffer.record(
+                level="INFO",
+                category="system",
+                message=(
+                    f"Activated historical calibration '{res['bundle']['calibration_version']}' "
+                    f"for camera '{res.get('camera_id')}'"
+                ),
+            )
+            return res
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
