@@ -40,6 +40,7 @@ from rebot_agent.calibration.models import (
     CameraMode,
     CameraStreamConfig,
     CapturedSampleRecord,
+    EyeToHandBoardOrientation,
     HandEyeCalibrationResult,
     HandEyeMode,
     MonoIntrinsicsResult,
@@ -66,14 +67,67 @@ from rebot_agent.world.state_store import WorldStateStore
 logger = logging.getLogger("rebot_agent.calibration.service")
 
 
+def _eye_to_hand_roll_base_rad(board_orientation: EyeToHandBoardOrientation) -> float:
+    """Base end-effector roll (rad) that flips a parallel-jaw-clamped ChArUco board face-up (+Z_base).
+
+    On B601-DM (`ReBot_Arm_DM.urdf`), `finger_left` slides along `+Y_ee` (robot left at home).
+    Thus a rigid board inserted between the parallel fingers has its printed surface normal along
+    `+Y_ee` (`face_left`) or `-Y_ee` (`face_right`). Rotating `roll = +pi/2` maps `+Y_ee -> +Z_base`
+    (straight UP toward an overhead global camera), while `roll = -pi/2` maps `-Y_ee -> +Z_base`.
+    """
+    if board_orientation == EyeToHandBoardOrientation.FACE_LEFT:
+        return math.pi / 2.0
+    if board_orientation == EyeToHandBoardOrientation.FACE_RIGHT:
+        return -math.pi / 2.0
+    return 0.0
+
+
+def build_eye_to_hand_preview_pose(
+    config: AppConfig,
+    *,
+    board_orientation: EyeToHandBoardOrientation = EyeToHandBoardOrientation.FACE_LEFT,
+    board_center_x_m: float = 0.34,
+    board_center_y_m: float = 0.0,
+) -> Pose3D:
+    """Build a safe, 6-DoF IK-reachable overhead center preview pose with the ChArUco board rotated face-up."""
+    bounds = config.workspace.safe_workspace_bounds
+    keep_outs = config.workspace.keep_out_zones
+    cx = max(0.26, min(0.38, float(board_center_x_m)))
+    cy = max(-0.14, min(0.14, float(board_center_y_m)))
+    cz = 0.28
+
+    x = max(bounds.x_min + 0.04, min(min(bounds.x_max - 0.06, 0.45), cx))
+    y = max(bounds.y_min + 0.08, min(bounds.y_max - 0.08, cy))
+    z = max(bounds.z_min + 0.06, min(bounds.z_max - 0.05, cz))
+    for kz in keep_outs:
+        if kz.contains(x, y, z):
+            x = min(x, kz.x_min - 0.03) if x > 0.35 else max(x, kz.x_max + 0.03)
+
+    roll = _eye_to_hand_roll_base_rad(board_orientation)
+    pitch = math.radians(8.0)
+    yaw = math.atan2(y, max(x, 0.15))
+    return Pose3D(
+        x=round(x, 4),
+        y=round(y, 4),
+        z=round(z, 4),
+        roll=round(roll, 4),
+        pitch=round(pitch, 4),
+        yaw=round(yaw, 4),
+        frame_id=config.workspace.frame_id,
+        unit="m",
+        source="calibration_eye_to_hand_preview",
+    )
+
+
 def generate_multi_angle_poses(
     config: AppConfig,
     *,
     num_samples: int,
     hand_eye_mode: HandEyeMode,
-    board_center_x_m: float = 0.22,
+    board_center_x_m: float = 0.32,
     board_center_y_m: float = 0.0,
     board_center_z_m: float = 0.005,
+    board_orientation: EyeToHandBoardOrientation = EyeToHandBoardOrientation.FACE_LEFT,
 ) -> list[Pose3D]:
     """Generate `num_samples` safe, diverse 6-DOF arm poses inside workspace bounds.
 
@@ -161,6 +215,50 @@ def generate_multi_angle_poses(
             )
         return poses
 
+    if use_b601_kinematics and hand_eye_mode == HandEyeMode.EYE_TO_HAND:
+        # B601-DM Eye-to-Hand overhead face-up pose dome (verified 20/20 strict 6-DoF Pinocchio IK
+        # inside B601-DM joint limits for face_left (+90°), face_right (-90°), and keep_current (0°)).
+        # Keeps >= 26cm Z clearance for rigid ChArUco boards while spanning 3 height layers and rich
+        # non-coplanar Roll/Pitch/Yaw tilt angles for well-conditioned AX=XB hand-eye calibration.
+        roll_base = _eye_to_hand_roll_base_rad(board_orientation)
+        cx0 = max(0.26, min(0.38, float(board_center_x_m)))
+        cy0 = max(-0.14, min(0.14, float(board_center_y_m)))
+        layers = 3 if n >= 9 else 2
+
+        for idx in range(n):
+            frac = (idx + 0.5) / n
+            angle = idx * golden_angle
+            layer = (idx * layers) // n
+            r = 0.015 + 0.065 * math.sqrt(frac)
+            x = cx0 + r * math.cos(angle)
+            y = cy0 + r * math.sin(angle)
+            z = 0.26 + 0.055 * layer
+            roll = roll_base + math.radians(24.0 * math.sin(angle))
+            pitch = math.radians(8.0 + 18.0 * math.cos(angle))
+            yaw = math.atan2(y, max(x, 0.15)) + math.radians(22.0 * math.sin(idx * 1.35))
+
+            x = max(bounds.x_min + 0.04, min(min(bounds.x_max - 0.06, 0.45), x))
+            y = max(bounds.y_min + 0.08, min(bounds.y_max - 0.08, y))
+            z = max(bounds.z_min + 0.06, min(bounds.z_max - 0.05, z))
+            for kz in keep_outs:
+                if kz.contains(x, y, z):
+                    x = min(x, kz.x_min - 0.03) if x > 0.35 else max(x, kz.x_max + 0.03)
+
+            poses.append(
+                Pose3D(
+                    x=round(x, 4),
+                    y=round(y, 4),
+                    z=round(z, 4),
+                    roll=round(roll, 4),
+                    pitch=round(pitch, 4),
+                    yaw=round(yaw, 4),
+                    frame_id=config.workspace.frame_id,
+                    unit="m",
+                    source="calibration_planner",
+                )
+            )
+        return poses
+
     for idx in range(n):
         frac = (idx + 0.5) / n
         angle = idx * golden_angle
@@ -226,6 +324,7 @@ class CalibrationService:
         *,
         root_dir: Path | None = None,
         depth_cameras: Any | None = None,
+        cameras: Any | None = None,
     ) -> None:
         self._config = config
         self._robot = robot
@@ -234,6 +333,7 @@ class CalibrationService:
         self._event_bus = event_bus
         self._root_dir = root_dir or Path.cwd()
         self._depth_cameras = depth_cameras
+        self._cameras = cameras
 
         data_dir = Path(config.system.data_dir)
         if not data_dir.is_absolute():
@@ -289,9 +389,152 @@ class CalibrationService:
 
         self._lock = threading.RLock()
         self._active_bundle: CalibrationBundle | None = None
+        self._active_bundles: dict[str, CalibrationBundle] = {}
+        self._selected_camera_id: str = rgbd_cam_id if default_explicit_src in DEPTH_SOURCE_TYPES else "camera"
         self._current_session: CalibrationSession | None = None
         self._capture_task: asyncio.Task[CalibrationSession] | None = None
         self._capture_cancel_event = threading.Event()
+        self._charuco_cache_key: tuple[Any, ...] | None = None
+        self._charuco_cache_pair: tuple[Any, Any] | None = None
+
+    def set_cameras(self, cameras: Any | None) -> None:
+        with self._lock:
+            self._cameras = cameras
+
+    @property
+    def active_bundles(self) -> dict[str, CalibrationBundle]:
+        with self._lock:
+            return {k: v.model_copy(deep=True) for k, v in self._active_bundles.items()}
+
+    def _resolve_camera_id(
+        self,
+        camera_id: str | None = None,
+        *,
+        hand_eye_mode: HandEyeMode | None = None,
+    ) -> str:
+        explicit = (camera_id or "").strip()
+        if explicit:
+            return explicit
+        if hand_eye_mode is not None and self._cameras is not None:
+            for src in self._cameras.list_sources():
+                if src.mount_mode == hand_eye_mode.value:
+                    return src.camera_id
+        with self._lock:
+            sel = self._selected_camera_id
+        if self._cameras is not None:
+            if sel and self._cameras.get(sel) is not None:
+                return sel
+            ids = self._cameras.list_camera_ids()
+            if ids:
+                return ids[0]
+        return self._camera.config.depth_camera_id or "camera"
+
+    def _capture_frames_for_camera(
+        self,
+        camera_id: str | None = None,
+        *,
+        hand_eye_mode: HandEyeMode | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
+        """Capture frame(s) from a specific camera without disrupting other active camera streams."""
+        if hand_eye_mode is not None:
+            self._camera.set_hand_eye_mode(hand_eye_mode)
+        if self._camera._capture_frames_is_overridden():
+            return self._camera.capture_frames()
+        cid = self._resolve_camera_id(camera_id, hand_eye_mode=hand_eye_mode)
+        if self._cameras is not None:
+            src = self._cameras.get(cid)
+            if src is not None:
+                # Keep synthetic ChArUco ray-traced mock rendering for offline calibration tests
+                # when no real USB / MuJoCo / depth camera is backing this camera_id.
+                if src.driver_name not in ("mock_rgb", "mock_rgbd"):
+                    pkt = src.read_rgb(timeout_s=0.35)
+                    if pkt is not None and pkt.rgb_bgr is not None and pkt.rgb_bgr.size > 0:
+                        return pkt.rgb_bgr, pkt.right_bgr, {**pkt.meta, "camera_id": cid, "live": True}
+                    h = src.read_sensor_health()
+                    cfg = self._camera.config
+                    err_frame = np.full((cfg.height, cfg.width, 3), 24, dtype=np.uint8)
+                    return err_frame, None, {
+                        "source": src.driver_name,
+                        "camera_id": cid,
+                        "camera_mode": CameraMode.MONOCULAR.value,
+                        "live": False,
+                        "error": h.error_message or f"摄像头 '{cid}' 离线或读取超时。",
+                    }
+        left, right, meta = self._camera.capture_frames()
+        return left, right, {**meta, "camera_id": cid}
+
+    def render_preview_jpeg(
+        self,
+        *,
+        camera_id: str | None = None,
+        draw_corners: bool | None = None,
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Render calibration preview JPEG with optional ChArUco corner overlay for any camera_id."""
+        cid = (camera_id or "").strip()
+        if not cid or self._cameras is None or self._cameras.get(cid) is None:
+            return self._camera.render_preview_jpeg(draw_corners=draw_corners)
+        src = self._cameras.get(cid)
+        assert src is not None
+        if src.driver_name in ("mock_rgb", "mock_rgbd") and self._camera.config.source_type in (
+            StereoCameraSourceType.MOCK_MONO,
+            StereoCameraSourceType.MOCK_STEREO,
+        ):
+            self._camera.set_hand_eye_mode(
+                HandEyeMode.EYE_TO_HAND if src.mount_mode == "eye_to_hand" else HandEyeMode.EYE_IN_HAND
+            )
+            return self._camera.render_preview_jpeg(draw_corners=draw_corners)
+        cfg = self._camera.config
+        left, right, meta = self._capture_frames_for_camera(cid)
+        use_overlay = cfg.draw_corners_overlay if draw_corners is None else draw_corners
+        l_found, l_corners_cnt, l_markers_cnt = False, 0, 0
+        if use_overlay and meta.get("live", False):
+            cache_key = (
+                cfg.squares_x,
+                cfg.squares_y,
+                cfg.square_size_m,
+                cfg.marker_size_m,
+                cfg.aruco_dict,
+            )
+            with self._lock:
+                cached = self._charuco_cache_pair if self._charuco_cache_key == cache_key else None
+            if cached is not None:
+                board, detector = cached
+            else:
+                board = create_charuco_board(
+                    cfg.squares_x, cfg.squares_y, cfg.square_size_m, cfg.marker_size_m, cfg.aruco_dict
+                )
+                detector = create_charuco_detector(board)
+                with self._lock:
+                    self._charuco_cache_key = cache_key
+                    self._charuco_cache_pair = (board, detector)
+            det_l = detect_charuco_board(
+                left,
+                squares_x=cfg.squares_x,
+                squares_y=cfg.squares_y,
+                square_size_m=cfg.square_size_m,
+                marker_size_m=cfg.marker_size_m,
+                aruco_dict=cfg.aruco_dict,
+                min_corners=cfg.min_charuco_corners,
+                board=board,
+                detector=detector,
+            )
+            l_found = det_l.valid
+            l_corners_cnt = det_l.corners_count
+            l_markers_cnt = det_l.markers_count
+            draw_charuco_overlay(left, det_l)
+        l_color = (80, 220, 120) if l_found else (160, 170, 190)
+        badge = f"[{cid}] ChArUco: {l_corners_cnt} pts / {l_markers_cnt} mk ({'OK' if l_found else '--'})"
+        cv2.putText(left, badge, (12, left.shape[0] - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.52, l_color, 2, cv2.LINE_AA)
+        combined = np.hstack([left, right]) if right is not None else left
+        ok, encoded = cv2.imencode(".jpg", combined, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        return (encoded.tobytes() if ok else b""), {
+            **meta,
+            "camera_id": cid,
+            "left_corners_found": l_found,
+            "left_corners_count": l_corners_cnt,
+            "left_markers_count": l_markers_cnt,
+            "timestamp": time.time(),
+        }
 
     @property
     def camera(self) -> StereoCameraManager:
@@ -306,12 +549,27 @@ class CalibrationService:
     def storage(self) -> CalibrationStorage:
         return self._storage
 
-    def _get_live_factory_intrinsics(self) -> Any | None:
-        """Return active depth camera factory intrinsics (e.g. RealSense EEPROM) if connected."""
-        if self._depth_cameras is None or self._camera.config.source_type not in DEPTH_SOURCE_TYPES:
+    def _get_live_factory_intrinsics(self, camera_id: str | None = None) -> Any | None:
+        """Return active depth/camera factory intrinsics (e.g. RealSense EEPROM) if connected."""
+        cid = (camera_id or "").strip()
+        if self._cameras is not None and cid:
+            src = self._cameras.get(cid)
+            if src is not None and src.has_depth:
+                try:
+                    intr = src.get_intrinsics()
+                except Exception:
+                    intr = None
+                if intr is not None and float(getattr(intr, "fx", 0.0)) > 0.0 and float(getattr(intr, "fy", 0.0)) > 0.0:
+                    return intr
+        if self._depth_cameras is None:
             return None
-        adapter = self._depth_cameras.get_source(self._camera.config.depth_camera_id or None)
+        target_id = cid or self._camera.config.depth_camera_id or None
+        if not cid and self._camera.config.source_type not in DEPTH_SOURCE_TYPES:
+            return None
+        adapter = self._depth_cameras.get_source(target_id)
         if adapter is None:
+            return None
+        if cid and adapter.camera_id != cid:
             return None
         try:
             intr = adapter.get_intrinsics()
@@ -415,9 +673,11 @@ class CalibrationService:
         self._storage.save_session(session)
         return valid_cnt
 
-    def update_camera_config(self, updates: dict[str, Any]) -> CameraStreamConfig:
+    def update_camera_config(
+        self, updates: dict[str, Any], *, reconfigure_depth: bool = True
+    ) -> CameraStreamConfig:
         """Update camera mode/source/ChArUco parameters and persist to disk."""
-        cfg = self._camera.update_config(updates)
+        cfg = self._camera.update_config(updates, reconfigure_depth=reconfigure_depth)
         self._storage.save_camera_config(cfg)
         board_keys = {"squares_x", "squares_y", "square_size_m", "marker_size_m", "aruco_dict", "min_charuco_corners"}
         if board_keys.intersection(updates.keys()):
@@ -442,13 +702,14 @@ class CalibrationService:
     # --- Lifecycle & Persistence Sync ---
 
     def load_persisted_calibration(self) -> CalibrationBundle | None:
-        """Restore persisted calibration bundle & TCP offset on startup and sync to RobotAdapter + WorldStateStore.
+        """Restore all persisted per-camera calibration bundles & TCP offset on startup.
 
-        Precedence:
-        1. Active verified ChArUco calibration bundle on disk (`active_calibration.json`) ALWAYS wins.
-        2. Only if no ChArUco bundle is active AND `config.calibration.allow_nominal_extrinsics` is
-           explicitly True, populate nominal CAD / simulator hand-eye extrinsics tagged honestly as
-           `calibration_source="nominal_cad"`.
+        Precedence per camera:
+        1. Active verified ChArUco calibration bundle on disk (`active/<camera_id>.json` or legacy
+           `active_calibration.json`) ALWAYS wins for that camera.
+        2. For any remaining camera without a ChArUco bundle, if `allow_nominal_extrinsics` is
+           enabled globally or in `calibration.per_camera[camera_id]`, populate nominal CAD /
+           simulator hand-eye extrinsics tagged honestly as `calibration_source="nominal_cad"`.
         """
         saved_tcp = self._storage.load_tcp_offset()
         if saved_tcp is not None:
@@ -456,25 +717,50 @@ class CalibrationService:
             self._config.calibration.tcp_offset_xyz_rpy = list(applied_tcp)
             self._world.set_calibration(tcp_offset_xyz_rpy=applied_tcp)
 
-        bundle = self._storage.load_active_bundle()
-        with self._lock:
-            self._active_bundle = bundle
-        if bundle is not None and bundle.is_calibrated:
-            self._apply_bundle_to_world(bundle, preserve_explicit_tcp=(saved_tcp is not None))
-            logger.info(
-                "Loaded persisted active calibration '%s' (camera_mode=%s, hand_eye=%s, verified=%s)",
-                bundle.calibration_version,
-                bundle.camera_mode.value,
-                bundle.hand_eye_mode.value,
-                bundle.verification.passed if bundle.verification else False,
-            )
-            return bundle
+        bundles = self._storage.load_active_bundles()
+        calibrated_bundles = {
+            cid: b for cid, b in bundles.items() if b.is_calibrated
+        }
+        primary_bundle: CalibrationBundle | None = None
+        if calibrated_bundles:
+            # Order oldest -> newest so the most recently calibrated bundle becomes legacy primary
+            ordered = sorted(calibrated_bundles.items(), key=lambda kv: kv[1].updated_at)
+            with self._lock:
+                self._active_bundles = dict(calibrated_bundles)
+                self._active_bundle = ordered[-1][1]
+            for idx, (cid, bundle) in enumerate(ordered):
+                is_last = idx == len(ordered) - 1
+                self._apply_bundle_to_world(
+                    bundle,
+                    preserve_explicit_tcp=(saved_tcp is not None),
+                    camera_id_override=cid,
+                    set_as_primary=is_last,
+                )
+                logger.info(
+                    "Loaded persisted active calibration '%s' for camera '%s' (camera_mode=%s, hand_eye=%s, verified=%s)",
+                    bundle.calibration_version,
+                    cid,
+                    bundle.camera_mode.value,
+                    bundle.hand_eye_mode.value,
+                    bundle.verification.passed if bundle.verification else False,
+                )
+            primary_bundle = ordered[-1][1]
+        else:
+            legacy = self._storage.load_active_bundle()
+            with self._lock:
+                self._active_bundle = legacy
+                self._active_bundles = {}
+            primary_bundle = legacy
 
-        if self._config.calibration.allow_nominal_extrinsics:
-            self._apply_nominal_extrinsics_to_world()
-        return bundle
+        # Fill nominal CAD / simulator extrinsics for any camera lacking a persisted ChArUco bundle
+        self._apply_nominal_extrinsics_to_world(calibrated_camera_ids=set(calibrated_bundles.keys()))
+        return primary_bundle
 
-    def _apply_nominal_extrinsics_to_world(self) -> bool:
+    def _apply_nominal_extrinsics_to_world(
+        self,
+        *,
+        calibrated_camera_ids: set[str] | None = None,
+    ) -> bool:
         """Apply explicit CAD / simulator nominal hand-eye extrinsics (never claims ChArUco verified)."""
         from rebot_agent.calibration.camera import (
             euler_rpy_to_matrix,
@@ -483,64 +769,132 @@ class CalibrationService:
         )
 
         cal_cfg = self._config.calibration
-        mode = cal_cfg.hand_eye_mode or self._config.grasp.rgbd.mount_mode or "eye_in_hand"
-        mat_4x4: np.ndarray | None = None
-        intr_k: list[list[float]] | None = None
+        skip_ids = set(calibrated_camera_ids or set())
+        per_cam_cfg = dict(cal_cfg.per_camera or {})
 
-        if cal_cfg.nominal_hand_eye_matrix_4x4 is not None:
-            mat_4x4 = np.asarray(cal_cfg.nominal_hand_eye_matrix_4x4, dtype=np.float64).reshape(4, 4)
-        elif cal_cfg.nominal_hand_eye_xyz_m is not None:
-            xyz = np.asarray(cal_cfg.nominal_hand_eye_xyz_m[:3], dtype=np.float64)
-            rpy = cal_cfg.nominal_hand_eye_rpy_rad or [0.0, 0.0, 0.0]
-            mat_4x4 = make_transform_4x4(euler_rpy_to_matrix(rpy[0], rpy[1], rpy[2]), xyz)
-        elif self._depth_cameras is not None:
-            # Query nominal/analytical extrinsics from connected simulation depth camera (MuJoCo / Mock)
-            cam_id = self._config.grasp.rgbd.camera_peripheral_id or "camera"
-            src = self._depth_cameras.get_source(cam_id)
-            if src is not None and src.is_simulation:
-                pkt = src.read_rgbd(timeout_s=0.5)
+        # Build candidate camera list from CameraManager (if present) + per_camera overrides + legacy primary
+        target_ids: list[str] = []
+        if self._cameras is not None:
+            target_ids.extend(self._cameras.list_camera_ids())
+        for cid in per_cam_cfg:
+            if cid not in target_ids:
+                target_ids.append(cid)
+        if not target_ids:
+            target_ids.append(self._config.grasp.rgbd.camera_peripheral_id or "camera")
+
+        any_applied = False
+        has_primary = bool(skip_ids)
+
+        for cid in target_ids:
+            if cid in skip_ids:
+                continue
+            cam_ov = dict(per_cam_cfg.get(cid) or {})
+            allow_nom = bool(cam_ov.get("allow_nominal_extrinsics", cal_cfg.allow_nominal_extrinsics))
+            if not allow_nom:
+                continue
+
+            src = self._cameras.get(cid) if self._cameras is not None else None
+            depth_src = None
+            if self._depth_cameras is not None:
+                cand_d = self._depth_cameras.get_source(cid)
+                if cand_d is not None and cand_d.camera_id == cid:
+                    depth_src = cand_d
+
+            mode = str(
+                cam_ov.get("hand_eye_mode")
+                or (src.mount_mode if src is not None and src.mount_mode in ("eye_in_hand", "eye_to_hand") else "")
+                or (depth_src.mount_mode if depth_src is not None else "")
+                or cal_cfg.hand_eye_mode
+                or (self._config.grasp.rgbd.mount_mode if self._config.grasp.rgbd.mount_mode != "auto" else "eye_in_hand")
+            )
+            mat_4x4: np.ndarray | None = None
+            intr_k: list[list[float]] | None = None
+
+            raw_mat_cfg = cam_ov.get("nominal_hand_eye_matrix_4x4")
+            raw_xyz_cfg = cam_ov.get("nominal_hand_eye_xyz_m")
+            raw_rpy_cfg = cam_ov.get("nominal_hand_eye_rpy_rad")
+
+            # Use top-level nominal matrix ONLY if this camera matches top-level hand_eye_mode (or single camera)
+            is_top_match = (
+                len(target_ids) == 1
+                or (cal_cfg.hand_eye_mode and cal_cfg.hand_eye_mode == mode)
+                or cid == (self._config.grasp.rgbd.camera_peripheral_id or "camera")
+            )
+            if raw_mat_cfg is not None:
+                mat_4x4 = np.asarray(raw_mat_cfg, dtype=np.float64).reshape(4, 4)
+            elif raw_xyz_cfg is not None:
+                xyz = np.asarray(raw_xyz_cfg[:3], dtype=np.float64)
+                rpy = raw_rpy_cfg or [0.0, 0.0, 0.0]
+                mat_4x4 = make_transform_4x4(euler_rpy_to_matrix(rpy[0], rpy[1], rpy[2]), xyz)
+            elif is_top_match and cal_cfg.nominal_hand_eye_matrix_4x4 is not None:
+                mat_4x4 = np.asarray(cal_cfg.nominal_hand_eye_matrix_4x4, dtype=np.float64).reshape(4, 4)
+            elif is_top_match and cal_cfg.nominal_hand_eye_xyz_m is not None:
+                xyz = np.asarray(cal_cfg.nominal_hand_eye_xyz_m[:3], dtype=np.float64)
+                rpy = cal_cfg.nominal_hand_eye_rpy_rad or [0.0, 0.0, 0.0]
+                mat_4x4 = make_transform_4x4(euler_rpy_to_matrix(rpy[0], rpy[1], rpy[2]), xyz)
+            elif depth_src is not None and depth_src.is_simulation:
+                pkt = depth_src.read_rgbd(timeout_s=0.5)
                 if pkt is not None:
                     raw_mat = pkt.meta.get("t_ee_cam_4x4") if mode == "eye_in_hand" else pkt.meta.get("t_base_cam_4x4")
                     if raw_mat is not None:
                         mat_4x4 = np.asarray(raw_mat, dtype=np.float64).reshape(4, 4)
                     if pkt.intrinsics_k is not None:
                         intr_k = [[round(float(v), 4) for v in row] for row in pkt.intrinsics_k]
+                elif hasattr(depth_src, "hand_eye_matrix"):
+                    mat_4x4 = np.asarray(depth_src.hand_eye_matrix(), dtype=np.float64).reshape(4, 4)
+            elif src is not None and src.is_simulation:
+                pkt_rgb = src.read_rgb(timeout_s=0.5)
+                if pkt_rgb is not None:
+                    raw_mat = pkt_rgb.meta.get("t_ee_cam_4x4") if mode == "eye_in_hand" else pkt_rgb.meta.get("t_base_cam_4x4")
+                    if raw_mat is not None:
+                        mat_4x4 = np.asarray(raw_mat, dtype=np.float64).reshape(4, 4)
+                    if pkt_rgb.intrinsics_k is not None:
+                        intr_k = [[round(float(v), 4) for v in row] for row in pkt_rgb.intrinsics_k]
                 elif hasattr(src, "hand_eye_matrix"):
                     mat_4x4 = np.asarray(src.hand_eye_matrix(), dtype=np.float64).reshape(4, 4)
 
-        if mat_4x4 is None:
-            return False
+            if mat_4x4 is None:
+                continue
 
-        trans = [round(float(v), 6) for v in mat_4x4[:3, 3]]
-        rr, rp, ry = matrix_to_euler_rpy(mat_4x4[:3, :3])
-        rpy_list = [round(rr, 6), round(rp, 6), round(ry, 6)]
-        mat_list = [[round(float(v), 6) for v in row] for row in mat_4x4]
-        ver = f"nominal-cad-{mode}"
-        cam_id = self._config.grasp.rgbd.camera_peripheral_id or "camera"
-        self._world.set_calibration(
-            version=ver,
-            valid=True,
-            translation_m=trans,
-            rotation_rpy_rad=rpy_list,
-            hand_eye_mode=mode,
-            hand_eye_matrix_4x4=mat_list,
-            calibration_source="nominal_cad",
-            intrinsics_k=intr_k,
-            camera_id=cam_id,
-        )
-        cal_cfg.camera_to_base_version = ver
-        cal_cfg.translation_m = trans
-        cal_cfg.rotation_rpy_rad = rpy_list
-        cal_cfg.hand_eye_matrix_4x4 = mat_list
-        cal_cfg.valid = True
-        cal_cfg.hand_eye_mode = mode
-        logger.warning(
-            "Activated NOMINAL CAD/SIM hand-eye extrinsics '%s' (mode=%s, camera=%s) — NOT ChArUco calibrated.",
-            ver,
-            mode,
-            cam_id,
-        )
-        return True
+            if intr_k is None and src is not None:
+                intr_obj = src.get_intrinsics()
+                if intr_obj is not None:
+                    intr_k = [[round(float(v), 4) for v in row] for row in intr_obj.to_matrix_3x3()]
+
+            trans = [round(float(v), 6) for v in mat_4x4[:3, 3]]
+            rr, rp, ry = matrix_to_euler_rpy(mat_4x4[:3, :3])
+            rpy_list = [round(rr, 6), round(rp, 6), round(ry, 6)]
+            mat_list = [[round(float(v), 6) for v in row] for row in mat_4x4]
+            ver = f"nominal-cad-{cid}-{mode}"
+            set_primary = not has_primary
+            self._world.set_calibration(
+                version=ver,
+                valid=True,
+                translation_m=trans,
+                rotation_rpy_rad=rpy_list,
+                hand_eye_mode=mode,
+                hand_eye_matrix_4x4=mat_list,
+                calibration_source="nominal_cad",
+                intrinsics_k=intr_k,
+                camera_id=cid,
+                set_as_primary=set_primary,
+            )
+            if set_primary:
+                cal_cfg.camera_to_base_version = ver
+                cal_cfg.translation_m = trans
+                cal_cfg.rotation_rpy_rad = rpy_list
+                cal_cfg.hand_eye_matrix_4x4 = mat_list
+                cal_cfg.valid = True
+                cal_cfg.hand_eye_mode = mode
+                has_primary = True
+            any_applied = True
+            logger.warning(
+                "Activated NOMINAL CAD/SIM hand-eye extrinsics '%s' (mode=%s, camera=%s) — NOT ChArUco calibrated.",
+                ver,
+                mode,
+                cid,
+            )
+        return any_applied
 
     def _supports_joint_zero_calibration(self) -> bool:
         """Return True iff the active RobotAdapter exposes a usable stateless FK model."""
@@ -567,6 +921,8 @@ class CalibrationService:
         bundle: CalibrationBundle,
         *,
         preserve_explicit_tcp: bool = False,
+        camera_id_override: str | None = None,
+        set_as_primary: bool = True,
     ) -> None:
         trans = [0.0, 0.0, 0.0]
         rpy = [0.0, 0.0, 0.0]
@@ -574,7 +930,6 @@ class CalibrationService:
         intr_k: list[list[float]] | None = None
         dof = int(self._config.hardware.arm_limits.dof)
         joint_offsets = [0.0] * dof
-        # Store full 6-DoF SE(3) hand-eye transform for BOTH eye_to_hand (T_base_cam) AND eye_in_hand (T_ee_cam)
         if bundle.hand_eye is not None:
             trans = list(bundle.hand_eye.translation_m)
             rpy = list(bundle.hand_eye.rotation_rpy_rad)
@@ -594,9 +949,9 @@ class CalibrationService:
             applied_tcp = self._robot.get_tcp_offset()
 
         cam_id = (
-            self._camera.config.depth_camera_id
-            if bundle.hand_eye_mode == HandEyeMode.EYE_IN_HAND
-            else self._config.grasp.rgbd.camera_peripheral_id
+            (camera_id_override or "").strip()
+            or (bundle.camera_id or "").strip()
+            or self._resolve_camera_id(hand_eye_mode=bundle.hand_eye_mode)
         )
         self._world.set_calibration(
             version=bundle.calibration_version,
@@ -610,15 +965,17 @@ class CalibrationService:
             joint_zero_offsets_rad=applied_offsets,
             tcp_offset_xyz_rpy=applied_tcp,
             camera_id=cam_id or None,
+            set_as_primary=set_as_primary,
         )
-        self._config.calibration.camera_to_base_version = bundle.calibration_version
-        self._config.calibration.translation_m = trans
-        self._config.calibration.rotation_rpy_rad = rpy
-        self._config.calibration.hand_eye_matrix_4x4 = mat_4x4
-        self._config.calibration.joint_zero_offsets_rad = list(applied_offsets)
-        self._config.calibration.tcp_offset_xyz_rpy = list(applied_tcp)
-        self._config.calibration.valid = bundle.is_calibrated
-        self._config.calibration.hand_eye_mode = bundle.hand_eye_mode.value
+        if set_as_primary:
+            self._config.calibration.camera_to_base_version = bundle.calibration_version
+            self._config.calibration.translation_m = trans
+            self._config.calibration.rotation_rpy_rad = rpy
+            self._config.calibration.hand_eye_matrix_4x4 = mat_4x4
+            self._config.calibration.joint_zero_offsets_rad = list(applied_offsets)
+            self._config.calibration.tcp_offset_xyz_rpy = list(applied_tcp)
+            self._config.calibration.valid = bundle.is_calibrated
+            self._config.calibration.hand_eye_mode = bundle.hand_eye_mode.value
 
     def close(self) -> None:
         self._capture_cancel_event.set()
@@ -626,18 +983,56 @@ class CalibrationService:
 
     # --- Status & Inspection ---
 
-    def status_summary(self) -> dict[str, Any]:
+    def status_summary(self, *, camera_id: str | None = None) -> dict[str, Any]:
         with self._lock:
-            active = self._active_bundle
+            active_bundles = dict(self._active_bundles)
             cur_sess = self._current_session
             capturing = self._capture_task is not None and not self._capture_task.done()
+            selected_cid = self._resolve_camera_id(camera_id)
+            if camera_id and camera_id.strip():
+                self._selected_camera_id = selected_cid
+            has_multi_cams = self._cameras is not None and len(self._cameras.list_camera_ids()) > 1
+            if selected_cid in active_bundles:
+                active = active_bundles[selected_cid]
+            elif has_multi_cams:
+                active = None
+            else:
+                active = self._active_bundle
 
         cam_cfg = self._camera.config
         stage_mode = cur_sess.camera_mode if cur_sess else cam_cfg.camera_mode
-        factory_intr = self._get_live_factory_intrinsics()
+        factory_intr = self._get_live_factory_intrinsics(selected_cid)
+
+        cameras_list: list[dict[str, Any]] = []
+        if self._cameras is not None:
+            for src in self._cameras.list_sources():
+                cal = self._world.get_calibration(camera_id=src.camera_id, mount_mode=src.mount_mode)
+                b = active_bundles.get(src.camera_id)
+                cameras_list.append(
+                    {
+                        "camera_id": src.camera_id,
+                        "label": src.descriptor.label,
+                        "mount_mode": src.mount_mode,
+                        "mount_role": src.descriptor.mount_role,
+                        "modality": src.modality,
+                        "driver": src.driver_name,
+                        "has_depth": src.has_depth,
+                        "online": src.is_online(),
+                        "calibration_valid": bool(cal.valid and cal.hand_eye_mode in ("", src.mount_mode)),
+                        "calibration_version": cal.version if cal.valid else "",
+                        "calibration_source": cal.calibration_source if cal.valid else "",
+                        "hand_eye_mode": cal.hand_eye_mode or src.mount_mode,
+                        "has_charuco_bundle": bool(b and b.is_calibrated),
+                    }
+                )
 
         return {
             "is_calibrated": bool(active and active.is_calibrated),
+            "selected_camera_id": selected_cid,
+            "cameras": cameras_list,
+            "active_bundles_by_camera": {
+                cid: b.model_dump() for cid, b in active_bundles.items()
+            },
             "camera_mode": cam_cfg.camera_mode.value,
             "board_type": "charuco",
             "has_factory_intrinsics": factory_intr is not None,
@@ -680,6 +1075,7 @@ class CalibrationService:
             "sessions": [
                 {
                     "session_id": s.session_id,
+                    "camera_id": s.camera_id,
                     "name": s.name,
                     "created_at": s.created_at,
                     "samples_count": len(s.samples),
@@ -707,10 +1103,12 @@ class CalibrationService:
 
     def _ensure_session_bundle(self, session: CalibrationSession) -> CalibrationBundle:
         if session.bundle is None:
-            ver = f"calib-{time.strftime('%Y%m%d-%H%M%S')}-{session.session_id[-4:]}"
+            cam_tag = (session.camera_id or "camera").strip()
+            ver = f"calib-{cam_tag}-{time.strftime('%Y%m%d-%H%M%S')}-{session.session_id[-4:]}"
             session.bundle = CalibrationBundle(
                 calibration_version=ver,
                 session_id=session.session_id,
+                camera_id=cam_tag,
                 camera_mode=session.camera_mode,
                 source_type=session.source_type,
                 is_simulation=self._robot.is_simulation or session.source_type in SIMULATION_SOURCE_TYPES,
@@ -750,11 +1148,15 @@ class CalibrationService:
         if req.camera_mode is not None:
             cam_updates["camera_mode"] = req.camera_mode
         cam_cfg = self.update_camera_config(cam_updates)
+        target_camera_id = self._resolve_camera_id(req.camera_id, hand_eye_mode=req.hand_eye_mode)
+        with self._lock:
+            self._selected_camera_id = target_camera_id
         self._camera.set_hand_eye_mode(req.hand_eye_mode)
 
         mode_cn = "单目" if cam_cfg.camera_mode == CameraMode.MONOCULAR else "双目"
         session = CalibrationSession(
-            name=req.session_name or f"自动采集 ({mode_cn} · {req.num_samples}张 · {req.hand_eye_mode.value})",
+            name=req.session_name or f"自动采集 ({target_camera_id} · {mode_cn} · {req.num_samples}张 · {req.hand_eye_mode.value})",
+            camera_id=target_camera_id,
             camera_mode=cam_cfg.camera_mode,
             board_type="charuco",
             squares_x=req.squares_x,
@@ -810,6 +1212,199 @@ class CalibrationService:
         with self._lock:
             return self._current_session.model_copy(deep=True) if self._current_session else None
 
+    async def eye_to_hand_board_action(
+        self,
+        *,
+        action: str,
+        camera_id: str | None = None,
+        board_orientation: EyeToHandBoardOrientation = EyeToHandBoardOrientation.FACE_LEFT,
+        board_center_x_m: float = 0.34,
+        board_center_y_m: float = 0.0,
+        speed_scale: float = 0.35,
+        confirm_holding_board: bool = False,
+    ) -> dict[str, Any]:
+        """Guided Eye-to-Hand physical ChArUco board workflow (all arm & gripper motions strictly guarded).
+
+        Steps:
+          1. `prepare_load`: Move to safe `home` load pose and open gripper (`0.88`).
+          2. `clamp_board`: Close gripper (`0.0`) with default safe torque (`max_torque_nm=None`),
+             then pause so the operator verifies no slip and steps clear before any wrist rotation.
+          3. `preview_face_up`: Rotate wrist (`roll = +90° / -90° / 0°`) at overhead center preview pose
+             and run 1 live ChArUco detection check on the target global camera.
+          4. `release_board`: Requires `confirm_holding_board=True`; returns to `home` and opens gripper (`0.88`).
+        """
+        act = str(action or "").strip().lower()
+        if act not in {"prepare_load", "clamp_board", "preview_face_up", "release_board"}:
+            raise ValueError(
+                f"不支持的眼在手外标定板操作 '{action}'，允许值: prepare_load / clamp_board / preview_face_up / release_board"
+            )
+        with self._lock:
+            capturing = self._capture_task is not None and not self._capture_task.done()
+        if capturing:
+            raise RuntimeError("当前正在执行自动标定采集，请先中止或等待完成后再操作标定板。")
+        if act == "release_board" and not confirm_holding_board:
+            raise ValueError("松开夹爪前请先用手托稳标定板并确认已托稳（confirm_holding_board=true），防止标定板坠落损坏。")
+
+        clamped_speed = max(0.15, min(0.6, float(speed_scale)))
+
+        async def _guarded_home() -> None:
+            cmd = MotionCommand(command_type=MotionCommandType.HOME, speed_scale=clamped_speed)
+            verdict, res = await asyncio.to_thread(
+                self._safety.execute_guarded_motion,
+                cmd,
+                lambda spd: self._robot.home(speed_scale=spd),
+            )
+            if not verdict.allowed:
+                raise RuntimeError(f"安全门禁拒绝回装板位: {verdict.reason}")
+            if res is None or not res.ok:
+                raise RuntimeError(f"回到装板位失败: {res.message if res else 'unknown'}")
+            settling = await asyncio.to_thread(self._safety.wait_until_settled, time.monotonic())
+            if not settling.settled:
+                raise RuntimeError(f"回位停稳确认失败: {settling.reason}")
+
+        async def _guarded_gripper(open_ratio: float) -> None:
+            cmd = MotionCommand(
+                command_type=MotionCommandType.SET_GRIPPER,
+                gripper_open_ratio=open_ratio,
+                gripper_max_torque_nm=None,  # Default safe normal torque
+                speed_scale=clamped_speed,
+            )
+            verdict, res = await asyncio.to_thread(
+                self._safety.execute_guarded_motion,
+                cmd,
+                lambda _spd: self._robot.set_gripper(open_ratio, max_torque_nm=None),
+            )
+            if not verdict.allowed:
+                raise RuntimeError(f"安全门禁拒绝夹爪动作: {verdict.reason}")
+            if res is None or not res.ok:
+                raise RuntimeError(f"夹爪控制失败: {res.message if res else 'unknown'}")
+            settling = await asyncio.to_thread(self._safety.wait_until_settled, time.monotonic())
+            if not settling.settled:
+                raise RuntimeError(f"夹爪动作停稳确认失败: {settling.reason}")
+
+        target_cam = self._resolve_camera_id(camera_id, hand_eye_mode=HandEyeMode.EYE_TO_HAND)
+
+        if act == "prepare_load":
+            await _guarded_home()
+            await _guarded_gripper(0.88)
+            grip = await asyncio.to_thread(self._robot.read_gripper_feedback)
+            return {
+                "ok": True,
+                "action": act,
+                "stage": "ready_to_insert",
+                "camera_id": target_cam,
+                "board_orientation": board_orientation.value,
+                "gripper_open_ratio": round(float(grip.open_ratio), 3),
+                "message": (
+                    "机械臂已回到装板位并张开夹爪。请将硬质 ChArUco 标定板白边竖直放入两指之间"
+                    "（图案朝机械臂左侧或右侧，避免夹住 ArUco 黑白图案），扶稳后点击「2. 夹紧标定板」。"
+                ),
+            }
+
+        if act == "clamp_board":
+            await _guarded_gripper(0.0)
+            grip = await asyncio.to_thread(self._robot.read_gripper_feedback)
+            return {
+                "ok": True,
+                "action": act,
+                "stage": "clamped_let_go",
+                "camera_id": target_cam,
+                "board_orientation": board_orientation.value,
+                "gripper_open_ratio": round(float(grip.open_ratio), 3),
+                "gripper_torque_nm": grip.torque_nm,
+                "gripper_max_torque_nm": grip.max_torque_nm,
+                "is_holding_detected": bool(grip.is_holding_detected),
+                "message": (
+                    "夹爪已按默认安全力矩夹紧标定板！请轻拉确认标定板牢固不打滑后，【立即松手并撤离工作区】，"
+                    "再点击「3. 已松手 · 转腕朝上预览」。"
+                ),
+            }
+
+        if act == "preview_face_up":
+            pose = build_eye_to_hand_preview_pose(
+                self._config,
+                board_orientation=board_orientation,
+                board_center_x_m=board_center_x_m,
+                board_center_y_m=board_center_y_m,
+            )
+            cmd = MotionCommand(
+                command_type=MotionCommandType.MOVE_POSE,
+                target_pose=pose,
+                speed_scale=clamped_speed,
+            )
+            verdict, res = await asyncio.to_thread(
+                self._safety.execute_guarded_motion,
+                cmd,
+                lambda spd, p=pose: self._robot.move_pose(
+                    p, speed_scale=spd, require_orientation=True
+                ),
+            )
+            if not verdict.allowed:
+                raise RuntimeError(f"安全门禁拒绝转腕预览动作: {verdict.reason}")
+            if res is None or not res.ok:
+                raise RuntimeError(f"转腕朝上预览位姿失败: {res.message if res else 'unknown'}")
+            settling = await asyncio.to_thread(self._safety.wait_until_settled, time.monotonic())
+            if not settling.settled:
+                raise RuntimeError(f"预览位停稳确认失败: {settling.reason}")
+
+            await asyncio.sleep(0.15)
+            cfg = self._camera.config
+            left_img, _right_img, meta = await asyncio.to_thread(
+                self._capture_frames_for_camera,
+                target_cam,
+                hand_eye_mode=HandEyeMode.EYE_TO_HAND,
+            )
+            det = await asyncio.to_thread(
+                detect_charuco_board,
+                left_img,
+                squares_x=cfg.squares_x,
+                squares_y=cfg.squares_y,
+                square_size_m=cfg.square_size_m,
+                marker_size_m=cfg.marker_size_m,
+                aruco_dict=cfg.aruco_dict,
+                min_corners=cfg.min_charuco_corners,
+            )
+            roll_deg = round(math.degrees(pose.roll), 1)
+            if det.valid:
+                msg = (
+                    f"机械臂已转腕至上方预览位（roll={roll_deg:+.0f}°），全局相机「{target_cam}」成功检出 "
+                    f"{det.corners_count} 个 ChArUco 角点（{det.markers_count} 个标记，OK），可直接开始自动多角度采集！"
+                )
+            else:
+                msg = (
+                    f"机械臂已转腕至上方预览位（roll={roll_deg:+.0f}°），当前仅检出 {det.corners_count} 个角点"
+                    f"（{det.markers_count} 个标记）。若标定板背面朝上，请切换「图案朝左 / 朝右」后重新点击预览，"
+                    "或微调采样中心 X/Y 与反光照明。"
+                )
+            return {
+                "ok": True,
+                "action": act,
+                "stage": "preview_ready",
+                "camera_id": target_cam,
+                "board_orientation": board_orientation.value,
+                "roll_deg": roll_deg,
+                "preview_pose": pose.model_dump(),
+                "detected_valid": bool(det.valid),
+                "corners_count": int(det.corners_count),
+                "markers_count": int(det.markers_count),
+                "camera_live": bool(meta.get("live", False)),
+                "message": msg,
+            }
+
+        # release_board (confirm_holding_board already verified True)
+        await _guarded_home()
+        await _guarded_gripper(0.88)
+        grip = await asyncio.to_thread(self._robot.read_gripper_feedback)
+        return {
+            "ok": True,
+            "action": act,
+            "stage": "released",
+            "camera_id": target_cam,
+            "board_orientation": board_orientation.value,
+            "gripper_open_ratio": round(float(grip.open_ratio), 3),
+            "message": "机械臂已回到取板位并松开夹爪，请安全取下 ChArUco 标定板。",
+        }
+
     async def _run_auto_capture(
         self, session: CalibrationSession, req: CalibrationCaptureRequest
     ) -> CalibrationSession:
@@ -819,10 +1414,12 @@ class CalibrationService:
             hand_eye_mode=req.hand_eye_mode,
             board_center_x_m=req.board_center_x_m,
             board_center_y_m=req.board_center_y_m,
+            board_orientation=req.board_orientation,
         )
         sdir = self._storage.session_dir(session.session_id)
         is_mono = session.camera_mode == CameraMode.MONOCULAR
         skipped_ik = 0
+        require_ori = req.hand_eye_mode == HandEyeMode.EYE_TO_HAND
 
         try:
             for idx, pose in enumerate(poses):
@@ -848,7 +1445,10 @@ class CalibrationService:
                     self._safety.execute_guarded_motion,
                     cmd,
                     lambda spd, p=pose: self._robot.move_pose(
-                        p, speed_scale=spd, cancel_event=self._capture_cancel_event
+                        p,
+                        speed_scale=spd,
+                        cancel_event=self._capture_cancel_event,
+                        require_orientation=require_ori,
                     ),
                 )
                 if not verdict.allowed or motion_res is None or not motion_res.ok:
@@ -953,15 +1553,20 @@ class CalibrationService:
             )
 
             skip_note = f"（已自动跳过 {skipped_ik} 个超可达角姿态）" if skipped_ik > 0 else ""
+            grip_note = (
+                " 夹爪仍保持夹紧标定板未松开，请先用手托稳标定板，再点击「取出标定板」松爪。"
+                if req.hand_eye_mode == HandEyeMode.EYE_TO_HAND
+                else ""
+            )
             if is_mono:
                 valid_cnt = sum(1 for s in session.samples if s.left_corners_found)
                 session.message = (
-                    f"自动采集完成：共 {len(session.samples)} 帧，其中有效 ChArUco 帧 {valid_cnt} 帧。{skip_note}"
+                    f"自动采集完成：共 {len(session.samples)} 帧，其中有效 ChArUco 帧 {valid_cnt} 帧。{skip_note}{grip_note}"
                 )
             else:
                 valid_cnt = sum(1 for s in session.samples if s.left_corners_found and s.right_corners_found)
                 session.message = (
-                    f"自动采集完成：共 {len(session.samples)} 组，其中双目 ChArUco 有效 {valid_cnt} 组。{skip_note}"
+                    f"自动采集完成：共 {len(session.samples)} 组，其中双目 ChArUco 有效 {valid_cnt} 组。{skip_note}{grip_note}"
                 )
             session.status = "ready"
             session.progress = 1.0
@@ -988,6 +1593,7 @@ class CalibrationService:
         self,
         *,
         session_id: str | None = None,
+        camera_id: str | None = None,
         squares_x: int = 7,
         squares_y: int = 5,
         square_size_m: float = 0.030,
@@ -1011,6 +1617,9 @@ class CalibrationService:
         if camera_mode is not None:
             cam_updates["camera_mode"] = camera_mode
         cam_cfg = self.update_camera_config(cam_updates)
+        target_camera_id = self._resolve_camera_id(camera_id, hand_eye_mode=hand_eye_mode)
+        with self._lock:
+            self._selected_camera_id = target_camera_id
         self._camera.set_hand_eye_mode(hand_eye_mode)
 
         session: CalibrationSession | None = None
@@ -1021,6 +1630,7 @@ class CalibrationService:
                 existing = self._current_session
             if (
                 existing is not None
+                and (not existing.camera_id or existing.camera_id == target_camera_id)
                 and existing.camera_mode == cam_cfg.camera_mode
                 and existing.squares_x == squares_x
                 and existing.squares_y == squares_y
@@ -1033,7 +1643,8 @@ class CalibrationService:
         if session is None:
             mode_cn = "单目" if cam_cfg.camera_mode == CameraMode.MONOCULAR else "双目"
             session = CalibrationSession(
-                name=f"手动采集 ({mode_cn} · {hand_eye_mode.value})",
+                name=f"手动采集 ({target_camera_id} · {mode_cn} · {hand_eye_mode.value})",
+                camera_id=target_camera_id,
                 camera_mode=cam_cfg.camera_mode,
                 board_type="charuco",
                 squares_x=squares_x,
@@ -1086,7 +1697,9 @@ class CalibrationService:
         settled_ms: float,
     ) -> CapturedSampleRecord:
         arm = self._robot.read_arm_state()
-        left, right, _ = self._camera.capture_frames()
+        left, right, _ = self._capture_frames_for_camera(
+            session.camera_id or None, hand_eye_mode=session.hand_eye_mode
+        )
         is_mono = session.camera_mode == CameraMode.MONOCULAR or right is None
 
         board = create_charuco_board(
@@ -1263,14 +1876,19 @@ class CalibrationService:
         bundle = self._ensure_session_bundle(session)
 
         used_factory = False
+        factory_intr_candidate = (
+            self._get_live_factory_intrinsics(session.camera_id or None)
+            if use_factory_intrinsics
+            else None
+        )
         if bundle.mono_left is None or (
             use_factory_intrinsics
-            and session.source_type in DEPTH_SOURCE_TYPES
+            and (session.source_type in DEPTH_SOURCE_TYPES or factory_intr_candidate is not None)
             and bundle.mono_left.camera_role == "factory_rgbd"
         ):
             factory_intr = (
-                self._get_live_factory_intrinsics()
-                if (use_factory_intrinsics and session.source_type in DEPTH_SOURCE_TYPES)
+                factory_intr_candidate
+                if (session.source_type in DEPTH_SOURCE_TYPES or factory_intr_candidate is not None)
                 else None
             )
             if factory_intr is not None:
@@ -1328,8 +1946,12 @@ class CalibrationService:
         sdir = self._storage.session_dir(session.session_id)
         bundle = self._ensure_session_bundle(session)
 
-        # Capture a fresh live frame for optional live 3D ChArUco projection check
-        left_live, _, meta = await asyncio.to_thread(self._camera.capture_frames)
+        # Capture a fresh live frame from the session's target camera for live 3D ChArUco check
+        left_live, _, meta = await asyncio.to_thread(
+            self._capture_frames_for_camera,
+            session.camera_id or None,
+            hand_eye_mode=session.hand_eye_mode,
+        )
         arm = self._robot.read_arm_state()
         live_ee = {
             "x": arm.ee_pose.x,
@@ -1356,10 +1978,11 @@ class CalibrationService:
         self,
         session_id: str | None = None,
         *,
+        camera_id: str | None = None,
         version_override: str | None = None,
         notes: str = "",
     ) -> dict[str, Any]:
-        """Persist calibrated data to disk and activate it in WorldStateStore immediately."""
+        """Persist calibrated data per-camera to disk and activate it in WorldStateStore immediately."""
         session = self.get_session(session_id)
         bundle = self._ensure_session_bundle(session)
 
@@ -1378,6 +2001,15 @@ class CalibrationService:
         if bundle.verification is None:
             await self.run_verification(session.session_id)
 
+        target_cid = (
+            (camera_id or "").strip()
+            or (session.camera_id or "").strip()
+            or (bundle.camera_id or "").strip()
+            or self._resolve_camera_id(hand_eye_mode=bundle.hand_eye_mode)
+        )
+        bundle.camera_id = target_cid
+        session.camera_id = target_cid
+
         if version_override and version_override.strip():
             bundle.calibration_version = version_override.strip()
         bundle.notes = notes
@@ -1390,11 +2022,14 @@ class CalibrationService:
 
         with self._lock:
             self._active_bundle = bundle
-        self._apply_bundle_to_world(bundle)
+            self._active_bundles[target_cid] = bundle
+            self._selected_camera_id = target_cid
+        self._apply_bundle_to_world(bundle, camera_id_override=target_cid, set_as_primary=True)
 
         await self._event_bus.publish(
             "calibration.activated",
             {
+                "camera_id": target_cid,
                 "calibration_version": bundle.calibration_version,
                 "camera_mode": bundle.camera_mode.value,
                 "hand_eye_mode": bundle.hand_eye_mode.value,
@@ -1405,23 +2040,159 @@ class CalibrationService:
         )
         return {
             "ok": True,
+            "camera_id": target_cid,
             "saved_path": str(saved_path),
             "bundle": bundle.model_dump(),
         }
 
-    async def activate_history_version(self, version: str) -> dict[str, Any]:
+    async def clear_camera_calibration(self, camera_id: str) -> dict[str, Any]:
+        """Remove active calibration for a single camera without disturbing other calibrated cameras."""
+        cid = (camera_id or "").strip()
+        if not cid:
+            raise ValueError("camera_id is required.")
+        removed = self._storage.delete_active_bundle(cid)
+        with self._lock:
+            self._active_bundles.pop(cid, None)
+            if self._active_bundle is not None and (self._active_bundle.camera_id or "camera") == cid:
+                remaining = sorted(self._active_bundles.values(), key=lambda b: b.updated_at)
+                self._active_bundle = remaining[-1] if remaining else None
+        self._world.clear_camera_calibration(cid)
+        await self._event_bus.publish(
+            "calibration.cleared",
+            {"camera_id": cid},
+            source="calibration_service",
+            priority=75,
+        )
+        return {"ok": True, "camera_id": cid, "removed": removed}
+
+    async def verify_cross_camera_consistency(
+        self,
+        camera_a_id: str,
+        camera_b_id: str,
+        *,
+        max_translation_diff_mm: float = 8.0,
+        max_rotation_diff_deg: float = 3.5,
+    ) -> dict[str, Any]:
+        """Verify two independently calibrated cameras agree on a shared ChArUco board in `base_link`."""
+        cal_a = self._world.get_calibration(camera_id=camera_a_id)
+        cal_b = self._world.get_calibration(camera_id=camera_b_id)
+        if not cal_a.valid:
+            raise ValueError(f"相机 '{camera_a_id}' 尚未完成有效标定。")
+        if not cal_b.valid:
+            raise ValueError(f"相机 '{camera_b_id}' 尚未完成有效标定。")
+
+        arm = await asyncio.to_thread(self._robot.read_arm_state)
+        cfg = self._camera.config
+        board = create_charuco_board(
+            cfg.squares_x, cfg.squares_y, cfg.square_size_m, cfg.marker_size_m, cfg.aruco_dict
+        )
+        detector = create_charuco_detector(board)
+
+        def _estimate_board_in_base(cid: str, cal: Any) -> tuple[np.ndarray, int]:
+            img, _, meta = self._capture_frames_for_camera(
+                cid,
+                hand_eye_mode=(
+                    HandEyeMode(cal.hand_eye_mode)
+                    if cal.hand_eye_mode in ("eye_in_hand", "eye_to_hand")
+                    else None
+                ),
+            )
+            if not meta.get("live"):
+                raise RuntimeError(f"相机 '{cid}' 未获取到有效实时画面：{meta.get('error', '')}")
+            det = detect_charuco_board(
+                img,
+                squares_x=cfg.squares_x,
+                squares_y=cfg.squares_y,
+                square_size_m=cfg.square_size_m,
+                marker_size_m=cfg.marker_size_m,
+                aruco_dict=cfg.aruco_dict,
+                min_corners=cfg.min_charuco_corners,
+                board=board,
+                detector=detector,
+            )
+            if not det.valid or det.charuco_corners is None or det.charuco_ids is None:
+                raise RuntimeError(f"相机 '{cid}' 当前画面未检出足够 ChArUco 角点（{det.corners_count}）。")
+            k_mat: np.ndarray | None = None
+            dist = np.zeros(5, dtype=np.float64)
+            if cal.intrinsics_k is not None:
+                k_mat = np.asarray(cal.intrinsics_k, dtype=np.float64).reshape(3, 3)
+            elif self._cameras is not None and self._cameras.get(cid) is not None:
+                intr = self._cameras.get(cid).get_intrinsics()
+                if intr is not None:
+                    k_mat = intr.to_matrix_3x3()
+                    dist = np.asarray(intr.dist_coeffs or [0.0] * 5, dtype=np.float64)
+            if k_mat is None:
+                raise RuntimeError(f"相机 '{cid}' 缺少内参矩阵，无法估计标定板 3D 位姿。")
+            obj_pts, img_pts = board.matchImagePoints(det.charuco_corners, det.charuco_ids)
+            ok_pnp, rvec, tvec = cv2.solvePnP(obj_pts, img_pts, k_mat, dist)
+            if not ok_pnp:
+                raise RuntimeError(f"相机 '{cid}' ChArUco PnP 位姿求解失败。")
+            r_cb, _ = cv2.Rodrigues(rvec)
+            t_cam_board = np.eye(4, dtype=np.float64)
+            t_cam_board[:3, :3] = r_cb
+            t_cam_board[:3, 3] = tvec.reshape(3)
+            t_base_cam = cal.camera_to_base_matrix(ee_pose=arm.ee_pose)
+            return t_base_cam @ t_cam_board, int(det.corners_count)
+
+        t_a, corners_a = await asyncio.to_thread(_estimate_board_in_base, camera_a_id, cal_a)
+        t_b, corners_b = await asyncio.to_thread(_estimate_board_in_base, camera_b_id, cal_b)
+
+        diff_mm = float(np.linalg.norm(t_a[:3, 3] - t_b[:3, 3]) * 1000.0)
+        r_rel = t_a[:3, :3].T @ t_b[:3, :3]
+        cos_ang = max(-1.0, min(1.0, 0.5 * (float(np.trace(r_rel)) - 1.0)))
+        rot_deg = float(math.degrees(math.acos(cos_ang)))
+        passed = diff_mm <= max_translation_diff_mm and rot_deg <= max_rotation_diff_deg
+        return {
+            "ok": True,
+            "passed": passed,
+            "camera_a_id": camera_a_id,
+            "camera_b_id": camera_b_id,
+            "translation_diff_mm": round(diff_mm, 2),
+            "rotation_diff_deg": round(rot_deg, 2),
+            "thresholds": {
+                "max_translation_diff_mm": max_translation_diff_mm,
+                "max_rotation_diff_deg": max_rotation_diff_deg,
+            },
+            "board_pose_a_m": [round(float(v), 4) for v in t_a[:3, 3]],
+            "board_pose_b_m": [round(float(v), 4) for v in t_b[:3, 3]],
+            "corners_a": corners_a,
+            "corners_b": corners_b,
+            "summary": (
+                f"双相机一致性校验{'通过' if passed else '未通过'}："
+                f"平移偏差 {diff_mm:.2f} mm（阈值 {max_translation_diff_mm:.1f} mm），"
+                f"姿态偏差 {rot_deg:.2f}°（阈值 {max_rotation_diff_deg:.1f}°）。"
+            ),
+        }
+
+    async def activate_history_version(
+        self, version: str, *, camera_id: str | None = None
+    ) -> dict[str, Any]:
         bundle = self._storage.load_history_bundle(version)
         if bundle is None:
             raise KeyError(f"Calibration version '{version}' not found in history.")
+        explicit_cid = (camera_id or "").strip()
+        target_cid = ""
+        if explicit_cid and self._cameras is not None:
+            src = self._cameras.get(explicit_cid)
+            if src is not None and src.mount_mode in ("", bundle.hand_eye_mode.value):
+                target_cid = explicit_cid
+        if not target_cid:
+            target_cid = (bundle.camera_id or "").strip() or self._resolve_camera_id(
+                hand_eye_mode=bundle.hand_eye_mode
+            )
+        bundle.camera_id = target_cid
         bundle.is_calibrated = True
         bundle.updated_at = time.time()
         self._storage.save_active_bundle(bundle)
         with self._lock:
             self._active_bundle = bundle
-        self._apply_bundle_to_world(bundle)
+            self._active_bundles[target_cid] = bundle
+            self._selected_camera_id = target_cid
+        self._apply_bundle_to_world(bundle, camera_id_override=target_cid, set_as_primary=True)
         await self._event_bus.publish(
             "calibration.activated",
             {
+                "camera_id": target_cid,
                 "calibration_version": bundle.calibration_version,
                 "camera_mode": bundle.camera_mode.value,
                 "from_history": True,
@@ -1429,4 +2200,4 @@ class CalibrationService:
             source="calibration_service",
             priority=80,
         )
-        return {"ok": True, "bundle": bundle.model_dump()}
+        return {"ok": True, "camera_id": target_cid, "bundle": bundle.model_dump()}

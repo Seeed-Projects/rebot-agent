@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Pencil, Plus, RotateCcw, Save, Trash2, X } from "lucide-react";
-import { api, type DeskZoneConfig, type PerceivedObject, type WorldPayload } from "../api/client";
+import {
+  api,
+  type DeskZoneConfig,
+  type KeepOutZoneConfig,
+  type PerceivedObject,
+  type WorldPayload,
+} from "../api/client";
 
 interface DeskRectZone {
   id: string;
@@ -19,7 +25,9 @@ interface DeskRectZone {
 type DragAction =
   | { kind: "base" }
   | { kind: "zone-move"; zoneId: string; offsetDx: number; offsetDy: number }
-  | { kind: "zone-resize"; zoneId: string; corner: "nw" | "ne" | "sw" | "se" };
+  | { kind: "zone-resize"; zoneId: string; corner: "nw" | "ne" | "sw" | "se" }
+  | { kind: "keepout-move"; zoneId: string; offsetRx: number; offsetRy: number }
+  | { kind: "keepout-resize"; zoneId: string; corner: "nw" | "ne" | "sw" | "se" };
 
 interface PlacedLabel {
   obj: PerceivedObject;
@@ -225,7 +233,9 @@ export const DeskMap: React.FC<Props> = ({ world, onWorkspaceChanged }) => {
   const [deskSurface, setDeskSurface] = useState({ width_m: 1.2, depth_m: 0.75 });
   const [armBase, setArmBase] = useState({ desk_x_m: 0.6, desk_y_m: 0.08 });
   const [zones, setZones] = useState<DeskRectZone[]>([]);
+  const [keepOutZones, setKeepOutZones] = useState<KeepOutZoneConfig[]>([]);
   const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
+  const [selectedKeepOutId, setSelectedKeepOutId] = useState<string | null>(null);
   const [drag, setDrag] = useState<DragAction | null>(null);
 
   // Sync from live backend payload ONLY when not actively editing
@@ -236,6 +246,13 @@ export const DeskMap: React.FC<Props> = ({ world, onWorkspaceChanged }) => {
     setDeskSurface(ds);
     setArmBase(ab);
     setZones(worldZonesToDeskRects(world.snapshot.desk_zones || {}, ab));
+    setKeepOutZones(
+      (world.keep_out_zones || []).map((kz) => ({
+        ...kz,
+        z_min: kz.z_min ?? 0.05,
+        z_max: kz.z_max ?? 0.6,
+      }))
+    );
   }, [world, editing]);
 
   if (!world) {
@@ -370,6 +387,54 @@ export const DeskMap: React.FC<Props> = ({ world, onWorkspaceChanged }) => {
           return { ...z, x1, x2, y1, y2 };
         })
       );
+      return;
+    }
+
+    // Robot base_link coordinates corresponding to pointer (dx, dy)
+    const rxPtr = dy - armBase.desk_y_m;
+    const ryPtr = armBase.desk_x_m - dx;
+
+    if (drag.kind === "keepout-move") {
+      setKeepOutZones((prev) =>
+        prev.map((kz) => {
+          if (kz.zone_id !== drag.zoneId) return kz;
+          const spanX = kz.x_max - kz.x_min;
+          const spanY = kz.y_max - kz.y_min;
+          const nxMin = snap05cm(rxPtr - drag.offsetRx);
+          const nyMin = snap05cm(ryPtr - drag.offsetRy);
+          return {
+            ...kz,
+            x_min: nxMin,
+            x_max: Number((nxMin + spanX).toFixed(4)),
+            y_min: nyMin,
+            y_max: Number((nyMin + spanY).toFixed(4)),
+          };
+        })
+      );
+      return;
+    }
+
+    if (drag.kind === "keepout-resize") {
+      const minSize = 0.06;
+      setKeepOutZones((prev) =>
+        prev.map((kz) => {
+          if (kz.zone_id !== drag.zoneId) return kz;
+          let { x_min, x_max, y_min, y_max } = kz;
+          // Desk left = base_link +Y (y_max); desk right = base_link -Y (y_min)
+          // Desk back = base_link +X (x_max); desk front = base_link -X (x_min)
+          if (drag.corner === "nw" || drag.corner === "sw") {
+            y_max = snap05cm(Math.max(y_min + minSize, ryPtr));
+          } else {
+            y_min = snap05cm(Math.min(y_max - minSize, ryPtr));
+          }
+          if (drag.corner === "nw" || drag.corner === "ne") {
+            x_max = snap05cm(Math.max(x_min + minSize, rxPtr));
+          } else {
+            x_min = snap05cm(Math.min(x_max - minSize, rxPtr));
+          }
+          return { ...kz, x_min, x_max, y_min, y_max };
+        })
+      );
     }
   };
 
@@ -389,11 +454,46 @@ export const DeskMap: React.FC<Props> = ({ world, onWorkspaceChanged }) => {
     setEditing(false);
     setDrag(null);
     setNotice(null);
+    setSelectedKeepOutId(null);
     const ds = world.desk_surface || { width_m: 1.2, depth_m: 0.75 };
     const ab = world.arm_base || { desk_x_m: ds.width_m / 2, desk_y_m: 0.08 };
     setDeskSurface(ds);
     setArmBase(ab);
     setZones(worldZonesToDeskRects(world.snapshot.desk_zones || {}, ab));
+    setKeepOutZones(
+      (world.keep_out_zones || []).map((kz) => ({
+        ...kz,
+        z_min: kz.z_min ?? 0.05,
+        z_max: kz.z_max ?? 0.6,
+      }))
+    );
+  };
+
+  const handleAddKeepOut = () => {
+    let idx = 1;
+    let zid = "custom_keep_out";
+    while (keepOutZones.some((kz) => kz.zone_id === zid)) {
+      idx += 1;
+      zid = `custom_keep_out_${idx}`;
+    }
+    const newKz: KeepOutZoneConfig = {
+      zone_id: zid,
+      label: idx > 1 ? `避障禁区 ${idx}` : "避障禁区",
+      x_min: 0.45,
+      x_max: 0.65,
+      y_min: -0.2,
+      y_max: 0.2,
+      z_min: 0.05,
+      z_max: 0.6,
+    };
+    setKeepOutZones((prev) => [...prev, newKz]);
+    setSelectedZoneId(null);
+    setSelectedKeepOutId(zid);
+  };
+
+  const handleDeleteKeepOut = (zoneId: string) => {
+    setKeepOutZones((prev) => prev.filter((kz) => kz.zone_id !== zoneId));
+    if (selectedKeepOutId === zoneId) setSelectedKeepOutId(null);
   };
 
   const handleAddZone = (preset: (typeof ZONE_PRESETS)[number]) => {
@@ -440,10 +540,12 @@ export const DeskMap: React.FC<Props> = ({ world, onWorkspaceChanged }) => {
       await api.updateWorkspace({
         desk_surface: { width_m: deskW, depth_m: deskD },
         arm_base: clampedBase,
+        keep_out_zones: keepOutZones,
         desk_zones: deskZonesPayload,
       });
       setEditing(false);
-      setNotice({ kind: "ok", text: "桌面尺寸、基座位置与功能分区已保存并实时生效！" });
+      setSelectedKeepOutId(null);
+      setNotice({ kind: "ok", text: "桌面尺寸、基座位置、避障禁区与功能分区已保存并实时生效！" });
       onWorkspaceChanged?.();
     } catch (err) {
       setNotice({ kind: "err", text: `保存失败：${String(err)}` });
@@ -459,7 +561,8 @@ export const DeskMap: React.FC<Props> = ({ world, onWorkspaceChanged }) => {
       await api.resetWorkspace();
       setEditing(false);
       setSelectedZoneId(null);
-      setNotice({ kind: "ok", text: "已恢复默认桌面尺寸、基座与分区布局。" });
+      setSelectedKeepOutId(null);
+      setNotice({ kind: "ok", text: "已恢复默认桌面尺寸、基座、禁区与分区布局。" });
       onWorkspaceChanged?.();
     } catch (err) {
       setNotice({ kind: "err", text: `恢复默认失败：${String(err)}` });
@@ -469,6 +572,7 @@ export const DeskMap: React.FC<Props> = ({ world, onWorkspaceChanged }) => {
   };
 
   const selectedZone = zones.find((z) => z.id === selectedZoneId) || null;
+  const selectedKeepOut = keepOutZones.find((kz) => kz.zone_id === selectedKeepOutId) || null;
 
   // Grid ticks every 0.1m (10 cm)
   const xTicks: number[] = [];
@@ -689,16 +793,17 @@ export const DeskMap: React.FC<Props> = ({ world, onWorkspaceChanged }) => {
             rx={4}
           />
 
-          {/* Keep-Out Zones (relative to arm base) */}
-          {world.keep_out_zones.map((kz) => {
+          {/* Keep-Out Zones (relative to arm base; selectable, draggable, resizable & deletable in edit mode) */}
+          {keepOutZones.map((kz) => {
             const x1 = deskToSvgX(armBase.desk_x_m - kz.y_max);
             const x2 = deskToSvgX(armBase.desk_x_m - kz.y_min);
             const y1 = deskToSvgY(armBase.desk_y_m + kz.x_max);
             const y2 = deskToSvgY(armBase.desk_y_m + kz.x_min);
             const rx = Math.min(x1, x2);
             const ry = Math.min(y1, y2);
-            const rw = Math.abs(x2 - x1);
-            const rh = Math.abs(y2 - y1);
+            const rw = Math.max(4, Math.abs(x2 - x1));
+            const rh = Math.max(4, Math.abs(y2 - y1));
+            const isSelected = editing && selectedKeepOutId === kz.zone_id;
             return (
               <g key={kz.zone_id}>
                 <rect
@@ -706,13 +811,64 @@ export const DeskMap: React.FC<Props> = ({ world, onWorkspaceChanged }) => {
                   y={ry}
                   width={rw}
                   height={rh}
-                  fill="rgba(244, 63, 94, 0.13)"
-                  stroke="rgba(244, 63, 94, 0.45)"
+                  fill={isSelected ? "rgba(244, 63, 94, 0.24)" : "rgba(244, 63, 94, 0.13)"}
+                  stroke={isSelected ? "#fb7185" : "rgba(244, 63, 94, 0.45)"}
+                  strokeWidth={isSelected ? 2 : 1.1}
                   rx={4}
+                  style={{ cursor: editing ? "move" : "default" }}
+                  onPointerDown={(e) => {
+                    if (!editing) return;
+                    e.stopPropagation();
+                    const pt = svgToDesk(e.clientX, e.clientY);
+                    if (!pt) return;
+                    const rxPtr = pt[1] - armBase.desk_y_m;
+                    const ryPtr = armBase.desk_x_m - pt[0];
+                    setSelectedZoneId(null);
+                    setSelectedKeepOutId(kz.zone_id);
+                    setDrag({
+                      kind: "keepout-move",
+                      zoneId: kz.zone_id,
+                      offsetRx: rxPtr - kz.x_min,
+                      offsetRy: ryPtr - kz.y_min,
+                    });
+                  }}
                 />
-                <text x={rx + 6} y={ry + 12} fill="#fda4af" fontSize="8.5">
+                <text
+                  x={rx + 6}
+                  y={ry + 12}
+                  fill="#fda4af"
+                  fontSize="8.5"
+                  fontWeight={isSelected ? 700 : 500}
+                  style={{ pointerEvents: "none" }}
+                >
                   禁区: {kz.label}
                 </text>
+                {isSelected &&
+                  (
+                    [
+                      ["nw", rx, ry, "nwse-resize"],
+                      ["ne", rx + rw, ry, "nesw-resize"],
+                      ["sw", rx, ry + rh, "nesw-resize"],
+                      ["se", rx + rw, ry + rh, "nwse-resize"],
+                    ] as const
+                  ).map(([corner, hx, hy, cursor]) => (
+                    <rect
+                      key={corner}
+                      x={hx - 4.5}
+                      y={hy - 4.5}
+                      width={9}
+                      height={9}
+                      rx={2}
+                      fill="#fb7185"
+                      stroke="#0f172a"
+                      strokeWidth={1.2}
+                      style={{ cursor }}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        setDrag({ kind: "keepout-resize", zoneId: kz.zone_id, corner });
+                      }}
+                    />
+                  ))}
               </g>
             );
           })}
@@ -754,6 +910,7 @@ export const DeskMap: React.FC<Props> = ({ world, onWorkspaceChanged }) => {
                     e.stopPropagation();
                     const pt = svgToDesk(e.clientX, e.clientY);
                     if (!pt) return;
+                    setSelectedKeepOutId(null);
                     setSelectedZoneId(z.id);
                     setDrag({
                       kind: "zone-move",
@@ -1033,8 +1190,159 @@ export const DeskMap: React.FC<Props> = ({ world, onWorkspaceChanged }) => {
             ))}
           </div>
 
-          {/* 3. Selected Zone Fine-Grained Editor (Name, Width, Depth, Position, Delete) */}
-          {selectedZone ? (
+          {/* 2.5 Keep-Out Zones Management (One-Click Select / Delete / Add) */}
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800 pt-2.5">
+            <span className="text-rose-300/90 mr-1">避障禁区:</span>
+            {keepOutZones.length === 0 ? (
+              <span className="text-slate-500">当前无禁区（点击右侧可新增，或点上方「恢复默认」还原）</span>
+            ) : (
+              keepOutZones.map((kz) => {
+                const active = selectedKeepOutId === kz.zone_id;
+                return (
+                  <span
+                    key={kz.zone_id}
+                    className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 ${
+                      active
+                        ? "border-rose-400 bg-rose-500/20 text-rose-100"
+                        : "border-rose-500/40 bg-rose-500/10 text-rose-200"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedZoneId(null);
+                        setSelectedKeepOutId(kz.zone_id);
+                      }}
+                      className="hover:underline"
+                    >
+                      {kz.label}
+                    </button>
+                    <button
+                      type="button"
+                      title={`删除禁区「${kz.label}」`}
+                      onClick={() => handleDeleteKeepOut(kz.zone_id)}
+                      className="ml-0.5 rounded p-0.5 text-rose-300 hover:bg-rose-500/30 hover:text-white"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                );
+              })
+            )}
+            <button
+              type="button"
+              onClick={handleAddKeepOut}
+              className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-slate-900 px-2 py-0.5 text-rose-200 hover:border-rose-400 hover:bg-rose-500/15"
+            >
+              <Plus className="h-3 w-3" /> 新增避障禁区
+            </button>
+          </div>
+
+          {/* 3. Selected Keep-Out Zone OR Selected Desk Zone Fine-Grained Editor */}
+          {selectedKeepOut ? (
+            <div className="space-y-2 border-t border-slate-800 pt-2.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-rose-300">
+                  已选避障禁区：{selectedKeepOut.label} ({selectedKeepOut.zone_id}) — 可在图上拖动/缩放，或直接删除后点击「保存布局」
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteKeepOut(selectedKeepOut.zone_id)}
+                  className="inline-flex items-center gap-1 rounded bg-rose-500/20 px-2 py-1 text-rose-200 hover:bg-rose-500/35"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> 删除禁区
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                <label className="space-y-1">
+                  <span className="text-slate-400">禁区名称</span>
+                  <input
+                    value={selectedKeepOut.label}
+                    onChange={(e) =>
+                      setKeepOutZones((prev) =>
+                        prev.map((kz) =>
+                          kz.zone_id === selectedKeepOut.zone_id ? { ...kz, label: e.target.value } : kz
+                        )
+                      )
+                    }
+                    className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">前向 X 起 (cm)</span>
+                  <NumericCmInput
+                    valueCm={selectedKeepOut.x_min * 100}
+                    minCm={-80}
+                    maxCm={120}
+                    step={1}
+                    onCommitCm={(cm) =>
+                      setKeepOutZones((prev) =>
+                        prev.map((kz) =>
+                          kz.zone_id === selectedKeepOut.zone_id
+                            ? { ...kz, x_min: Number((cm / 100).toFixed(4)) }
+                            : kz
+                        )
+                      )
+                    }
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">前向 X 止 (cm)</span>
+                  <NumericCmInput
+                    valueCm={selectedKeepOut.x_max * 100}
+                    minCm={-80}
+                    maxCm={120}
+                    step={1}
+                    onCommitCm={(cm) =>
+                      setKeepOutZones((prev) =>
+                        prev.map((kz) =>
+                          kz.zone_id === selectedKeepOut.zone_id
+                            ? { ...kz, x_max: Number((cm / 100).toFixed(4)) }
+                            : kz
+                        )
+                      )
+                    }
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">左右 Y 范围右端 (cm)</span>
+                  <NumericCmInput
+                    valueCm={selectedKeepOut.y_min * 100}
+                    minCm={-100}
+                    maxCm={100}
+                    step={1}
+                    onCommitCm={(cm) =>
+                      setKeepOutZones((prev) =>
+                        prev.map((kz) =>
+                          kz.zone_id === selectedKeepOut.zone_id
+                            ? { ...kz, y_min: Number((cm / 100).toFixed(4)) }
+                            : kz
+                        )
+                      )
+                    }
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">左右 Y 范围左端 (cm)</span>
+                  <NumericCmInput
+                    valueCm={selectedKeepOut.y_max * 100}
+                    minCm={-100}
+                    maxCm={100}
+                    step={1}
+                    onCommitCm={(cm) =>
+                      setKeepOutZones((prev) =>
+                        prev.map((kz) =>
+                          kz.zone_id === selectedKeepOut.zone_id
+                            ? { ...kz, y_max: Number((cm / 100).toFixed(4)) }
+                            : kz
+                        )
+                      )
+                    }
+                  />
+                </label>
+              </div>
+            </div>
+          ) : selectedZone ? (
             <div className="space-y-2 border-t border-slate-800 pt-2.5">
               <div className="flex items-center justify-between">
                 <span className="font-medium text-sky-300">

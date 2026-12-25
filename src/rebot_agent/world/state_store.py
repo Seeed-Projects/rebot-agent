@@ -84,20 +84,69 @@ class WorldStateStore:
         camera_id: str | None = None,
         mount_mode: str | None = None,
     ) -> CalibrationTransform:
-        """Resolve calibration transform for a specific camera_id or mount_mode, falling back to active."""
+        """Resolve calibration transform for a specific camera_id or mount_mode without cross-mount spoofing."""
         with self._lock:
-            if camera_id and camera_id in self._calibrations_by_camera:
-                return self._calibrations_by_camera[camera_id].model_copy(deep=True)
-            if mount_mode:
-                if self._calibration.hand_eye_mode in ("", mount_mode):
-                    return self._calibration.model_copy(deep=True)
-                cached = self._calibrations_by_camera.get(mount_mode)
-                if cached is not None and cached.valid:
-                    return cached.model_copy(deep=True)
-                for cal in self._calibrations_by_camera.values():
-                    if cal.hand_eye_mode == mount_mode and cal.valid:
-                        return cal.model_copy(deep=True)
+            cid = (camera_id or "").strip()
+            mm = (mount_mode or "").strip()
+            if cid and cid in self._calibrations_by_camera:
+                cal = self._calibrations_by_camera[cid]
+                if not mm or cal.hand_eye_mode in ("", mm):
+                    return cal.model_copy(deep=True)
+                return CalibrationTransform(
+                    version=cal.version,
+                    camera_frame=cal.camera_frame,
+                    base_frame=cal.base_frame,
+                    valid=False,
+                    hand_eye_mode=cal.hand_eye_mode,
+                    calibration_source=cal.calibration_source,
+                )
+            if mm:
+                cached = self._calibrations_by_camera.get(mm)
+                if cached is not None:
+                    # Only reuse mount-mode cache if it is not exclusively owned by a different camera_id
+                    if not cid or cid in self._calibrations_by_camera or not any(
+                        k not in ("eye_in_hand", "eye_to_hand") and v.hand_eye_mode == mm and k != cid
+                        for k, v in self._calibrations_by_camera.items()
+                    ):
+                        return cached.model_copy(deep=True)
+                for key, cal in self._calibrations_by_camera.items():
+                    if cal.hand_eye_mode == mm and cal.valid:
+                        if not cid or key in (cid, mm):
+                            return cal.model_copy(deep=True)
+                if self._calibration.hand_eye_mode in ("", mm):
+                    # Legacy single-camera fallback when no conflicting per-camera entry exists
+                    if not cid or not any(
+                        k not in ("eye_in_hand", "eye_to_hand") and k != cid
+                        for k in self._calibrations_by_camera
+                    ):
+                        return self._calibration.model_copy(deep=True)
+                return CalibrationTransform(
+                    version=self._calibration.version,
+                    camera_frame=self._calibration.camera_frame,
+                    base_frame=self._calibration.base_frame,
+                    valid=False,
+                    hand_eye_mode=self._calibration.hand_eye_mode,
+                    calibration_source=self._calibration.calibration_source,
+                )
             return self._calibration.model_copy(deep=True)
+
+    def clear_camera_calibration(self, camera_id: str) -> None:
+        """Remove a specific camera's calibration entry from the store."""
+        cid = (camera_id or "").strip()
+        if not cid:
+            return
+        with self._lock:
+            removed = self._calibrations_by_camera.pop(cid, None)
+            if removed is not None and removed.hand_eye_mode:
+                mm = removed.hand_eye_mode
+                still_exists = any(
+                    k not in ("eye_in_hand", "eye_to_hand") and v.hand_eye_mode == mm
+                    for k, v in self._calibrations_by_camera.items()
+                )
+                if not still_exists:
+                    self._calibrations_by_camera.pop(mm, None)
+                    if self._calibration.hand_eye_mode == mm and self._calibration.version == removed.version:
+                        self._calibration = self._calibration.model_copy(update={"valid": False})
 
     def list_calibrations(self) -> dict[str, CalibrationTransform]:
         with self._lock:
@@ -321,6 +370,11 @@ class WorldStateStore:
                 captured_at=now,
                 calibration_version=self._calibration.version,
                 calibration_valid=self._calibration.valid,
+                calibrations={
+                    k: {"version": v.version, "valid": v.valid}
+                    for k, v in self._calibrations_by_camera.items()
+                    if k not in ("eye_in_hand", "eye_to_hand")
+                },
                 arm=self._arm.model_copy(),
                 human=self._human.model_copy(),
             )
@@ -339,6 +393,17 @@ class WorldStateStore:
                 captured_at=now,
                 calibration_version=self._calibration.version,
                 calibration_valid=self._calibration.valid,
+                calibrations={
+                    k: {
+                        "version": v.version,
+                        "valid": v.valid,
+                        "hand_eye_mode": v.hand_eye_mode,
+                        "calibration_source": v.calibration_source,
+                        "camera_frame": v.camera_frame,
+                    }
+                    for k, v in self._calibrations_by_camera.items()
+                    if k not in ("eye_in_hand", "eye_to_hand")
+                },
                 objects={k: v.model_copy(deep=True) for k, v in self._objects.items()},
                 objects_updated_at=self._objects_updated_at,
                 arm=self._arm.model_copy(deep=True),

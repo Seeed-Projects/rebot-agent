@@ -63,13 +63,21 @@ class PlaceRgbdInput(BaseModel):
             "腕部相机推荐空爪时先调 vision_localize_3d 定位盒子，再通过此字段或 $ref 传入，彻底规避抓物遮挡。"
         ),
     )
+    camera_id: str | None = Field(
+        default=None,
+        description="可选指定深度相机：auto（默认，双深度优先全局防持物遮挡）| wrist | global | 或具体 camera_id。",
+    )
     target_zone: str | None = Field(
         default=None,
         description="可选桌面命名区域 ID（如 left_storage / stationery_zone）。",
     )
-    placement_mode: Literal["on_top", "inside"] = Field(
+    placement_mode: Literal["on_top", "inside", "insert_vertical", "stand_upright"] = Field(
         default="on_top",
-        description="放置方式：on_top（稳放在指定盒子顶面上，默认）| inside（放入开口容器内部）。",
+        description=(
+            "放置方式：on_top（平放在盒子/物体顶面，默认）| inside（放入开口容器内部）| "
+            "insert_vertical（自动高空翻腕至水平侧握 pitch=0°，将横抓的离心管/笔等细长物体垂直插入孔位，松爪后水平后撤）| "
+            "stand_upright（自动翻腕至 pitch=0°，将横抓物体竖直立放在桌面/盒面上，松爪后水平后撤）。"
+        ),
     )
     object_height_m: float = Field(
         default=0.04,
@@ -77,11 +85,42 @@ class PlaceRgbdInput(BaseModel):
         le=0.25,
         description="当前所夹物体的高度（米，默认 0.04m，可由上游 vision_localize_3d / grasp_rgbd 透传）。",
     )
+    object_length_m: float | None = Field(
+        default=None,
+        ge=0.015,
+        le=0.35,
+        description="细长物体竖直放置/插孔时的实际全长（米，如 50mL 离心管约 0.115m，可由 vision_localize_3d.length_m 透传）。",
+    )
     grasp_offset_from_bottom_m: float | None = Field(
         default=None,
         ge=0.0,
-        le=0.20,
-        description="夹爪指尖到底面的垂直距离（米）；留空时默认取 object_height_m / 2。",
+        le=0.25,
+        description="平放时夹爪指尖到底面的垂直距离（米）；留空时默认取 object_height_m / 2。",
+    )
+    upright_lower_overhang_m: float | None = Field(
+        default=None,
+        ge=0.005,
+        le=0.30,
+        description=(
+            "竖直放置/插孔（insert_vertical / stand_upright）时，指尖中心向下的悬垂管长（米）。"
+            "可由 vision_localize_3d.upright_lower_overhang_m 透传；留空则取 object_length_m / 2。"
+        ),
+    )
+    insert_depth_m: float = Field(
+        default=0.025,
+        ge=0.0,
+        le=0.15,
+        description="insert_vertical 模式下管底伸入孔口下方的垂直插入深度（米，默认 0.025m，稳入漏斗口并保持 J4 充裕余量）。",
+    )
+    flip_vertical_end: bool = Field(
+        default=False,
+        description="insert_vertical / stand_upright 模式下是否将物体沿手腕轴翻转 180°（上下颠倒，默认 false 保持 +Z_end 朝上）。",
+    )
+    retreat_backoff_m: float = Field(
+        default=0.07,
+        ge=0.02,
+        le=0.18,
+        description="insert_vertical / stand_upright 松爪后沿 -X_end 水平后撤距离（米，默认 0.07m，避免勾倒管盖）。",
     )
     approach_offset_z_m: float | None = Field(default=None, ge=0.02, le=0.25)
     release_clearance_m: float | None = Field(default=None, ge=0.0, le=0.05)
@@ -90,7 +129,10 @@ class PlaceRgbdInput(BaseModel):
     dry_run: bool = Field(default=False, description="仅规划放置位姿，不下发物理运动。")
     speed_scale: float | None = Field(default=None, ge=0.05, le=1.0)
     timeout_sec: float | None = Field(default=None, ge=3.0, le=120.0)
-    post_action: Literal["retract", "look_desk", "home"] = "retract"
+    post_action: Literal["retract", "look_desk", "home"] = Field(
+        default="home",
+        description="松爪撤退后的收尾姿态：home（默认安全撤退后回 home 待机位并将空夹爪轻度闭合至约 20%）| retract（原地安全撤退）| look_desk（回俯视桌面位）。",
+    )
     backend: str | None = None
 
 
@@ -127,6 +169,7 @@ class PlaceRgbdSkill(BaseSkill[PlaceRgbdInput, PlaceRgbdOutput]):
         camera_source: RgbdCameraSource | None = None,
         camera_source_resolver: Callable[[], RgbdCameraSource | None] | None = None,
         detector: Any = None,
+        cameras: Any | None = None,
     ):
         super().__init__()
         self.calibration = calibration
@@ -135,14 +178,55 @@ class PlaceRgbdSkill(BaseSkill[PlaceRgbdInput, PlaceRgbdOutput]):
         self.camera_source = camera_source
         self.camera_source_resolver = camera_source_resolver
         self.detector = detector
+        self.cameras = cameras
+
+    def _resolve_camera(
+        self,
+        ctx: SkillContext,
+        requested_camera: str | None = None,
+        *,
+        require_calibrated: bool = True,
+    ) -> tuple[Any | None, str, str]:
+        req_cam = (requested_camera or "").strip() or "auto"
+        if self.cameras is not None and self.camera_source is None:
+            src = self.cameras.resolve_camera(
+                req_cam,
+                purpose="place_rgbd",
+                require_depth=True,
+                require_calibrated=require_calibrated,
+                world=ctx.world,
+            )
+            if src is None and require_calibrated:
+                src = self.cameras.resolve_camera(
+                    req_cam,
+                    purpose="place_rgbd",
+                    require_depth=True,
+                    require_calibrated=False,
+                )
+            if src is not None and src.depth_adapter is not None:
+                return src.depth_adapter, src.camera_id, src.mount_mode
+        fb = self.camera_source or (
+            self.camera_source_resolver() if self.camera_source_resolver is not None else None
+        )
+        fb_cid = (
+            getattr(fb, "camera_id", None)
+            or (req_cam if req_cam.lower() not in ("", "auto", "wrist", "global") else self.config.camera_peripheral_id)
+        )
+        fb_mount = (
+            getattr(fb, "mount_mode", None)
+            or (self.config.mount_mode if self.config.mount_mode != "auto" else "eye_to_hand")
+        )
+        return fb, str(fb_cid), str(fb_mount)
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
             guidance=(
-                "将已夹起的物体稳放到指定盒子上或指定区域时，调用 "
-                "place_rgbd(target_query=盒子描述, target_pose_base=预定位顶面坐标, placement_mode='on_top', post_action='retract', wait=true)。"
-                "腕部深度相机场景推荐空爪时先用 vision_localize_3d 定位盒子，再通过 plan_execute 串联 grasp_rgbd 与 place_rgbd；"
-                "放置完成默认保持 post_action='retract' 垂直撤退即可，无需额外切回 look_desk。"
+                "将已夹起的物体放置到目标位置时调用 place_rgbd：\n"
+                "- 常规平放/入盒：placement_mode='on_top' 或 'inside'；\n"
+                "- 将桌面横躺抓取的离心管/笔等细长物体**垂直插入管架孔**或**竖直立放**：务必传 "
+                "placement_mode='insert_vertical'（插孔）或 'stand_upright'（立放），并传入 "
+                "object_length_m / upright_lower_overhang_m（且定位/抓取该物体时传 top_end_point_norm 指向盖子端、"
+                "grasp_along_axis_ratio=0.25 靠上端抓握），后端会自动高空翻腕 90°（pitch=0°）严格 6-DoF 垂直插入并水平后撤。"
             ),
             skill_id="manipulation.place_rgbd",
             tool_name="place_rgbd",
@@ -150,7 +234,8 @@ class PlaceRgbdSkill(BaseSkill[PlaceRgbdInput, PlaceRgbdOutput]):
             implementation_mode="hardware",
             name="RGB-D 3D 视觉放置",
             description=(
-                "将机械臂当前夹持的物体安全移动至指定盒子顶面（on_top）或内部（inside）平稳释放并垂直撤退，"
+                "将机械臂当前夹持的物体安全放置到目标位置：支持 on_top（平放顶面）、inside（放入容器）、"
+                "insert_vertical（自动 90° 翻腕垂直插入管架孔并水平后撤）及 stand_upright（竖直立放），"
                 "支持预先定位的 target_pose_base、target_query、bbox_norm/point_norm 或 target_zone。"
             ),
             required_resources=[HardwareResource.ARM_MOTION, HardwareResource.GRIPPER],
@@ -180,18 +265,26 @@ class PlaceRgbdSkill(BaseSkill[PlaceRgbdInput, PlaceRgbdOutput]):
         if not params.dry_run and not ctx.world.snapshot().gripper_feedback.is_holding_detected:
             return False, "夹爪当前未夹持物体，无法执行放置动作。"
         if self.config.require_calibration and not (params.target_zone and not params.target_pose_base and not params.target_query):
+            _, active_cid, active_mount = self._resolve_camera(
+                ctx, params.camera_id, require_calibrated=True
+            )
+            expected_mount = (
+                active_mount
+                if (params.camera_id or self.config.mount_mode == "auto")
+                else self.config.mount_mode
+            )
             get_cal = getattr(ctx.world, "get_calibration", None)
             calib = (
-                get_cal(camera_id=self.config.camera_peripheral_id, mount_mode=self.config.mount_mode)
+                get_cal(camera_id=active_cid, mount_mode=expected_mount)
                 if callable(get_cal)
                 else ctx.world.calibration
             )
             if not calib.valid:
                 return False, "相机-机械臂手眼标定无效或尚未完成，禁止执行 RGB-D 放置。"
-            if calib.hand_eye_mode and calib.hand_eye_mode != self.config.mount_mode:
+            if calib.hand_eye_mode and expected_mount != "auto" and calib.hand_eye_mode != expected_mount:
                 return (
                     False,
-                    f"当前仅完成 {calib.hand_eye_mode} 标定，与 RGB-D 安装模式 {self.config.mount_mode} 不匹配。",
+                    f"当前仅完成 {calib.hand_eye_mode} 标定，与 RGB-D 安装模式 {expected_mount} 不匹配。",
                 )
         return True, "OK"
 
@@ -235,7 +328,12 @@ class PlaceRgbdSkill(BaseSkill[PlaceRgbdInput, PlaceRgbdOutput]):
                 target_zone=(params.target_zone or "").strip() or None,
                 placement_mode=params.placement_mode,
                 object_height_m=float(params.object_height_m),
+                object_length_m=params.object_length_m,
                 grasp_offset_from_bottom_m=params.grasp_offset_from_bottom_m,
+                upright_lower_overhang_m=params.upright_lower_overhang_m,
+                insert_depth_m=float(params.insert_depth_m),
+                flip_vertical_end=bool(params.flip_vertical_end),
+                retreat_backoff_m=float(params.retreat_backoff_m),
                 approach_offset_z_m=params.approach_offset_z_m or c.approach_offset_z_m,
                 release_clearance_m=(
                     params.release_clearance_m
@@ -250,12 +348,15 @@ class PlaceRgbdSkill(BaseSkill[PlaceRgbdInput, PlaceRgbdOutput]):
                 post_action=params.post_action,
                 task_id=ctx.task_id,
             )
+            prim_src, active_cid, active_mount = self._resolve_camera(
+                ctx, params.camera_id, require_calibrated=self.config.require_calibration
+            )
             io = GuardedRgbdGraspIO(
                 ctx,
-                camera_source=self.camera_source,
-                camera_source_resolver=self.camera_source_resolver,
-                camera_id=c.camera_peripheral_id,
-                mount_mode=c.mount_mode,
+                camera_source=prim_src,
+                camera_source_resolver=self.camera_source_resolver if prim_src is None else None,
+                camera_id=active_cid,
+                mount_mode=active_mount,
                 dry_run=params.dry_run,
                 source_tag="rgbd_place",
             )
@@ -273,7 +374,7 @@ class PlaceRgbdSkill(BaseSkill[PlaceRgbdInput, PlaceRgbdOutput]):
                 destination_label=dest_label,
                 placement_mode=params.placement_mode,
                 backend_used=outcome.backend_used or backend_name,
-                mount_mode=c.mount_mode,
+                mount_mode=active_mount,
                 termination_reason=outcome.termination_reason,
                 steps_executed=outcome.steps_executed,
                 released=outcome.released,

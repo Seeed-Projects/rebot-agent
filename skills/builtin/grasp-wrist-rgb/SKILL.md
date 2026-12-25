@@ -6,7 +6,7 @@ execution_type: knowledge
 tags: [manipulation, grasp, wrist_rgb]
 capability_group: grasp
 required_tools: [manipulation.grasp_wrist_rgb]
-required_hardware: [arm, gripper, wrist_camera, rgb_camera]
+required_hardware: [arm, gripper, wrist_rgb_camera]
 status: active
 ---
 

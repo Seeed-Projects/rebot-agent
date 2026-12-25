@@ -1,0 +1,97 @@
+# Seeed Studio reBot Arm B601-DM 拓扑 1 参考配置：腕部 RGB-D (RealSense D405) + 全局固定 USB RGB
+#
+# 核心分工：
+# - 全局 USB RGB（desk_rgbd_camera, mount: fixed）：免动臂全景桌面巡检、放置后宏观验收；
+#   完成 eye_to_hand 标定后可调 `vision_localize_plane` 导引腕部 D405 飞至远端目标上方。
+# - 腕部 RealSense D405（camera, mount: wrist）：完成 eye_in_hand 标定后负责 3D 精准定位与抓放（含悬停精修）；
+#   未标定时自动降级保留免标定腕部单目抓取与跟拍。
+extends: "configs/hardware_b601_dm.yaml"
+
+system:
+  name: "rebot-agent-b601-dm-wrist-d405-global-rgb"
+
+hardware:
+  transport:
+    default_camera_source: "realsense_rgbd"
+  peripherals:
+    - peripheral_id: "arm"
+      kind: "arm"
+      label: "6-DOF 机械臂本体 (B601-DM)"
+      installed: true
+      safety_critical: true
+      capabilities: ["arm", "arm_motion"]
+      sensor_id: "arm_controller"
+      driver: "rebot_b601_dm"
+    - peripheral_id: "gripper"
+      kind: "gripper"
+      label: "并行夹爪 (DM 0x07)"
+      installed: true
+      safety_critical: false
+      capabilities: ["gripper"]
+      driver: "b601_gripper"
+    - peripheral_id: "camera"
+      kind: "camera"
+      label: "腕部 Intel RealSense D405 深度相机"
+      installed: true
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "depth_camera", "wrist_camera"]
+      sensor_id: "rgbd_camera"
+      driver: "realsense_d405"
+      auto_probe: true
+      metadata:
+        mount: "wrist"
+        model: "d405"
+        serial_number: ""
+        width: 640
+        height: 480
+        fps: 30
+        min_depth_m: 0.06
+        max_depth_m: 0.55
+        align_depth_to_color: true
+        enable_post_processing: true
+    - peripheral_id: "desk_rgbd_camera"
+      kind: "camera"
+      label: "全局固定 USB RGB 摄像头"
+      installed: true
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "fixed_camera"]
+      sensor_id: "desk_rgb_camera"
+      driver: "usb_mono"
+      auto_probe: true
+      metadata:
+        mount: "fixed"
+        # 留空自动选择普通外接 USB 摄像头（自动跳过 RealSense 专用 V4L2 节点与 metadata 节点），也可在 Web 硬件页手动指定 /dev/videoN
+        width: 640
+        height: 480
+        fps: 30
+    - peripheral_id: "mic_array"
+      kind: "mic_array"
+      label: "ReSpeaker 麦阵 (DoA)"
+      installed: true
+      safety_critical: false
+      capabilities: ["mic_array", "mic_array_doa"]
+      driver: "respeaker_xvf3800"
+      auto_probe: true
+
+calibration:
+  hand_eye_mode: "eye_in_hand"
+  valid: false
+
+grasp:
+  enabled: true
+  preferred_strategy: "auto"
+  strategy_priority:
+    - "manipulation.grasp_rgbd"
+    - "manipulation.grasp_wrist_rgb"
+  rgbd:
+    enabled: true
+    backend: "rgbd_3d"
+    place_backend: "rgbd_place_3d"
+    camera_peripheral_id: "camera"
+    mount_mode: "auto"
+    preferred_mount: "eye_in_hand"
+    require_calibration: true
+    min_depth_m: 0.06
+    max_depth_m: 0.60
+    refine_at_approach: true
+    floor_z_m: 0.005

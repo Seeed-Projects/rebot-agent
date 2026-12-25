@@ -72,18 +72,19 @@ hardware:
     mechanical_limits_verified: false
     tested_stop_time_ms: null
     tested_stop_distance_mm: null
-  # 严格匹配 ReBot_Arm_DM.urdf 机械关节限位（注意 J2/J3 为 [-3.14, 0.0]！）
+  # 严格匹配 ReBot_Arm_DM.urdf 机械关节限位（注意 J2/J3 为 [-3.14, 0.0]！
+  # 实机核验：J4 下限在约 -92° (-1.60 rad) 处触及腕部物理机械止挡，留 5° 余量限位为 -1.52 rad (-87.1°) 防 POS_VEL 积分顶爆力矩）
   arm_limits:
     dof: 6
     max_reach_m: 0.767
     recommended_reach_m: 0.537  # 70% 臂展建议值
     rated_payload_kg: 1.5       # B601-DM 不含夹爪标称负载
     repeatability_mm: 0.2
-    joint_min_rad: [-2.80, -3.14, -3.14, -1.87, -1.57, -3.14]
+    joint_min_rad: [-2.80, -3.14, -3.14, -1.52, -1.57, -3.14]
     joint_max_rad: [2.80, 0.0, 0.0, 1.57, 1.57, 3.14]
     max_joint_velocity_rad_s: 2.0
     max_ee_speed_m_s: 0.55
-    max_joint_torque_nm: 18.0
+    max_joint_torque_nm: 25.0
   settling:
     # DM4310 12-bit CAN velocity feedback has ±0.0220 rad/s (1-LSB) quantization noise at rest;
     # keep settling threshold at 0.035 rad/s (~2.0°/s) to avoid false is_moving jitter & settling timeouts.
@@ -172,9 +173,9 @@ grasp:
 
 safety:
   # 分关节碰撞力矩保护阈值（Nm），可通过配置文件按电机等级调整：
-  # - J1-J3 (DM-J4340P, URDF 峰值 27 Nm): 水平抬臂静态重力 ~7.2 Nm + 摄像头与减速箱摩擦 ~3.7 Nm -> 18.0 Nm
-  # - J4-J6 (DM-J4310,  URDF 峰值  7 Nm): 腕部正常重力 <= 2.5 Nm -> 6.5 Nm
-  collision_torque_threshold_nm: 18.0
-  collision_torque_thresholds_nm: [18.0, 18.0, 18.0, 6.5, 6.5, 6.5]
-  # 连续 3 个监控周期（60Hz 下约 50 ms）超限触发 FAULT_STOP，防起步单帧 CAN 尖峰误报
-  collision_torque_debounce_ticks: 3
+  # - J1-J3 (DM-J4340P, URDF 峰值 27 Nm): 50cm 满臂展挂载 D405 + 夹爪动态抬升实测可达 ~21.2 Nm -> 25.0 Nm（低于 27 Nm 电机峰值）
+  # - J4-J6 (DM-J4310,  URDF 峰值  7 Nm): 腕部正常重力 <= 2.5 Nm -> 6.8 Nm（低于 7 Nm 电机峰值）
+  collision_torque_threshold_nm: 25.0
+  collision_torque_thresholds_nm: [25.0, 25.0, 25.0, 6.8, 6.8, 6.8]
+  # 连续 5 个监控周期（60Hz 下约 83 ms）超限触发 FAULT_STOP，过滤起步/大臂展加速瞬态尖峰同时保留真实碰撞停机保护
+  collision_torque_debounce_ticks: 5

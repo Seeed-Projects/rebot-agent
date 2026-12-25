@@ -9,7 +9,7 @@
         "arm"
       ],
       true,
-      "6ba463a2a00927af8edcd2636a5330d9bf2b19881e64340147c80b0c29aae68f"
+      "708743150c325c687d82fb9242cf75629f3fdadf79b42eb64151140b0b1dc080"
     ],
     "runtime.drag_mode": [
       "drag_mode",
@@ -66,6 +66,18 @@
       ],
       true,
       "b1356a2e164d7ae3b93667315fab17e4962e1dab1183ab51dd790c242e1cc71b"
+    ],
+    "manipulation.place_at_target": [
+      "place_at_target",
+      "async_job",
+      "medium_risk",
+      "physical_state_change",
+      [
+        "arm",
+        "gripper"
+      ],
+      true,
+      "a9b8a5946075a1ec0c54f1a99219908b771cd9ae731f8f2be00a0411902c983f"
     ],
     "runtime.memory_manage": [
       "memory_manage",
@@ -141,7 +153,8 @@
       "reversible",
       [
         "arm",
-        "camera"
+        "camera",
+        "wrist_rgb_camera"
       ],
       true,
       "122a6d614d810e93b00fbaadc34d443dcfe3de0eaa58f429ac97f4bc8dff5db9"
@@ -167,7 +180,7 @@
         "camera"
       ],
       true,
-      "fa87de53bb324bc3d1d811dc18bba8b5189b7dbcab4c23d76b98fda27af941c5"
+      "d0c66492c5e1dc926f3563615ea246dcb91c24c737ad1b830e39a8830a6e7fb4"
     ],
     "runtime.vision_detect": [
       "vision_detect",
@@ -178,7 +191,7 @@
         "camera"
       ],
       true,
-      "88f5af3c812540d9b8969afe59b860edc4e95e0e791a12d1064f2082c583774c"
+      "e2202fcb5a4dc2930ef5feeeecf264cb700f216f61d2ef784a3d21d646afc4c9"
     ],
     "vision.inspect": [
       "vision_inspect",
@@ -189,7 +202,31 @@
         "camera"
       ],
       true,
-      "ef3199ef4ddf7d537018c4dc22ab0df18ff61f39dca5b8ed0f941c2f7a6ef962"
+      "26743e15776dc5cc33735a5defdf00568368a9ced36a7971dc23698af835a2ea"
+    ],
+    "runtime.vision_localize_3d": [
+      "vision_localize_3d",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "depth_camera",
+        "depth_camera_calibrated"
+      ],
+      true,
+      "d2539f750f12176e9ce83033cbfc028998099e892ff73c3a602dea67031cb80c"
+    ],
+    "runtime.vision_localize_plane": [
+      "vision_localize_plane",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "rgb_camera",
+        "rgb_plane_calibrated"
+      ],
+      true,
+      "2db74439edba87b06fce58eba69bf2107625632dcf53f46c11ef9fe6992a70e2"
     ],
     "runtime.vision_segment": [
       "vision_segment",
@@ -200,7 +237,7 @@
         "camera"
       ],
       true,
-      "e48608b546065a6d3fa3ede2b801891154156c4934b9614a29af93c1ae9ed5ab"
+      "a48f5d0f9359d5375bb093203d1b2a915cc92b57fb3c768291d90e9d6f5f1d13"
     ],
     "timing.wait": [
       "wait_for",
@@ -222,7 +259,7 @@
         "arm"
       ],
       true,
-      "6ba463a2a00927af8edcd2636a5330d9bf2b19881e64340147c80b0c29aae68f"
+      "708743150c325c687d82fb9242cf75629f3fdadf79b42eb64151140b0b1dc080"
     ],
     "runtime.drag_mode": [
       "drag_mode",
@@ -289,10 +326,23 @@
         "arm",
         "gripper",
         "wrist_camera",
-        "rgb_camera"
+        "rgb_camera",
+        "wrist_rgb_camera"
       ],
       true,
       "d47a47604b08052bb4dd5633067c611c285e63aef11e25a0992bab83c5cd98bf"
+    ],
+    "manipulation.place_at_target": [
+      "place_at_target",
+      "async_job",
+      "medium_risk",
+      "physical_state_change",
+      [
+        "arm",
+        "gripper"
+      ],
+      true,
+      "a9b8a5946075a1ec0c54f1a99219908b771cd9ae731f8f2be00a0411902c983f"
     ],
     "runtime.memory_manage": [
       "memory_manage",
@@ -368,7 +418,8 @@
       "reversible",
       [
         "arm",
-        "camera"
+        "camera",
+        "wrist_rgb_camera"
       ],
       true,
       "122a6d614d810e93b00fbaadc34d443dcfe3de0eaa58f429ac97f4bc8dff5db9"
@@ -394,7 +445,7 @@
         "camera"
       ],
       true,
-      "fa87de53bb324bc3d1d811dc18bba8b5189b7dbcab4c23d76b98fda27af941c5"
+      "d0c66492c5e1dc926f3563615ea246dcb91c24c737ad1b830e39a8830a6e7fb4"
     ],
     "runtime.vision_detect": [
       "vision_detect",
@@ -405,7 +456,7 @@
         "camera"
       ],
       true,
-      "88f5af3c812540d9b8969afe59b860edc4e95e0e791a12d1064f2082c583774c"
+      "e2202fcb5a4dc2930ef5feeeecf264cb700f216f61d2ef784a3d21d646afc4c9"
     ],
     "vision.inspect": [
       "vision_inspect",
@@ -416,7 +467,31 @@
         "camera"
       ],
       true,
-      "ef3199ef4ddf7d537018c4dc22ab0df18ff61f39dca5b8ed0f941c2f7a6ef962"
+      "26743e15776dc5cc33735a5defdf00568368a9ced36a7971dc23698af835a2ea"
+    ],
+    "runtime.vision_localize_3d": [
+      "vision_localize_3d",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "depth_camera",
+        "depth_camera_calibrated"
+      ],
+      true,
+      "d2539f750f12176e9ce83033cbfc028998099e892ff73c3a602dea67031cb80c"
+    ],
+    "runtime.vision_localize_plane": [
+      "vision_localize_plane",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "rgb_camera",
+        "rgb_plane_calibrated"
+      ],
+      true,
+      "2db74439edba87b06fce58eba69bf2107625632dcf53f46c11ef9fe6992a70e2"
     ],
     "runtime.vision_segment": [
       "vision_segment",
@@ -427,7 +502,7 @@
         "camera"
       ],
       true,
-      "e48608b546065a6d3fa3ede2b801891154156c4934b9614a29af93c1ae9ed5ab"
+      "a48f5d0f9359d5375bb093203d1b2a915cc92b57fb3c768291d90e9d6f5f1d13"
     ],
     "timing.wait": [
       "wait_for",

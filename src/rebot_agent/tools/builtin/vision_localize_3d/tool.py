@@ -56,9 +56,27 @@ class VisionLocalize3DInput(BaseModel):
         description="可选归一化目标点击点 [u, v]（0~1）。",
     )
     fg_points_norm: list[list[float]] = Field(default_factory=list, description="可选前景提示点列表。")
+    top_end_point_norm: list[float] | None = Field(
+        default=None,
+        min_length=2,
+        max_length=2,
+        description=(
+            "可选细长物体“朝上端/盖子端”的归一化点 [u, v]（0~1，如离心管蓝盖位置）。"
+            "提供后会固定长轴有向朝向（+Z_end 指向该端），使后续 insert_vertical / stand_upright 自动保证盖子朝上、底部朝下。"
+        ),
+    )
+    grasp_along_axis_ratio: float = Field(
+        default=0.0,
+        ge=-0.42,
+        le=0.42,
+        description=(
+            "沿物体长轴（+Z_end）偏移抓取点的比例（-0.42~+0.42，默认 0=中心）。"
+            "如插深孔离心管配合 top_end_point_norm 传 0.25，会靠近蓝盖上 1/4 处抓取，使锥底悬垂更长、插入更深且夹爪不碰孔口。"
+        ),
+    )
     camera_id: str | None = Field(
         default=None,
-        description="可选指定深度相机外设 ID（留空使用当前配置的 RGB-D 深度相机）。",
+        description="可选指定深度相机：auto（自动选已标定在线深度相机，双深度默认优先全局）| wrist（腕部深度）| global（全局深度）| 或具体 camera_id。",
     )
     surface_mode: Literal["auto", "grasp", "place_top"] = Field(
         default="auto",
@@ -87,14 +105,43 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
                 message="vision_localize_3d 需要提供 target_query、bbox_norm、point_norm 或 fg_points_norm。",
             )
 
-        cam_id = (params.camera_id or "").strip() or rt.config.grasp.rgbd.camera_peripheral_id or "camera"
-        depth_src = rt.depth_cameras.get_source(cam_id)
+        requested_cam = (params.camera_id or "").strip() or "auto"
+        cameras_hub = getattr(rt, "cameras", None)
+        depth_src = None
+        cam_id = ""
+        if cameras_hub is not None:
+            resolved_src = cameras_hub.resolve_camera(
+                requested_cam,
+                purpose="localize_3d",
+                require_depth=True,
+                require_calibrated=True,
+                world=rt.world,
+            )
+            if resolved_src is None:
+                # Check if an uncalibrated depth camera exists so we return exact CALIBRATION_INVALID
+                resolved_src = cameras_hub.resolve_camera(
+                    requested_cam,
+                    purpose="localize_3d",
+                    require_depth=True,
+                    require_calibrated=False,
+                )
+            if resolved_src is not None and resolved_src.depth_adapter is not None:
+                depth_src = resolved_src.depth_adapter
+                cam_id = resolved_src.camera_id
+        if depth_src is None:
+            fallback_id = (
+                requested_cam
+                if requested_cam.lower() not in ("", "auto", "wrist", "global")
+                else (rt.config.grasp.rgbd.camera_peripheral_id or "camera")
+            )
+            depth_src = rt.depth_cameras.get_source(fallback_id)
+            cam_id = depth_src.camera_id if depth_src is not None else fallback_id
         if depth_src is None:
             return ToolCallResult(
                 ok=False,
                 status="failed",
                 error_code="HARDWARE_UNAVAILABLE",
-                message=f"未找到可用的深度相机驱动（camera_id='{cam_id}'）。请确认深度相机已装配并在线。",
+                message=f"未找到可用的深度相机驱动（camera_id='{requested_cam}'）。请确认深度相机已装配并在线。",
             )
 
         mount_mode = depth_src.mount_mode
@@ -134,6 +181,8 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
             bbox_norm=params.bbox_norm,
             point_norm=params.point_norm,
             fg_points_norm=params.fg_points_norm,
+            top_end_point_norm=params.top_end_point_norm,
+            grasp_along_axis_ratio=params.grasp_along_axis_ratio,
             label=(params.target_query or "").strip() or None,
         )
         if any((target.bbox_norm, target.point_norm, target.fg_points_norm)):
@@ -248,7 +297,7 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
             safety_level=SafetyLevel.READ_ONLY,
             side_effect_level=SideEffectLevel.NONE,
             required_resources=[HardwareResource.RGBD_CAMERA],
-            required_hardware=["depth_camera", "camera_calibrated"],
+            required_hardware=["depth_camera", "depth_camera_calibrated"],
             timeout_sec=15.0,
             tags=["vision", "rgbd", "depth", "localize", "3d"],
         ),

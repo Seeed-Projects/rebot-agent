@@ -570,28 +570,51 @@ class _PinocchioKinematics:
         xyz_m: list[float],
         rpy_rad: list[float] | None,
         q_seed: list[float] | np.ndarray,
+        *,
+        require_orientation: bool = False,
     ) -> tuple[bool, list[float], float]:
-        """Solve damped least-squares IK; falls back to position-only if 6-DoF orientation fails."""
-        q_arr = np.asarray(q_seed, dtype=np.float64).reshape(-1)
-        q_pad = self._pad_q(self._model, q_arr, self._dof)
+        """Solve multi-seed damped least-squares IK; falls back to position-only unless `require_orientation=True`."""
+        from rebot_agent.hardware.kinematics import build_6dof_ik_seeds, orientation_error_rad
+        from rebot_agent.vision.kinematics import rpy_to_matrix
+
+        q_arr = np.asarray(q_seed, dtype=np.float64).reshape(-1)[: self._dof]
         pos = np.asarray(xyz_m, dtype=np.float64)
 
         if rpy_rad is not None:
             target = self._pos_rot_to_se3(pos, roll=rpy_rad[0], pitch=rpy_rad[1], yaw=rpy_rad[2])
-            res = self._solve_ik(
-                self._model,
-                self._data,
-                self._ee_frame_id,
-                target,
-                q_pad,
-                self._ik_params,
-                controlled_joints=self._dof,
-                position_only=False,
-            )
-            if res.success:
-                return True, [float(v) for v in res.q[: self._dof]], float(res.error)
+            r_tgt = rpy_to_matrix(rpy_rad)
+            best_sol: tuple[float, list[float], float] | None = None
+            seeds = build_6dof_ik_seeds(pos, rpy_rad, q_arr, dof=self._dof)
+            for idx, seed in enumerate(seeds):
+                q_pad = self._pad_q(self._model, seed, self._dof)
+                res = self._solve_ik(
+                    self._model,
+                    self._data,
+                    self._ee_frame_id,
+                    target,
+                    q_pad,
+                    self._ik_params,
+                    controlled_joints=self._dof,
+                    position_only=False,
+                )
+                if res.success:
+                    q_cand = [float(v) for v in res.q[: self._dof]]
+                    fk_xyz, fk_rpy = self.fk(q_cand)
+                    pos_err = float(np.linalg.norm(np.asarray(fk_xyz) - pos))
+                    rot_err = orientation_error_rad(r_tgt, rpy_to_matrix(fk_rpy))
+                    if pos_err <= 0.008 and rot_err <= math.radians(5.0):
+                        if idx == 0:
+                            return True, q_cand, float(res.error)
+                        cost = float(np.linalg.norm(np.asarray(q_cand) - q_arr))
+                        if best_sol is None or cost < best_sol[0]:
+                            best_sol = (cost, q_cand, float(res.error))
+            if best_sol is not None:
+                return True, best_sol[1], best_sol[2]
+            if require_orientation:
+                return False, [float(v) for v in q_arr], float("inf")
 
         # Position-only fallback (keeps wrist posture close to current seed while reaching target xyz)
+        q_pad = self._pad_q(self._model, q_arr, self._dof)
         target_pos_only = self._pos_rot_to_se3(pos)
         res_pos = self._solve_ik(
             self._model,
@@ -1943,7 +1966,7 @@ class ReBotB601Adapter(RobotAdapter):
         contact_n = abs(torq_nm) * 10.0
         transport = self._transport()
         holding = (
-            float(transport.get("gripper_hold_min_ratio", 0.06))
+            float(transport.get("gripper_hold_min_ratio", 0.03))
             < ratio < float(transport.get("gripper_hold_max_ratio", 0.90))
             and abs(torq_nm) > float(transport.get("gripper_hold_min_torque_nm", 0.15))
         )
@@ -2396,29 +2419,29 @@ class ReBotB601Adapter(RobotAdapter):
             details=details,
         )
 
-    def move_pose(
+    def _solve_pose_ik(
         self,
         pose: Pose3D,
         *,
-        speed_scale: float = 1.0,
-        cancel_event: threading.Event | None = None,
-    ) -> MotionResult:
-        self._assert_layer1_verified()
+        require_orientation: bool = False,
+    ) -> tuple[bool, list[float], float, str]:
         with self._lock:
             kin = self._kin
             q_seed_raw = self._q_meas.copy()
             dq = list(self._joint_zero_offsets_rad)
             tcp_off = list(self._tcp_offset_xyz_rpy)
         if kin is None:
-            return MotionResult(
-                ok=False,
-                message="Pinocchio kinematics model is unavailable; cannot solve IK for move_pose.",
-            )
+            return False, [], float("inf"), "Pinocchio kinematics model is unavailable; cannot solve IK for move_pose."
 
         q_seed_kin = [float(q_seed_raw[i]) + dq[i] for i in range(self._dof)]
-        # Preserve current TCP orientation when caller leaves RPY at default zero
+        # Preserve current TCP orientation when caller leaves RPY at default zero (unless require_orientation=True)
         use_rpy: list[float] | None
-        if abs(pose.roll) < 1e-6 and abs(pose.pitch) < 1e-6 and abs(pose.yaw) < 1e-6:
+        if (
+            not require_orientation
+            and abs(pose.roll) < 1e-6
+            and abs(pose.pitch) < 1e-6
+            and abs(pose.yaw) < 1e-6
+        ):
             try:
                 cur_ee_xyz, cur_ee_rpy = kin.fk(q_seed_kin)
                 _, cur_tcp_rpy = compose_tcp_pose(cur_ee_xyz, cur_ee_rpy, tcp_off)
@@ -2435,22 +2458,50 @@ class ReBotB601Adapter(RobotAdapter):
                 target_rpy = [0.0, 0.0, 0.0]
             target_xyz, target_rpy = strip_tcp_pose(target_xyz, target_rpy, tcp_off)
 
-        ok_ik, q_kin_sol, err = kin.ik(target_xyz, target_rpy, q_seed_kin)
+        ok_ik, q_kin_sol, err = kin.ik(
+            target_xyz, target_rpy, q_seed_kin, require_orientation=require_orientation
+        )
         if not ok_ik:
-            return MotionResult(
-                ok=False,
-                message=(
-                    f"B601 IK failed to reach ({pose.x:.3f}, {pose.y:.3f}, {pose.z:.3f})m "
-                    f"(residual error={err:.4f}m)."
+            mode_tag = "6-DoF orientation " if require_orientation else ""
+            return (
+                False,
+                [],
+                err,
+                (
+                    f"B601 {mode_tag}IK failed to reach ({pose.x:.3f}, {pose.y:.3f}, {pose.z:.3f})m "
+                    f"(rpy=[{math.degrees(pose.roll):.1f}°, {math.degrees(pose.pitch):.1f}°, {math.degrees(pose.yaw):.1f}°], "
+                    f"residual error={err:.4f}m)."
                 ),
-                details={"ik_error": err},
             )
 
         q_sol = [float(q_kin_sol[i]) - dq[i] for i in range(self._dof)]
         try:
             self._assert_within_joint_limits(q_sol)
         except ValueError as exc:
-            return MotionResult(ok=False, message=f"Solved IK violates B601 joint limits: {exc}")
+            return False, [], err, f"Solved IK violates B601 joint limits: {exc}"
+        return True, q_sol, err, "OK"
+
+    def check_pose_reachable(
+        self,
+        pose: Pose3D,
+        *,
+        require_orientation: bool = False,
+    ) -> bool:
+        ok, _q, _err, _msg = self._solve_pose_ik(pose, require_orientation=require_orientation)
+        return ok
+
+    def move_pose(
+        self,
+        pose: Pose3D,
+        *,
+        speed_scale: float = 1.0,
+        cancel_event: threading.Event | None = None,
+        require_orientation: bool = False,
+    ) -> MotionResult:
+        self._assert_layer1_verified()
+        ok_ik, q_sol, err, err_msg = self._solve_pose_ik(pose, require_orientation=require_orientation)
+        if not ok_ik:
+            return MotionResult(ok=False, message=err_msg, details={"ik_error": err})
 
         return self._stream_joint_trajectory(
             q_sol,

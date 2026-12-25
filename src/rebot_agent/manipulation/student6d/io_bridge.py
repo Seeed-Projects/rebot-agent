@@ -57,14 +57,33 @@ class StereoCameraFrameSource:
         self._last: tuple[np.ndarray, float, dict[str, Any]] | None = None
 
     def read_bgr_raw(self, timeout_s: float = 0.10) -> tuple[np.ndarray, float, dict[str, Any]] | None:
-        wait = getattr(self.camera, "wait_latest_frame", None)
-        packet = (wait(last_seq=self._last_seq, timeout=timeout_s)
-                  if callable(wait) else self.camera.capture_frames())
-        if packet is None and self._last is None and callable(wait) and hasattr(self.camera, "capture_frames"):
-            packet = self.camera.capture_frames()
-        if packet is None:
-            return self._last if self.allow_repeat else None
-        frame, _, meta = packet
+        # Support unified `CameraSource` (`wait_latest_rgb` / `read_rgb`) AND legacy `StereoCameraManager`
+        wait_rgb = getattr(self.camera, "wait_latest_rgb", None)
+        read_rgb = getattr(self.camera, "read_rgb", None)
+        if callable(wait_rgb) or callable(read_rgb):
+            rgb_pkt = (
+                wait_rgb(last_seq=self._last_seq, timeout_s=timeout_s)
+                if callable(wait_rgb)
+                else read_rgb(timeout_s=timeout_s)
+            )
+            if rgb_pkt is None and self._last is None and callable(read_rgb):
+                rgb_pkt = read_rgb(timeout_s=timeout_s)
+            if rgb_pkt is None:
+                return self._last if self.allow_repeat else None
+            frame = rgb_pkt.rgb_bgr
+            meta = dict(rgb_pkt.meta or {})
+            meta.setdefault("seq", rgb_pkt.seq)
+            meta.setdefault("timestamp_monotonic", rgb_pkt.timestamp_monotonic)
+            meta.setdefault("live", True)
+        else:
+            wait = getattr(self.camera, "wait_latest_frame", None)
+            packet = (wait(last_seq=self._last_seq, timeout=timeout_s)
+                      if callable(wait) else self.camera.capture_frames())
+            if packet is None and self._last is None and callable(wait) and hasattr(self.camera, "capture_frames"):
+                packet = self.camera.capture_frames()
+            if packet is None:
+                return self._last if self.allow_repeat else None
+            frame, _, meta = packet
         if self.require_live and (meta.get("live") is False or str(meta.get("source", "")).startswith("mock_")):
             raise RuntimeError("Live wrist camera required")
         seq = int(meta.get("seq", self._last_seq + 1))

@@ -322,7 +322,7 @@ async def test_runtime_registration(config, tmp_path, simulation, enabled, tool_
         assert runtime.tool_registry.get("pick_object") is None
         if enabled:
             assert isinstance(runtime.grasp_backends.get("student6d"), Student6DGraspRunner)
-            assert entry.spec.required_hardware == ["arm", "gripper", "wrist_camera", "rgb_camera"]
+            assert entry.spec.required_hardware == ["arm", "gripper", "wrist_camera", "rgb_camera", "wrist_rgb_camera"]
         else:
             assert not runtime.grasp_backends.list_names()
         runtime.grasp_backends.register(backend)
@@ -523,7 +523,7 @@ async def test_pc_dm_registration_without_connecting(pc_config, tmp_path):
     try:
         tool = runtime.tool_registry.get("grasp_wrist_rgb").spec
         assert tool.canonical_id == "manipulation.grasp_wrist_rgb" and tool.mcp_exposed
-        assert tool.required_hardware == ["arm", "gripper", "wrist_camera", "rgb_camera"]
+        assert tool.required_hardware == ["arm", "gripper", "wrist_camera", "rgb_camera", "wrist_rgb_camera"]
         assert "target_query" in tool.input_schema["properties"]
         assert runtime.tool_registry.get("place_object") is None
         assert not runtime.world.snapshot().calibration_valid

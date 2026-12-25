@@ -25,7 +25,7 @@ def _required_hardware(ctx: IntentContext) -> list[str]:
                 req = item.get("required_hardware")
                 if isinstance(req, list) and req:
                     return [str(x) for x in req]
-    return ["arm", "gripper", "fixed_camera", "depth_camera", "eye_to_hand_calibrated"]
+    return ["arm", "gripper", "depth_camera", "depth_camera_calibrated"]
 
 
 def effective_priority(ctx: IntentContext) -> int:

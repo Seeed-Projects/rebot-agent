@@ -20,7 +20,11 @@ import {
   api,
   type CalibrationStatusPayload,
   type CameraStreamConfig,
+  type CrossCameraConsistencyReport,
+  type EyeToHandBoardActionResult,
+  type EyeToHandBoardOrientation,
 } from "../api/client";
+import { LiveStreamImage } from "../components/LiveStreamImage";
 
 type CalibStep = "capture" | "mono" | "stereo" | "handeye" | "verify";
 
@@ -53,6 +57,8 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
   const [streamEnabled, setStreamEnabled] = useState(true);
   const [streamKey, setStreamKey] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [activatingVersion, setActivatingVersion] = useState<string | null>(null);
+  const [historyFeedback, setHistoryFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   // Camera stream & ChArUco board config form
@@ -74,10 +80,21 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
   });
 
   // Capture parameters (user configurable)
+  const [selectedCameraId, setSelectedCameraId] = useState<string>("");
+  const [crossReport, setCrossReport] = useState<CrossCameraConsistencyReport | null>(null);
   const [numSamples, setNumSamples] = useState(12);
   const [handEyeMode, setHandEyeMode] = useState<"eye_in_hand" | "eye_to_hand">("eye_in_hand");
-  const [boardCenterXCm, setBoardCenterXCm] = useState(22);
+  const [boardCenterXCm, setBoardCenterXCm] = useState(32);
   const [boardCenterYCm, setBoardCenterYCm] = useState(0);
+  const [e2hBoardOrientation, setE2hBoardOrientation] = useState<EyeToHandBoardOrientation>("face_left");
+  const [e2hCenterXCm, setE2hCenterXCm] = useState(34);
+  const [e2hCenterYCm, setE2hCenterYCm] = useState(0);
+  const [boardStage, setBoardStage] = useState<
+    "idle" | "ready_to_insert" | "clamped_let_go" | "preview_ready" | "released"
+  >("idle");
+  const [boardBusyAction, setBoardBusyAction] = useState<string | null>(null);
+  const [boardLastResult, setBoardLastResult] = useState<EyeToHandBoardActionResult | null>(null);
+  const [confirmHoldingBoard, setConfirmHoldingBoard] = useState(false);
   const [settleWaitSec, setSettleWaitSec] = useState(0.2);
   const [speedScale, setSpeedScale] = useState(0.45);
   const [handEyeMethod, setHandEyeMethod] = useState("PARK");
@@ -87,11 +104,20 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
   const [versionOverride, setVersionOverride] = useState("");
   const [notes, setNotes] = useState("");
 
-  const loadStatus = useCallback(async () => {
+  const loadStatus = useCallback(async (camOverride?: string) => {
     try {
-      const data = await api.getCalibrationStatus();
+      const targetCam = camOverride !== undefined ? camOverride : selectedCameraId;
+      const data = await api.getCalibrationStatus(targetCam || undefined);
       setStatus(data);
       setCamCfg(data.camera_config);
+      const nextCid = targetCam || data.selected_camera_id || data.cameras?.[0]?.camera_id || "";
+      if (nextCid && nextCid !== selectedCameraId) {
+        setSelectedCameraId(nextCid);
+      }
+      const matchedCam = data.cameras?.find((c) => c.camera_id === nextCid);
+      if (matchedCam && (matchedCam.mount_mode === "eye_in_hand" || matchedCam.mount_mode === "eye_to_hand")) {
+        setHandEyeMode(matchedCam.mount_mode);
+      }
       if (data.tcp_offset_xyz_rpy && data.tcp_offset_xyz_rpy.length >= 6) {
         const t = data.tcp_offset_xyz_rpy;
         setTcpMmDeg([
@@ -106,7 +132,7 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
     } catch (err) {
       setBanner({ kind: "err", text: `加载标定状态失败：${String(err)}` });
     }
-  }, []);
+  }, [selectedCameraId]);
 
   useEffect(() => {
     void loadStatus();
@@ -169,11 +195,46 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
     }
   };
 
+  const handleEyeToHandBoardAction = async (
+    action: "prepare_load" | "clamp_board" | "preview_face_up" | "release_board"
+  ) => {
+    setBoardBusyAction(action);
+    setBanner(null);
+    try {
+      const res = await api.eyeToHandBoardAction({
+        action,
+        camera_id: selectedCameraId || undefined,
+        board_orientation: e2hBoardOrientation,
+        board_center_x_m: Number((e2hCenterXCm / 100).toFixed(3)),
+        board_center_y_m: Number((e2hCenterYCm / 100).toFixed(3)),
+        speed_scale: Math.min(0.45, Math.max(0.2, speedScale)),
+        confirm_holding_board: action === "release_board" ? confirmHoldingBoard : false,
+      });
+      setBoardLastResult(res);
+      setBoardStage(res.stage);
+      if (action === "release_board") {
+        setConfirmHoldingBoard(false);
+      }
+      setBanner({
+        kind: action === "preview_face_up" && res.detected_valid === false ? "err" : "ok",
+        text: res.message,
+      });
+      await loadStatus();
+    } catch (err) {
+      setBanner({ kind: "err", text: `眼在手外标定板操作失败：${String(err)}` });
+    } finally {
+      setBoardBusyAction(null);
+    }
+  };
+
   const handleStartAutoCapture = async () => {
     setBanner(null);
     try {
+      const centerXCm = handEyeMode === "eye_to_hand" ? e2hCenterXCm : boardCenterXCm;
+      const centerYCm = handEyeMode === "eye_to_hand" ? e2hCenterYCm : boardCenterYCm;
       await api.startAutoCapture({
         num_samples: numSamples,
+        camera_id: selectedCameraId || undefined,
         camera_mode: camCfg.camera_mode,
         squares_x: camCfg.squares_x,
         squares_y: camCfg.squares_y,
@@ -182,15 +243,19 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
         aruco_dict: camCfg.aruco_dict,
         min_charuco_corners: camCfg.min_charuco_corners,
         hand_eye_mode: handEyeMode,
-        board_center_x_m: Number((boardCenterXCm / 100).toFixed(3)),
-        board_center_y_m: Number((boardCenterYCm / 100).toFixed(3)),
+        board_orientation: handEyeMode === "eye_to_hand" ? e2hBoardOrientation : undefined,
+        board_center_x_m: Number((centerXCm / 100).toFixed(3)),
+        board_center_y_m: Number((centerYCm / 100).toFixed(3)),
         settle_wait_sec: settleWaitSec,
         speed_scale: speedScale,
         require_both_corners: !isMono,
       });
       setBanner({
         kind: "ok",
-        text: `已启动机械臂自动多角度 ChArUco 采集（${isMono ? "单目" : "双目"} · 共 ${numSamples} 张，每姿态停稳并防抖 ${settleWaitSec}s 后拍照）。`,
+        text:
+          handEyeMode === "eye_to_hand"
+            ? `已启动眼在手外自动多角度 ChArUco 采集（${isMono ? "单目" : "双目"} · 共 ${numSamples} 张 · 图案朝上翻转模式：${e2hBoardOrientation}；结束后夹爪将保持夹紧不会自动松爪）。`
+            : `已启动机械臂自动多角度 ChArUco 采集（${isMono ? "单目" : "双目"} · 共 ${numSamples} 张，每姿态停稳并防抖 ${settleWaitSec}s 后拍照）。`,
       });
       await loadStatus();
     } catch (err) {
@@ -214,6 +279,7 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
           : undefined;
       await api.captureSingleSample({
         session_id: sameModeSession,
+        camera_id: selectedCameraId || undefined,
         camera_mode: camCfg.camera_mode,
         squares_x: camCfg.squares_x,
         squares_y: camCfg.squares_y,
@@ -296,6 +362,118 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
 
   return (
     <div className="space-y-5 text-xs">
+      {/* 0. Multi-Camera Independent Calibration Selector */}
+      {status?.cameras && status.cameras.length > 0 && (
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="font-semibold text-slate-200">
+                选择待标定相机（多路相机独立标定与持久化，互不覆盖）
+              </span>
+              <span className="ml-2 text-[11px] text-slate-400">
+                共装配 {status.cameras.length} 路摄像头
+              </span>
+            </div>
+            {status.cameras.filter((c) => c.calibration_valid).length >= 2 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  const cals = (status.cameras || []).filter((c) => c.calibration_valid);
+                  if (cals.length >= 2) {
+                    setBusy(true);
+                    setBanner(null);
+                    void api
+                      .verifyCrossCameraCalibration({
+                        camera_a_id: cals[0].camera_id,
+                        camera_b_id: cals[1].camera_id,
+                      })
+                      .then((rep) => {
+                        setCrossReport(rep);
+                        setBanner({ kind: rep.passed ? "ok" : "err", text: rep.summary });
+                      })
+                      .catch((err) => setBanner({ kind: "err", text: String(err) }))
+                      .finally(() => setBusy(false));
+                  }
+                }}
+                className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+              >
+                校验双相机跨视角一致性
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {status.cameras.map((c) => {
+              const activeTab = c.camera_id === (selectedCameraId || status.selected_camera_id);
+              return (
+                <div
+                  key={c.camera_id}
+                  onClick={() => {
+                    setSelectedCameraId(c.camera_id);
+                    if (c.mount_mode === "eye_in_hand" || c.mount_mode === "eye_to_hand") {
+                      setHandEyeMode(c.mount_mode);
+                    }
+                    setStreamKey((k) => k + 1);
+                    void loadStatus(c.camera_id);
+                  }}
+                  className={`cursor-pointer rounded-lg border px-3 py-2 transition ${
+                    activeTab
+                      ? "border-sky-500 bg-sky-500/15 text-slate-100"
+                      : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium">{c.label || c.camera_id}</span>
+                    <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                      {c.mount_mode === "eye_to_hand" ? "全局 Eye-to-Hand" : "腕部 Eye-in-Hand"}
+                    </span>
+                    <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-purple-300">
+                      {c.modality.toUpperCase()}
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                        c.calibration_valid
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-amber-500/20 text-amber-300"
+                      }`}
+                    >
+                      {c.calibration_valid ? `已标定 (${c.calibration_source || "ok"})` : "未标定"}
+                    </span>
+                    {c.has_charuco_bundle && (
+                      <button
+                        type="button"
+                        title="清除该相机标定"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void runAction(
+                            () => api.clearCameraCalibration(c.camera_id),
+                            `已清除相机 ${c.camera_id} 的激活标定（不影响其他相机）。`
+                          );
+                        }}
+                        className="text-slate-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          {crossReport && (
+            <div
+              className={`rounded border px-3 py-1.5 text-[11px] ${
+                crossReport.passed
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                  : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+              }`}
+            >
+              {crossReport.summary}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 1. Overall Calibration Status Banner */}
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
         <div className="space-y-1.5">
@@ -399,13 +577,14 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
           </div>
 
           <div className="overflow-hidden rounded-lg border border-slate-800 bg-slate-950 flex items-center justify-center min-h-[240px]">
-            {streamEnabled ? (
-              <img
-                key={streamKey}
-                src={`/api/v1/calibration/camera/stream?overlay=${camCfg.draw_corners_overlay}&v=${streamKey}`}
+            {streamEnabled && status ? (
+              <LiveStreamImage
+                src={`/api/v1/calibration/camera/stream?overlay=${camCfg.draw_corners_overlay}${selectedCameraId ? `&camera_id=${encodeURIComponent(selectedCameraId)}` : ""}&v=${streamKey}`}
                 alt={isMono ? "Monocular Camera Live Feed" : "Stereo Camera Live Feed"}
                 className="w-full max-h-[340px] object-contain"
               />
+            ) : streamEnabled ? (
+              <div className="text-slate-500 py-16">正在加载相机状态...</div>
             ) : (
               <div className="text-slate-500 py-16">实时预览已暂停（点击右上角“开启预览”恢复）</div>
             )}
@@ -676,10 +855,178 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
             </div>
           )}
 
+          {handEyeMode === "eye_to_hand" && (
+            <div className="space-y-3 rounded-xl border border-sky-500/40 bg-sky-950/20 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-sky-200">
+                    全局固定相机（Eye-to-Hand）夹持标定板与转腕朝上引导
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    B601 平行夹爪左右开合：将硬质 ChArUco 标定板白边竖直放入夹爪（图案朝左或朝右），夹紧松手后腕部 J6 将自动旋转 ±90° 让标定板朝上方全局相机，并在整个采集过程中保持夹紧不松爪。
+                  </div>
+                </div>
+                <span
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                    boardStage === "preview_ready"
+                      ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                      : boardStage === "clamped_let_go"
+                        ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
+                        : boardStage === "ready_to_insert"
+                          ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                          : "border-slate-700 bg-slate-800/80 text-slate-300"
+                  }`}
+                >
+                  {boardStage === "idle" && "步骤：未装板"}
+                  {boardStage === "ready_to_insert" && "步骤 1/3：已张开夹爪 · 请放入标定板"}
+                  {boardStage === "clamped_let_go" && "步骤 2/3：已夹紧 · 请松手远离工作区"}
+                  {boardStage === "preview_ready" && "步骤 3/3：已转腕朝上 · 可开始自动采集"}
+                  {boardStage === "released" && "已安全松爪取板"}
+                </span>
+              </div>
+
+              {/* Board orientation & overhead center config */}
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-4 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <label className="space-y-1 md:col-span-2">
+                  <span className="text-slate-300 font-medium">标定板插入夹爪时的图案朝向</span>
+                  <select
+                    value={e2hBoardOrientation}
+                    onChange={(e) => setE2hBoardOrientation(e.target.value as EyeToHandBoardOrientation)}
+                    disabled={Boolean(boardBusyAction) || Boolean(status?.capturing)}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  >
+                    <option value="face_left">图案朝机械臂左侧 (+Y) → 自动转腕 +90° 朝上（推荐）</option>
+                    <option value="face_right">图案朝机械臂右侧 (-Y) → 自动转腕 -90° 朝上</option>
+                    <option value="keep_current">不翻转 (0°) → 适合斜前方全局相机或自制朝上支架</option>
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">上方采样中心 X (cm)</span>
+                  <input
+                    type="number"
+                    min={26}
+                    max={38}
+                    step={1}
+                    value={e2hCenterXCm}
+                    disabled={Boolean(boardBusyAction) || Boolean(status?.capturing)}
+                    onChange={(e) => setE2hCenterXCm(Number(e.target.value))}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">上方采样中心 Y (cm，左正右负)</span>
+                  <input
+                    type="number"
+                    min={-14}
+                    max={14}
+                    step={1}
+                    value={e2hCenterYCm}
+                    disabled={Boolean(boardBusyAction) || Boolean(status?.capturing)}
+                    onChange={(e) => setE2hCenterYCm(Number(e.target.value))}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+                  />
+                </label>
+              </div>
+
+              {/* 3-Step Load / Clamp / Face-Up Preview Buttons */}
+              <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+                <button
+                  type="button"
+                  disabled={Boolean(boardBusyAction) || Boolean(status?.capturing)}
+                  onClick={() => void handleEyeToHandBoardAction("prepare_load")}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-left hover:border-sky-500/60 hover:bg-slate-800/80 disabled:opacity-50"
+                >
+                  <div className="font-semibold text-slate-100">
+                    {boardBusyAction === "prepare_load" ? "执行中..." : "1. 回装板位并张开夹爪"}
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    机械臂回安全位并打开夹爪，准备竖直插入标定板白边
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={Boolean(boardBusyAction) || Boolean(status?.capturing)}
+                  onClick={() => void handleEyeToHandBoardAction("clamp_board")}
+                  className="rounded-lg border border-amber-500/50 bg-amber-500/15 px-3 py-2 text-left hover:bg-amber-500/25 disabled:opacity-50"
+                >
+                  <div className="font-semibold text-amber-200">
+                    {boardBusyAction === "clamp_board" ? "夹紧中..." : "2. 夹紧标定板（默认力矩）"}
+                  </div>
+                  <div className="text-[11px] text-amber-200/80 mt-0.5">
+                    扶稳标定板后点击，按默认安全力矩夹紧并暂停等您松手
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={Boolean(boardBusyAction) || Boolean(status?.capturing)}
+                  onClick={() => void handleEyeToHandBoardAction("preview_face_up")}
+                  className="rounded-lg border border-emerald-500/50 bg-emerald-500/15 px-3 py-2 text-left hover:bg-emerald-500/25 disabled:opacity-50"
+                >
+                  <div className="font-semibold text-emerald-200">
+                    {boardBusyAction === "preview_face_up" ? "转腕预览中..." : "3. 已松手 · 转腕朝上预览"}
+                  </div>
+                  <div className="text-[11px] text-emerald-200/80 mt-0.5">
+                    确认手离开后点击：转腕面向全局相机并自动检测 ChArUco 角点
+                  </div>
+                </button>
+              </div>
+
+              {/* Explicit hands-clear warning banner right after clamping */}
+              {boardStage === "clamped_let_go" && (
+                <div className="rounded-lg border border-amber-500/60 bg-amber-500/15 px-3 py-2 text-[11px] font-medium text-amber-100">
+                  ⚠ 夹爪已按默认安全力矩夹紧标定板！请轻拉确认标定板牢固不松动后，
+                  <strong className="underline">立即松手并撤离机械臂工作区</strong>
+                  ，再点击「3. 已松手 · 转腕朝上预览」确认上方全局相机能清晰识别角点。
+                </div>
+              )}
+
+              {/* Live preview detection feedback */}
+              {boardLastResult && boardLastResult.action === "preview_face_up" && (
+                <div
+                  className={`rounded-lg border px-3 py-2 text-[11px] ${
+                    boardLastResult.detected_valid
+                      ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
+                      : "border-rose-500/50 bg-rose-500/15 text-rose-200"
+                  }`}
+                >
+                  <div className="font-semibold">
+                    {boardLastResult.detected_valid ? "✓ 上方预览识别通过" : "△ 预览位未检出足够角点"}
+                    {" · "}roll={boardLastResult.roll_deg ?? 0}° · 检出 {boardLastResult.corners_count ?? 0} 角点 /{" "}
+                    {boardLastResult.markers_count ?? 0} 标记
+                  </div>
+                  <div className="mt-0.5 opacity-90">{boardLastResult.message}</div>
+                </div>
+              )}
+
+              {/* Safe Release Bar (prevents dropping board) */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2">
+                <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmHoldingBoard}
+                    onChange={(e) => setConfirmHoldingBoard(e.target.checked)}
+                    disabled={Boolean(boardBusyAction) || Boolean(status?.capturing)}
+                  />
+                  取出标定板前确认：我已用手托稳 ChArUco 标定板（防止松爪坠落）
+                </label>
+                <button
+                  type="button"
+                  disabled={!confirmHoldingBoard || Boolean(boardBusyAction) || Boolean(status?.capturing)}
+                  onClick={() => void handleEyeToHandBoardAction("release_board")}
+                  className="rounded-lg border border-slate-600 bg-slate-800 px-3 py-1.5 text-[11px] font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-40"
+                >
+                  {boardBusyAction === "release_board" ? "松爪中..." : "回到取板位并松开夹爪"}
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2.5">
             {!status?.capturing ? (
               <button
-                disabled={markerTooLarge}
+                disabled={markerTooLarge || Boolean(boardBusyAction)}
                 onClick={() => void handleStartAutoCapture()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
               >
@@ -694,7 +1041,7 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
               </button>
             )}
             <button
-              disabled={busy || status?.capturing || markerTooLarge}
+              disabled={busy || status?.capturing || markerTooLarge || Boolean(boardBusyAction)}
               onClick={() => void handleManualSnap()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-3.5 py-2 text-slate-200 hover:bg-slate-700 disabled:opacity-50"
             >
@@ -1241,6 +1588,7 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
                     () =>
                       api.activateCalibration({
                         session_id: matchedSession?.session_id,
+                        camera_id: selectedCameraId || undefined,
                         version_override: versionOverride || undefined,
                         notes,
                       }),
@@ -1259,6 +1607,17 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
             <h3 className="flex items-center gap-1.5 text-sm font-semibold">
               <History className="h-4 w-4 text-sky-400" /> 已存储的历史标定记录
             </h3>
+            {historyFeedback && (
+              <div
+                className={`rounded-lg border px-3 py-1.5 text-[11px] ${
+                  historyFeedback.kind === "ok"
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                    : "border-rose-500/40 bg-rose-500/10 text-rose-200"
+                }`}
+              >
+                {historyFeedback.text}
+              </div>
+            )}
             {!status?.history.length ? (
               <div className="text-slate-500">暂无已存储的标定版本，完成保存后将自动归档在此。</div>
             ) : (
@@ -1275,40 +1634,85 @@ export const CalibrationPage: React.FC<{ onRefreshGlobal: () => void; onOpenHard
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
-                    {status.history.map((h) => (
-                      <tr key={h.calibration_version}>
-                        <td className="p-2 font-mono text-slate-200">{h.calibration_version}</td>
-                        <td className="p-2 text-slate-400">
-                          <span className="mr-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300">
-                            {h.camera_mode === "monocular" ? "单目" : "双目"}
-                          </span>
-                          {h.source_type} · {h.hand_eye_mode}
-                          {h.squares_x && h.squares_y ? ` · ChArUco ${h.squares_x}×${h.squares_y}` : ""}
-                        </td>
-                        <td className="p-2 font-mono">{h.mono_left_err_px ?? "-"} px</td>
-                        <td className="p-2 font-mono">
-                          {h.camera_mode === "monocular" ? "-" : `${h.stereo_baseline_mm ?? "-"} mm`}
-                        </td>
-                        <td className="p-2 font-mono">{h.hand_eye_err_mm ?? "-"} mm</td>
-                        <td className="p-2 text-right">
-                          {activeBundle?.calibration_version === h.calibration_version ? (
-                            <span className="text-emerald-400 font-semibold">当前生效</span>
-                          ) : (
-                            <button
-                              onClick={() =>
-                                void runAction(
-                                  () => api.activateHistoryCalibration(h.calibration_version),
-                                  `已切换生效标定版本：${h.calibration_version}`
-                                )
-                              }
-                              className="rounded bg-slate-800 px-2.5 py-1 text-sky-300 hover:bg-slate-700"
-                            >
-                              切换启用
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                    {status.history.map((h) => {
+                      const byCam = status.active_bundles_by_camera || {};
+                      const activeCamIds = Object.entries(byCam)
+                        .filter(([, b]) => b?.calibration_version === h.calibration_version)
+                        .map(([cid]) => cid);
+                      const isActiveSelected = activeBundle?.calibration_version === h.calibration_version;
+                      const isActiveElsewhere = !isActiveSelected && activeCamIds.length > 0;
+                      const isRowBusy = activatingVersion === h.calibration_version;
+                      return (
+                        <tr key={h.calibration_version}>
+                          <td className="p-2 font-mono text-slate-200">{h.calibration_version}</td>
+                          <td className="p-2 text-slate-400">
+                            <span className="mr-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300">
+                              {h.camera_mode === "monocular" ? "单目" : "双目"}
+                            </span>
+                            {h.source_type} · {h.hand_eye_mode}
+                            {h.squares_x && h.squares_y ? ` · ChArUco ${h.squares_x}×${h.squares_y}` : ""}
+                          </td>
+                          <td className="p-2 font-mono">{h.mono_left_err_px ?? "-"} px</td>
+                          <td className="p-2 font-mono">
+                            {h.camera_mode === "monocular" ? "-" : `${h.stereo_baseline_mm ?? "-"} mm`}
+                          </td>
+                          <td className="p-2 font-mono">{h.hand_eye_err_mm ?? "-"} mm</td>
+                          <td className="p-2 text-right">
+                            {isActiveSelected ? (
+                              <span className="text-emerald-400 font-semibold">当前生效</span>
+                            ) : (
+                              <div className="inline-flex items-center gap-2">
+                                {isActiveElsewhere && (
+                                  <span className="text-[10px] font-mono text-emerald-300">
+                                    已在 {activeCamIds.join(",")} 生效
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={busy || activatingVersion !== null}
+                                  onClick={async () => {
+                                    setActivatingVersion(h.calibration_version);
+                                    setHistoryFeedback(null);
+                                    setBanner(null);
+                                    try {
+                                      const curCamObj = (status.cameras || []).find(
+                                        (c) => c.camera_id === (selectedCameraId || status.selected_camera_id)
+                                      );
+                                      const targetCam =
+                                        curCamObj && curCamObj.mount_mode === h.hand_eye_mode
+                                          ? curCamObj.camera_id
+                                          : undefined;
+                                      const res = await api.activateHistoryCalibration(
+                                        h.calibration_version,
+                                        targetCam
+                                      );
+                                      const appliedCid = res.camera_id || targetCam || selectedCameraId;
+                                      if (appliedCid) {
+                                        setSelectedCameraId(appliedCid);
+                                      }
+                                      const okMsg = `已切换生效标定版本：${h.calibration_version}${appliedCid ? `（应用到相机 ${appliedCid}）` : ""}`;
+                                      setHistoryFeedback({ kind: "ok", text: okMsg });
+                                      setBanner({ kind: "ok", text: okMsg });
+                                      await loadStatus(appliedCid || undefined);
+                                      onRefreshGlobal();
+                                    } catch (err) {
+                                      const errMsg = `切换标定版本失败：${String(err)}`;
+                                      setHistoryFeedback({ kind: "err", text: errMsg });
+                                      setBanner({ kind: "err", text: errMsg });
+                                    } finally {
+                                      setActivatingVersion(null);
+                                    }
+                                  }}
+                                  className="rounded bg-slate-800 px-2.5 py-1 text-sky-300 hover:bg-slate-700 disabled:opacity-50"
+                                >
+                                  {isRowBusy ? "切换中..." : "切换启用"}
+                                </button>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

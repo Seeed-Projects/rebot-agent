@@ -238,7 +238,15 @@ class PlanValidator:
 
             # Hardware peripheral / capability validation per step
             req_hw = manifest.effective_required_hardware()
-            cal_caps = ("camera_calibrated", "eye_in_hand_calibrated", "eye_to_hand_calibrated")
+            cal_caps = (
+                "camera_calibrated",
+                "eye_in_hand_calibrated",
+                "eye_to_hand_calibrated",
+                "depth_camera_calibrated",
+                "wrist_depth_calibrated",
+                "fixed_depth_calibrated",
+                "rgb_plane_calibrated",
+            )
             requires_any_cal = any(c in req_hw for c in cal_caps)
             if requires_any_cal:
                 if "camera_calibrated" in req_hw:
@@ -256,6 +264,10 @@ class PlanValidator:
                     "camera_calibrated": "camera",
                     "eye_in_hand_calibrated": "wrist_camera",
                     "eye_to_hand_calibrated": "fixed_camera",
+                    "depth_camera_calibrated": "depth_camera",
+                    "wrist_depth_calibrated": "wrist_depth_camera",
+                    "fixed_depth_calibrated": "fixed_depth_camera",
+                    "rgb_plane_calibrated": "rgb_camera",
                 }
                 for cap in req_hw:
                     if cap in avail_caps:

@@ -178,6 +178,48 @@ class TrackOutput(BaseModel):
     final_framing: dict[str, float] = Field(default_factory=dict)
 
 
+class _WristCameraAdapter:
+    """Thin adapter letting `NanoTrackSkill` consume a wrist `CameraSource` with the `StereoCameraManager` interface."""
+
+    def __init__(self, source: Any) -> None:
+        self._src = source
+
+    def capture_frames(self) -> tuple[np.ndarray, None, dict[str, Any]]:
+        pkt = self._src.read_rgb(timeout_s=0.35)
+        if pkt is None or pkt.rgb_bgr is None or pkt.rgb_bgr.size == 0:
+            h = self._src.read_sensor_health()
+            return np.zeros((480, 640, 3), dtype=np.uint8), None, {
+                "live": False,
+                "source": self._src.driver_name,
+                "camera_id": self._src.camera_id,
+                "hand_eye_mode": self._src.mount_mode,
+                "error": h.error_message or "腕部相机离线",
+            }
+        return pkt.rgb_bgr, None, {
+            **pkt.meta,
+            "live": True,
+            "camera_id": self._src.camera_id,
+            "hand_eye_mode": self._src.mount_mode,
+            "seq": pkt.seq,
+            "timestamp_monotonic": pkt.timestamp_monotonic,
+        }
+
+    def wait_latest_frame(
+        self, *, last_seq: int = -1, timeout: float = 0.05
+    ) -> tuple[np.ndarray, None, dict[str, Any]] | None:
+        pkt = self._src.wait_latest_rgb(last_seq=last_seq, timeout_s=timeout)
+        if pkt is None:
+            return None
+        return pkt.rgb_bgr, None, {
+            **pkt.meta,
+            "live": True,
+            "camera_id": self._src.camera_id,
+            "hand_eye_mode": self._src.mount_mode,
+            "seq": pkt.seq,
+            "timestamp_monotonic": pkt.timestamp_monotonic,
+        }
+
+
 class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
     input_model = TrackInput
     output_model = TrackOutput
@@ -192,6 +234,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
         session: TrackingSessionController | None = None,
         default_hfov_deg: float = 78.0,
         allow_nominal_urdf_fallback: bool = True,
+        cameras: Any | None = None,
     ) -> None:
         super().__init__()
         self.calibration = calibration
@@ -201,6 +244,14 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
         self.session = session
         self.default_hfov_deg = float(default_hfov_deg)
         self.allow_nominal_urdf_fallback = bool(allow_nominal_urdf_fallback)
+        self.cameras = cameras
+
+    def _resolve_wrist_camera(self) -> Any:
+        if not self.calibration.camera._capture_frames_is_overridden() and self.cameras is not None:
+            src = self.cameras.resolve_camera("wrist", purpose="track")
+            if src is not None and src.driver_name not in ("mock_rgb",):
+                return _WristCameraAdapter(src)
+        return self.calibration.camera
 
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
@@ -219,7 +270,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
             safety_level=SafetyLevel.MEDIUM_RISK,
             side_effect_level=SideEffectLevel.REVERSIBLE,
             required_resources=[HardwareResource.ARM_MOTION, HardwareResource.RGBD_CAMERA],
-            required_hardware=["arm", "camera"],
+            required_hardware=["arm", "camera", "wrist_rgb_camera"],
             timeout_sec=615.0,
         )
 
@@ -242,6 +293,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
         template_frame: np.ndarray | None = None
         template_meta: dict[str, Any] | None = None
 
+        wrist_cam = self._resolve_wrist_camera()
         if init_bbox is None and params.target_query:
             if self.detector is None:
                 self._last_status = "error"
@@ -252,7 +304,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                     started_at=start,
                     finished_at=time.monotonic(),
                 )
-            frame, _, meta = await asyncio.to_thread(self.calibration.camera.capture_frames)
+            frame, _, meta = await asyncio.to_thread(wrist_cam.capture_frames)
             source = str(meta.get("source", ""))
             if not meta.get("live") or (source.startswith("mock_") and not ctx.robot.is_simulation):
                 self._last_status = "error"
@@ -285,7 +337,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
             template_meta = meta
         elif init_bbox is not None and self.detector is not None:
             cached = self.detector.get_cached_detection_for_bbox(init_bbox, max_age_sec=10.0)
-            if cached is not None:
+            if cached is not None and str((cached[1] or {}).get("mount_mode") or "eye_in_hand") == "eye_in_hand":
                 template_frame, template_meta, cached_age = cached
             else:
                 cached_age = 999.0
@@ -295,7 +347,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
                 and cached_age > _STALE_BBOX_REFRESH_SEC
                 and self.detector.supports_fast_local_query(params.target_query, params.detector)
             ):
-                frame, _, meta = await asyncio.to_thread(self.calibration.camera.capture_frames)
+                frame, _, meta = await asyncio.to_thread(wrist_cam.capture_frames)
                 source = str(meta.get("source", ""))
                 if meta.get("live") and not (source.startswith("mock_") and not ctx.robot.is_simulation):
                     init_frame = frame
@@ -375,7 +427,7 @@ class NanoTrackSkill(BaseSkill[TrackInput, TrackOutput]):
             ):
                 return fail(SkillErrorCode.SAFETY_BLOCKED, "实机 Layer-1 核验未完成")
 
-            camera = self.calibration.camera
+            camera = self._resolve_wrist_camera()
             if init_frame is not None and init_meta is not None:
                 frame, meta = init_frame, init_meta
             else:

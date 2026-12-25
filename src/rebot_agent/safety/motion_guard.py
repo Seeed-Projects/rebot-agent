@@ -93,11 +93,23 @@ class MotionGuard:
                 reason="Arm telemetry is stale; motion blocked (fail-closed).",
             )
 
-        # 6. Calibration check when targeting perceived poses
+        # 6. Calibration check when targeting perceived poses (supports per-camera active calibrations)
         if cmd.requires_calibration_check or (
             cmd.target_pose is not None and cmd.target_pose.source == "rgbd_camera"
         ):
-            if not world.calibration_valid:
+            valid_versions: set[str] = set()
+            if world.calibration_valid and world.calibration_version:
+                valid_versions.add(world.calibration_version)
+            for cal_t in (world.calibrations or {}).values():
+                if isinstance(cal_t, dict):
+                    c_valid = bool(cal_t.get("valid"))
+                    c_ver = str(cal_t.get("version") or "")
+                else:
+                    c_valid = bool(getattr(cal_t, "valid", False))
+                    c_ver = str(getattr(cal_t, "version", "") or "")
+                if c_valid and c_ver:
+                    valid_versions.add(c_ver)
+            if not valid_versions:
                 return SafetyVerdict(
                     allowed=False,
                     state=safety_state,
@@ -105,14 +117,19 @@ class MotionGuard:
                 )
             if (
                 cmd.target_pose is not None
-                and cmd.target_pose.calibration_version != world.calibration_version
+                and cmd.target_pose.calibration_version not in valid_versions
             ):
+                active_desc = (
+                    world.calibration_version
+                    if len(valid_versions) <= 1
+                    else ", ".join(sorted(valid_versions))
+                )
                 return SafetyVerdict(
                     allowed=False,
                     state=safety_state,
                     reason=(
                         f"Calibration version mismatch: target has '{cmd.target_pose.calibration_version}', "
-                        f"world active is '{world.calibration_version}'."
+                        f"world active is '{active_desc}'."
                     ),
                 )
 
@@ -151,7 +168,18 @@ class MotionGuard:
                     reason=f"Target reach {reach:.3f}m exceeds B601 max reach {limits.max_reach_m:.3f}m.",
                 )
             bounds = self._config.workspace.safe_workspace_bounds
-            if not bounds.contains(pose.x, pose.y, pose.z):
+            eff_z_min = float(bounds.z_min)
+            if (
+                cmd.metadata.get("allow_grasp_floor_z") is True
+                and cmd.metadata.get("source") in ("rgbd_grasp", "rgbd_place")
+            ):
+                eff_z_min = min(eff_z_min, max(0.0, float(self._config.grasp.rgbd.floor_z_m)))
+            in_bounds = (
+                bounds.x_min <= pose.x <= bounds.x_max
+                and bounds.y_min <= pose.y <= bounds.y_max
+                and eff_z_min <= pose.z <= bounds.z_max
+            )
+            if not in_bounds:
                 return SafetyVerdict(
                     allowed=False,
                     state=safety_state,

@@ -25,7 +25,12 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_core import SchemaValidator
 
-from rebot_agent.agent.models import SubagentJob, SubagentState, SubagentStepTrace
+from rebot_agent.agent.models import (
+    SubagentJob,
+    SubagentState,
+    SubagentStepTrace,
+    match_tool_call_entry,
+)
 from rebot_agent.executor.engine import TaskState
 from rebot_agent.intent.schemas import ConversationTurn, PendingClarification
 
@@ -583,11 +588,14 @@ class SubagentManager:
                         elif ev.event_type == "tool_result":
                             res_dict = dict(ev.tool_result or {})
                             sanitized = _sanitize_tool_result(res_dict)
-                            matched: SubagentStepTrace | None = None
-                            for st in reversed(job.steps):
-                                if (ev.tool_call_id and st.tool_call_id == ev.tool_call_id) or st.result is None:
-                                    matched = st
-                                    break
+                            matched = match_tool_call_entry(
+                                job.steps,
+                                tool_call_id=ev.tool_call_id,
+                                tool_name=ev.tool_name,
+                                get_id=lambda st: st.tool_call_id,
+                                get_name=lambda st: st.tool_name,
+                                is_pending=lambda st: st.result is None,
+                            )
                             if matched is not None:
                                 now_w = time.time()
                                 matched.result = sanitized

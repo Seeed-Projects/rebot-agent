@@ -1035,8 +1035,8 @@ def test_b601_dm_per_joint_collision_thresholds_debounce_and_estop_telemetry_rec
     cfg.safety.monitor_hz = 60.0
 
     # 1. Verify B601-DM config file specifies per-joint thresholds & debounce
-    assert cfg.safety.collision_torque_thresholds_nm == [18.0, 18.0, 18.0, 6.5, 6.5, 6.5]
-    assert cfg.safety.collision_torque_debounce_ticks == 3
+    assert cfg.safety.collision_torque_thresholds_nm == [25.0, 25.0, 25.0, 6.8, 6.8, 6.8]
+    assert cfg.safety.collision_torque_debounce_ticks == 5
 
     class _RealisticEstopSDK(_FakeRebotArmSDK):
         def estop(self) -> None:
@@ -1061,14 +1061,17 @@ def test_b601_dm_per_joint_collision_thresholds_debounce_and_estop_telemetry_rec
     try:
         assert sup.state == SafetyState.SAFE_IDLE
         snap0 = sup.status_snapshot()
-        assert snap0["collision_torque_thresholds_nm"] == [18.0, 18.0, 18.0, 6.5, 6.5, 6.5]
-        assert snap0["collision_torque_debounce_ticks"] == 3
+        assert snap0["collision_torque_thresholds_nm"] == [25.0, 25.0, 25.0, 6.8, 6.8, 6.8]
+        assert snap0["collision_torque_debounce_ticks"] == 5
 
-        # 2. Normal B601-DM elbow lifting torque (-11.5 Nm on J3) MUST NOT trip 18.0 Nm threshold!
+        # 2. Full-reach unloaded J2 lifting torque (21.5 Nm) & elbow torque (-11.5 Nm on J3) MUST NOT trip 25.0 Nm!
         with sdk._lock:
+            sdk.tau[1] = 21.5
             sdk.tau[2] = -11.5
         time.sleep(0.15)
         assert sup.state == SafetyState.SAFE_IDLE
+        with sdk._lock:
+            sdk.tau[1] = 0.0
 
         # 2b. Single transient 1-tick spike on J4 MUST NOT trip when debounce_ticks=3
         sup.stop()

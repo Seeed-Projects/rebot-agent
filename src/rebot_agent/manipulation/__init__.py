@@ -24,8 +24,10 @@ from .rgbd_io import GuardedRgbdGraspIO
 from .rgbd_perception import (
     LocalizedObject3D,
     draw_localized_rgbd_preview,
+    localize_foreground_near_point_in_rgbd,
     localize_target_in_rgbd,
     localize_target_in_rgbd_async,
+    project_base_point_to_camera_uv,
 )
 from .rgbd_place import Rgbd3DPlaceBackend
 
@@ -50,6 +52,8 @@ __all__ = [
     "RgbdPlaceRequest",
     "RobotGraspIO",
     "draw_localized_rgbd_preview",
+    "localize_foreground_near_point_in_rgbd",
     "localize_target_in_rgbd",
     "localize_target_in_rgbd_async",
+    "project_base_point_to_camera_uv",
 ]

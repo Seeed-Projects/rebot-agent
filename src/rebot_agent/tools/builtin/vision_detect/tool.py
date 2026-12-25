@@ -27,6 +27,10 @@ if TYPE_CHECKING:
 
 
 class VisionDetectInput(BaseModel):
+    camera: str = Field(
+        default="auto",
+        description="检测所用摄像头：auto（有全局优先全局，无全局用腕部）| wrist（腕部）| global（全局）| 或具体 camera_id。",
+    )
     query: str = Field(
         default="",
         description=(
@@ -62,7 +66,47 @@ class VisionDetectInput(BaseModel):
 def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
     async def _vision_detect(args: dict[str, Any], _caller: Any) -> ToolCallResult:
         params = VisionDetectInput.model_validate(args)
-        frame, _, meta = await asyncio.to_thread(rt.calibration.camera.capture_frames)
+        cameras_hub = getattr(rt, "cameras", None)
+        cam_override = rt.calibration.camera._capture_frames_is_overridden()
+        explicit_cam = (params.camera or "auto").strip()
+        cam_id_used = "camera"
+        mount_used = "eye_in_hand"
+
+        if (
+            cameras_hub is not None
+            and not cam_override
+            and (explicit_cam.lower() not in ("", "auto") or len(cameras_hub.list_camera_ids()) > 1)
+        ):
+            src = cameras_hub.resolve_camera(explicit_cam, purpose="detect")
+            if src is None:
+                return ToolCallResult(
+                    ok=False,
+                    status="failed",
+                    error_code="HARDWARE_UNAVAILABLE",
+                    message=f"未找到匹配的摄像头 '{params.camera}'（已装配：{', '.join(cameras_hub.list_camera_ids()) or '无'}）。",
+                )
+            pkt = await asyncio.to_thread(src.read_rgb, timeout_s=0.35)
+            if pkt is None or pkt.rgb_bgr is None or pkt.rgb_bgr.size == 0:
+                h = src.read_sensor_health()
+                return ToolCallResult(
+                    ok=False,
+                    status="failed",
+                    error_code="CAMERA_CAPTURE_FAILED",
+                    message=h.error_message or f"无法获取摄像头 '{src.camera_id}' 实时画面。",
+                )
+            frame = pkt.rgb_bgr
+            meta = {**pkt.meta, "camera_id": src.camera_id, "mount_mode": src.mount_mode, "live": True}
+            cam_id_used = src.camera_id
+            mount_used = src.mount_mode
+        else:
+            frame, _, meta = await asyncio.to_thread(rt.calibration.camera.capture_frames)
+            if cameras_hub is not None:
+                src = cameras_hub.resolve_camera(explicit_cam, purpose="detect")
+                if src is not None:
+                    cam_id_used = src.camera_id
+                    mount_used = src.mount_mode
+            meta = {**meta, "camera_id": meta.get("camera_id", cam_id_used), "mount_mode": meta.get("mount_mode", mount_used)}
+
         source = str(meta.get("source", ""))
         if not meta.get("live") or (source.startswith("mock_") and not rt.robot.is_simulation):
             return ToolCallResult(
@@ -118,6 +162,8 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
         payload = det_res.model_dump()
         payload.update(
             {
+                "camera_id": cam_id_used,
+                "mount_mode": mount_used,
                 "camera_source": source,
                 "captured_at": round(time.time(), 3),
                 "saved_path": saved_path,

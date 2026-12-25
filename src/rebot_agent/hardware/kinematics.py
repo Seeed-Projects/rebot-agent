@@ -52,6 +52,66 @@ def _rotation_error_vec(r_target: np.ndarray, r_cur: np.ndarray) -> np.ndarray:
     return (angle / (2.0 * sin_a)) * skew
 
 
+def build_6dof_ik_seeds(
+    xyz_m: list[float] | np.ndarray,
+    rpy_rad: list[float] | np.ndarray,
+    q_seed: list[float] | np.ndarray,
+    *,
+    dof: int = 6,
+) -> list[np.ndarray]:
+    """Generate ordered multi-branch IK seeds starting from `q_seed` (minimum-motion first).
+
+    Helps 6-DoF damped-least-squares solvers escape local minima when transitioning between
+    top-down (`pitch=+pi/2`) and horizontal side-hold (`pitch=0`) or near the `J6 = ±pi` seam.
+    """
+    q0 = np.asarray(q_seed, dtype=np.float64).reshape(-1)[:dof]
+    seeds: list[np.ndarray] = [q0.copy()]
+    if dof < 6:
+        return seeds
+
+    x, y = float(xyz_m[0]), float(xyz_m[1])
+    roll, pitch, yaw = float(rpy_rad[0]), float(rpy_rad[1]), float(rpy_rad[2])
+    radial = math.atan2(y, x) if (abs(x) + abs(y)) > 1e-4 else 0.0
+    # Wrap (radial - yaw) to [-pi, pi] and clamp into J5's [-1.5, 1.5] range
+    d_yaw = math.atan2(math.sin(radial - yaw), math.cos(radial - yaw))
+    j5_hint = max(-1.50, min(1.50, d_yaw))
+    j1_side = max(-2.70, min(2.70, radial - 0.5 * j5_hint))
+
+    j6_cands: list[float] = [max(-3.05, min(3.05, roll))]
+    if abs(roll) > 2.3:
+        j6_cands.extend([3.05, -3.05])
+    elif abs(roll) > 0.25:
+        j6_cands.append(0.0)
+
+    if abs(pitch) < 0.75:
+        # Horizontal / side-hold postures (pitch ~ 0): try elbow-down & elbow-neutral branches
+        arm_templates = [
+            (radial, -1.65, -0.15, -1.50, j5_hint),
+            (j1_side, -2.15, -0.55, -1.55, j5_hint),
+            (radial, -1.15, -0.35, -0.85, j5_hint),
+            (j1_side, -1.85, -0.25, -1.55, -j5_hint),
+            (radial, -0.85, -1.10, 0.25, 0.0),
+        ]
+    else:
+        # Top-down / steep pitch postures (pitch ~ +pi/2)
+        arm_templates = [
+            (radial, -1.50, -1.35, 1.35, 0.0),
+            (radial, -1.10, -1.20, 1.05, j5_hint),
+            (radial, -1.80, -0.90, 1.20, 0.0),
+        ]
+
+    for j6 in j6_cands:
+        for j1, j2, j3, j4, j5 in arm_templates:
+            seeds.append(np.array([j1, j2, j3, j4, j5, j6], dtype=np.float64))
+    return seeds
+
+
+def orientation_error_rad(r_target: np.ndarray, r_actual: np.ndarray) -> float:
+    """Return geodesic SO(3) angle error in radians between two 3x3 rotation matrices."""
+    trace = float(np.clip(np.trace(r_target.T @ r_actual), -1.0, 3.0))
+    return math.acos(float(np.clip((trace - 1.0) * 0.5, -1.0, 1.0)))
+
+
 def minimum_jerk_points(
     q_start: np.ndarray,
     q_end: np.ndarray,
@@ -157,21 +217,41 @@ class B601Kinematics:
         xyz_m: list[float],
         rpy_rad: list[float] | None,
         q_seed: list[float] | np.ndarray,
+        *,
+        require_orientation: bool = False,
     ) -> tuple[bool, list[float], float]:
         q_arr = np.asarray(q_seed, dtype=np.float64).reshape(-1)[: self._dof]
         pos = np.asarray(xyz_m, dtype=np.float64).reshape(3)
 
         if self._pin_impl is not None:
             _pin, model, data, ee_id, _fk, pad_q, pos_rot_to_se3, solve_ik, params = self._pin_impl
-            q_pad = pad_q(model, q_arr, self._dof)
             if rpy_rad is not None:
                 target = pos_rot_to_se3(pos, roll=rpy_rad[0], pitch=rpy_rad[1], yaw=rpy_rad[2])
-                res = solve_ik(
-                    model, data, ee_id, target, q_pad, params,
-                    controlled_joints=self._dof, position_only=False,
-                )
-                if res.success:
-                    return True, [float(v) for v in res.q[: self._dof]], float(res.error)
+                r_tgt = rpy_to_matrix(rpy_rad)
+                best_sol: tuple[float, list[float], float] | None = None
+                seeds = build_6dof_ik_seeds(pos, rpy_rad, q_arr, dof=self._dof)
+                for idx, seed in enumerate(seeds):
+                    q_pad = pad_q(model, seed, self._dof)
+                    res = solve_ik(
+                        model, data, ee_id, target, q_pad, params,
+                        controlled_joints=self._dof, position_only=False,
+                    )
+                    if res.success:
+                        q_cand = [float(v) for v in res.q[: self._dof]]
+                        fk_xyz, fk_rpy = self.fk(q_cand)
+                        pos_err = float(np.linalg.norm(np.asarray(fk_xyz) - pos))
+                        rot_err = orientation_error_rad(r_tgt, rpy_to_matrix(fk_rpy))
+                        if pos_err <= 0.008 and rot_err <= math.radians(5.0):
+                            if idx == 0:
+                                return True, q_cand, float(res.error)
+                            cost = float(np.linalg.norm(np.asarray(q_cand) - q_arr))
+                            if best_sol is None or cost < best_sol[0]:
+                                best_sol = (cost, q_cand, float(res.error))
+                if best_sol is not None:
+                    return True, best_sol[1], best_sol[2]
+                if require_orientation:
+                    return False, [float(v) for v in q_arr], float("inf")
+            q_pad = pad_q(model, q_arr, self._dof)
             target_pos = pos_rot_to_se3(pos)
             res_pos = solve_ik(
                 model, data, ee_id, target_pos, q_pad, params,
@@ -183,9 +263,16 @@ class B601Kinematics:
         assert self._urdf_chain is not None
         chain = self._urdf_chain
         if rpy_rad is not None:
-            ok, q_sol, err = self._solve_numpy_ik(chain, pos, rpy_to_matrix(rpy_rad), q_arr)
-            if ok:
-                return True, q_sol, err
+            r_tgt = rpy_to_matrix(rpy_rad)
+            seeds = build_6dof_ik_seeds(pos, rpy_rad, q_arr, dof=self._dof)
+            for seed in seeds:
+                ok, q_sol, err = self._solve_numpy_ik(
+                    chain, pos, r_tgt, seed, require_orientation=require_orientation
+                )
+                if ok:
+                    return True, q_sol, err
+            if require_orientation:
+                return False, [float(v) for v in q_arr], float("inf")
         return self._solve_numpy_ik(chain, pos, None, q_arr)
 
     @staticmethod
@@ -198,6 +285,7 @@ class B601Kinematics:
         max_iter: int = 200,
         tol: float = 1.5e-3,
         lam: float = 0.04,
+        require_orientation: bool = False,
     ) -> tuple[bool, list[float], float]:
         q = np.clip(q_seed.copy(), chain.q_min, chain.q_max)
         err_norm = float("inf")
@@ -219,5 +307,9 @@ class B601Kinematics:
             if peak > 0.20:
                 dq *= 0.20 / peak
             q = np.clip(q + 0.6 * dq, chain.q_min, chain.q_max)
-        pos_err = float(np.linalg.norm(target_pos - chain.ee_pose(q)[:3, 3]))
+        T_end = chain.ee_pose(q)
+        pos_err = float(np.linalg.norm(target_pos - T_end[:3, 3]))
+        if target_rot is not None and require_orientation:
+            rot_err = orientation_error_rad(target_rot, T_end[:3, :3])
+            return (pos_err <= 0.008 and rot_err <= math.radians(5.0)), [float(v) for v in q], err_norm
         return pos_err <= 0.008, [float(v) for v in q], err_norm

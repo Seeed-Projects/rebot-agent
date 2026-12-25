@@ -151,3 +151,63 @@ def test_workspace_layout_update_persistence_validation_and_reset(tmp_path: Path
         assert "drink_zone" in w_reset["snapshot"]["desk_zones"]
         assert "book_zone" not in w_reset["snapshot"]["desk_zones"]
         assert not (tmp_path / "data" / "workspace_desk_custom.yaml").exists()
+
+
+def test_workspace_keep_out_zone_delete_persist_and_motion_guard_sync(tmp_path: Path) -> None:
+    """Deleting monitor_screen keep-out zone via PUT /api/v1/workspace persists across restart,
+    unblocks MotionGuard immediately, and is restored by POST /api/v1/workspace/reset.
+    """
+    import time
+
+    from rebot_agent.hardware.base import MotionCommand, MotionCommandType
+    from rebot_agent.safety.motion_guard import MotionGuard
+    from rebot_agent.safety.states import SafetyState
+    from rebot_agent.world.models import ArmState, Pose3D, WorldSnapshot
+
+    rt1, app1 = _make_runtime_and_app(tmp_path)
+    with TestClient(app1) as client:
+        w0 = client.get("/api/v1/world").json()
+        orig_kz = w0["keep_out_zones"]
+        assert any(z["zone_id"] == "monitor_screen" for z in orig_kz)
+
+        # Before deleting monitor_screen (x in [0.52, 0.78]), pose at x=0.55 is blocked by MotionGuard
+        guard = MotionGuard(rt1.config)
+        snap = WorldSnapshot(arm=ArmState(sampled_at=time.monotonic()), calibration_valid=True, calibration_version="v1")
+        cmd = MotionCommand(
+            command_type=MotionCommandType.MOVE_POSE,
+            target_pose=Pose3D(x=0.55, y=0.0, z=0.15, source="arm_control"),
+        )
+        v_before = guard.validate(
+            cmd,
+            safety_state=SafetyState.SAFE_IDLE,
+            world=snap,
+            monitor_heartbeat_age_sec=0.05,
+            motion_blocked=False,
+        )
+        assert not v_before.allowed and "monitor_screen" in v_before.reason
+
+        # Delete monitor_screen keep-out zone via PUT /api/v1/workspace
+        remaining_kz = [z for z in orig_kz if z["zone_id"] != "monitor_screen"]
+        r_del = client.put("/api/v1/workspace", json={"keep_out_zones": remaining_kz})
+        assert r_del.status_code == 200
+        w1 = r_del.json()["world"]
+        assert all(z["zone_id"] != "monitor_screen" for z in w1["keep_out_zones"])
+
+        # MotionGuard immediately allows x=0.55 without restart
+        v_after = guard.validate(
+            cmd,
+            safety_state=SafetyState.SAFE_IDLE,
+            world=snap,
+            monitor_heartbeat_age_sec=0.05,
+            motion_blocked=False,
+        )
+        assert v_after.allowed is True
+
+    # Restart fresh runtime -> deletion persists, reset restores monitor_screen
+    _, app2 = _make_runtime_and_app(tmp_path)
+    with TestClient(app2) as client2:
+        w2 = client2.get("/api/v1/world").json()
+        assert all(z["zone_id"] != "monitor_screen" for z in w2["keep_out_zones"])
+        r_rst = client2.post("/api/v1/workspace/reset")
+        assert r_rst.status_code == 200
+        assert any(z["zone_id"] == "monitor_screen" for z in r_rst.json()["world"]["keep_out_zones"])

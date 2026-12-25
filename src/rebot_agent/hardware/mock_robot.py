@@ -567,7 +567,9 @@ class MockRobotAdapter(RobotAdapter):
         *,
         speed_scale: float = 1.0,
         cancel_event: threading.Event | None = None,
+        require_orientation: bool = False,
     ) -> MotionResult:
+        _ = require_orientation
         with self._lock:
             if not self._online:
                 return MotionResult(ok=False, message="Robot adapter offline")

@@ -25,6 +25,10 @@ from rebot_agent.skills.sdk import (
 
 
 class VisionInspectInput(BaseModel):
+    camera: str = Field(
+        default="auto",
+        description="巡检所用摄像头：auto（优先全局全景视角，无全局时用腕部）| wrist（腕部）| global（全局）| 或具体 camera_id。",
+    )
     query: str = Field(
         default="",
         description="可选视觉提问，如“桌面上有什么东西？”或“帮我看看前面是什么”；启用 VLM 时用于画面语义描述。",
@@ -86,13 +90,23 @@ class VisionInspectSkill(BaseSkill[VisionInspectInput, VisionInspectOutput]):
             vlm_description: str | None = None
             vlm_model: str | None = None
             vision_source = "world_observation"
+            used_camera_id: str | None = None
+            used_mount_mode: str | None = None
             if params.analyze_with_vlm and ctx.vision_inspector is not None:
                 try:
-                    vlm_info = await ctx.vision_inspector(params.query or "桌面上有什么东西？")
+                    try:
+                        vlm_info = await ctx.vision_inspector(
+                            params.query or "桌面上有什么东西？",
+                            camera=params.camera,
+                        )
+                    except TypeError:
+                        vlm_info = await ctx.vision_inspector(params.query or "桌面上有什么东西？")
                     if isinstance(vlm_info, dict) and str(vlm_info.get("description") or "").strip():
                         vlm_description = str(vlm_info["description"]).strip()
                         vlm_model = str(vlm_info.get("model_name") or "") or None
                         vision_source = str(vlm_info.get("source") or "camera_vlm")
+                        used_camera_id = vlm_info.get("camera_id")
+                        used_mount_mode = vlm_info.get("mount_mode")
                 except Exception:
                     vlm_description = None
 
@@ -109,6 +123,8 @@ class VisionInspectSkill(BaseSkill[VisionInspectInput, VisionInspectOutput]):
                     "vlm_description": vlm_description,
                     "vlm_model": vlm_model,
                     "vision_source": vision_source,
+                    "camera_id": used_camera_id,
+                    "mount_mode": used_mount_mode,
                 },
                 started_at=started,
                 finished_at=time.monotonic(),

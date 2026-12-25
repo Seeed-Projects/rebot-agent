@@ -40,9 +40,14 @@ class LocalizedObject3D(BaseModel):
     top_surface_z_m: float
     bottom_z_m: float
     height_m: float
+    length_m: float = 0.0
     yaw_rad: float
     width_along_jaw_m: float
     grasp_offset_from_bottom_m: float
+    upright_lower_overhang_m: float = 0.0
+    directed_axis: bool = False
+    is_cavity: bool = False
+    cavity_bottom_z_m: float | None = None
     depth_stats: dict[str, Any] = Field(default_factory=dict)
     camera_frame: str = "camera_color_optical_frame"
     calibration_version: str = ""
@@ -347,6 +352,10 @@ def _extract_pixel_mask(
     return mask, "point_neighborhood"
 
 
+def _wrap_angle_pi(yaw_rad: float) -> float:
+    return float(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad)))
+
+
 def _compute_localized_object_from_mask(
     frame: RgbdFramePacket,
     mask: np.ndarray,
@@ -356,6 +365,8 @@ def _compute_localized_object_from_mask(
     label: str,
     bbox_norm: list[float] | None,
     point_norm: list[float] | None,
+    top_end_point_norm: list[float] | None = None,
+    grasp_along_axis_ratio: float = 0.0,
     method: str,
     min_depth_m: float = 0.05,
     max_depth_m: float = 2.00,
@@ -423,6 +434,53 @@ def _compute_localized_object_from_mask(
         bottom_z = 0.0
     height_m = max(0.012, top_z - bottom_z)
 
+    # Detect recessed cavities / rack holes (e.g. FastSAM masking ONLY the dark pit inside a tube-rack
+    # socket at z~2cm while the surrounding rack rim sits at z~8cm!):
+    # Check an enclosing collar ring immediately outside `mask`. An enclosed hole has its MEDIAN collar
+    # height significantly higher than the masked interior (`rim_med > top_z + 1.5cm`), whereas a solid
+    # block next to a taller neighbor still has desk (z~0) across most of its collar so never triggers!
+    is_cavity = False
+    cavity_bottom_z_m: float | None = None
+    place_top_z = top_z
+    mask_u8 = mask.astype(np.uint8)
+    mask_ys, mask_xs = np.where(mask)
+    if mask_ys.size >= 16:
+        span_px = min(
+            int(mask_xs.max() - mask_xs.min() + 1),
+            int(mask_ys.max() - mask_ys.min() + 1),
+        )
+        collar_r = max(5, min(14, int(round(0.22 * span_px))))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * collar_r + 1, 2 * collar_r + 1))
+        dilated = cv2.dilate(mask_u8, kernel) > 0
+        collar_valid = (
+            dilated
+            & (~mask)
+            & np.isfinite(depth)
+            & (depth >= float(min_depth_m))
+            & (depth <= float(max_depth_m))
+        )
+        if int(np.count_nonzero(collar_valid)) >= 20:
+            c_ys, c_xs = np.where(collar_valid)
+            c_ds = depth[c_ys, c_xs].astype(np.float64)
+            if c_ds.size > 1500:
+                c_stride = max(1, c_ds.size // 1500)
+                c_ys, c_xs, c_ds = c_ys[::c_stride], c_xs[::c_stride], c_ds[::c_stride]
+            c_pts_cam = np.stack(
+                [
+                    (c_xs.astype(np.float64) - cx) * c_ds / fx,
+                    (c_ys.astype(np.float64) - cy) * c_ds / fy,
+                    c_ds,
+                ],
+                axis=-1,
+            )
+            c_pts_base = calibration.camera_points_to_base(c_pts_cam, ee_pose=arm_state.ee_pose)
+            rim_med_z = float(np.percentile(c_pts_base[:, 2], 50))
+            rim_p80_z = float(np.percentile(c_pts_base[:, 2], 80))
+            if rim_med_z > top_z + 0.015 and rim_p80_z > top_z + 0.015:
+                is_cavity = True
+                cavity_bottom_z_m = round(max(0.0, float(np.percentile(pts_obj[:, 2], 15))), 4)
+                place_top_z = rim_p80_z
+
     # Compute minimal oriented bounding rectangle in base_link XY plane (mm precision via cv2.minAreaRect)
     xy_mm = (pts_top[:, :2] * 1000.0).astype(np.float32)
     yaw_rad = 0.0
@@ -455,6 +513,35 @@ def _compute_localized_object_from_mask(
         width_along_jaw = min(dim_x, dim_y)
         length_m = max(dim_x, dim_y)
 
+    # Orient the object's principal long axis (+Z_end under top-down pitch=+pi/2) toward
+    # `top_end_point_norm` when provided (e.g. centrifuge tube blue cap -> faces UP when stood vertical!).
+    directed_axis = False
+    if top_end_point_norm is not None and len(top_end_point_norm) == 2:
+        tu = max(0, min(w - 1, int(round(float(top_end_point_norm[0]) * w))))
+        tv = max(0, min(h - 1, int(round(float(top_end_point_norm[1]) * h))))
+        r_px = max(3, min(10, int(round(min(w, h) * 0.012))))
+        patch = depth[max(0, tv - r_px) : min(h, tv + r_px + 1), max(0, tu - r_px) : min(w, tu + r_px + 1)]
+        p_valid = patch[np.isfinite(patch) & (patch >= float(min_depth_m)) & (patch <= float(max_depth_m))]
+        top_d = float(np.median(p_valid)) if p_valid.size >= 3 else float(np.median(ds))
+        top_cam = np.array([[(tu - cx) * top_d / fx, (tv - cy) * top_d / fy, top_d]], dtype=np.float64)
+        top_base = calibration.camera_points_to_base(top_cam, ee_pose=arm_state.ee_pose)[0]
+        v_top_xy = np.array([float(top_base[0]) - center_x, float(top_base[1]) - center_y], dtype=np.float64)
+        if float(np.linalg.norm(v_top_xy)) > 0.005:
+            # At top-down pitch=+pi/2, +Z_end in base_link is (cos(yaw), sin(yaw), 0).
+            axis_xy = np.array([math.cos(yaw_rad), math.sin(yaw_rad)], dtype=np.float64)
+            if float(np.dot(v_top_xy, axis_xy)) < 0.0:
+                yaw_rad = _wrap_angle_pi(yaw_rad + math.pi)
+            else:
+                yaw_rad = _wrap_angle_pi(yaw_rad)
+            directed_axis = True
+
+    # Optional shift along +Z_end (e.g. +0.25 -> grasp nearer the blue cap so tube inserts deeper cleanly)
+    axis_ratio = max(-0.42, min(0.42, float(grasp_along_axis_ratio)))
+    shift_m = axis_ratio * length_m
+    grasp_x = center_x + shift_m * math.cos(yaw_rad)
+    grasp_y = center_y + shift_m * math.sin(yaw_rad)
+    upright_lower_overhang_m = max(0.010, (0.5 + axis_ratio) * length_m)
+
     # Compute safe top-down grasp Z (upper-mid body, safely above floor_z_m)
     grasp_depth_from_top = min(0.018, 0.45 * height_m)
     z_grasp = max(float(floor_z_m), top_z - grasp_depth_from_top)
@@ -463,8 +550,8 @@ def _compute_localized_object_from_mask(
     # B601 end_link top-down convention: pitch = +pi/2 (+X_end straight down along -Z_base)
     top_down_pitch = math.pi / 2.0
     grasp_pose = Pose3D(
-        x=round(center_x, 5),
-        y=round(center_y, 5),
+        x=round(grasp_x, 5),
+        y=round(grasp_y, 5),
         z=round(z_grasp, 5),
         roll=0.0,
         pitch=round(top_down_pitch, 6),
@@ -477,7 +564,7 @@ def _compute_localized_object_from_mask(
     place_top_pose = Pose3D(
         x=round(center_x, 5),
         y=round(center_y, 5),
-        z=round(top_z, 5),
+        z=round(place_top_z, 5),
         roll=0.0,
         pitch=round(top_down_pitch, 6),
         yaw=round(yaw_rad, 6),
@@ -495,12 +582,20 @@ def _compute_localized_object_from_mask(
             round(float(ys.max() + 1) / h, 4),
         ]
 
+    grasp_pose_dict = grasp_pose.model_dump()
+    grasp_pose_dict["directed_axis"] = directed_axis
+    grasp_pose_dict["object_length_m"] = round(length_m, 4)
+    grasp_pose_dict["upright_lower_overhang_m"] = round(upright_lower_overhang_m, 4)
+
     place_top_dict = place_top_pose.model_dump()
     aspect_ratio = length_m / max(width_along_jaw, 1e-4)
     # Nearly-square / circular footprints (cubes, square boxes, cups) have 90-deg rotational symmetry
     # so downstream placement can pick the shortest wrist rotation without altering alignment;
     # elongated rectangles preserve exact 180-deg long-axis alignment.
     place_top_dict["yaw_symmetry_deg"] = 90 if aspect_ratio <= 1.25 else 180
+    if is_cavity:
+        place_top_dict["is_cavity"] = True
+        place_top_dict["cavity_bottom_z_m"] = cavity_bottom_z_m
 
     return LocalizedObject3D(
         label=label,
@@ -510,15 +605,20 @@ def _compute_localized_object_from_mask(
             round(0.5 * (bbox_norm[1] + bbox_norm[3]), 4),
         ],
         centroid_base_m=[round(center_x, 4), round(center_y, 4), round(bottom_z + 0.5 * height_m, 4)],
-        grasp_pose_base=grasp_pose.model_dump(),
+        grasp_pose_base=grasp_pose_dict,
         place_top_pose_base=place_top_dict,
         dimensions_m=[round(length_m, 4), round(width_along_jaw, 4), round(height_m, 4)],
-        top_surface_z_m=round(top_z, 4),
+        top_surface_z_m=round(place_top_z, 4),
         bottom_z_m=round(bottom_z, 4),
         height_m=round(height_m, 4),
+        length_m=round(length_m, 4),
         yaw_rad=round(yaw_rad, 4),
         width_along_jaw_m=round(width_along_jaw, 4),
         grasp_offset_from_bottom_m=round(grasp_offset_from_bottom, 4),
+        upright_lower_overhang_m=round(upright_lower_overhang_m, 4),
+        directed_axis=directed_axis,
+        is_cavity=is_cavity,
+        cavity_bottom_z_m=cavity_bottom_z_m,
         depth_stats={
             "median_m": round(float(np.median(ds)), 4),
             "min_m": round(float(np.min(ds)), 4),
@@ -561,6 +661,8 @@ def localize_target_in_rgbd(
         label=label,
         bbox_norm=bbox_norm,
         point_norm=point_norm,
+        top_end_point_norm=target.top_end_point_norm,
+        grasp_along_axis_ratio=target.grasp_along_axis_ratio,
         method=f"{det_method}+{mask_method}",
         min_depth_m=min_depth_m,
         max_depth_m=max_depth_m,
@@ -598,6 +700,8 @@ async def localize_target_in_rgbd_async(
             label=label,
             bbox_norm=bbox_norm,
             point_norm=point_norm,
+            top_end_point_norm=target.top_end_point_norm,
+            grasp_along_axis_ratio=target.grasp_along_axis_ratio,
             method=f"{det_method}+{mask_method}",
             min_depth_m=min_depth_m,
             max_depth_m=max_depth_m,
@@ -606,6 +710,205 @@ async def localize_target_in_rgbd_async(
         return loc, mask
 
     return await asyncio.to_thread(_finish)
+
+
+def project_base_point_to_camera_uv(
+    point_base_m: list[float] | tuple[float, float, float] | np.ndarray,
+    *,
+    arm_state: ArmState,
+    calibration: CalibrationTransform,
+    intrinsics_k: np.ndarray,
+    width: int,
+    height: int,
+    dist_coeffs: np.ndarray | None = None,
+    margin_norm: float = 0.04,
+) -> tuple[float, float] | None:
+    """Project a 3D `base_link` point into a camera's normalized image coordinates `[u_norm, v_norm]`.
+
+    Used by Dual RGB-D coarse-to-fine handoff to associate a global-camera 3D target unambiguously
+    inside the close-range wrist D405 image at approach hover without extra LLM calls.
+    Returns `None` if the point lies behind the camera or outside the safe inner FOV margin.
+    """
+    if width <= 0 or height <= 0 or not calibration.valid:
+        return None
+    try:
+        t_bc = calibration.camera_to_base_matrix(ee_pose=arm_state.ee_pose)
+    except Exception:
+        return None
+    r_bc = t_bc[:3, :3]
+    p_bc = t_bc[:3, 3]
+    pt_b = np.asarray(point_base_m, dtype=np.float64).reshape(3)
+    pt_c = r_bc.T @ (pt_b - p_bc)
+    if not np.isfinite(pt_c).all() or float(pt_c[2]) <= 0.03:
+        return None
+
+    k = np.asarray(intrinsics_k, dtype=np.float64).reshape(3, 3)
+    if dist_coeffs is not None and np.any(np.abs(np.asarray(dist_coeffs, dtype=np.float64)) > 1e-9):
+        img_pts, _ = cv2.projectPoints(
+            pt_c.reshape(1, 1, 3),
+            np.zeros((3, 1), dtype=np.float64),
+            np.zeros((3, 1), dtype=np.float64),
+            k,
+            np.asarray(dist_coeffs, dtype=np.float64),
+        )
+        u_px, v_px = float(img_pts[0, 0, 0]), float(img_pts[0, 0, 1])
+    else:
+        fx, fy, cx, cy = float(k[0, 0]), float(k[1, 1]), float(k[0, 2]), float(k[1, 2])
+        if fx <= 1e-6 or fy <= 1e-6:
+            return None
+        u_px = fx * (float(pt_c[0]) / float(pt_c[2])) + cx
+        v_px = fy * (float(pt_c[1]) / float(pt_c[2])) + cy
+
+    u_norm = u_px / float(width)
+    v_norm = v_px / float(height)
+    lo = max(0.0, float(margin_norm))
+    hi = min(1.0, 1.0 - lo)
+    if not (lo <= u_norm <= hi and lo <= v_norm <= hi):
+        return None
+    return (round(u_norm, 5), round(v_norm, 5))
+
+
+def localize_foreground_near_point_in_rgbd(
+    frame: RgbdFramePacket,
+    point_norm: list[float] | tuple[float, float],
+    *,
+    arm_state: ArmState,
+    calibration: CalibrationTransform,
+    segmenter: Any = None,
+    label: str = "",
+    min_depth_m: float = 0.05,
+    max_depth_m: float = 2.00,
+    floor_z_m: float = 0.005,
+    height_above_floor_m: float = 0.008,
+    max_search_dist_norm: float = 0.22,
+) -> tuple[LocalizedObject3D, np.ndarray]:
+    """Segment & localize the foreground object nearest a reprojected normalized point.
+
+    Designed for Dual RGB-D wrist hover refinement:
+    1. If a FastSAM segmenter is available, tries point-prompted segmentation first.
+    2. Otherwise computes exact `z_base` above the tabletop from metric depth + extrinsics
+       and picks the elevated connected component containing (or closest to) `point_norm`.
+       This recovers the true object centroid even when the global coarse estimate is
+       biased by 1-2cm and reprojects off-center on the object (or just beside its edge).
+    3. Falls back cleanly to standard `localize_target_in_rgbd(..., point_norm=...)` for
+       ultra-thin flat items (< `height_above_floor_m` above desk).
+    """
+    h, w = frame.depth_m.shape[:2]
+    pt = [float(point_norm[0]), float(point_norm[1])]
+    cx = max(0, min(w - 1, int(round(pt[0] * w))))
+    cy = max(0, min(h - 1, int(round(pt[1] * h))))
+    max_area = int(0.45 * h * w)
+
+    # 1. Optional FastSAM point-prompted mask
+    if segmenter is not None and hasattr(segmenter, "segment"):
+        try:
+            seg_res, masks = segmenter.segment(
+                frame.rgb_bgr,
+                prompt_mode="point",
+                points=[(pt[0], pt[1])],
+                point_labels=[1],
+                max_masks=3,
+                include_polygon=False,
+            )
+            if seg_res is not None and getattr(seg_res, "ok", False) and masks:
+                m0 = np.asarray(masks[0], dtype=bool)
+                if m0.shape != (h, w):
+                    m0 = cv2.resize(m0.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+                area = int(np.count_nonzero(m0))
+                if 16 <= area <= max_area:
+                    ys, xs = np.nonzero(m0)
+                    bbox = [
+                        float(xs.min()) / float(w),
+                        float(ys.min()) / float(h),
+                        float(xs.max() + 1) / float(w),
+                        float(ys.max() + 1) / float(h),
+                    ]
+                    loc = _compute_localized_object_from_mask(
+                        frame,
+                        m0,
+                        arm_state=arm_state,
+                        calibration=calibration,
+                        label=label,
+                        bbox_norm=bbox,
+                        point_norm=pt,
+                        method="wrist_refine_fastsam",
+                        min_depth_m=min_depth_m,
+                        max_depth_m=max_depth_m,
+                        floor_z_m=floor_z_m,
+                    )
+                    return loc, m0
+        except Exception:
+            pass
+
+    # 2. Metric depth height-above-table connected component around reprojected point
+    depth = np.asarray(frame.depth_m, dtype=np.float64)
+    k = np.asarray(frame.intrinsics_k, dtype=np.float64).reshape(3, 3)
+    fx, fy, kcx, kcy = float(k[0, 0]), float(k[1, 1]), float(k[0, 2]), float(k[1, 2])
+    if fx > 1e-6 and fy > 1e-6 and calibration.valid:
+        t_bc = calibration.camera_to_base_matrix(ee_pose=arm_state.ee_pose)
+        valid = np.isfinite(depth) & (depth >= min_depth_m) & (depth <= max_depth_m)
+        uu, vv = np.meshgrid(np.arange(w, dtype=np.float64), np.arange(h, dtype=np.float64))
+        x_cam = (uu - kcx) / fx * depth
+        y_cam = (vv - kcy) / fy * depth
+        z_base = t_bc[2, 0] * x_cam + t_bc[2, 1] * y_cam + t_bc[2, 2] * depth + t_bc[2, 3]
+        fg = valid & (z_base >= (float(floor_z_m) + float(height_above_floor_m)))
+        num_labels, labels, stats, _centroids = cv2.connectedComponentsWithStats(
+            fg.astype(np.uint8), connectivity=8
+        )
+        chosen_lbl = 0
+        seed_lbl = int(labels[cy, cx])
+        if seed_lbl > 0:
+            area = int(stats[seed_lbl, cv2.CC_STAT_AREA])
+            if 16 <= area <= max_area:
+                chosen_lbl = seed_lbl
+        if chosen_lbl == 0 and num_labels > 1:
+            max_dist_px = float(max_search_dist_norm) * float(min(w, h))
+            best_d2 = max_dist_px * max_dist_px
+            for lbl in range(1, num_labels):
+                area = int(stats[lbl, cv2.CC_STAT_AREA])
+                if not (16 <= area <= max_area):
+                    continue
+                ys, xs = np.nonzero(labels == lbl)
+                d2 = float(np.min((xs - cx) ** 2 + (ys - cy) ** 2))
+                if d2 <= best_d2:
+                    best_d2 = d2
+                    chosen_lbl = lbl
+        if chosen_lbl > 0:
+            comp_mask = labels == chosen_lbl
+            ys, xs = np.nonzero(comp_mask)
+            bbox = [
+                float(xs.min()) / float(w),
+                float(ys.min()) / float(h),
+                float(xs.max() + 1) / float(w),
+                float(ys.max() + 1) / float(h),
+            ]
+            loc = _compute_localized_object_from_mask(
+                frame,
+                comp_mask,
+                arm_state=arm_state,
+                calibration=calibration,
+                label=label,
+                bbox_norm=bbox,
+                point_norm=pt,
+                method="wrist_refine_depth_cc",
+                min_depth_m=min_depth_m,
+                max_depth_m=max_depth_m,
+                floor_z_m=floor_z_m,
+            )
+            return loc, comp_mask
+
+    # 3. Fallback for ultra-thin flat objects (< height_above_floor_m)
+    return localize_target_in_rgbd(
+        frame,
+        GraspTarget(point_norm=pt, label=label),
+        arm_state=arm_state,
+        calibration=calibration,
+        detector=None,
+        segmenter=None,
+        min_depth_m=min_depth_m,
+        max_depth_m=max_depth_m,
+        floor_z_m=floor_z_m,
+    )
 
 
 def draw_localized_rgbd_preview(

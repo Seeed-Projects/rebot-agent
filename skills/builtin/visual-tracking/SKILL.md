@@ -5,7 +5,7 @@ version: "1.0.0"
 execution_type: knowledge
 tags: [tracking, vision, face, nanotrack, ibvs, doa, voice_adjust]
 required_tools: [interaction_control, arm_control, vision_detect, track_visual_target, tracking_control]
-required_hardware: [arm, camera]
+required_hardware: [arm, wrist_rgb_camera]
 status: active
 ---
 

@@ -66,11 +66,11 @@ hardware:
     recommended_reach_m: 0.537
     rated_payload_kg: 1.5
     repeatability_mm: 0.2
-    joint_min_rad: [-2.80, -3.14, -3.14, -1.87, -1.57, -3.14]
+    joint_min_rad: [-2.80, -3.14, -3.14, -1.52, -1.57, -3.14]
     joint_max_rad: [2.80, 0.0, 0.0, 1.57, 1.57, 3.14]
     max_joint_velocity_rad_s: 2.5
     max_ee_speed_m_s: 0.70
-    max_joint_torque_nm: 18.0
+    max_joint_torque_nm: 25.0
   settling:
     velocity_threshold_rad_s: 0.035
     hold_duration_sec: 0.12
@@ -151,6 +151,6 @@ grasp:
   floor_z_m: 0.0
 
 safety:
-  collision_torque_threshold_nm: 18.0
-  collision_torque_thresholds_nm: [18.0, 18.0, 18.0, 6.5, 6.5, 6.5]
-  collision_torque_debounce_ticks: 3
+  collision_torque_threshold_nm: 25.0
+  collision_torque_thresholds_nm: [25.0, 25.0, 25.0, 6.8, 6.8, 6.8]
+  collision_torque_debounce_ticks: 5

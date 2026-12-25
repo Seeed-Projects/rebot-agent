@@ -41,7 +41,13 @@ async def robot_state(rt: RobotRuntime, args: dict[str, Any]) -> ToolCallResult:
             "calibration": {
                 "version": world.calibration_version,
                 "valid": world.calibration_valid,
+                "cameras": dict(world.calibrations),
             },
+            "camera_topology": (
+                hw_snap.camera_topology.model_dump()
+                if hw_snap is not None and hw_snap.camera_topology is not None
+                else None
+            ),
             "locks": rt.executor.resource_locks_snapshot(),
             "control_lease": rt.leases.snapshot(),
             "active_task": world.active_task.model_dump() if world.active_task else None,

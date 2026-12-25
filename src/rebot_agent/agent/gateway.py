@@ -25,7 +25,7 @@ from rebot_agent.agent.adapters.codex_adapter import CodexAdapter
 from rebot_agent.agent.adapters.external_bridge_adapter import ExternalBridgeAdapter
 from rebot_agent.agent.adapters.pydantic_ai_adapter import PydanticAIAdapter
 from rebot_agent.agent.base_adapter import HarnessRegistry
-from rebot_agent.agent.models import AgentStreamEvent, AgentTurnResult
+from rebot_agent.agent.models import AgentStreamEvent, AgentTurnResult, match_tool_call_entry
 from rebot_agent.agent.subagent import ForegroundSubagentToolset, SubagentManager
 from rebot_agent.agent.teaching_language import _infer_teach_goal_from_utterance
 from rebot_agent.context.builder import ContextBuilder
@@ -901,14 +901,19 @@ class AgentGateway:
                         control_mode = "direct_tool"
                 elif ev.event_type == "tool_result":
                     res_dict = ev.tool_result or {}
-                    matched_tc: dict[str, Any] | None = None
-                    for tc in reversed(tool_calls):
-                        if (ev.tool_call_id and tc["tool_call_id"] == ev.tool_call_id) or tc["result"] is None:
-                            tc["result"] = res_dict
-                            matched_tc = tc
-                            break
+                    matched_tc = match_tool_call_entry(
+                        tool_calls,
+                        tool_call_id=ev.tool_call_id,
+                        tool_name=ev.tool_name,
+                        get_id=lambda tc: str(tc.get("tool_call_id") or ""),
+                        get_name=lambda tc: str(tc.get("tool_name") or ""),
+                        is_pending=lambda tc: tc.get("result") is None,
+                    )
+                    if matched_tc is not None:
+                        matched_tc["result"] = res_dict
+                    resolved_tool_name = (matched_tc or {}).get("tool_name") or ev.tool_name
                     if (
-                        context.control_mode(ev.tool_name, (matched_tc or {}).get("args") or {}) == "load_skill"
+                        context.control_mode(resolved_tool_name, (matched_tc or {}).get("args") or {}) == "load_skill"
                         and res_dict.get("ok")
                     ):
                         sname = str((res_dict.get("data") or {}).get("name") or "")

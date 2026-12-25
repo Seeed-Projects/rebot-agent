@@ -114,7 +114,13 @@ class LocalRobotStateSource:
             "calibration": {
                 "version": world.calibration_version,
                 "valid": world.calibration_valid,
+                "cameras": dict(world.calibrations),
             },
+            "camera_topology": (
+                hw_snap.camera_topology.model_dump()
+                if hw_snap.camera_topology is not None
+                else None
+            ),
             "sensors": {
                 sid: {"status": h.status, "fps": h.fps, "error": h.error_message}
                 for sid, h in world.sensors.items()

@@ -42,7 +42,7 @@ def match(ctx: IntentContext) -> ModelResponse | None:
     grasp_args = parse_single_grasp_args(ctx.user_text)
     if grasp_args is None:
         return None
-    miss_msg = ctx.hw_missing_reply(["wrist_camera", "rgb_camera", "gripper", "arm"], "腕部单目视觉抓取")
+    miss_msg = ctx.hw_missing_reply(["wrist_rgb_camera", "gripper", "arm"], "腕部单目视觉抓取")
     if miss_msg:
         return ModelResponse(parts=[TextPart(content=miss_msg)])
     return ModelResponse(

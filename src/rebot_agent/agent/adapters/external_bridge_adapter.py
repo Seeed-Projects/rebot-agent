@@ -158,6 +158,7 @@ class ExternalBridgeAdapter(AgentAdapter):
                                 session_id=session_id,
                                 text=txt,
                                 tool_name=obj.get("tool_name"),
+                                tool_call_id=obj.get("tool_call_id"),
                                 tool_args=dict(obj.get("tool_args") or {}),
                                 tool_result=dict(obj.get("tool_result") or {}),
                             )

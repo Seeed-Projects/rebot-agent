@@ -24,7 +24,12 @@ from rebot_agent.agent.adapters.pydantic_ai_adapter import (
     _should_use_openai_responses_model,
 )
 from rebot_agent.agent.base_adapter import AgentAdapter
-from rebot_agent.agent.models import AgentStreamEvent, HarnessHealth, SubagentState
+from rebot_agent.agent.models import (
+    AgentStreamEvent,
+    HarnessHealth,
+    SubagentState,
+    match_tool_call_entry,
+)
 from rebot_agent.api.app import create_app
 from rebot_agent.context.models import AgentContextBundle
 from rebot_agent.core.config import HarnessProfileConfig, ModelProviderConfig, VoiceConfig, load_config
@@ -843,5 +848,185 @@ async def test_tracking_control_adjust_subagent_timeout_does_not_soft_stop_activ
         assert job2 is not None
         assert job2.state == SubagentState.TIMED_OUT
         assert soft_stop_mock.await_count == 1
+    finally:
+        await rt.stop()
+
+
+def test_match_tool_call_entry_handles_out_of_order_parallel_and_fallbacks() -> None:
+    """Regression for sub_02bac4cddb: out-of-order parallel tool_result matching."""
+    entries: list[dict[str, Any]] = [
+        {"id": "call_00", "name": "vision_localize_3d", "result": None},
+        {"id": "call_01", "name": "vision_localize_3d", "result": None},
+        {"id": "call_02", "name": "camera_capture", "result": None},
+    ]
+    kw = {
+        "get_id": lambda e: e["id"],
+        "get_name": lambda e: e["name"],
+        "is_pending": lambda e: e["result"] is None,
+    }
+
+    # call_00 finishes BEFORE call_01 & call_02 (exact sub_02bac4cddb failure mode)
+    m0 = match_tool_call_entry(entries, tool_call_id="call_00", tool_name="vision_localize_3d", **kw)
+    assert m0 is entries[0]
+    m0["result"] = {"target": "green"}
+
+    # Stray unknown tool_call_id must NEVER steal pending siblings with explicit IDs
+    m_stray = match_tool_call_entry(entries, tool_call_id="call_unknown", tool_name="camera_capture", **kw)
+    assert m_stray is None
+
+    # Remaining siblings settle in arbitrary order
+    m2 = match_tool_call_entry(entries, tool_call_id="call_02", tool_name="camera_capture", **kw)
+    assert m2 is entries[2]
+    m2["result"] = {"camera": "wrist"}
+
+    m1 = match_tool_call_entry(entries, tool_call_id="call_01", tool_name="vision_localize_3d", **kw)
+    assert m1 is entries[1]
+    m1["result"] = {"target": "yellow"}
+
+    # Reused hardcoded tool_call_id on a later turn picks the new pending entry, not the old one
+    entries.append({"id": "call_00", "name": "vision_localize_3d", "result": None})
+    m0_next = match_tool_call_entry(entries, tool_call_id="call_00", tool_name="vision_localize_3d", **kw)
+    assert m0_next is entries[3]
+    m0_next["result"] = {"target": "green_recheck"}
+
+    # Missing tool_call_id falls back cleanly by tool_name among pending entries (FIFO)
+    no_id_entries: list[dict[str, Any]] = [
+        {"id": "", "name": "camera_capture", "result": None},
+        {"id": "", "name": "vision_segment", "result": None},
+    ]
+    m_cam = match_tool_call_entry(no_id_entries, tool_call_id=None, tool_name="camera_capture", **kw)
+    assert m_cam is no_id_entries[0]
+    m_cam["result"] = {"ok": True}
+    m_seg = match_tool_call_entry(no_id_entries, tool_call_id="", tool_name="vision_segment", **kw)
+    assert m_seg is no_id_entries[1]
+
+
+@pytest.mark.asyncio
+async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gateway(tmp_path: Path) -> None:
+    """Regression for sub_02bac4cddb: parallel tool calls where call_00 finishes before call_01
+    must record exact results, durations, and statuses for every call in both SubagentManager and AgentGateway.
+    """
+
+    class _ParallelOutOfOrderAdapter(AgentAdapter):
+        harness_id = "parallel_ooo"
+        display_name = "Parallel Out-Of-Order Stub"
+        description = "Emits parallel tool_calls and yields tool_results with call_00 finishing first."
+
+        async def health_check(self, profile: HarnessProfileConfig) -> HarnessHealth:
+            return HarnessHealth(harness_id=self.harness_id, available=True, ready=True)
+
+        async def stream_turn(
+            self,
+            *,
+            session_id: str,
+            context: AgentContextBundle,
+            profile: HarnessProfileConfig,
+            mcp_url: str,
+            mcp_token: str,
+            **kwargs: Any,
+        ) -> AsyncIterator[AgentStreamEvent]:
+            # Emit two parallel calls: call_00 (vision_localize_3d green) & call_01 (skill_manage load)
+            yield AgentStreamEvent(
+                event_type="tool_call",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                tool_call_id="call_00_green",
+                tool_name="vision_localize_3d",
+                tool_args={"target_query": "绿色木块", "camera_id": "wrist"},
+            )
+            yield AgentStreamEvent(
+                event_type="tool_call",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                tool_call_id="call_01_skill",
+                tool_name="skill_manage",
+                tool_args={"action": "load", "skill_name": "pick-and-place-rgbd"},
+            )
+            # call_00 finishes FIRST (this previously overwrote call_01 and orphaned call_00!)
+            yield AgentStreamEvent(
+                event_type="tool_result",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                tool_call_id="call_00_green",
+                tool_name="vision_localize_3d",
+                tool_result={
+                    "ok": True,
+                    "status": "success",
+                    "message": "已定位绿色木块",
+                    "data": {"label": "绿色木块", "x": 0.282},
+                },
+            )
+            # call_01 finishes SECOND (with tool_name omitted, matching ClaudeCodeAdapter behavior)
+            yield AgentStreamEvent(
+                event_type="tool_result",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                tool_call_id="call_01_skill",
+                tool_name=None,
+                tool_result={
+                    "ok": True,
+                    "status": "success",
+                    "message": "Loaded skill 'pick-and-place-rgbd'.",
+                    "data": {"name": "pick-and-place-rgbd"},
+                },
+            )
+            yield AgentStreamEvent(
+                event_type="turn_complete",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                text="并行定位与技能加载已完成。",
+                metadata={"model": "stub-parallel"},
+            )
+
+        async def interrupt(self, session_id: str) -> None:
+            return None
+
+    rt = _make_runtime(tmp_path)
+    await rt.start()
+    try:
+        adapter = _ParallelOutOfOrderAdapter()
+        rt.agent_gateway.registry.register(adapter)
+        rt.agent_gateway._config.active_harness = adapter.harness_id
+        rt.agent_gateway._config.harnesses[adapter.harness_id] = HarnessProfileConfig(
+            enabled=True, timeout_sec=30.0
+        )
+
+        # 1. Verify Layer-2 SubagentManager preserves both parallel steps without orphaning call_00
+        disp = await rt.agent_gateway.subagents.dispatch(
+            goal="并行定位绿木块并加载技能",
+            parent_session_id="sess_sub_par",
+            channel="web",
+        )
+        job = await rt.agent_gateway.subagents.wait_for_job(disp["job_id"], timeout=3.0)
+        assert job is not None
+        assert job.state == SubagentState.SUCCEEDED
+        assert len(job.steps) == 2
+
+        st0, st1 = job.steps[0], job.steps[1]
+        assert st0.tool_call_id == "call_00_green"
+        assert st0.status == "success"
+        assert st0.finished_at is not None and st0.duration_ms is not None
+        assert st0.result is not None and st0.result["data"]["label"] == "绿色木块"
+        assert st0.summary == "已定位绿色木块"
+
+        assert st1.tool_call_id == "call_01_skill"
+        assert st1.status == "success"
+        assert st1.finished_at is not None and st1.duration_ms is not None
+        assert st1.result is not None and st1.result["data"]["name"] == "pick-and-place-rgbd"
+        assert "pick-and-place-rgbd" in rt.agent_gateway._loaded_skills_by_session["sess_sub_par"]
+
+        # 2. Verify AgentGateway (single-loop mode) also preserves both parallel results accurately
+        rt.agent_gateway._config.dual_loop_enabled = False
+        turn = await rt.agent_gateway.handle_turn(
+            "并行定位绿木块并加载技能",
+            session_id="sess_gw_par",
+            channel="web",
+        )
+        assert len(turn.tool_calls) == 2
+        assert turn.tool_calls[0]["tool_call_id"] == "call_00_green"
+        assert turn.tool_calls[0]["result"]["data"]["label"] == "绿色木块"
+        assert turn.tool_calls[1]["tool_call_id"] == "call_01_skill"
+        assert turn.tool_calls[1]["result"]["data"]["name"] == "pick-and-place-rgbd"
+        assert "pick-and-place-rgbd" in rt.agent_gateway._loaded_skills_by_session["sess_gw_par"]
     finally:
         await rt.stop()

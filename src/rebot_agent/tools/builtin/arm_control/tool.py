@@ -137,8 +137,12 @@ class ArmControlInput(BaseModel):
         default=False,
         description="[goto_landmark] 仅人工确认安全后才允许将仿真地标低速跑在真机上（默认严禁 false）。",
     )
-    # Shared speed scaling
+    # Shared speed scaling & optional idle gripper tuck on home
     speed_scale: float = Field(default=0.5, ge=0.05, le=1.0, description="保守速度比例（0.05–1.0，默认 0.5）。")
+    rest_gripper: bool = Field(
+        default=False,
+        description="[home] 回到 home 待机位后，若确认空爪未夹持物体，是否将夹爪柔和微闭至约 20% 整理姿态（默认 false；独立任务收尾回待机位时建议传 true）。",
+    )
 
 
 class ArmControlOutput(BaseModel):
@@ -152,6 +156,7 @@ class ArmControlOutput(BaseModel):
     measured_joints_rad: list[float] | None = None
     homed: bool | None = None
     parked: bool | None = None
+    gripper_rested: bool | None = None
     achieved_optical_delta_m: list[float] | None = None
     achieved_yaw_deg: float | None = None
     achieved_pitch_deg: float | None = None
@@ -240,16 +245,45 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
             return self._fail_blocked(verdict.reason, started)
         if res is None or not res.ok:
             return self._fail_motion(ctx, res, "Home motion failed.", started)
+
+        gripper_rested: bool | None = None
+        if params.rest_gripper and not ctx.cancel_event.is_set():
+            has_gripper_fn = getattr(ctx.robot, "is_peripheral_installed", None)
+            has_gripper = True if not callable(has_gripper_fn) else bool(has_gripper_fn("gripper"))
+            if has_gripper:
+                grip = await asyncio.to_thread(ctx.robot.read_gripper_feedback)
+                if not grip.is_holding_detected and grip.open_ratio > 0.25:
+                    cmd_grip = MotionCommand(
+                        command_type=MotionCommandType.SET_GRIPPER,
+                        gripper_open_ratio=0.20,
+                        gripper_max_torque_nm=0.40,
+                        metadata={"source": "arm_control", "phase": "home_rest_gripper"},
+                    )
+                    v_g, r_g = await asyncio.to_thread(
+                        ctx.safety.execute_guarded_motion,
+                        cmd_grip,
+                        lambda _spd: ctx.robot.set_gripper(0.20, max_torque_nm=0.40),
+                    )
+                    gripper_rested = bool(v_g.allowed and r_g is not None and r_g.ok)
+                else:
+                    gripper_rested = False
+
         after = await asyncio.to_thread(ctx.robot.read_arm_state)
         self._last_status = "idle"
         self._last_error = ""
+        msg = (
+            "机械臂已平滑回到安全待机位，空夹爪已轻度闭合整理。"
+            if gripper_rested
+            else "机械臂已平滑回到安全待机位。"
+        )
         return SkillResult(
             ok=True,
             error_code=SkillErrorCode.OK,
-            message="机械臂已平滑回到安全待机位。",
+            message=msg,
             output={
                 "action": "home",
                 "homed": True,
+                "gripper_rested": gripper_rested,
                 "reached_pose": after.ee_pose.model_dump(),
                 "measured_joints_rad": [round(v, 4) for v in after.joint_positions_rad],
             },
@@ -429,6 +463,18 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
                 finished_at=time.monotonic(),
             )
 
+        snap = ctx.world.snapshot()
+        if snap.hardware_profile is not None and not (
+            {"wrist_rgb_camera", "wrist_camera"} & set(snap.hardware_profile.available_capabilities)
+        ):
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.PRECONDITION_FAILED,
+                message="move_camera_relative 仅支持腕部摄像头（Eye-in-Hand），当前未装配可用的腕部摄像头。",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
         cfg_ref = getattr(ctx.world, "_config", None)
         model_name = (
             str(getattr(getattr(cfg_ref, "hardware", None), "model_name", ""))
@@ -546,6 +592,18 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
                 finished_at=time.monotonic(),
             )
 
+        snap = ctx.world.snapshot()
+        if snap.hardware_profile is not None and not (
+            {"wrist_rgb_camera", "wrist_camera"} & set(snap.hardware_profile.available_capabilities)
+        ):
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.PRECONDITION_FAILED,
+                message="aim_camera 仅支持腕部摄像头（Eye-in-Hand），当前未装配可用的腕部摄像头。",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
         cfg_ref = getattr(ctx.world, "_config", None)
         model_name = (
             str(getattr(getattr(cfg_ref, "hardware", None), "model_name", ""))

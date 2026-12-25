@@ -15,7 +15,12 @@ from typing import Any
 
 from rebot_agent.core.config import RgbdGraspConfig
 from rebot_agent.manipulation.models import GraspOutcome, GraspPhase, RgbdGraspRequest
-from rebot_agent.manipulation.rgbd_perception import LocalizedObject3D, localize_target_in_rgbd
+from rebot_agent.manipulation.rgbd_perception import (
+    LocalizedObject3D,
+    localize_foreground_near_point_in_rgbd,
+    localize_target_in_rgbd,
+    project_base_point_to_camera_uv,
+)
 from rebot_agent.world.models import Pose3D
 
 logger = logging.getLogger("rebot_agent.manipulation.rgbd_grasp")
@@ -34,6 +39,23 @@ def _pose_from_dict(raw: dict[str, Any], *, calibration_version: str | None) -> 
         source=str(raw.get("source") or "rgbd_camera"),
         calibration_version=raw.get("calibration_version") or calibration_version,
     )
+
+
+def _ee_top_down_heading_yaw(pose: Pose3D) -> float:
+    """Return gimbal-lock-free horizontal heading (rad) of `+Z_end` in base_link XY.
+
+    Near top-down `pitch ~= +pi/2` (e.g. B601 `look_desk`), `matrixToRpy` flips `(roll, yaw)`
+    by `±pi` when pitch crosses 90 deg (`roll=-3.12, yaw=-3.12` while physical `+Z_end` still
+    points along `+X_base` at `0 rad`). Computing `R[:, 2]` directly eliminates 180-deg flips.
+    """
+    cr, sr = math.cos(float(pose.roll)), math.sin(float(pose.roll))
+    sp = math.sin(float(pose.pitch))
+    cy, sy = math.cos(float(pose.yaw)), math.sin(float(pose.yaw))
+    zx = cy * sp * cr + sy * sr
+    zy = sy * sp * cr - cy * sr
+    if math.hypot(zx, zy) >= 0.20:
+        return float(math.atan2(zy, zx))
+    return float(pose.yaw)
 
 
 def _nearest_equivalent_yaw(
@@ -57,11 +79,12 @@ def _clamp_pose_to_workspace(pose: Pose3D, bounds: Any | None, *, floor_z_m: flo
     z = max(float(floor_z_m), float(pose.z))
     if bounds is None:
         return pose.model_copy(update={"z": round(z, 5)})
+    eff_z_min = min(float(bounds.z_min), float(floor_z_m))
     return pose.model_copy(
         update={
             "x": round(max(float(bounds.x_min), min(float(bounds.x_max), float(pose.x))), 5),
             "y": round(max(float(bounds.y_min), min(float(bounds.y_max), float(pose.y))), 5),
-            "z": round(max(float(bounds.z_min), min(float(bounds.z_max), z)), 5),
+            "z": round(max(eff_z_min, min(float(bounds.z_max), z)), 5),
         }
     )
 
@@ -119,6 +142,8 @@ class Rgbd3DGraspBackend:
         arm_state = io.read_arm_state()
         calib = io.calibration_transform()
         try:
+            d_min = float(frame.meta.get("min_depth_m", self.config.min_depth_m))
+            d_max = float(frame.meta.get("max_depth_m", self.config.max_depth_m))
             loc, _mask = localize_target_in_rgbd(
                 frame,
                 req.target,
@@ -126,13 +151,98 @@ class Rgbd3DGraspBackend:
                 calibration=calib,
                 detector=self.detector,
                 segmenter=self.segmenter,
-                min_depth_m=self.config.min_depth_m,
-                max_depth_m=self.config.max_depth_m,
+                min_depth_m=min(d_min, self.config.min_depth_m),
+                max_depth_m=max(d_max, self.config.max_depth_m),
                 floor_z_m=self.config.floor_z_m,
             )
             return loc, ""
         except Exception as exc:
             return None, str(exc)
+
+    def _localize_reprojected_wrist(
+        self,
+        coarse_pose: Pose3D,
+        req: RgbdGraspRequest,
+        io: Any,
+        *,
+        use_refine_camera: bool,
+        allow_point_fallback: bool = True,
+        timeout_s: float = 0.35,
+    ) -> tuple[LocalizedObject3D | None, tuple[float, float] | None]:
+        """Reproject a 3D `base_link` target into the current wrist RGB-D view and refine its 3D pose.
+
+        Prevents reusing stale observation-pose pixel prompts (`bbox_norm` / `point_norm`) after the
+        wrist arm has moved and rotated to approach hover.
+        """
+        if use_refine_camera:
+            if not hasattr(io, "read_refine_rgbd") or not hasattr(io, "refine_calibration_transform"):
+                return None, None
+            frame = io.read_refine_rgbd(timeout_s=timeout_s)
+            refine_calib = io.refine_calibration_transform()
+        else:
+            frame = io.read_rgbd(timeout_s=timeout_s)
+            refine_calib = io.calibration_transform()
+
+        if frame is None or frame.rgb_bgr is None or frame.rgb_bgr.size == 0:
+            return None, None
+        if refine_calib is None or not refine_calib.valid:
+            return None, None
+        arm_state = io.read_arm_state()
+        h, w = int(frame.rgb_bgr.shape[0]), int(frame.rgb_bgr.shape[1])
+        proj_uv = project_base_point_to_camera_uv(
+            [coarse_pose.x, coarse_pose.y, coarse_pose.z],
+            arm_state=arm_state,
+            calibration=refine_calib,
+            intrinsics_k=frame.intrinsics_k,
+            width=w,
+            height=h,
+            dist_coeffs=frame.dist_coeffs,
+            margin_norm=0.04,
+        )
+        if proj_uv is None:
+            return None, None
+        # Foreground-segmented wrist localization seeded at projected 3D point guarantees
+        # unambiguous target association even in clutter and converges onto the true object centroid!
+        try:
+            d_min = float(frame.meta.get("min_depth_m", 0.06))
+            d_max = float(frame.meta.get("max_depth_m", 0.65))
+            loc, _mask = localize_foreground_near_point_in_rgbd(
+                frame,
+                proj_uv,
+                arm_state=arm_state,
+                calibration=refine_calib,
+                segmenter=self.segmenter,
+                label=req.target.label or req.target.object_id or "",
+                min_depth_m=min(d_min, self.config.min_depth_m),
+                max_depth_m=max(d_max, self.config.max_depth_m),
+                floor_z_m=self.config.floor_z_m,
+            )
+            if not allow_point_fallback and loc.method == "explicit_point+point_neighborhood":
+                # Single-wrist hover over an ultra-thin/translucent item (e.g. clear pen on black desk):
+                # don't overwrite the full initial FastSAM/bbox mask with a blind 9x9 desk patch.
+                return None, proj_uv
+            return loc, proj_uv
+        except Exception as exc:
+            logger.debug("Wrist hover refinement skipped: %s", exc)
+            return None, proj_uv
+
+    def _localize_wrist_refine(
+        self,
+        coarse_pose: Pose3D,
+        req: RgbdGraspRequest,
+        io: Any,
+        *,
+        timeout_s: float = 0.35,
+    ) -> tuple[LocalizedObject3D | None, tuple[float, float] | None]:
+        """Dual RGB-D handoff: reproject global coarse 3D target into wrist D405 image & refine 3D pose."""
+        return self._localize_reprojected_wrist(
+            coarse_pose,
+            req,
+            io,
+            use_refine_camera=True,
+            allow_point_fallback=True,
+            timeout_s=timeout_s,
+        )
 
     def execute(
         self,
@@ -144,7 +254,17 @@ class Rgbd3DGraspBackend:
         first_motion_at: float | None = None
         calib = io.calibration_transform()
         bounds = io.workspace_bounds() if hasattr(io, "workspace_bounds") else None
-        is_eye_in_hand = self.config.mount_mode == "eye_in_hand"
+        active_mount_mode = str(
+            getattr(io, "mount_mode", None) or calib.hand_eye_mode or self.config.mount_mode or "eye_to_hand"
+        )
+        if active_mount_mode == "auto":
+            active_mount_mode = calib.hand_eye_mode or "eye_to_hand"
+        is_eye_in_hand = active_mount_mode == "eye_in_hand"
+        has_dual_wrist_refine = bool(
+            getattr(self.config, "dual_rgbd_wrist_refine", True)
+            and callable(getattr(io, "has_refine_camera", None))
+            and io.has_refine_camera()
+        )
 
         if cancel_event.is_set():
             return self._fail(GraspPhase.CANCELLED, "CANCELLED", "cancelled", "抓取已在开始前取消。")
@@ -170,12 +290,30 @@ class Rgbd3DGraspBackend:
         # 2. Resolve 3D grasp pose (either pre-localized target_pose_base OR live RGB-D localization)
         localized: LocalizedObject3D | None = None
         pre_locked_pose = req.target_pose_base is not None
+        directed_axis = False
+        obj_length_m: float | None = None
+        upright_lower_overhang_m: float | None = None
         if req.target_pose_base is not None:
             grasp_pose = _pose_from_dict(req.target_pose_base, calibration_version=calib.version)
             obj_dims = [0.04, 0.04, 0.04]
             obj_height_m = 0.04
             width_along_jaw_m = 0.04
             grasp_offset_from_bottom_m = max(0.01, grasp_pose.z)
+            # Treat yaw as directed whenever explicitly flagged OR caller supplied top-end / axis-offset cues
+            # (prevents 180-deg flip when an LLM manually copies xyz/rpy without copying `directed_axis`).
+            directed_axis = bool(
+                req.target_pose_base.get("directed_axis", False)
+                or req.target.top_end_point_norm is not None
+                or abs(float(req.target.grasp_along_axis_ratio)) > 1e-4
+            )
+            if req.target_pose_base.get("object_length_m") is not None:
+                obj_length_m = max(0.012, float(req.target_pose_base["object_length_m"]))
+                obj_dims[0] = obj_length_m
+            if req.target_pose_base.get("upright_lower_overhang_m") is not None:
+                upright_lower_overhang_m = max(0.01, float(req.target_pose_base["upright_lower_overhang_m"]))
+            elif obj_length_m is not None:
+                ratio = max(-0.42, min(0.42, float(req.target.grasp_along_axis_ratio)))
+                upright_lower_overhang_m = max(0.01, (0.5 + ratio) * obj_length_m)
         else:
             localized, loc_err = self._localize_live(req, io, timeout_s=0.6)
             if localized is None:
@@ -190,8 +328,11 @@ class Rgbd3DGraspBackend:
             grasp_pose = _pose_from_dict(localized.grasp_pose_base, calibration_version=calib.version)
             obj_dims = list(localized.dimensions_m)
             obj_height_m = float(localized.height_m)
+            obj_length_m = float(localized.length_m or (obj_dims[0] if obj_dims else 0.04))
             width_along_jaw_m = float(localized.width_along_jaw_m)
             grasp_offset_from_bottom_m = float(localized.grasp_offset_from_bottom_m)
+            upright_lower_overhang_m = float(localized.upright_lower_overhang_m or 0.5 * obj_length_m)
+            directed_axis = bool(localized.directed_axis)
 
         max_jaw_m = float(self.config.max_jaw_opening_mm) / 1000.0
         if width_along_jaw_m > max_jaw_m + 0.008:
@@ -204,10 +345,17 @@ class Rgbd3DGraspBackend:
                 first_motion_at=first_motion_at,
             )
 
-        # Parallel gripper jaws are strictly 180-deg symmetric around vertical Z: choose the
-        # equivalent yaw closest to current wrist yaw to prevent pointless ~180-deg J6 spins.
+        # Parallel gripper jaws are 180-deg symmetric around vertical Z ONLY for undirected live-localized
+        # grasps. Whenever caller supplied an explicit `target_pose_base` with `yaw` OR locked a directed
+        # long-axis (`directed_axis=True`), strictly preserve the caller's exact yaw modulo 2*pi so an
+        # LLM stripping `directed_axis` from `target_pose_base` NEVER flips a tube upside-down by 180 deg!
         cur_ee_grasp = io.read_arm_state().ee_pose
-        opt_grasp_yaw = _nearest_equivalent_yaw(grasp_pose.yaw, cur_ee_grasp.yaw, symmetry_step_rad=math.pi)
+        cur_heading_yaw = _ee_top_down_heading_yaw(cur_ee_grasp)
+        explicit_yaw_provided = (
+            req.target_pose_base is not None and req.target_pose_base.get("yaw") is not None
+        )
+        yaw_step = 2.0 * math.pi if (directed_axis or explicit_yaw_provided) else math.pi
+        opt_grasp_yaw = _nearest_equivalent_yaw(grasp_pose.yaw, cur_heading_yaw, symmetry_step_rad=yaw_step)
         grasp_pose = _clamp_pose_to_workspace(
             grasp_pose.model_copy(update={"yaw": round(opt_grasp_yaw, 6)}),
             bounds,
@@ -224,15 +372,28 @@ class Rgbd3DGraspBackend:
             floor_z_m=self.config.floor_z_m,
         )
 
+        grasp_pose_meta = grasp_pose.model_dump()
+        grasp_pose_meta["directed_axis"] = directed_axis
+        if obj_length_m is not None:
+            grasp_pose_meta["object_length_m"] = round(obj_length_m, 4)
+        if upright_lower_overhang_m is not None:
+            grasp_pose_meta["upright_lower_overhang_m"] = round(upright_lower_overhang_m, 4)
+
         plan_meta: dict[str, Any] = {
-            "grasp_pose_base": grasp_pose.model_dump(),
+            "grasp_pose_base": grasp_pose_meta,
             "approach_pose_base": approach_pose.model_dump(),
             "lift_pose_base": lift_pose.model_dump(),
             "object_dimensions_m": obj_dims,
             "object_height_m": round(obj_height_m, 4),
+            "object_length_m": round(obj_length_m, 4) if obj_length_m is not None else None,
             "width_along_jaw_m": round(width_along_jaw_m, 4),
             "grasp_offset_from_bottom_m": round(grasp_offset_from_bottom_m, 4),
-            "mount_mode": self.config.mount_mode,
+            "upright_lower_overhang_m": round(upright_lower_overhang_m, 4) if upright_lower_overhang_m is not None else None,
+            "directed_axis": directed_axis,
+            "mount_mode": active_mount_mode,
+            "camera_id": getattr(io, "camera_id", None) or self.config.camera_peripheral_id,
+            "refine_camera_id": getattr(io, "refine_camera_id", None) if has_dual_wrist_refine else None,
+            "dual_rgbd_enabled": has_dual_wrist_refine,
             "calibration_version": calib.version,
             "calibration_source": calib.calibration_source,
         }
@@ -290,21 +451,69 @@ class Rgbd3DGraspBackend:
             )
             return self._fail(phase, code, "approach_failed", f"移动至预抓取上方失败：{msg}", steps=steps, first_motion_at=first_motion_at, metadata=plan_meta)
 
-        # 6. Optional Eye-in-Hand close-range D405 refinement at approach hover (~10-15cm above object)
-        # Automatically skipped for eye_to_hand (global fixed camera) because the hovering arm occludes top view!
-        should_refine = (
-            is_eye_in_hand
-            and not pre_locked_pose
-            and (self.config.refine_at_approach if req.refine_at_approach is None else bool(req.refine_at_approach))
+        # 6. Optional Close-Range Wrist 3D Refinement at Approach Hover (~8-12cm above object):
+        #    Mode A (single wrist RGB-D): reproject the initial 3D target into the moved wrist view
+        #            via inv(T_base_ee @ T_ee_cam) instead of reusing stale observation-pose pixel prompts!
+        #            Skipped when caller requested an off-center `grasp_along_axis_ratio` so centroid
+        #            re-centering never undoes an intentional offset toward a cap/handle.
+        #    Mode B (Dual RGB-D coarse-to-fine): reproject global-RGB-D coarse 3D target into wrist
+        #            D405 image via inv(T_base_ee @ T_ee_cam) and run bounded sub-mm 3D refinement!
+        refine_flag = self.config.refine_at_approach if req.refine_at_approach is None else bool(req.refine_at_approach)
+        has_axis_offset = abs(float(req.target.grasp_along_axis_ratio)) > 1e-4
+        has_pixel_prompt = any(
+            (
+                req.target.bbox_norm is not None,
+                req.target.point_norm is not None,
+                bool(req.target.fg_points_norm),
+                req.target.top_end_point_norm is not None,
+            )
         )
-        if should_refine and not cancel_event.is_set():
+        should_single_wrist_refine = (
+            is_eye_in_hand and not pre_locked_pose and refine_flag and not has_axis_offset
+        )
+        should_dual_wrist_refine = has_dual_wrist_refine and refine_flag and not has_axis_offset
+        if (should_dual_wrist_refine or should_single_wrist_refine) and not cancel_event.is_set():
             cancel_event.wait(0.08)
-            refined, _ = self._localize_live(req, io, timeout_s=0.30)
+            refined: LocalizedObject3D | None = None
+            proj_uv: tuple[float, float] | None = None
+            refine_cal_ver = calib.version
+            if should_dual_wrist_refine:
+                refined, proj_uv = self._localize_wrist_refine(grasp_pose, req, io, timeout_s=0.35)
+                rc = io.refine_calibration_transform()
+                if rc is not None and rc.version:
+                    refine_cal_ver = rc.version
+            else:
+                refined, proj_uv = self._localize_reprojected_wrist(
+                    grasp_pose,
+                    req,
+                    io,
+                    use_refine_camera=False,
+                    allow_point_fallback=False,
+                    timeout_s=0.30,
+                )
+                if refined is None and not has_pixel_prompt:
+                    refined, _ = self._localize_live(req, io, timeout_s=0.30)
+
             if refined is not None:
-                cand = _pose_from_dict(refined.grasp_pose_base, calibration_version=calib.version)
+                cand = _pose_from_dict(refined.grasp_pose_base, calibration_version=refine_cal_ver)
                 d_xy = math.hypot(cand.x - grasp_pose.x, cand.y - grasp_pose.y)
                 d_z = abs(cand.z - grasp_pose.z)
                 if d_xy <= self.config.refine_max_xy_m and d_z <= self.config.refine_max_z_m:
+                    prev_x, prev_y, prev_z = grasp_pose.x, grasp_pose.y, grasp_pose.z
+                    # Preserve directed long-axis or explicit caller yaw (e.g. tube cap orientation)
+                    if directed_axis or explicit_yaw_provided:
+                        cand = cand.model_copy(
+                            update={"roll": grasp_pose.roll, "pitch": grasp_pose.pitch, "yaw": grasp_pose.yaw}
+                        )
+                    else:
+                        cand = cand.model_copy(
+                            update={
+                                "yaw": round(
+                                    _nearest_equivalent_yaw(cand.yaw, grasp_pose.yaw, symmetry_step_rad=math.pi),
+                                    6,
+                                )
+                            }
+                        )
                     grasp_pose = _clamp_pose_to_workspace(cand, bounds, floor_z_m=self.config.floor_z_m)
                     lift_pose = _clamp_pose_to_workspace(
                         grasp_pose.model_copy(update={"z": grasp_pose.z + float(req.lift_height_m)}),
@@ -312,8 +521,28 @@ class Rgbd3DGraspBackend:
                         floor_z_m=self.config.floor_z_m,
                     )
                     plan_meta["refined_at_approach"] = True
+                    plan_meta["dual_rgbd_refined"] = bool(should_dual_wrist_refine)
                     plan_meta["grasp_pose_base"] = grasp_pose.model_dump()
-                    plan_meta["refine_delta_m"] = [round(cand.x - approach_pose.x, 4), round(cand.y - approach_pose.y, 4)]
+                    plan_meta["refine_delta_m"] = [
+                        round(grasp_pose.x - prev_x, 4),
+                        round(grasp_pose.y - prev_y, 4),
+                        round(grasp_pose.z - prev_z, 4),
+                    ]
+                    if proj_uv is not None:
+                        plan_meta["refine_projected_uv"] = [round(proj_uv[0], 4), round(proj_uv[1], 4)]
+                    # Re-center slightly above the refined pose before straight vertical descent when shifted > 3mm
+                    if math.hypot(grasp_pose.x - approach_pose.x, grasp_pose.y - approach_pose.y) > 0.003:
+                        aligned_hover = _clamp_pose_to_workspace(
+                            grasp_pose.model_copy(update={"z": approach_pose.z}),
+                            bounds,
+                            floor_z_m=self.config.floor_z_m,
+                        )
+                        io.move_to_pose(
+                            aligned_hover,
+                            speed_scale=min(float(req.speed_scale), 0.40),
+                            requires_calibration_check=self.config.require_calibration,
+                        )
+                        steps += 1
 
         if cancel_event.is_set():
             return self._fail(GraspPhase.CANCELLED, "CANCELLED", "cancelled", "抓取已取消。", steps=steps, first_motion_at=first_motion_at)

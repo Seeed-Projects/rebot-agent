@@ -158,6 +158,14 @@ class HandEyeMode(StrEnum):
     EYE_TO_HAND = "eye_to_hand"  # Camera fixed on stand/desk, ChArUco board held by arm end-effector
 
 
+class EyeToHandBoardOrientation(StrEnum):
+    """Direction the printed ChArUco pattern faces when inserted vertically between parallel jaws at home (roll=0)."""
+
+    FACE_LEFT = "face_left"  # Pattern faces robot +Y (left) -> rotate wrist roll +90 deg so pattern faces UP (+Z)
+    FACE_RIGHT = "face_right"  # Pattern faces robot -Y (right) -> rotate wrist roll -90 deg so pattern faces UP (+Z)
+    KEEP_CURRENT = "keep_current"  # Keep roll near 0 deg (for angled/front-facing global camera or already face-up mount)
+
+
 class CameraStreamConfig(BaseModel):
     camera_mode: CameraMode = CameraMode.STEREO
     source_type: StereoCameraSourceType = StereoCameraSourceType.MOCK_STEREO
@@ -213,18 +221,26 @@ class CalibrationCaptureRequest(BaseModel):
     aruco_dict: ArucoDictionaryName = ArucoDictionaryName.DICT_5X5_100
     min_charuco_corners: int = Field(default=6, ge=4, le=100)
     camera_mode: CameraMode | None = None
+    camera_id: str = ""
     hand_eye_mode: HandEyeMode = HandEyeMode.EYE_IN_HAND
+    board_orientation: EyeToHandBoardOrientation = Field(
+        default=EyeToHandBoardOrientation.FACE_LEFT,
+        description=(
+            "眼在手外模式下，ChArUco 标定板插入夹爪时图案朝向（face_left 朝左自动转 +90° 朝上，"
+            "face_right 朝右自动转 -90° 朝上，keep_current 保持 0° 适合斜前方全局相机）"
+        ),
+    )
     board_center_x_m: float = Field(
-        default=0.22,
+        default=0.32,
         ge=0.14,
         le=0.45,
-        description="眼在手上模式下，标定板中心相对机械臂基座的前向距离 X (m，默认 0.22m 即 22cm)",
+        description="标定采样中心相对机械臂基座的前向距离 X (m；眼在手上为桌面标定板中心，眼在手外为上方采样中心)",
     )
     board_center_y_m: float = Field(
         default=0.0,
         ge=-0.25,
         le=0.25,
-        description="眼在手上模式下，标定板中心相对机械臂基座的左右偏移 Y (m，左正右负)",
+        description="标定采样中心相对机械臂基座的左右偏移 Y (m，左正右负)",
     )
     settle_wait_sec: float = Field(default=0.25, ge=0.0, le=5.0, description="机械臂到位停稳后的额外防抖等待秒数")
     speed_scale: float = Field(default=0.45, ge=0.1, le=0.8)
@@ -337,6 +353,7 @@ class CalibrationBundle(BaseModel):
     created_at: float = Field(default_factory=time.time)
     updated_at: float = Field(default_factory=time.time)
     session_id: str = ""
+    camera_id: str = ""
     camera_mode: CameraMode = CameraMode.STEREO
     source_type: StereoCameraSourceType = StereoCameraSourceType.MOCK_STEREO
     is_simulation: bool = True
@@ -362,6 +379,7 @@ class CalibrationSession(BaseModel):
     session_id: str = Field(default_factory=lambda: f"cal_{uuid.uuid4().hex[:10]}")
     name: str = ""
     created_at: float = Field(default_factory=time.time)
+    camera_id: str = ""
     camera_mode: CameraMode = CameraMode.STEREO
     board_type: str = "charuco"
     squares_x: int = 7

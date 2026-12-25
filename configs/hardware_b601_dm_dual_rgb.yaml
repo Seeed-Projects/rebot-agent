@@ -1,0 +1,80 @@
+# Seeed Studio reBot Arm B601-DM 拓扑 3 参考配置：腕部 USB RGB + 全局固定 USB RGB（纯双 RGB，无深度传感器）
+#
+# 核心分工：
+# - 全局固定 USB RGB（desk_rgbd_camera, mount: fixed）：免动臂全景巡检；完成 eye_to_hand 标定后可调
+#   `vision_localize_plane` 估算桌面平面 (x, y) 供 `place_at_target` 放置。
+# - 腕部 USB RGB（camera, mount: wrist）：免标定单目抓取（`grasp_wrist_rgb`）、人脸/物体跟拍与示教 L2 锚点。
+# - 放置闭环：通过 `place_at_target` 放到预定义桌面分区、示教地标或桌面平面坐标（诚实不宣称 3D 测高叠放）。
+extends: "configs/hardware_b601_dm.yaml"
+
+system:
+  name: "rebot-agent-b601-dm-dual-rgb"
+
+hardware:
+  peripherals:
+    - peripheral_id: "arm"
+      kind: "arm"
+      label: "6-DOF 机械臂本体 (B601-DM)"
+      installed: true
+      safety_critical: true
+      capabilities: ["arm", "arm_motion"]
+      sensor_id: "arm_controller"
+      driver: "rebot_b601_dm"
+    - peripheral_id: "gripper"
+      kind: "gripper"
+      label: "并行夹爪 (DM 0x07)"
+      installed: true
+      safety_critical: false
+      capabilities: ["gripper"]
+      driver: "b601_gripper"
+    - peripheral_id: "camera"
+      kind: "camera"
+      label: "腕部 USB RGB 摄像头"
+      installed: true
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "wrist_camera"]
+      sensor_id: "rgbd_camera"
+      driver: "usb_mono"
+      auto_probe: true
+      metadata:
+        mount: "wrist"
+        device: 0
+        width: 640
+        height: 480
+        fps: 30
+    - peripheral_id: "desk_rgbd_camera"
+      kind: "camera"
+      label: "全局固定 USB RGB 摄像头"
+      installed: true
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "fixed_camera"]
+      sensor_id: "desk_rgb_camera"
+      driver: "usb_mono"
+      auto_probe: true
+      metadata:
+        mount: "fixed"
+        device: 2
+        width: 640
+        height: 480
+        fps: 30
+    - peripheral_id: "mic_array"
+      kind: "mic_array"
+      label: "ReSpeaker 麦阵 (DoA)"
+      installed: true
+      safety_critical: false
+      capabilities: ["mic_array", "mic_array_doa"]
+      driver: "respeaker_xvf3800"
+      auto_probe: true
+
+calibration:
+  hand_eye_mode: "eye_to_hand"
+  valid: false
+
+grasp:
+  enabled: true
+  wrist_rgb_enabled: true
+  preferred_strategy: "manipulation.grasp_wrist_rgb"
+  strategy_priority:
+    - "manipulation.grasp_wrist_rgb"
+  rgbd:
+    enabled: false

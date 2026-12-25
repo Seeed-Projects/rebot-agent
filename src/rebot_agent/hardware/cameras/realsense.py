@@ -192,11 +192,19 @@ class RealSenseDepthCameraAdapter(DepthCameraAdapter):
 
         self._rs: Any = None
         self._pipeline: Any = None
+        self._device: Any = None
         self._align: Any = None
         self._filters: list[Any] = []
 
         self._online = False
         self._last_error = ""
+        self._got_frame_since_start = False
+        self._zero_frame_restarts = 0
+        self._last_hw_reset_mono = 0.0
+        self._first_frame_timeout_ms = 1500
+        self._steady_frame_timeout_ms = 1000
+        self._hw_reset_wait_sec = 5.0
+        self._hw_reset_min_interval_sec = 20.0
         self._depth_scale: float = 0.0001 if "d405" in config.driver.lower() else 0.001
         self._intrinsics: CameraIntrinsicsModel | None = None
         self._device_info = DepthCameraDeviceInfo(
@@ -273,19 +281,33 @@ class RealSenseDepthCameraAdapter(DepthCameraAdapter):
         chosen_whf: tuple[int, int, int] | None = None
         pipeline = rs.pipeline()
 
-        for cw, ch, cfps in self._candidate_profiles():
-            cfg = rs.config()
-            if self._config.serial_number:
-                cfg.enable_device(self._config.serial_number)
-            cfg.enable_stream(rs.stream.depth, cw, ch, rs.format.z16, cfps)
-            cfg.enable_stream(rs.stream.color, cw, ch, rs.format.bgr8, cfps)
-            try:
-                started_profile = pipeline.start(cfg)
-                chosen_whf = (cw, ch, cfps)
+        for attempt in range(3):
+            for cw, ch, cfps in self._candidate_profiles():
+                cfg = rs.config()
+                if self._config.serial_number:
+                    cfg.enable_device(self._config.serial_number)
+                cfg.enable_stream(rs.stream.depth, cw, ch, rs.format.z16, cfps)
+                cfg.enable_stream(rs.stream.color, cw, ch, rs.format.bgr8, cfps)
+                try:
+                    started_profile = pipeline.start(cfg)
+                    chosen_whf = (cw, ch, cfps)
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    logger.debug("RealSense profile %dx%d@%d rejected: %s", cw, ch, cfps, exc)
+            if started_profile is not None:
                 break
-            except Exception as exc:
-                last_exc = exc
-                logger.debug("RealSense profile %dx%d@%d rejected: %s", cw, ch, cfps, exc)
+            err_low = str(last_exc or "").lower()
+            if attempt < 2 and ("busy" in err_low or "errno=16" in err_low):
+                logger.info(
+                    "RealSense '%s' busy during startup (attempt %d/3); retrying after USB release settle...",
+                    self.camera_id,
+                    attempt + 1,
+                )
+                time.sleep(0.45 * (attempt + 1))
+                pipeline = rs.pipeline()
+                continue
+            break
 
         if started_profile is None or chosen_whf is None:
             raise RuntimeError(
@@ -336,8 +358,10 @@ class RealSenseDepthCameraAdapter(DepthCameraAdapter):
             eff_max = d_max
 
         self._pipeline = pipeline
+        self._device = device
         self._align = rs.align(rs.stream.color) if self._config.align_depth_to_color else None
         self._filters = self._build_filters(rs)
+        self._got_frame_since_start = False
         self._depth_scale = depth_scale
         self._intrinsics = intr_model
         self._actual_width = intr_model.width
@@ -377,8 +401,10 @@ class RealSenseDepthCameraAdapter(DepthCameraAdapter):
 
     def _stop_pipeline_locked(self) -> None:
         pipe, self._pipeline = self._pipeline, None
+        self._device = None
         self._align = None
         self._filters = []
+        self._got_frame_since_start = False
         if pipe is not None:
             try:
                 pipe.stop()
@@ -387,7 +413,9 @@ class RealSenseDepthCameraAdapter(DepthCameraAdapter):
 
     def connect(self) -> None:
         with self._lock:
-            if self._online and self._grab_thread is not None and self._grab_thread.is_alive():
+            if self._grab_thread is not None and self._grab_thread.is_alive():
+                # Strict single-grabber invariant: never spawn a second concurrent _grab_loop
+                # while the existing thread is alive (even during temporary offline reconnect backoff).
                 return
             self._stop_event.clear()
             try:
@@ -504,40 +532,86 @@ class RealSenseDepthCameraAdapter(DepthCameraAdapter):
 
     def _grab_loop(self) -> None:
         consecutive_errors = 0
+        consecutive_start_failures = 0
         while not self._stop_event.is_set():
             with self._lock:
                 pipe = self._pipeline
+                got_first = self._got_frame_since_start
             if pipe is None:
-                if self._stop_event.wait(self._reconnect_cooldown_sec):
+                cooldown = min(
+                    6.0,
+                    self._reconnect_cooldown_sec * (1.0 + 0.5 * min(consecutive_start_failures, 4)),
+                )
+                if self._stop_event.wait(cooldown):
+                    break
+                if self._stop_event.is_set():
                     break
                 with self._lock:
+                    if self._stop_event.is_set():
+                        break
                     try:
                         self._start_pipeline_locked()
                         consecutive_errors = 0
+                        consecutive_start_failures = 0
                     except Exception as exc:
+                        consecutive_start_failures += 1
                         self._online = False
                         self._last_error = str(exc)
                 continue
 
+            timeout_ms = self._steady_frame_timeout_ms if got_first else self._first_frame_timeout_ms
             try:
-                frames = pipe.wait_for_frames(timeout_ms=1000)
+                frames = pipe.wait_for_frames(timeout_ms=timeout_ms)
                 pkt = self._process_frameset(frames)
                 if pkt is not None:
                     consecutive_errors = 0
+                    with self._lock:
+                        self._got_frame_since_start = True
+                        self._zero_frame_restarts = 0
                     with self._frame_cond:
                         self._latest_packet = pkt
                         self._frame_cond.notify_all()
             except Exception as exc:
+                if self._stop_event.is_set():
+                    break
                 consecutive_errors += 1
                 logger.warning("RealSense grab error (%d): %s", consecutive_errors, exc)
                 if consecutive_errors >= 5:
+                    dev_for_reset: Any = None
+                    do_hw_reset = False
                     with self._lock:
+                        dev_for_reset = self._device
+                        if not self._got_frame_since_start:
+                            self._zero_frame_restarts += 1
+                        else:
+                            self._zero_frame_restarts = 1
                         self._stop_pipeline_locked()
                         self._online = False
                         self._last_error = f"RealSense 连续取帧失败：{exc}"
+                        now = time.monotonic()
+                        if (
+                            self._zero_frame_restarts >= 2
+                            and dev_for_reset is not None
+                            and callable(getattr(dev_for_reset, "hardware_reset", None))
+                            and (now - self._last_hw_reset_mono) >= self._hw_reset_min_interval_sec
+                        ):
+                            self._last_hw_reset_mono = now
+                            self._zero_frame_restarts = 0
+                            do_hw_reset = True
                     with self._frame_cond:
                         self._latest_packet = None
                         self._frame_cond.notify_all()
+                    if do_hw_reset and not self._stop_event.is_set():
+                        logger.warning(
+                            "RealSense '%s' wedged across consecutive restarts; issuing USB hardware_reset()...",
+                            self.camera_id,
+                        )
+                        try:
+                            dev_for_reset.hardware_reset()
+                        except Exception as reset_exc:
+                            logger.warning("RealSense hardware_reset failed: %s", reset_exc)
+                        if self._stop_event.wait(self._hw_reset_wait_sec):
+                            break
                 else:
                     self._stop_event.wait(0.05)
 
@@ -572,6 +646,11 @@ class RealSenseDepthCameraAdapter(DepthCameraAdapter):
         timeout_s: float = 0.10,
     ) -> RgbdFramePacket | None:
         if not self.is_online():
+            with self._lock:
+                has_live_thread = self._grab_thread is not None and self._grab_thread.is_alive()
+            if has_live_thread:
+                # Single grabber thread is already performing backoff reconnect; avoid concurrent connect() storms.
+                return None
             try:
                 self.connect()
             except Exception:

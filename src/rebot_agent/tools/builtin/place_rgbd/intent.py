@@ -22,9 +22,9 @@ _DRY_RUN_RE = re.compile(r"(?:只)?(?:试运行|仅推理|只推理|不动作|�
 _PICK_AND_PLACE_RE = re.compile(
     r"(?:请|帮我|麻烦你|给我)?(?:用[^，,。]+?(?:相机|摄像头|RGB[- ]?D|深度))?"
     r"(?:"
-    r"把(.+?)(?:抓起来|夹起来|拿起来|抓起|夹起|拿起|抓取|夹取)?(?:并|再|然后)?(?:放到|放在|放进|放入|放置到|放置在|摆到|摆在|移到)(.+?)(?:上面|上边|顶上|顶部|上|里面|里边|内部|内|里)?$"
+    r"把(.+?)(?:抓起来|夹起来|拿起来|抓起|夹起|拿起|抓取|夹取)?(?:并|再|然后)?(?:垂直|竖直|竖着|立着)?(?:放到|放在|放进|放入|放置到|放置在|摆到|摆在|移到|插入|插进|插到|立放到|立放在)(.+?)(?:上面|上边|顶上|顶部|上|里面|里边|内部|内|里|孔里|孔中|中)?$"
     r"|"
-    r"(?:夹取|抓取|夹起|抓起|拿起)(.+?)(?:并|再|然后)(?:放到|放在|放进|放入|放置到|放置在|摆到|摆在)(.+?)(?:上面|上边|顶上|顶部|上|里面|里边|内部|内|里)?$"
+    r"(?:夹取|抓取|夹起|抓起|拿起)(.+?)(?:并|再|然后)(?:垂直|竖直|竖着|立着)?(?:放到|放在|放进|放入|放置到|放置在|摆到|摆在|插入|插进|插到|立放到|立放在)(.+?)(?:上面|上边|顶上|顶部|上|里面|里边|内部|内|里|孔里|孔中|中)?$"
     r")",
     re.I,
 )
@@ -41,7 +41,14 @@ def _parse_pick_and_place(text: str) -> tuple[str, str, str, bool] | None:
     dest_q = (m.group(2) or m.group(4) or "").strip(" 的")
     if not obj_q or not dest_q:
         return None
-    placement_mode = "inside" if any(k in raw for k in ("放进", "放入", "里面", "里边", "内部", "里")) else "on_top"
+    if any(k in raw for k in ("插入", "插进", "插到", "管架", "插孔")):
+        placement_mode = "insert_vertical"
+    elif any(k in raw for k in ("垂直放", "竖直放", "立放", "竖着放", "立起来放")):
+        placement_mode = "stand_upright"
+    elif any(k in raw for k in ("放进", "放入", "里面", "里边", "内部", "里")):
+        placement_mode = "inside"
+    else:
+        placement_mode = "on_top"
     return obj_q, dest_q, placement_mode, dry_run
 
 
@@ -128,7 +135,9 @@ def match(ctx: IntentContext) -> ModelResponse | None:
                     "target_pose_base": {"$ref": "target_box.place_top_pose_base"},
                     "placement_mode": placement_mode,
                     "object_height_m": {"$ref": "target_obj.height_m"},
+                    "object_length_m": {"$ref": "target_obj.length_m"},
                     "grasp_offset_from_bottom_m": {"$ref": "target_obj.grasp_offset_from_bottom_m"},
+                    "upright_lower_overhang_m": {"$ref": "target_obj.upright_lower_overhang_m"},
                     "dry_run": dry_run,
                 },
                 "depends_on": ["s4_grasp_object"],

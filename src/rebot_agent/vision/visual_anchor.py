@@ -763,6 +763,16 @@ class VisualAnchorAligner:
                 return frame_provider()
             if self._calibration is None:
                 return None, {"live": False, "error": "未配置相机服务"}
+            cameras_hub = getattr(self._calibration, "_cameras", None)
+            if (
+                cameras_hub is not None
+                and not getattr(self._calibration.camera, "_capture_frames_is_overridden", lambda: False)()
+            ):
+                wrist_src = cameras_hub.resolve_camera("wrist", purpose="teach_anchor")
+                if wrist_src is not None and wrist_src.driver_name not in ("mock_rgb",):
+                    pkt = wrist_src.read_rgb(timeout_s=0.35)
+                    if pkt is not None and pkt.rgb_bgr is not None:
+                        return pkt.rgb_bgr, {**pkt.meta, "live": True, "camera_id": wrist_src.camera_id}
             left, _right, meta = self._calibration.camera.capture_frames()
             return left, meta
 

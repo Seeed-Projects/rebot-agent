@@ -1,0 +1,165 @@
+"""Unit tests for monocular table-plane ray projection (`vision/plane_projection.py` & `vision_localize_plane`)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from rebot_agent.core.config import AppConfig, ArmLimitsConfig, PeripheralConfig
+from rebot_agent.hardware.cameras.sources import MockRgbCameraSource
+from rebot_agent.robot_runtime.runtime import RobotRuntime
+from rebot_agent.vision.plane_projection import project_pixel_to_plane
+from rebot_agent.world.models import ArmState, CalibrationTransform
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_ray_plane_projection_exact_geometry_and_degenerate_rejection():
+    # Overhead eye-to-hand camera at (0.33, 0.0, 0.72) looking straight down
+    t_base_cam = MockRgbCameraSource.DEFAULT_T_BASE_CAM
+    k = np.array([[440.0, 0.0, 320.0], [0.0, 440.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    cal = CalibrationTransform(
+        version="cal-eth-exact",
+        hand_eye_mode="eye_to_hand",
+        hand_eye_matrix_4x4=t_base_cam.tolist(),
+        intrinsics_k=k.tolist(),
+        valid=True,
+    )
+    arm = ArmState()
+
+    # Known target point on table z = 0.02m: (0.40, -0.06, 0.02)
+    pt_base = np.array([0.40, -0.06, 0.02], dtype=np.float64)
+    r_bc, p_bc = t_base_cam[:3, :3], t_base_cam[:3, 3]
+    pt_cam = r_bc.T @ (pt_base - p_bc)
+    u_px = k[0, 0] * (pt_cam[0] / pt_cam[2]) + k[0, 2]
+    v_px = k[1, 1] * (pt_cam[1] / pt_cam[2]) + k[1, 2]
+
+    loc = project_pixel_to_plane(
+        u_norm=u_px / 640.0,
+        v_norm=v_px / 480.0,
+        width=640,
+        height=480,
+        intrinsics_k=k,
+        calibration=cal,
+        arm_state=arm,
+        plane_z_m=0.02,
+        camera_id="desk_rgbd_camera",
+        mount_mode="eye_to_hand",
+    )
+    assert loc.point_base_m[0] == pytest.approx(0.40, abs=5e-4)
+    assert loc.point_base_m[1] == pytest.approx(-0.06, abs=5e-4)
+    assert loc.point_base_m[2] == pytest.approx(0.02, abs=1e-4)
+    assert loc.z_assumed is True
+    assert loc.depth_source == "plane_assumption"
+    assert loc.ray_incidence_deg > 75.0
+    assert loc.recommended_wrist_inspect_pose is not None
+
+    # Horizontal grazing camera (+Z_cam parallel to desk XY) MUST fail closed!
+    t_grazing = np.array(
+        [
+            [0.0, 0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.25],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    cal_grazing = CalibrationTransform(
+        version="cal-grazing",
+        hand_eye_mode="eye_to_hand",
+        hand_eye_matrix_4x4=t_grazing.tolist(),
+        valid=True,
+    )
+    with pytest.raises(ValueError, match="PLANE_INTERSECTION_DEGENERATE"):
+        project_pixel_to_plane(
+            u_norm=0.5,
+            v_norm=0.5,
+            width=640,
+            height=480,
+            intrinsics_k=k,
+            calibration=cal_grazing,
+            arm_state=arm,
+            plane_z_m=0.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_vision_localize_plane_tool_in_dual_rgb_topology(tmp_path: Path):
+    cfg = AppConfig()
+    cfg.system.mode = "simulation"
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "runtime.db")
+    cfg.skills.installed_dir = str(tmp_path / "data" / "installed")
+    cfg.hardware.adapter = "mock"
+    cfg.hardware.arm_limits = ArmLimitsConfig()
+    cfg.calibration.valid = False
+    cfg.hardware.peripherals = [
+        PeripheralConfig(
+            peripheral_id="arm",
+            kind="arm",
+            installed=True,
+            safety_critical=True,
+            capabilities=["arm", "arm_motion"],
+            sensor_id="arm_controller",
+        ),
+        PeripheralConfig(
+            peripheral_id="gripper",
+            kind="gripper",
+            installed=True,
+            capabilities=["gripper"],
+        ),
+        PeripheralConfig(
+            peripheral_id="camera",
+            kind="camera",
+            installed=True,
+            capabilities=["camera", "rgb_camera", "wrist_camera"],
+            sensor_id="rgbd_camera",
+            driver="mock_rgb",
+            metadata={"mount": "wrist"},
+        ),
+        PeripheralConfig(
+            peripheral_id="desk_rgbd_camera",
+            kind="camera",
+            installed=True,
+            capabilities=["camera", "rgb_camera", "fixed_camera"],
+            sensor_id="desk_rgbd_camera",
+            driver="mock_rgb",
+            metadata={"mount": "fixed"},
+        ),
+    ]
+    rt = RobotRuntime(cfg, root_dir=ROOT)
+    await rt.start()
+    try:
+        # Uncalibrated -> rejected cleanly
+        res_uncal = await rt.call_tool("vision_localize_plane", {"point_norm": [0.5, 0.5]})
+        assert not res_uncal.ok
+        assert res_uncal.error_code == "CALIBRATION_INVALID"
+
+        # Calibrate global RGB (zero depth camera needed!)
+        k = [[440.0, 0.0, 320.0], [0.0, 440.0, 240.0], [0.0, 0.0, 1.0]]
+        rt.world.set_calibration(
+            version="global-rgb-plane-v1",
+            valid=True,
+            hand_eye_mode="eye_to_hand",
+            hand_eye_matrix_4x4=MockRgbCameraSource.DEFAULT_T_BASE_CAM.tolist(),
+            intrinsics_k=k,
+            camera_id="desk_rgbd_camera",
+        )
+        rt.hardware_profile.refresh_world_snapshot()
+
+        res = await rt.call_tool(
+            "vision_localize_plane",
+            {"point_norm": [0.5, 0.5], "plane_z_m": 0.0, "camera": "global", "save_snapshot": False},
+        )
+        assert res.ok, res.message
+        assert res.data["camera_id"] == "desk_rgbd_camera"
+        assert res.data["z_assumed"] is True
+        assert res.data["depth_source"] == "plane_assumption"
+        # Optical center directly above (0.33, 0.0) -> image center projects straight to (0.33, 0.0, 0.0)
+        assert res.data["point_base_m"][0] == pytest.approx(0.33, abs=2e-3)
+        assert res.data["point_base_m"][1] == pytest.approx(0.0, abs=2e-3)
+        assert res.data["recommended_wrist_inspect_pose"]["frame_id"] == "base_link"
+    finally:
+        await rt.stop()
