@@ -101,7 +101,7 @@ def is_v4l2_metadata_node(device: int) -> bool:
         return False
     try:
         return int(sys_idx_file.read_text(encoding="utf-8").strip()) > 0
-    except ValueError:
+    except (OSError, ValueError):
         return False
 
 
@@ -196,15 +196,21 @@ def list_usb_video_devices() -> list[dict[str, Any]]:
             sys_dir = Path(f"/sys/class/video4linux/{p.name}")
             sys_name_file = sys_dir / "name"
             sys_idx_file = sys_dir / "index"
-            raw_name = (
-                sys_name_file.read_text(encoding="utf-8").strip()
-                if sys_name_file.exists()
-                else p.name
-            )
+            try:
+                raw_name = (
+                    sys_name_file.read_text(encoding="utf-8").strip()
+                    if sys_name_file.exists()
+                    else p.name
+                )
+            except OSError:
+                # Transient USB hot-unplug / RealSense re-enumeration (e.g. ENODEV / ENOENT)
+                continue
             is_capture = True
             if sys_idx_file.exists():
                 try:
                     is_capture = int(sys_idx_file.read_text(encoding="utf-8").strip()) == 0
+                except OSError:
+                    continue
                 except ValueError:
                     is_capture = True
             is_depth_node = any(kw in raw_name.lower() for kw in _DEPTH_V4L2_NAME_KEYWORDS)

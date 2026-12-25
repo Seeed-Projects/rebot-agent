@@ -398,3 +398,123 @@ def test_mock_rgbd_stereo_camera_manager_delegation_and_multi_camera_manager():
     finally:
         mgr.close_all()
         robot.disconnect()
+
+
+def test_realsense_single_grab_thread_during_offline_reconnect_and_hardware_reset(monkeypatch):
+    """Regression for RealSense USB wedge:
+    1. When consecutive frame timeouts drop `_online=False`, concurrent `wait_latest_rgbd()` / `connect()`
+       calls MUST NOT spawn duplicate `_grab_loop` threads while the single grab thread is alive.
+    2. Cold-start `wait_for_frames` uses >= 1500ms timeout.
+    3. Two consecutive zero-frame restart cycles trigger `device.hardware_reset()` once, recovering cleanly.
+    """
+    import time
+
+    fake_rs, state = _make_fake_pyrealsense2(model_name="Intel RealSense D405", serial="D405-RST-01")
+    state["wait_timeouts_seen"] = []
+    state["hw_resets"] = 0
+    state["wait_calls"] = 0
+
+    orig_pipeline_cls = fake_rs.pipeline
+
+    class _WedgedThenRecoverPipeline(orig_pipeline_cls):
+        def start(self, cfg):
+            prof = super().start(cfg)
+            dev = prof.get_device()
+
+            def _hw_reset():
+                state["hw_resets"] += 1
+
+            dev.hardware_reset = _hw_reset
+            orig_get_dev = prof.get_device
+            prof.get_device = lambda _d=dev, _orig=orig_get_dev: _d
+            return prof
+
+        def wait_for_frames(self, timeout_ms: int = 1000):
+            state["wait_timeouts_seen"].append(timeout_ms)
+            state["wait_calls"] += 1
+            if state["hw_resets"] < 1:
+                raise RuntimeError(f"Frame didn't arrive within {timeout_ms}")
+            return super().wait_for_frames(timeout_ms=timeout_ms)
+
+    fake_rs.pipeline = _WedgedThenRecoverPipeline
+    monkeypatch.setattr(rs_mod, "_import_pyrealsense2", lambda: fake_rs)
+
+    cfg = DepthCameraConfig(camera_id="camera", driver="realsense_d405", width=640, height=480, fps=30)
+    adapter = RealSenseDepthCameraAdapter(cfg)
+    adapter._reconnect_cooldown_sec = 0.05
+    adapter._hw_reset_wait_sec = 0.05
+    try:
+        adapter.connect()
+        initial_thread = adapter._grab_thread
+        assert initial_thread is not None and initial_thread.is_alive()
+
+        # Hammer connect() and wait_latest_rgbd() repeatedly while camera is wedged/reconnecting
+        deadline = time.monotonic() + 5.0
+        recovered_pkt = None
+        while time.monotonic() < deadline:
+            adapter.connect()  # Must be a strict no-op while initial_thread is alive!
+            assert adapter._grab_thread is initial_thread
+            pkt = adapter.wait_latest_rgbd(timeout_s=0.05)
+            if pkt is not None:
+                recovered_pkt = pkt
+                break
+            time.sleep(0.02)
+
+        assert recovered_pkt is not None, "Expected camera to recover cleanly after hardware_reset()"
+        assert state["hw_resets"] == 1
+        assert state["wait_timeouts_seen"][0] >= 1500
+        assert adapter._grab_thread is initial_thread
+        assert adapter.is_online()
+    finally:
+        adapter.disconnect()
+        assert not adapter.is_online()
+
+
+def test_list_usb_video_devices_tolerates_enodev_during_hot_unplug(monkeypatch):
+    """Regression for OSError(19, 'No such device') when a USB/RealSense camera vanishes mid-enumeration."""
+    import errno
+
+    from rebot_agent.hardware.cameras import sources
+
+    orig_read_text = Path.read_text
+    orig_exists = Path.exists
+    orig_glob = Path.glob
+
+    fake_dev_nodes = [Path("/dev/video2"), Path("/dev/video8")]
+
+    def _fake_glob(self: Path, pattern: str):
+        if self == Path("/dev") and pattern == "video*":
+            return iter(fake_dev_nodes)
+        return orig_glob(self, pattern)
+
+    def _fake_exists(self: Path) -> bool:
+        if self in (
+            Path("/dev"),
+            Path("/sys/class/video4linux/video2/name"),
+            Path("/sys/class/video4linux/video2/index"),
+            Path("/sys/class/video4linux/video8/name"),
+            Path("/sys/class/video4linux/video8/index"),
+        ):
+            return True
+        return orig_exists(self)
+
+    def _fake_read_text(self: Path, *args, **kwargs) -> str:
+        if self == Path("/sys/class/video4linux/video2/name"):
+            raise OSError(errno.ENODEV, "No such device")
+        if self == Path("/sys/class/video4linux/video2/index"):
+            raise OSError(errno.ENODEV, "No such device")
+        if self == Path("/sys/class/video4linux/video8/name"):
+            return "1080P USB Camera\n"
+        if self == Path("/sys/class/video4linux/video8/index"):
+            return "0\n"
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "glob", _fake_glob)
+    monkeypatch.setattr(Path, "exists", _fake_exists)
+    monkeypatch.setattr(Path, "read_text", _fake_read_text)
+
+    devs = sources.list_usb_video_devices()
+    assert len(devs) == 1
+    assert devs[0]["index"] == 8
+    assert devs[0]["name"] == "1080P USB Camera"
+    assert sources.is_v4l2_metadata_node(2) is False
