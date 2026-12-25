@@ -575,6 +575,23 @@ export interface SherpaKwsStatus {
   has_en_phone: boolean;
 }
 
+export interface LiveKitKwsModelItem {
+  id: string;
+  label: string;
+  filename: string;
+  path: string;
+  size_bytes: number;
+  is_int8: boolean;
+}
+
+export interface LiveKitKwsCatalog {
+  installed: boolean;
+  models_ready: boolean;
+  models_dir: string;
+  models: LiveKitKwsModelItem[];
+  total_size_bytes: number;
+}
+
 export interface VadLiveStatus {
   mode: string;
   version?: string;
@@ -892,6 +909,7 @@ export const api = {
       vad_status?: VadServiceStatus;
       wakeword_models_catalog?: WakeWordModelsCatalog;
       sherpa_kws_status?: SherpaKwsStatus;
+      livekit_kws_catalog?: LiveKitKwsCatalog;
     }>("/api/v1/voice/config"),
   updateVoiceConfig: (payload: Record<string, unknown>) =>
     request<{
@@ -904,6 +922,7 @@ export const api = {
       vad_status?: VadServiceStatus;
       wakeword_models_catalog?: WakeWordModelsCatalog;
       sherpa_kws_status?: SherpaKwsStatus;
+      livekit_kws_catalog?: LiveKitKwsCatalog;
     }>("/api/v1/voice/config", { method: "PUT", body: JSON.stringify(payload) }),
   downloadVadModel: (force = false) =>
     request<{
@@ -966,6 +985,20 @@ export const api = {
       `/api/v1/voice/wakeword/models/${encodeURIComponent(filename)}`,
       { method: "DELETE" }
     ),
+  uploadLiveKitKwsModel: async (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await fetch("/api/v1/voice/wakeword/livekit/upload", { method: "POST", body: fd });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    }
+    return (await res.json()) as { ok: boolean; model: LiveKitKwsModelItem; catalog: LiveKitKwsCatalog };
+  },
+  deleteLiveKitKwsModel: (filename: string) =>
+    request<{ ok: boolean; removed: string; catalog: LiveKitKwsCatalog }>(
+      `/api/v1/voice/wakeword/livekit/${encodeURIComponent(filename)}`,
+      { method: "DELETE" }
+    ),
   testWakeWord: (payload: {
     record_from_mic?: boolean;
     duration_sec?: number;
@@ -975,6 +1008,7 @@ export const api = {
     keywords?: string[];
     score?: number;
     threshold?: number;
+    model_thresholds?: Record<string, number>;
   }) =>
     request<{
       ok: boolean;

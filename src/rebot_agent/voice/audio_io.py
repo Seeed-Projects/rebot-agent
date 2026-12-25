@@ -37,6 +37,7 @@ CHANNELS = 1
 SAMPLE_WIDTH = 2  # 16-bit s16le
 FRAME_MS = 30
 FRAME_BYTES = int(SAMPLE_RATE * SAMPLE_WIDTH * FRAME_MS / 1000)  # 960 bytes
+ACOUSTIC_WAKE_PROVIDERS = ("openwakeword", "sherpa_kws", "livekit_kws")
 
 
 def _c_env() -> dict[str, str]:
@@ -611,13 +612,14 @@ class HardwareAudioController:
         duration_sec: float = 4.0,
         input_device: str = "auto",
         input_channel: str = "mono",
+        dual_role: str = "speech",
     ) -> bytes:
         """Record a fixed-duration 16kHz mono WAV clip from the selected microphone."""
         if shutil.which("parecord") is None:
             raise RuntimeError("未找到系统录音工具 parecord（pulseaudio-utils）。")
         in_dev, _ = await asyncio.to_thread(self.resolve_devices, input_device, "auto")
         ch_mode = (input_channel or "mono").strip().lower()
-        capture_channels = 2 if ch_mode in ("left", "right") else CHANNELS
+        capture_channels = 2 if ch_mode in ("left", "right", "dual") else CHANNELS
         cmd = [
             "parecord",
             "--raw",
@@ -649,7 +651,8 @@ class HardwareAudioController:
                 with contextlib.suppress(ProcessLookupError):
                     proc.terminate()
             await proc.communicate()
-        pcm = extract_channel_pcm16(raw_pcm, ch_mode) if capture_channels == 2 else raw_pcm
+        extract_target = ("right" if dual_role == "kws" else "left") if ch_mode == "dual" else ch_mode
+        pcm = extract_channel_pcm16(raw_pcm, extract_target) if capture_channels == 2 else raw_pcm
         return pcm_to_wav_bytes(pcm)
 
     def stop_playback(self) -> bool:
@@ -749,7 +752,7 @@ class HardwareAudioController:
         cfg = voice_pipeline.config
         in_dev, out_dev = self.resolve_devices(cfg.audio_input_device, cfg.audio_output_device)
         in_channel = str(getattr(cfg, "audio_input_channel", "mono") or "mono").strip().lower()
-        if in_channel not in ("mono", "left", "right"):
+        if in_channel not in ("mono", "left", "right", "dual"):
             in_channel = "mono"
         self._active_input = in_dev
         self._active_input_channel = in_channel
@@ -759,7 +762,7 @@ class HardwareAudioController:
         self._awake_until_mono = 0.0
         self._listening = True
         use_acoustic_wake = bool(
-            cfg.wake_word_enabled and cfg.wake_word_provider in ("openwakeword", "sherpa_kws")
+            cfg.wake_word_enabled and cfg.wake_word_provider in ACOUSTIC_WAKE_PROVIDERS
         )
         self._wake_mode = (
             cfg.wake_word_provider if use_acoustic_wake else ("keyword" if cfg.wake_word_enabled else "off")
@@ -808,7 +811,7 @@ class HardwareAudioController:
         input_channel: str = "mono",
     ) -> None:
         ch_mode = (input_channel or "mono").strip().lower()
-        capture_channels = 2 if ch_mode in ("left", "right") else CHANNELS
+        capture_channels = 2 if ch_mode in ("left", "right", "dual") else CHANNELS
         read_frame_bytes = FRAME_BYTES * capture_channels
         cmd = [
             "parecord",
@@ -869,7 +872,7 @@ class HardwareAudioController:
             wp = getattr(voice_pipeline, "wake_provider", None)
             return bool(
                 c.wake_word_enabled
-                and c.wake_word_provider in ("openwakeword", "sherpa_kws")
+                and c.wake_word_provider in ACOUSTIC_WAKE_PROVIDERS
                 and wp is not None
                 and getattr(wp, "supports_audio_stream", False)
             )
@@ -923,7 +926,8 @@ class HardwareAudioController:
                         self._stream_player = None
                     if playing:
                         playing = False
-                        echo_guard_until_mono = time.monotonic() + 0.15
+                        if not wake_replying:
+                            echo_guard_until_mono = time.monotonic() + 0.15
             if hasattr(voice_pipeline, "synthesize_chunks"):
                 chunks, _ = await voice_pipeline.synthesize_chunks(text)
                 chunk_dicts = [
@@ -940,7 +944,8 @@ class HardwareAudioController:
                         )
                     finally:
                         playing = False
-                        echo_guard_until_mono = time.monotonic() + 0.15
+                        if not wake_replying:
+                            echo_guard_until_mono = time.monotonic() + 0.15
                     return True
             return False
 
@@ -1138,7 +1143,13 @@ class HardwareAudioController:
                     logger.warning("Proactive task announcement failed (%s): %s", kind, exc)
                 finally:
                     announce_queue.task_done()
-                    if self._listening and not playing and not in_speech and not has_active_turn():
+                    if (
+                        self._listening
+                        and not playing
+                        and not wake_replying
+                        and not in_speech
+                        and not has_active_turn()
+                    ):
                         self._set_state(idle_listen_state())
 
         async def _execute_voice_turn(
@@ -1302,10 +1313,11 @@ class HardwareAudioController:
                     playback_lock.release()
                 if playing:
                     playing = False
-                    echo_guard_until_mono = time.monotonic() + 0.15
+                    if not wake_replying:
+                        echo_guard_until_mono = time.monotonic() + 0.15
                 if self._listening and turn_woken:
                     refresh_awake_window()
-                if self._listening and not in_speech and not playing:
+                if self._listening and not in_speech and not playing and not wake_replying:
                     self._set_state(idle_listen_state())
 
         async def _handle_captured_utterance(
@@ -1528,7 +1540,12 @@ class HardwareAudioController:
 
             while self._listening:
                 raw_frame = await proc.stdout.readexactly(read_frame_bytes)
-                frame = extract_channel_pcm16(raw_frame, ch_mode) if capture_channels == 2 else raw_frame
+                if ch_mode == "dual":
+                    frame = extract_channel_pcm16(raw_frame, "left")
+                    kws_frame = extract_channel_pcm16(raw_frame, "right")
+                else:
+                    frame = extract_channel_pcm16(raw_frame, ch_mode) if capture_channels == 2 else raw_frame
+                    kws_frame = frame
                 rms = pcm16_rms(frame)
                 self._current_rms = rms
                 self._peak_rms = max(self._peak_rms * 0.96, rms)
@@ -1619,7 +1636,7 @@ class HardwareAudioController:
                     now_mono = time.monotonic()
                     need_oww = not in_speech and (playing or now_mono >= self._awake_until_mono)
                     if need_oww:
-                        oww_buf.extend(frame)
+                        oww_buf.extend(kws_frame)
                         while len(oww_buf) >= OWW_CHUNK_BYTES:
                             chunk = bytes(oww_buf[:OWW_CHUNK_BYTES])
                             del oww_buf[:OWW_CHUNK_BYTES]

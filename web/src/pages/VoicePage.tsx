@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   api,
+  type LiveKitKwsCatalog,
   type SherpaKwsStatus,
   type SttVendorPreset,
   type TtsVendorPreset,
@@ -63,14 +64,19 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
   const [downloadingVad, setDownloadingVad] = useState(false);
   const [wakeCatalog, setWakeCatalog] = useState<WakeWordModelsCatalog | null>(null);
   const [sherpaStatus, setSherpaStatus] = useState<SherpaKwsStatus | null>(null);
+  const [livekitCatalog, setLivekitCatalog] = useState<LiveKitKwsCatalog | null>(null);
   const [downloadingSherpa, setDownloadingSherpa] = useState(false);
   const [downloadingWake, setDownloadingWake] = useState(false);
   const [uploadingWake, setUploadingWake] = useState(false);
+  const [uploadingLiveKit, setUploadingLiveKit] = useState(false);
   const [testingWake, setTestingWake] = useState(false);
   const [wakeWordsInput, setWakeWordsInput] = useState("");
   const [wakeModelsInput, setWakeModelsInput] = useState("");
   const [sherpaKeywordsInput, setSherpaKeywordsInput] = useState("你好MOSS, Hello MOSS, Hey MOSS, 嗨MOSS");
+  const [livekitModelsInput, setLivekitModelsInput] = useState("");
+  const [livekitThresholdsInput, setLivekitThresholdsInput] = useState("");
   const wakeFileRef = useRef<HTMLInputElement>(null);
+  const livekitFileRef = useRef<HTMLInputElement>(null);
 
   const [healthStatus, setHealthStatus] = useState<Record<string, unknown> | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -102,6 +108,15 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
           ? c.sherpa_kws_keywords.map(String).join("\n")
           : "你好MOSS\nHello MOSS\nHey MOSS\n嗨MOSS"
       );
+      setLivekitModelsInput(Array.isArray(c.livekit_kws_models) ? c.livekit_kws_models.map(String).join(", ") : "");
+      const lkThrs = c.livekit_kws_model_thresholds as Record<string, number> | undefined;
+      setLivekitThresholdsInput(
+        lkThrs && typeof lkThrs === "object"
+          ? Object.entries(lkThrs)
+              .map(([k, v]) => `${k}=${v}`)
+              .join(", ")
+          : ""
+      );
       if (vc.vad_status) {
         setVadStatus(vc.vad_status);
       }
@@ -110,6 +125,9 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
       }
       if (vc.sherpa_kws_status) {
         setSherpaStatus(vc.sherpa_kws_status);
+      }
+      if (vc.livekit_kws_catalog) {
+        setLivekitCatalog(vc.livekit_kws_catalog);
       }
       setSttKeyMasked(vc.stt_key_masked || "");
       setTtsKeyMasked(vc.tts_key_masked || "");
@@ -206,7 +224,61 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
       .map((s) => s.trim())
       .filter(Boolean);
 
+  const parseThresholdMap = (raw: string): Record<string, number> => {
+    const out: Record<string, number> = {};
+    for (const part of raw.split(/[,，\n]/)) {
+      const idx = part.indexOf("=");
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      const v = Number(part.slice(idx + 1).trim());
+      if (k && Number.isFinite(v) && v >= 0.01 && v <= 0.99) {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+
   const selectedWakeModels = parseListInput(wakeModelsInput);
+  const selectedLiveKitModels = parseListInput(livekitModelsInput);
+
+  const toggleLiveKitModel = (modelId: string) => {
+    const cur = parseListInput(livekitModelsInput);
+    const exists = cur.includes(modelId);
+    const next = exists ? cur.filter((x) => x !== modelId) : [...cur, modelId];
+    setLivekitModelsInput(next.join(", "));
+    setCfg({ ...cfg, livekit_kws_models: next });
+  };
+
+  const handleUploadLiveKitModel = async (file: File) => {
+    setUploadingLiveKit(true);
+    setNotice(null);
+    try {
+      const res = await api.uploadLiveKitKwsModel(file);
+      setLivekitCatalog(res.catalog);
+      setCfg({ ...cfg, wake_word_provider: "livekit_kws" });
+      setNotice({ kind: "ok", text: `LiveKit 唤醒词模型「${res.model.filename}」上传成功！请点击保存生效。` });
+    } catch (err) {
+      setNotice({ kind: "err", text: `上传 LiveKit 模型失败：${String(err)}` });
+    } finally {
+      setUploadingLiveKit(false);
+      if (livekitFileRef.current) livekitFileRef.current.value = "";
+    }
+  };
+
+  const handleDeleteLiveKitModel = async (filename: string) => {
+    setNotice(null);
+    try {
+      const res = await api.deleteLiveKitKwsModel(filename);
+      setLivekitCatalog(res.catalog);
+      const stem = filename.replace(/\.onnx$/i, "").replace(/\.int8$/i, "");
+      const next = parseListInput(livekitModelsInput).filter((m) => m !== filename && m !== stem);
+      setLivekitModelsInput(next.join(", "));
+      setCfg({ ...cfg, livekit_kws_models: next });
+      setNotice({ kind: "ok", text: `已删除 LiveKit 模型「${filename}」。` });
+    } catch (err) {
+      setNotice({ kind: "err", text: `删除 LiveKit 模型失败：${String(err)}` });
+    }
+  };
 
   const toggleWakeModel = (modelSpec: string) => {
     const cur = parseListInput(wakeModelsInput);
@@ -293,35 +365,51 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
     setNotice(null);
     const provider = String(cfg.wake_word_provider || "openwakeword");
     const isSherpa = provider === "sherpa_kws";
+    const isLiveKit = provider === "livekit_kws";
     const models = parseListInput(wakeModelsInput);
+    const livekitModels = parseListInput(livekitModelsInput);
+    const livekitModelThresholds = parseThresholdMap(livekitThresholdsInput);
     const keywords = parseListInput(sherpaKeywordsInput);
     const score = Number(cfg.sherpa_kws_score ?? 1.8);
-    const threshold = isSherpa
-      ? Number(cfg.sherpa_kws_threshold ?? 0.22)
-      : Number(cfg.wake_word_threshold ?? 0.5);
+    const threshold = isLiveKit
+      ? Number(cfg.livekit_kws_threshold ?? 0.3)
+      : isSherpa
+        ? Number(cfg.sherpa_kws_threshold ?? 0.22)
+        : Number(cfg.wake_word_threshold ?? 0.5);
     setTestLog(
-      isSherpa
-        ? `正在通过 ReSpeaker 录音 3.0 秒测试 Sherpa-ONNX 中英唤醒词（词表：${keywords.join(" / ")}，boost=${score}，阈值=${threshold}）...`
-        : `正在通过 ReSpeaker 录音 3.0 秒测试本地 openWakeWord 唤醒词（模型：${models.join(", ")}，阈值：${threshold}）...`
+      isLiveKit
+        ? `正在通过 ReSpeaker 录音 3.0 秒测试 LiveKit KWS (MOSS) 唤醒词（模型：${livekitModels.length > 0 ? livekitModels.join(", ") : "目录全部模型"}，阈值：${threshold}）...`
+        : isSherpa
+          ? `正在通过 ReSpeaker 录音 3.0 秒测试 Sherpa-ONNX 中英唤醒词（词表：${keywords.join(" / ")}，boost=${score}，阈值=${threshold}）...`
+          : `正在通过 ReSpeaker 录音 3.0 秒测试本地 openWakeWord 唤醒词（模型：${models.join(", ")}，阈值：${threshold}）...`
     );
     try {
       const res = await api.testWakeWord(
-        isSherpa
+        isLiveKit
           ? {
               record_from_mic: true,
               duration_sec: 3.0,
-              provider: "sherpa_kws",
-              keywords: keywords.length > 0 ? keywords : ["你好MOSS", "Hello MOSS", "Hey MOSS", "嗨MOSS"],
-              score,
+              provider: "livekit_kws",
+              models: livekitModels,
               threshold,
+              model_thresholds: livekitModelThresholds,
             }
-          : {
-              record_from_mic: true,
-              duration_sec: 3.0,
-              provider: "openwakeword",
-              models: models.length > 0 ? models : ["hey_jarvis"],
-              threshold,
-            }
+          : isSherpa
+            ? {
+                record_from_mic: true,
+                duration_sec: 3.0,
+                provider: "sherpa_kws",
+                keywords: keywords.length > 0 ? keywords : ["你好MOSS", "Hello MOSS", "Hey MOSS", "嗨MOSS"],
+                score,
+                threshold,
+              }
+            : {
+                record_from_mic: true,
+                duration_sec: 3.0,
+                provider: "openwakeword",
+                models: models.length > 0 ? models : ["hey_jarvis"],
+                threshold,
+              }
       );
       if (!res.ok) {
         setTestLog(`唤醒词测试失败：${res.error || "未知错误"}`);
@@ -375,6 +463,8 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
           parsedSherpaKeywords.length > 0
             ? parsedSherpaKeywords
             : ["你好MOSS", "Hello MOSS", "Hey MOSS", "嗨MOSS"],
+        livekit_kws_models: parseListInput(livekitModelsInput),
+        livekit_kws_model_thresholds: parseThresholdMap(livekitThresholdsInput),
         remote_stt_base_url: useCustomSttUrl
           ? String(cfg.remote_stt_base_url || "").trim()
           : activeSttPreset?.default_base_url || "",
@@ -395,6 +485,9 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
       }
       if (res.sherpa_kws_status) {
         setSherpaStatus(res.sherpa_kws_status);
+      }
+      if (res.livekit_kws_catalog) {
+        setLivekitCatalog(res.livekit_kws_catalog);
       }
       setSttKeyMasked(res.stt_key_masked || "");
       setTtsKeyMasked(res.tts_key_masked || "");
@@ -813,7 +906,7 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
       {/* VAD (Silero v6 / Energy), WakeWord (openWakeWord), DoA and playback settings */}
         <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold">VAD (Silero v6)、本地唤醒词 (Sherpa-ONNX / openWakeWord)、DoA 与播报策略</h3>
+            <h3 className="text-sm font-semibold">VAD (Silero v6)、本地唤醒词 (LiveKit KWS / Sherpa-ONNX / openWakeWord)、DoA 与播报策略</h3>
             {String(cfg.vad_provider || "silero_vad") === "silero_vad" && (
               <div className="flex items-center gap-2 text-[11px]">
                 <span
@@ -1043,13 +1136,196 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
                 onChange={(e) => setCfg({ ...cfg, wake_word_provider: e.target.value })}
                 className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200"
               >
-                <option value="sherpa_kws">本地中英多词唤醒 (Sherpa-ONNX KWS · Zipformer，推荐中英混合)</option>
+                <option value="livekit_kws">本地 Causal Conformer 唤醒 (LiveKit KWS · MOSS INT8 推荐)</option>
+                <option value="sherpa_kws">本地中英多词唤醒 (Sherpa-ONNX KWS · Zipformer 免训练)</option>
                 <option value="openwakeword">本地声学唤醒 (openWakeWord · ONNX)</option>
                 <option value="mock_wake">文本关键词匹配 (STT 识别后过滤)</option>
               </select>
             </div>
 
-            {String(cfg.wake_word_provider || "mock_wake") === "sherpa_kws" ? (
+            {String(cfg.wake_word_provider || "mock_wake") === "livekit_kws" ? (
+              <div className="space-y-3 border-t border-slate-800 pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-slate-300 font-medium">LiveKit WakeWord v2 流式模型 (MOSS INT8)</span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] ${
+                        livekitCatalog?.models_ready
+                          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                          : "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                      }`}
+                    >
+                      {livekitCatalog?.models_ready
+                        ? `已就绪 ${livekitCatalog.models.length} 个模型 (${(livekitCatalog.total_size_bytes / 1024 / 1024).toFixed(1)} MB)`
+                        : "目录暂无模型"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <input
+                      ref={livekitFileRef}
+                      type="file"
+                      accept=".onnx"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) void handleUploadLiveKitModel(file);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingLiveKit}
+                      onClick={() => livekitFileRef.current?.click()}
+                      className="inline-flex items-center gap-1 rounded bg-slate-800 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                    >
+                      <Upload className="h-3 w-3" />
+                      {uploadingLiveKit ? "上传中..." : "上传 LiveKit .onnx"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={testingWake}
+                      onClick={() => void runWakeWordMicTest()}
+                      className="inline-flex items-center gap-1 rounded bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      <Mic className="h-3 w-3" />
+                      {testingWake ? "录音检测中..." : "3秒录音测试唤醒"}
+                    </button>
+                  </div>
+                </div>
+
+                {(livekitCatalog?.models?.length || 0) > 0 && (
+                  <div className="space-y-1">
+                    <span className="text-slate-400 text-[11px]">
+                      已安装模型（留空表示加载全部；点击可单选/取消）：
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(livekitCatalog?.models || []).map((m) => {
+                        const active =
+                          selectedLiveKitModels.length === 0 ||
+                          selectedLiveKitModels.includes(m.id) ||
+                          selectedLiveKitModels.includes(m.filename);
+                        return (
+                          <div
+                            key={m.filename}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${
+                              active
+                                ? "border-indigo-400 bg-indigo-500/20 text-indigo-200"
+                                : "border-slate-700 bg-slate-900 text-slate-400"
+                            }`}
+                          >
+                            <button type="button" onClick={() => toggleLiveKitModel(m.id)} title={m.filename}>
+                              {m.label}
+                              <span className="ml-1 text-[9px] opacity-75">
+                                ({(m.size_bytes / 1024 / 1024).toFixed(1)}M{m.is_int8 ? " INT8" : ""})
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              title="删除模型"
+                              onClick={() => void handleDeleteLiveKitModel(m.filename)}
+                              className="text-slate-400 hover:text-rose-400"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <label className="space-y-1">
+                    <span className="text-slate-400">
+                      默认触发阈值 ({Number(cfg.livekit_kws_threshold ?? 0.3).toFixed(2)} · 推荐 0.30)
+                    </span>
+                    <input
+                      type="range"
+                      min={0.05}
+                      max={0.95}
+                      step={0.05}
+                      value={Number(cfg.livekit_kws_threshold ?? 0.3)}
+                      onChange={(e) => setCfg({ ...cfg, livekit_kws_threshold: Number(e.target.value) })}
+                      className="w-full accent-indigo-500"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-400">唤醒防抖冷却 (秒)</span>
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={15}
+                      step={0.5}
+                      value={Number(cfg.wake_word_cooldown_sec ?? 2.0)}
+                      onChange={(e) => setCfg({ ...cfg, wake_word_cooldown_sec: Number(e.target.value) })}
+                      className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-400">唤醒后等待指令窗口 (秒)</span>
+                    <input
+                      type="number"
+                      min={3}
+                      max={60}
+                      step={1}
+                      value={Number(cfg.wake_word_session_timeout_sec ?? 10.0)}
+                      onChange={(e) => setCfg({ ...cfg, wake_word_session_timeout_sec: Number(e.target.value) })}
+                      className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <label className="space-y-1">
+                    <span className="text-slate-400">单模型阈值覆盖（可选，如 hello_moss=0.25, ni_hao_moss=0.45）</span>
+                    <input
+                      value={livekitThresholdsInput}
+                      onChange={(e) => {
+                        setLivekitThresholdsInput(e.target.value);
+                        setCfg({ ...cfg, livekit_kws_model_thresholds: parseThresholdMap(e.target.value) });
+                      }}
+                      placeholder="hello_moss=0.25, hey_moss=0.35, ni_hao_moss=0.45"
+                      className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-400">指定加载模型（留空自动加载目录全部 .onnx）</span>
+                    <input
+                      value={livekitModelsInput}
+                      onChange={(e) => {
+                        setLivekitModelsInput(e.target.value);
+                        setCfg({ ...cfg, livekit_kws_models: parseListInput(e.target.value) });
+                      }}
+                      placeholder="留空加载全部，或填 hello_moss, hey_moss, ni_hao_moss"
+                      className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 items-end">
+                  <label className="space-y-1">
+                    <span className="text-slate-400">唤醒应答语（留空则仅播放双音提示音）</span>
+                    <input
+                      value={String(cfg.wake_word_reply_text ?? "我在，请说。")}
+                      onChange={(e) => setCfg({ ...cfg, wake_word_reply_text: e.target.value })}
+                      placeholder="我在，请说。"
+                      className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5"
+                    />
+                  </label>
+                  <label className="flex items-center gap-2 pb-1.5 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(cfg.wake_word_reply_enabled ?? true)}
+                      onChange={(e) => setCfg({ ...cfg, wake_word_reply_enabled: e.target.checked })}
+                    />
+                    唤醒后立即语音应答（缓存零延迟播报，播放期间自动防回声）
+                  </label>
+                </div>
+
+                <p className="text-[11px] text-slate-400">
+                  模型目录：{livekitCatalog?.models_dir || "data/models/livekit_kws"} · 在 ReSpeaker XVF3800 上推荐配合「双路分离 (dual)」声道（右声道裸线性波束给 LiveKit 唤醒，左声道硬件 AGC 给 VAD 与语音识别）。
+                </p>
+              </div>
+            ) : String(cfg.wake_word_provider || "mock_wake") === "sherpa_kws" ? (
               <div className="space-y-3 border-t border-slate-800 pt-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -1480,7 +1756,7 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
                 className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                {testingWake ? "检测唤醒词..." : "录音 3 秒测试 openWakeWord"}
+                {testingWake ? "检测唤醒词..." : "录音 3 秒测试唤醒词"}
               </button>
             </div>
           </div>
