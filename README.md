@@ -13,7 +13,7 @@
 
 </div>
 
-A modular, engineering-grade embodied AI robotic arm framework built around **pluggable external Agent Harnesses**, a standardized **Robot MCP Server** boundary, **dynamic hardware capability gating**, **dual-mode execution** (Direct Tool Calling + deterministic Plan-and-Execute DAG), **decoupled multi-channel interaction** (Voice / Headless CLI / Optional Web Console), and an **isolated 60Hz Safety Supervisor**.
+A modular, engineering-grade embodied AI robotic arm framework built around **pluggable external Agent Harnesses**, a standardized **reBot MCP Server** boundary, **dynamic hardware capability gating**, **dual-mode execution** (Direct Tool Calling + deterministic Plan-and-Execute DAG), **decoupled multi-channel interaction** (Voice / Headless CLI / Optional Web Console), and an **isolated 60Hz Safety Supervisor**.
 
 > [!IMPORTANT]
 > **Simulation Default & Physical Hardware Safety Boundary**  
@@ -29,7 +29,7 @@ A modular, engineering-grade embodied AI robotic arm framework built around **pl
 
 ### Four Strict Decoupling Principles
 
-1. **Pluggable External Agent Harnesses over MCP Boundary**: No closed, custom LLM loop. Defaults to **Pydantic AI** (reusing the BYOM Model Pool), with hot-switching to **Claude Code CLI**, **Codex CLI**, or **External MCP Clients (BYOA / Bridge)** via a standalone **Robot MCP Server** (`Streamable HTTP` & `stdio`), fenced by `ControlLeaseManager` epochs.
+1. **Pluggable External Agent Harnesses over MCP Boundary**: No closed, custom LLM loop. Defaults to **Pydantic AI** (reusing the BYOM Model Pool), with hot-switching to **Claude Code CLI**, **Codex CLI**, or **External MCP Clients (BYOA / Bridge)** via a standalone **reBot MCP Server** (`Streamable HTTP` & `stdio`), fenced by `ControlLeaseManager` epochs.
 2. **Decoupled Multi-Channel Interaction (Zero-Frontend Capable)**: `VoiceChannel` (ReSpeaker DoA / openWakeWord / VAD / streaming STT & TTS / barge-in), `CliChannel` (`rebot-agent run` / `chat` / `cmd`), and the optional React `WebConsole` all connect to `AgentGateway` through a unified `AgentChannelTarget` (in-process or remote HTTP+SSE). The entire system runs headless with zero Web dependencies.
 3. **Explicit 6-Section Context Builder + Dual-Mode Device Runtime**: Every turn explicitly assembles **System Prompt · Tool Definitions · Robot State (+ Live Hardware Profile) · World State · Task Context · User Instruction**. Device-side `RobotRuntime` supports both **Direct Tool Calling** and **Plan-and-Execute (deterministic DAG)**, sharing one `HardwareProfileManager`, `PlanValidator`, `ResourceLockManager`, `MotionGuard`, `ObservationAdapter`, and `PostConditionVerifier`.
 4. **Independent 60Hz Safety Supervisor**: Runs in a dedicated high-priority thread (`safety/` has **zero imports** from upper layers), enforces synchronous `MotionGuard` gates, bypasses Agents/MCP/queues directly to `RobotAdapter.emergency_stop()`, confirms physical settling on cancellation, and strictly excludes `reset_safety` from MCP tools.
@@ -94,7 +94,7 @@ uv run rebot-agent serve --config configs/default.yaml
 
 - **Web Console**: `http://localhost:8000` (8 management & debugging pages)
 - **Interactive API Docs (Swagger)**: `http://localhost:8000/docs`
-- **Standalone Robot MCP Server**: `http://127.0.0.1:8001/mcp`
+- **Standalone reBot MCP Server**: `http://127.0.0.1:8001/mcp`
 
 > For hot-reloading frontend development: run `uv run rebot-agent serve` in terminal 1, then `cd web && pnpm dev` in terminal 2 and open `http://localhost:5173`.
 
@@ -123,7 +123,7 @@ You> /hardware reset             # Restore default hardware profile from configs
 Run each architectural plane as an independent OS process (or across host/edge machines):
 
 ```bash
-# Terminal 1 — Device-side RobotRuntime + Safety + Robot MCP Server
+# Terminal 1 — Device-side reBot Runtime + Safety + reBot MCP Server
 uv run rebot-agent mcp-server --port 8001
 # (Or use `--transport stdio` for direct external CLI MCP integration)
 

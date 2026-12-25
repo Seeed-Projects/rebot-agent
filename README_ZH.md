@@ -13,7 +13,7 @@
 
 </div>
 
-面向办公桌面场景与 **Seeed Studio reBot Arm B601** 设计的模块化、工程落地级具身智能机械臂 Agent 框架，围绕**外部可插拔 Agent Harness**、标准化 **Robot MCP Server** 边界、**动态硬件能力门控**、**双模控制（Direct Tool Calling + 确定性 Plan-and-Execute DAG）**、**解耦多通道交互（Voice / 无前端 CLI / 可选 Web 控制台）**与**独立 60Hz 安全监督**构建。
+面向办公桌面场景与 **Seeed Studio reBot Arm B601** 设计的模块化、工程落地级具身智能机械臂 Agent 框架，围绕**外部可插拔 Agent Harness**、标准化 **reBot MCP Server** 边界、**动态硬件能力门控**、**双模控制（Direct Tool Calling + 确定性 Plan-and-Execute DAG）**、**解耦多通道交互（Voice / 无前端 CLI / 可选 Web 控制台）**与**独立 60Hz 安全监督**构建。
 
 > [!IMPORTANT]
 > **默认仿真运行与实机物理安全边界**  
@@ -29,7 +29,7 @@
 
 ### 四大严格解耦原则
 
-1. **外部可插拔 Agent Harness 与设备执行解耦（MCP 通信边界）**：不再维护封闭自研主循环，默认内置 **Pydantic AI**（复用模型池 BYOM 路由），支持在 CLI 或 Web 中热切换至 **Claude Code CLI**、**Codex CLI** 或 **外部 MCP 客户端（BYOA / Bridge）**；所有 Agent 统一经独立 **Robot MCP Server**（`Streamable HTTP` 与 `stdio`）调用受控工具，并由 `ControlLeaseManager` Epoch 围栏仲裁控制权。
+1. **外部可插拔 Agent Harness 与设备执行解耦（MCP 通信边界）**：不再维护封闭自研主循环，默认内置 **Pydantic AI**（复用模型池 BYOM 路由），支持在 CLI 或 Web 中热切换至 **Claude Code CLI**、**Codex CLI** 或 **外部 MCP 客户端（BYOA / Bridge）**；所有 Agent 统一经独立 **reBot MCP Server**（`Streamable HTTP` 与 `stdio`）调用受控工具，并由 `ControlLeaseManager` Epoch 围栏仲裁控制权。
 2. **多交互通道与核心运行时解耦（支持完全无前端运行）**：`VoiceChannel`（ReSpeaker DoA / openWakeWord / VAD / 流式 STT & TTS / 随时打断）、`CliChannel`（`rebot-agent run` / `chat` / `cmd`）与可选 React `WebConsole` 均通过统一 `AgentChannelTarget`（本地直连或远程 HTTP+SSE）接入 `AgentGateway`，零浏览器依赖即可跑通全套系统。
 3. **显式 6 段式 Context Builder + 双模设备运行时**：每轮交互显式装配 **System Prompt · Tool Definitions · Robot State（含实时硬件档案）· World State · Task Context · User Instruction** 六段上下文。设备侧 `RobotRuntime` 同时支持 **Direct Tool Calling（直接工具调用）** 与 **Plan-and-Execute（确定性 DAG 编排）**，共用同一套 `HardwareProfileManager`、`PlanValidator`、`ResourceLockManager`、`MotionGuard`、`ObservationAdapter` 与 `PostConditionVerifier`。
 4. **独立 60Hz 安全监督最高优先级解耦**：`safety/` 运行于独立高优线程且**严禁导入任何上层包**，强制所有运动原语经同步 `MotionGuard` 门禁，紧急情况直接旁路 Agent/MCP/任务队列调用 `RobotAdapter.emergency_stop()`，运动中取消必经停稳确认，且 `reset_safety` 严禁暴露给任何 Agent/MCP 工具。
@@ -94,7 +94,7 @@ uv run rebot-agent serve --config configs/default.yaml
 
 - **Web 控制台**：`http://localhost:8000`（全部 8 个管理与调试页面）
 - **交互式 API 文档（Swagger）**：`http://localhost:8000/docs`
-- **独立 Robot MCP Server**：`http://127.0.0.1:8001/mcp`
+- **独立 reBot MCP Server**：`http://127.0.0.1:8001/mcp`
 
 > 前端热更新开发模式：终端 1 启动 `uv run rebot-agent serve`，终端 2 执行 `cd web && pnpm dev` 并访问 `http://localhost:5173`。
 
@@ -123,7 +123,7 @@ You> /hardware reset             # 恢复 configs/default.yaml 默认硬件配�
 可将设备运行时、Agent 网关、语音通道与 CLI 拆分为独立进程（或分布部署于边缘端与主机端）：
 
 ```bash
-# 终端 1 — 设备侧 RobotRuntime + 安全监督 + 独立 Robot MCP Server
+# 终端 1 — 设备侧 reBot Runtime + 安全监督 + 独立 reBot MCP Server
 uv run rebot-agent mcp-server --port 8001
 # （亦支持 `--transport stdio` 直接对接外部 CLI MCP 客户端）
 

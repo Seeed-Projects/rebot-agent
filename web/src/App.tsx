@@ -144,7 +144,7 @@ export const App: React.FC = () => {
             <Bot className="h-5 w-5" />
           </div>
           <div>
-            <div className="text-sm font-bold tracking-tight">ReBot Agent — Seeed reBot Arm B601</div>
+            <div className="text-sm font-bold tracking-tight">reBot Agent</div>
             <div className="text-[11px] text-slate-400">
               具身智能机械臂框架 · {wsConnected ? "WebSocket 实时同步" : "轮询模式"}
             </div>

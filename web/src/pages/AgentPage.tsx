@@ -248,7 +248,7 @@ export const AgentPage: React.FC<{ onRefreshGlobal?: () => void }> = ({ onRefres
     <div className="space-y-5 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-bold text-slate-100">可插拔 Agent Harness · Robot MCP Server · Context Builder</h2>
+          <h2 className="text-base font-bold text-slate-100">可插拔 Agent Harness · reBot MCP Server · Context Builder</h2>
           <p className="text-slate-400">
             多选一热切换外部 Agent Harness（切换时自动递增 ControlLease epoch 吊销旧租约），管理独立 MCP 接入，并实时检视 6 段式上下文。
           </p>
@@ -581,14 +581,14 @@ export const AgentPage: React.FC<{ onRefreshGlobal?: () => void }> = ({ onRefres
         <ModelsPage embedded activeHarness={agentCfg?.active_harness || "pydantic_ai"} />
       )}
 
-      {/* TAB 3: Standalone Robot MCP Server, Tokens & 6-Section Context Builder */}
+      {/* TAB 3: Standalone reBot MCP Server, Tokens & 6-Section Context Builder */}
       {subTab === "mcp_context" && (
       <>
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-200">
-              <PlugZap className="h-4 w-4 text-emerald-400" /> 独立 Robot MCP Server
+              <PlugZap className="h-4 w-4 text-emerald-400" /> 独立 reBot MCP Server
             </h3>
             <span
               className={`rounded-full px-2.5 py-0.5 text-[10px] font-medium ${

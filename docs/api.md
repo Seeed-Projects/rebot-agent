@@ -60,7 +60,7 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/v1/tools` | 获取全部已注册原子工具（含 `required_hardware`、`hardware_available`、`missing_hardware`、`mcp_currently_exposed`、执行模式、安全等级与调用计数） |
-| `PATCH` | `/api/v1/tools/{tool_name}` | 启用/禁用工具或切换是否暴露至 Robot MCP Server（`{"enabled": true, "mcp_exposed": true}`） |
+| `PATCH` | `/api/v1/tools/{tool_name}` | 启用/禁用工具或切换是否暴露至 reBot MCP Server（`{"enabled": true, "mcp_exposed": true}`） |
 | `POST` | `/api/v1/tools/{tool_name}/test` | 经统一 `ToolRuntime` 与安全门控独立测试单个原子工具 |
 | `GET` | `/api/v1/skills/catalog` | 获取渐进式技能目录（内置 `skills/builtin/` + 自定义 `data/skills/custom/` + 习得 `data/skills/learned/` + 已安装插件） |
 | `GET` | `/api/v1/skills/docs/{skill_name}` | 读取指定技能完整 `SKILL.md` 正文、附属资源列表与 `workflow.json` |
@@ -91,7 +91,7 @@
 | `POST` | `/api/v1/agent/subagent/steer` | 向运行中的后台 Subagent 注入实时纠偏提示（`{"hint": "...", "job_id": "..."}`） |
 | `POST` | `/api/v1/agent/subagent/cancel` | 一键原子中止后台 Subagent 并执行机械臂停稳确认（`{"reason": "...", "stop_robot": true}`） |
 | `GET` | `/api/v1/context/preview` | 实时预览 6 段式 Context Builder 上下文（`1_system_prompt`..`6_user_instruction`、`skill_catalog` 与估算 Token 数） |
-| `GET` | `/api/v1/mcp/status` | 查询独立 Robot MCP Server 地址、暴露工具数、ControlLease 快照及接入片段 |
+| `GET` | `/api/v1/mcp/status` | 查询独立 reBot MCP Server 地址、暴露工具数、ControlLease 快照及接入片段 |
 | `GET` | `/api/v1/mcp/tokens` | 列出已签发的外部 BYOA MCP Token 元数据（绝不返回明文） |
 | `POST` | `/api/v1/mcp/tokens` | 签发外部 MCP Bearer Token（`read_only` / `standard` / `full_motion`；明文仅返回一次，落盘仅存 SHA-256 哈希） |
 | `DELETE` | `/api/v1/mcp/tokens/{token_id}` | 立即吊销外部 MCP Token |

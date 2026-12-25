@@ -73,7 +73,7 @@ src/rebot_agent/
 │       ├── loader.py          # 自包含垂类包隔离命名空间加载器 (`_rebot_skill_pkg.<name>`) 与 AST 安全审计门禁
 │       └── manager.py         # SkillManager（目录扫描、静态工作流/地标校验、save_workflow、资源隔离、工作流转 DAG）
 │
-├── mcp_server/                # [独立 Robot MCP Server & 跨进程客户端]
+├── mcp_server/                # [独立 reBot MCP Server & 跨进程客户端]
 │   ├── auth.py                # McpTokenManager（临时会话 Token + 外部 SHA-256 哈希 Token 持久化）
 │   ├── server.py              # RobotMcpServer（Starlette /mcp Streamable HTTP、stdio、/runtime/* 控制面）
 │   └── client.py              # RobotMcpClient（跨进程 MCP + /runtime/* 异步客户端）
