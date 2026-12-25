@@ -30,9 +30,44 @@ const PRESETS = [
 ];
 
 interface ToolCallEntry {
+  tool_call_id?: string;
   tool_name?: string;
   args?: Record<string, unknown>;
   result?: Record<string, unknown> | null;
+}
+
+function findMatchingToolCallIndex(
+  list: ToolCallEntry[],
+  toolCallId?: string | null,
+  toolName?: string | null
+): number {
+  const cid = String(toolCallId || "").trim();
+  if (cid) {
+    for (let j = list.length - 1; j >= 0; j--) {
+      if (String(list[j].tool_call_id || "").trim() === cid && !list[j].result) {
+        return j;
+      }
+    }
+    for (let j = list.length - 1; j >= 0; j--) {
+      if (String(list[j].tool_call_id || "").trim() === cid) {
+        return j;
+      }
+    }
+  }
+  const pendingIndices: number[] = [];
+  for (let j = 0; j < list.length; j++) {
+    const entryCid = String(list[j].tool_call_id || "").trim();
+    if (!list[j].result && (!cid || !entryCid)) {
+      pendingIndices.push(j);
+    }
+  }
+  if (pendingIndices.length === 0) return -1;
+  const tname = String(toolName || "").trim();
+  if (tname) {
+    const byName = pendingIndices.find((j) => String(list[j].tool_name || "").trim() === tname);
+    if (byName !== undefined) return byName;
+  }
+  return pendingIndices[0];
 }
 
 interface ChatMsg {
@@ -275,6 +310,7 @@ export const PlaygroundPage: React.FC<{
               );
             } else if (etype === "tool_call") {
               const tc: ToolCallEntry = {
+                tool_call_id: ev.tool_call_id ? String(ev.tool_call_id) : "",
                 tool_name: String(ev.tool_name || ""),
                 args: (ev.tool_args as Record<string, unknown>) || {},
                 result: null,
@@ -286,8 +322,10 @@ export const PlaygroundPage: React.FC<{
               );
             } else if (etype === "tool_result") {
               const resObj = (ev.tool_result as Record<string, unknown>) || {};
+              const resCallId = ev.tool_call_id ? String(ev.tool_call_id) : "";
+              const resToolName = ev.tool_name ? String(ev.tool_name) : "";
               const dispatchedId =
-                ev.tool_name === "subagent_control" && typeof resObj.job_id === "string"
+                resToolName === "subagent_control" && typeof resObj.job_id === "string"
                   ? resObj.job_id
                   : null;
               if (dispatchedId) {
@@ -297,11 +335,9 @@ export const PlaygroundPage: React.FC<{
                 prev.map((m, idx) => {
                   if (idx !== prev.length - 1) return m;
                   const list = [...(m.toolCalls || [])];
-                  for (let j = list.length - 1; j >= 0; j--) {
-                    if (!list[j].result) {
-                      list[j] = { ...list[j], result: resObj };
-                      break;
-                    }
+                  const matchIdx = findMatchingToolCallIndex(list, resCallId, resToolName);
+                  if (matchIdx >= 0) {
+                    list[matchIdx] = { ...list[matchIdx], result: resObj };
                   }
                   return {
                     ...m,

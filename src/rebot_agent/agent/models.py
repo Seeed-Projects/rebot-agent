@@ -4,10 +4,55 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Callable, Sequence
 from enum import StrEnum
-from typing import Any
+from typing import Any, TypeVar
 
 from pydantic import BaseModel, Field
+
+_T = TypeVar("_T")
+
+
+def match_tool_call_entry(
+    entries: Sequence[_T],
+    *,
+    tool_call_id: str | None,
+    tool_name: str | None,
+    get_id: Callable[[_T], str | None],
+    get_name: Callable[[_T], str | None],
+    is_pending: Callable[[_T], bool],
+) -> _T | None:
+    """Match a `tool_result` event back to its originating `tool_call` entry.
+
+    Safe under out-of-order parallel tool execution:
+    1. Exact `tool_call_id` match (pending entries first, then any matching ID).
+    2. Fallback ONLY among pending entries that do not own a different explicit `tool_call_id`,
+       preferring matching `tool_name` in FIFO order, then the oldest compatible pending entry.
+    """
+    cid = (tool_call_id or "").strip()
+    if cid:
+        for entry in reversed(entries):
+            if (get_id(entry) or "").strip() == cid and is_pending(entry):
+                return entry
+        for entry in reversed(entries):
+            if (get_id(entry) or "").strip() == cid:
+                return entry
+
+    pending = [
+        entry
+        for entry in entries
+        if is_pending(entry) and (not cid or not (get_id(entry) or "").strip())
+    ]
+    if not pending:
+        return None
+
+    tname = (tool_name or "").strip()
+    if tname:
+        for entry in pending:
+            if (get_name(entry) or "").strip() == tname:
+                return entry
+
+    return pending[0]
 
 
 class HarnessType(StrEnum):
