@@ -44,6 +44,7 @@ from rebot_agent.core.config import (
     BoundingBox3D,
     DeskSurfaceConfig,
     DeskZone,
+    KeepOutZone,
     ModelProviderConfig,
     WorkspaceConfig,
 )
@@ -343,6 +344,7 @@ class WorkspaceUpdateBody(BaseModel):
     desk_surface: DeskSurfaceConfig | None = None
     arm_base: ArmBasePlacement | None = None
     safe_workspace_bounds: BoundingBox3D | None = None
+    keep_out_zones: list[KeepOutZone] | None = None
     desk_zones: dict[str, DeskZone] | None = None
 
 
@@ -827,13 +829,45 @@ def create_app(
                 ),
             )
 
+        # Normalize optional keep-out zones (supports deleting, editing, or adding obstacle keep-out zones)
+        if body.keep_out_zones is not None:
+            normalized_keep_outs: list[KeepOutZone] = []
+            seen_kz_ids: set[str] = set()
+            for idx_k, kz in enumerate(body.keep_out_zones):
+                kx_min, kx_max = min(kz.x_min, kz.x_max), max(kz.x_min, kz.x_max)
+                ky_min, ky_max = min(kz.y_min, kz.y_max), max(kz.y_min, kz.y_max)
+                kz_min, kz_max = min(kz.z_min, kz.z_max), max(kz.z_min, kz.z_max)
+                if (kx_max - kx_min) < 0.04 or (ky_max - ky_min) < 0.04:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"禁区 '{kz.label}' ({kz.zone_id}) 长宽至少需大于 4cm。",
+                    )
+                kz_id = (kz.zone_id or "").strip() or f"keep_out_{idx_k + 1}"
+                if kz_id in seen_kz_ids:
+                    kz_id = f"{kz_id}_{idx_k + 1}"
+                seen_kz_ids.add(kz_id)
+                normalized_keep_outs.append(
+                    KeepOutZone(
+                        zone_id=kz_id,
+                        label=(kz.label or "").strip() or kz_id,
+                        x_min=round(kx_min, 4),
+                        x_max=round(kx_max, 4),
+                        y_min=round(ky_min, 4),
+                        y_max=round(ky_max, 4),
+                        z_min=round(kz_min, 4),
+                        z_max=round(kz_max, 4),
+                    )
+                )
+        else:
+            normalized_keep_outs = list(cur.keep_out_zones)
+
         updated = WorkspaceConfig(
             frame_id=cur.frame_id,
             unit=cur.unit,
             desk_surface=desk_surface,
             arm_base=clamped_base,
             safe_workspace_bounds=body.safe_workspace_bounds or cur.safe_workspace_bounds,
-            keep_out_zones=cur.keep_out_zones,
+            keep_out_zones=normalized_keep_outs,
             desk_zones=normalized_zones,
         )
         rt.save_workspace_layout(updated)
@@ -842,7 +876,8 @@ def create_app(
             category="system",
             message=(
                 f"Updated workspace layout: desk={desk_surface.width_m:.2f}x{desk_surface.depth_m:.2f}m, "
-                f"base=({clamped_base.desk_x_m:.2f}, {clamped_base.desk_y_m:.2f})m, zones={len(normalized_zones)}"
+                f"base=({clamped_base.desk_x_m:.2f}, {clamped_base.desk_y_m:.2f})m, "
+                f"zones={len(normalized_zones)}, keep_outs={len(normalized_keep_outs)}"
             ),
         )
         return {"ok": True, "world": await get_world()}

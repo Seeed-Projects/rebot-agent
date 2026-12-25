@@ -630,20 +630,24 @@ export interface WorldSnapshot {
   desk_zones: Record<string, DeskZoneConfig>;
 }
 
+export interface KeepOutZoneConfig {
+  zone_id: string;
+  label: string;
+  x_min: number;
+  x_max: number;
+  y_min: number;
+  y_max: number;
+  z_min: number;
+  z_max: number;
+}
+
 export interface WorldPayload {
   snapshot: WorldSnapshot;
   desk_surface: { width_m: number; depth_m: number };
   arm_base: { desk_x_m: number; desk_y_m: number };
   arm_reach: { recommended_reach_m: number; max_reach_m: number; deadzone_radius_m: number };
   workspace_bounds: { x_min: number; x_max: number; y_min: number; y_max: number; z_min: number; z_max: number };
-  keep_out_zones: Array<{
-    zone_id: string;
-    label: string;
-    x_min: number;
-    x_max: number;
-    y_min: number;
-    y_max: number;
-  }>;
+  keep_out_zones: KeepOutZoneConfig[];
   locks: Record<string, string | null>;
 }
 
@@ -1026,6 +1030,7 @@ export const api = {
       z_min: number;
       z_max: number;
     };
+    keep_out_zones?: KeepOutZoneConfig[];
     desk_zones?: Record<string, DeskZoneConfig>;
   }) =>
     request<{ ok: boolean; world: WorldPayload }>("/api/v1/workspace", {
