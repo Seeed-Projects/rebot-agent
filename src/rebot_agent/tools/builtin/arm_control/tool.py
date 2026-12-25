@@ -111,6 +111,25 @@ class ArmControlInput(BaseModel):
     x: float | None = Field(default=None, description="[move_to_pose] base_link 目标 X 坐标（米）。")
     y: float | None = Field(default=None, description="[move_to_pose] base_link 目标 Y 坐标（米）。")
     z: float | None = Field(default=None, description="[move_to_pose] base_link 目标 Z 坐标（米）。")
+    roll: float | None = Field(
+        default=None,
+        description="[move_to_pose] 可选目标滚转角 roll（弧度）；与 pitch/yaw 均省略时保持当前末端姿态。",
+    )
+    pitch: float | None = Field(
+        default=None,
+        description="[move_to_pose] 可选目标俯仰角 pitch（弧度，如 1.5708 表示垂直俯视桌面，0.0 表示水平平视）。",
+    )
+    yaw: float | None = Field(
+        default=None,
+        description="[move_to_pose] 可选目标偏航角 yaw（弧度）。",
+    )
+    target_pose: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "[move_to_pose] 可选完整 6-DoF 目标位姿字典 {x, y, z, roll?, pitch?, yaw?}（单位 m/rad），"
+            "可直接传入 vision_localize_plane 返回的 recommended_wrist_inspect_pose（含垂直俯视姿态）一步对准目标。"
+        ),
+    )
     calibration_version: str | None = Field(default=None, description="[move_to_pose] 可选标定版本号校验。")
     # goto_landmark parameters
     landmark: str | None = Field(
@@ -757,23 +776,49 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
         )
 
     async def _exec_move_to_pose(self, ctx: SkillContext, params: ArmControlInput, started: float) -> SkillResult:
-        if params.x is None or params.y is None or params.z is None:
+        tp = params.target_pose if isinstance(params.target_pose, dict) else {}
+        raw_x = params.x if params.x is not None else tp.get("x")
+        raw_y = params.y if params.y is not None else tp.get("y")
+        raw_z = params.z if params.z is not None else tp.get("z")
+        if raw_x is None or raw_y is None or raw_z is None:
             self._last_status = "error"
             return SkillResult(
                 ok=False,
                 error_code=SkillErrorCode.INVALID_PARAMS,
-                message="move_to_pose 必须提供 x, y, z 目标坐标（单位：米）。",
+                message="move_to_pose 必须提供 x, y, z 目标坐标或包含 x, y, z 的 target_pose（单位：米）。",
+                started_at=started,
+                finished_at=time.monotonic(),
+            )
+        raw_roll = params.roll if params.roll is not None else tp.get("roll")
+        raw_pitch = params.pitch if params.pitch is not None else tp.get("pitch")
+        raw_yaw = params.yaw if params.yaw is not None else tp.get("yaw")
+        try:
+            x_val, y_val, z_val = float(raw_x), float(raw_y), float(raw_z)
+            roll_val = float(raw_roll) if raw_roll is not None else 0.0
+            pitch_val = float(raw_pitch) if raw_pitch is not None else 0.0
+            yaw_val = float(raw_yaw) if raw_yaw is not None else 0.0
+            if not all(math.isfinite(v) for v in (x_val, y_val, z_val, roll_val, pitch_val, yaw_val)):
+                raise ValueError("坐标与姿态角必须为有限数值。")
+        except (TypeError, ValueError) as exc:
+            self._last_status = "error"
+            return SkillResult(
+                ok=False,
+                error_code=SkillErrorCode.INVALID_PARAMS,
+                message=f"move_to_pose 参数无效：{exc}",
                 started_at=started,
                 finished_at=time.monotonic(),
             )
         pose = Pose3D(
-            x=float(params.x),
-            y=float(params.y),
-            z=float(params.z),
-            frame_id="base_link",
-            unit="m",
-            source="skill_target",
-            calibration_version=params.calibration_version or ctx.world.calibration.version,
+            x=x_val,
+            y=y_val,
+            z=z_val,
+            roll=roll_val,
+            pitch=pitch_val,
+            yaw=yaw_val,
+            frame_id=str(tp.get("frame_id") or "base_link"),
+            unit=str(tp.get("unit") or "m"),
+            source=str(tp.get("source") or "skill_target"),
+            calibration_version=params.calibration_version or tp.get("calibration_version") or ctx.world.calibration.version,
         )
         cmd = MotionCommand(
             command_type=MotionCommandType.MOVE_POSE,

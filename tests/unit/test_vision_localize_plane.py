@@ -160,6 +160,56 @@ async def test_vision_localize_plane_tool_in_dual_rgb_topology(tmp_path: Path):
         # Optical center directly above (0.33, 0.0) -> image center projects straight to (0.33, 0.0, 0.0)
         assert res.data["point_base_m"][0] == pytest.approx(0.33, abs=2e-3)
         assert res.data["point_base_m"][1] == pytest.approx(0.0, abs=2e-3)
-        assert res.data["recommended_wrist_inspect_pose"]["frame_id"] == "base_link"
+        inspect_pose = res.data["recommended_wrist_inspect_pose"]
+        assert inspect_pose["frame_id"] == "base_link"
+        assert inspect_pose["pitch"] == pytest.approx(1.5708, abs=1e-3)
+
+        # Macro-to-micro direct aiming: pass `recommended_wrist_inspect_pose` straight to
+        # `arm_control(action="move_to_pose", target_pose=...)` without calling `look_desk` first!
+        move_res = await rt.call_tool(
+            "arm_control",
+            {"action": "move_to_pose", "target_pose": inspect_pose, "wait": True},
+        )
+        assert move_res.ok, move_res.message
+        reached = move_res.data["reached_pose"]
+        assert reached["x"] == pytest.approx(inspect_pose["x"], abs=1e-3)
+        assert reached["y"] == pytest.approx(inspect_pose["y"], abs=1e-3)
+        assert reached["z"] == pytest.approx(inspect_pose["z"], abs=1e-3)
+        assert reached["pitch"] == pytest.approx(inspect_pose["pitch"], abs=1e-3)
+
+        # Scalar roll/pitch/yaw override also works directly (e.g. midpoint above two targets)
+        mid_res = await rt.call_tool(
+            "arm_control",
+            {
+                "action": "move_to_pose",
+                "x": 0.29,
+                "y": -0.02,
+                "z": 0.25,
+                "roll": 0.0,
+                "pitch": 1.5708,
+                "yaw": -0.07,
+                "wait": True,
+            },
+        )
+        assert mid_res.ok, mid_res.message
+        mid_reached = mid_res.data["reached_pose"]
+        assert mid_reached["x"] == pytest.approx(0.29, abs=1e-3)
+        assert mid_reached["y"] == pytest.approx(-0.02, abs=1e-3)
+        assert mid_reached["z"] == pytest.approx(0.25, abs=1e-3)
+        assert mid_reached["pitch"] == pytest.approx(1.5708, abs=1e-3)
+        assert mid_reached["yaw"] == pytest.approx(-0.07, abs=1e-3)
+
+        # Verify optimized builtin skills all load cleanly and guide global-camera direct aiming
+        for slug in (
+            "pick-and-place-rgbd",
+            "grasp-rgbd",
+            "pick-and-place-rgb",
+            "grasp-wrist-rgb",
+            "desk-inspection",
+        ):
+            sk = rt.skill_manager.load_skill(slug)
+            assert sk is not None, f"Builtin skill '{slug}' failed to load"
+            assert "vision_localize_plane" in sk.body
+            assert "recommended_wrist_inspect_pose" in sk.body
     finally:
         await rt.stop()
