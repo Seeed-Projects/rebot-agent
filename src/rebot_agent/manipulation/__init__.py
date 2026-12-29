@@ -6,7 +6,6 @@ from .base import (
     RgbdCameraSource,
     RgbdGraspBackend,
     RgbdGraspIO,
-    RobotGraspIO,
 )
 from .calibrated_rgb_grasp import CalibratedRgbGraspBackend
 from .models import (
@@ -52,7 +51,6 @@ __all__ = [
     "RgbdGraspIO",
     "RgbdGraspRequest",
     "RgbdPlaceRequest",
-    "RobotGraspIO",
     "draw_localized_rgbd_preview",
     "localize_foreground_near_point_in_rgbd",
     "localize_target_in_rgbd",

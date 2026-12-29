@@ -68,7 +68,7 @@ class GraspOutcome(BaseModel):
     error_code: str = "OK"
     termination_reason: str
     message: str = ""
-    backend_used: str = "student6d"
+    backend_used: str = "calibrated_rgb"
     steps_executed: int = 0
     reported_held: bool = False
     final_jaw_mm: float = 0.0

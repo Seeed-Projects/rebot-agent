@@ -3,10 +3,10 @@
 # 典型运行行为：
 # 1. 开机尚未完成桌面眼在手外标定（eye_to_hand）时：
 #    - grasp-rgbd 自动标记为不可用（缺少 eye_to_hand_calibrated）
-#    - grasp-wrist-rgb 自动成为默认首选（免标定腕部单目闭环可用）
-# 2. 完成桌面眼在手外标定并接入 Phase 2 RGB-D 抓取后端（将 grasp.rgbd.enabled 置为 true）后：
+#    - 完成腕部 eye_in_hand 标定后，grasp-wrist-rgb 可作为腕部 RGB 多视角几何抓取降级首选
+# 2. 完成桌面眼在手外标定并启用 RGB-D 抓取后端（将 grasp.rgbd.enabled 置为 true）后：
 #    - grasp-rgbd 与 grasp-wrist-rgb 均可用，按 strategy_priority 默认首选 grasp-rgbd
-#    - 用户仍可显式指令「用腕部摄像头抓…」切换单目闭环，或在桌面 RGB-D 离线时自动降级回腕部单目
+#    - 用户仍可显式指令「用腕部摄像头抓…」切换腕部 RGB 几何抓取，或在桌面 RGB-D 离线时自动降级回腕部 RGB
 extends: "configs/hardware_b601_dm.yaml"
 
 system:

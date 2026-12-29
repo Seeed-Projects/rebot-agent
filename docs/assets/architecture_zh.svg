@@ -228,7 +228,7 @@
     <text x="432" y="843" class="card-title">硬件抽象、视觉伺服与相机标定</text>
     <rect x="782" y="827" width="256" height="22" rx="11" fill="#e2e8f0"/>
     <text x="910" y="842" text-anchor="middle" class="card-sub">hardware/ · vision/ · calibration/</text>
-    <text x="432" y="871" class="card-body">B601-DM/RS 实机 (MIT+g(q)/200Hz夹爪) · MuJoCo HTTP桥接(零依赖) · Student6D/IBVS · ChArUco</text>
+    <text x="432" y="871" class="card-body">B601-DM/RS 实机 (MIT+g(q)/200Hz夹爪) · MuJoCo HTTP桥接(零依赖) · 多视角RGB/RGB-D/IBVS · ChArUco</text>
   </g>
 
   <!-- Row 7: Modular Physical / Simulated Peripherals -->

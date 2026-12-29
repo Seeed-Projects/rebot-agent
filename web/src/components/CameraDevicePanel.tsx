@@ -28,7 +28,7 @@ import { LiveStreamImage } from "./LiveStreamImage";
 const TASK_CAP_LABELS: Record<string, string> = {
   global_overview: "全局全景巡检",
   visual_tracking: "腕部实时跟拍",
-  grasp_single_rgb: "腕部免标定单抓",
+  grasp_single_rgb: "腕部RGB标定抓取",
   pick_and_place_3d: "RGB-D 3D精准抓放/插孔",
   rgb_3d_triangulation: "RGB多视角三角测高/叠放",
   place_zone_or_landmark: "分区/地标放置",

@@ -67,7 +67,7 @@ def _isolated_dual_camera_config(
 
 
 class _FakeWristBackend:
-    name = "student6d"
+    name = "calibrated_rgb"
 
     def __init__(self) -> None:
         self.requests: list = []

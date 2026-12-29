@@ -1091,17 +1091,23 @@ class HardwareProfileManager:
                 reason="眼在手上跟拍需要腕部摄像头（仅全局固定相机不可用于 IBVS 跟拍）。",
             )
 
-        # 3. Calibration-free wrist RGB single-object grasp
-        if online_wrist is not None and has_arm_grip:
+        # 3. Calibrated wrist RGB multi-view / active-stereo single-object grasp
+        if cal_wrist_any is not None and has_arm_grip:
             tasks["grasp_single_rgb"] = TaskCapabilityStatus(
                 status="available",
-                reason="腕部摄像头在线，支持免标定单目视觉抓取并保持夹持。",
+                reason="腕部 RGB 摄像头已完成 eye_in_hand 手眼标定，支持多视角主动双目测距抓取并保持夹持。",
+                preferred_camera_id=cal_wrist_any.camera_id,
+            )
+        elif online_wrist is not None and has_arm_grip:
+            tasks["grasp_single_rgb"] = TaskCapabilityStatus(
+                status="needs_calibration",
+                reason="腕部摄像头在线，但尚未完成 eye_in_hand 手眼标定，需标定后方可启用腕部 RGB 几何抓取。",
                 preferred_camera_id=online_wrist.camera_id,
             )
         else:
             tasks["grasp_single_rgb"] = TaskCapabilityStatus(
                 status="unsupported",
-                reason="腕部免标定单目抓取需要腕部摄像头与夹爪。",
+                reason="腕部 RGB 几何抓取需要腕部摄像头与夹爪。",
             )
 
         # 4. Metric RGB-D 3D localization & 3D pick-and-place

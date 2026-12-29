@@ -19,7 +19,7 @@ status: active
 - **叠放到未知高度物体/积木/盒子顶面，且 `rgb_3d_triangulation` 为 `available`（参与测高的相机均已标定）**：
   - 全局（`eye_to_hand`）与腕部（`eye_in_hand`）**均已标定** → 走 **模式 C1（双 RGB 一步双视角测高）**；
   - 仅**腕部 RGB 已完成 `eye_in_hand` 标定**（无全局相机，或全局未标定） → 走 **模式 C2（单腕部多视角主动三角测高）**。
-- **放到桌面命名分区或示教地标（免标定）** → 走 **模式 A**。
+- **放到桌面命名分区或示教地标（抓取需腕部 `eye_in_hand` 标定，放置免标定）** → 走 **模式 A**。
 - **放到桌面任意视觉空位（仅需全局或腕部之一已标定 `rgb_plane_calibrated`）** → 走 **模式 B**。
 
 ## 支持的放置与叠放模式
@@ -58,7 +58,7 @@ status: active
   - **高度余量换算**：对常规 2.5–3.5 cm 方块/木块传 `object_height_m=0.04`（默认）与 `release_clearance_m=0.012` 即可让底面高于叠放顶面约 1 cm 柔和落稳；若待抓物体明显更高（实测高度 $H > 0.035\text{ m}$ 且由 `calibrated_rgb` 在距顶面约 8 mm 处抓取），传 `object_height_m = min(0.25, max(0.04, 1.6 * H))` 防止底面压碰下层物体。
 - 当待抓物体已在当前腕部视野内时，可用 **1 次 `plan_execute(action="submit", wait=true)`** 串联 `manipulation.grasp_wrist_rgb`（`post_action="hold"`）与 `manipulation.place_at_target`（`depends_on` 依赖抓取、`on_failure="abort"`、`post_action="home"`），避免中途悬空等待。
 
-### 模式 A：放到桌面命名分区或示教空间地标（完全免标定）
+### 模式 A：放到桌面命名分区或示教空间地标（放置端免标定）
 1. **先确认视野并直指目标（有全局相机时不要盲目先 `look_desk`）**：
    - **有全局 RGB 摄像头（`robot_state.camera_topology` 中存在 `global` 相机）**：先直接调用 `camera_capture(camera="global")` 确定目标物体在桌面上的位置；
      - 若全局 RGB 已标定（`rgb_plane_calibrated` 可用）：调用 `vision_localize_plane(camera="global", bbox_norm=..., target_query=...)` 获取 `recommended_wrist_inspect_pose`，再用 `arm_control(action="move_to_pose", target_pose=recommended_wrist_inspect_pose, wait=true)` **直接把腕部相机移到目标物体正上方对准它**，跳过盲目盯着桌面中心的 `look_desk`；

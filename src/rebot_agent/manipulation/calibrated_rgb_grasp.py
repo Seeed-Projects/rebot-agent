@@ -1,6 +1,6 @@
 """Calibrated Dual-RGB / Active Wrist-Stereo 3D Grasp Backend (`calibrated_rgb`).
 
-Provides a general-purpose, non-Student6D geometric grasping backend for calibrated RGB
+Provides a general-purpose geometric grasping backend for calibrated RGB
 camera setups (calibrated `eye_in_hand` wrist RGB + optional calibrated `eye_to_hand`
 global RGB, with zero depth sensor required):
 
@@ -1008,7 +1008,7 @@ def _draw_stereo_debug_preview(
 
 
 class CalibratedRgbGraspBackend:
-    """Metric 3D grasping backend for calibrated dual-RGB / wrist-RGB setups (no Student6D)."""
+    """Metric 3D grasping backend for calibrated dual-RGB / wrist-RGB setups."""
 
     name = "calibrated_rgb"
     uses_calibrated_pose_io = True

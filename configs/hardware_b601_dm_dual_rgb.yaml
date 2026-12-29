@@ -3,8 +3,8 @@
 # 核心分工：
 # - 全局固定 USB RGB（desk_rgbd_camera, mount: fixed）：免动臂全景巡检；完成 eye_to_hand 标定后可调
 #   `vision_localize_plane` 估算桌面平面 (x, y) 供 `place_at_target` 放置。
-# - 腕部 USB RGB（camera, mount: wrist）：免标定单目抓取（`grasp_wrist_rgb`）、人脸/物体跟拍与示教 L2 锚点。
-# - 放置闭环：通过 `place_at_target` 放到预定义桌面分区、示教地标或桌面平面坐标（诚实不宣称 3D 测高叠放）。
+# - 腕部 USB RGB（camera, mount: wrist）：完成 eye_in_hand 标定后支持多视角几何测距抓取（`grasp_wrist_rgb`）、双视角/多视角 3D 测高（`vision_triangulate_rgb`）、人脸/物体跟拍与示教 L2 锚点。
+# - 放置与叠放闭环：通过 `vision_triangulate_rgb` + `place_at_target` 完成未知高度顶面叠放，或直接放到预定义桌面分区、示教地标与桌面平面坐标。
 extends: "configs/hardware_b601_dm.yaml"
 
 system:
@@ -73,7 +73,7 @@ calibration:
 grasp:
   enabled: true
   wrist_rgb_enabled: true
-  # 临时测试：启用已标定双 RGB 几何双视角测距抓取（不使用 student6d）；改回 "student6d" 即可恢复原策略
+  # 使用已标定双 RGB / 腕部多视角几何测距抓取后端
   backend: "calibrated_rgb"
   preferred_strategy: "manipulation.grasp_wrist_rgb"
   strategy_priority:

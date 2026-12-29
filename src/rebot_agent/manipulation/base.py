@@ -1,10 +1,8 @@
-"""Synchronous IO contract for headless grasping backends."""
+"""Synchronous IO contracts and backend registry for manipulation grasping algorithms."""
 
 import logging
 import threading
 from typing import Any, Protocol
-
-import numpy as np
 
 from rebot_agent.world.models import CalibrationTransform, Pose3D
 
@@ -19,29 +17,8 @@ from .models import (
 MotionReply = tuple[bool, str, str, float | None]
 
 
-class RobotGraspIO(Protocol):
-    def read_frame_rgb(self, timeout_s: float = 0.05) -> tuple[np.ndarray, float, int] | None: ...
-
-    def read_telemetry(self) -> ArmTelemetrySnapshot: ...
-
-    def move_to_joints(
-        self, joints_hw6: list[float], *, speed_scale: float, gripper_open_ratio: float | None = None
-    ) -> MotionReply: ...
-
-    def stream_target(
-        self, goal_hw7: np.ndarray, *, speed_scale: float, joint_velocities_rad_s: list[float] | None = None,
-        max_torque_nm: float | None = None,
-    ) -> MotionReply: ...
-
-    def hold_current(
-        self, hold_hw7: np.ndarray, *, max_torque_nm: float | None = None
-    ) -> tuple[bool, str, str]: ...
-
-    def home_joints(self) -> list[float] | None: ...
-
-
 class RgbdCameraSource(Protocol):
-    """Phase 2 extension contract for aligned RGB-D camera drivers (RealSense, Orbbec, ROS 2, etc.)."""
+    """Contract for aligned RGB-D camera drivers (RealSense, Orbbec, ROS 2, etc.)."""
 
     def read_rgbd(self, timeout_s: float = 0.10) -> RgbdFramePacket | None: ...
 
@@ -49,7 +26,7 @@ class RgbdCameraSource(Protocol):
 
 
 class RgbdGraspIO(Protocol):
-    """Safety-guarded synchronous IO contract for RGB-D 3D grasping backends."""
+    """Safety-guarded synchronous IO contract for calibrated 3D grasping backends."""
 
     def read_rgbd(self, timeout_s: float = 0.10) -> RgbdFramePacket | None: ...
 
@@ -85,7 +62,7 @@ class RgbdGraspIO(Protocol):
 class GraspBackend(Protocol):
     name: str
 
-    def execute(self, req: GraspRequest, io: RobotGraspIO, cancel_event: threading.Event) -> GraspOutcome: ...
+    def execute(self, req: GraspRequest, io: RgbdGraspIO, cancel_event: threading.Event) -> GraspOutcome: ...
 
     def close(self) -> None: ...
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -559,69 +558,17 @@ class GraspConfig(BaseModel):
         ]
     )
     rgbd: RgbdGraspConfig = Field(default_factory=RgbdGraspConfig)
-    backend: str = "student6d"
-    inference_backend: Literal["auto", "rknn", "onnx"] = "auto"
-    auto_download: bool = False
-    models_dir: str = ""
-    model_repo: str = "mjq2020/reBot-arm"
-    model_release_tag: str = "models-v0.1.0"
-    model_variant: Literal["student6d_clutter"] = "student6d_clutter"
-    tracker_variant: Literal["fastsam", "mobilesam", "none"] = "fastsam"
-    download_mirror_url: str = ""
-    download_timeout_sec: float = Field(default=300.0, ge=10.0, le=3600.0)
-    model_dir: str = ""
-    tracker_dir: str = ""
-    tracker_backend: str = "auto"
-    trackers_root: str = ""
-    profile_path: str = ""
-    urdf_path: str = ""
-    z_cal_file: str = ""
-    floor_z_m: float | None = Field(
-        default=None, ge=0.0, allow_inf_nan=False, strict=True,
-        description="B601-DM 名义抓取配置的工具最低点高度（base_link，米）。留空沿用工作区 z_min。",
-    )
-    hfov_deg: float = Field(default=60.0, ge=38.0, le=86.0)
-    crop_zoom: float = Field(default=1.0, ge=1.0, le=4.0)
-    crop_y_bias: float = Field(default=0.0, ge=-1.0, le=1.0)
-    rotate_180: bool = False
-    move_speed: float = Field(default=0.22, ge=0.05, le=0.55)
+    backend: str = "calibrated_rgb"
     default_speed_scale: float = Field(default=0.5, ge=0.05, le=1.0)
     default_grip_force: Literal["soft", "normal", "firm"] = "normal"
     trip_torque_nm: float = Field(default=0.28, ge=0.10, le=2.20)
-    hold_min_torque_ratio: float = Field(default=0.25, ge=0.05, le=1.0)
-    min_object_width_m: float = Field(default=0.0048, ge=0.0, le=0.04)
     max_jaw_opening_mm: float = Field(default=80.0, ge=25.0, le=80.0)
-    jaw_close_speed: float = Field(default=2.0, ge=0.2, le=4.0)
-    auto_jaw_width: bool = True
-    auto_jaw_yaw: bool = True
-    reach_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
-    enable_threshold: float | None = Field(default=None, ge=-1.0, le=1.0)
-    max_reproj_jump_px: float = Field(default=48.0, ge=1.0, le=160.0)
-    max_lost_steps: int = Field(default=15, ge=0, le=60)
-    max_reproj_jumps: int = Field(default=3, ge=1, le=20)
     default_lift_height_m: float = Field(default=0.14, ge=0.02, le=0.25)
-    pinch_confirm_ticks: int = Field(default=2, ge=1, le=20)
-    hold_confirm_ticks: int = Field(default=5, ge=1, le=30)
-    slip_confirm_ticks: int = Field(default=3, ge=1, le=20)
-    empty_close_confirm_ticks: int = Field(default=10, ge=2, le=50)
-    max_hold_opening_drop_m: float = Field(default=0.002, ge=0.0005, le=0.02)
-    stalled_timeout_sec: float = Field(default=3.0, ge=0.5, le=30.0)
     default_timeout_sec: float = Field(default=25.0, ge=3.0, le=120.0)
     max_frame_age_sec: float = Field(default=0.35, ge=0.05, le=2.0)
     max_telemetry_age_ms: float = Field(default=150.0, ge=20.0, le=1000.0)
-    sync_tracker: bool = False
-    skip_policy_self_test: bool = False
     trace_dir: str = ""
     post_verify_mode: Literal["proprioception", "proprioception_plus_vision"] = "proprioception"
-    dry_run_steps: int = Field(default=5, ge=1, le=100)
-
-    @field_validator("model_repo", "model_release_tag")
-    @classmethod
-    def validate_release_field(cls, value: str, info) -> str:
-        pattern = r"[\w.-]+/[\w.-]+" if info.field_name == "model_repo" else r"[\w.+-]+"
-        if not re.fullmatch(pattern, value) or ".." in value or "." in value.split("/"):
-            raise ValueError(f"Invalid {info.field_name}")
-        return value
 
     def is_wrist_rgb_enabled(self) -> bool:
         return self.enabled if self.wrist_rgb_enabled is None else self.wrist_rgb_enabled

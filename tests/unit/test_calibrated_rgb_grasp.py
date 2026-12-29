@@ -357,14 +357,16 @@ def test_epipolar_stereo_and_footprint_metric_accuracy(
         assert math.degrees(diff) < 12.0
 
 
-def test_dual_rgb_config_uses_calibrated_rgb_while_default_b601_keeps_student6d():
-    dual_cfg = load_config("configs/hardware_b601_dm_dual_rgb.yaml", root_dir=ROOT)
-    assert dual_cfg.grasp.enabled is True
-    assert dual_cfg.grasp.is_wrist_rgb_enabled() is True
-    assert dual_cfg.grasp.backend == "calibrated_rgb"
-
-    single_cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=ROOT)
-    assert single_cfg.grasp.backend == "student6d"
+def test_b601_rgb_configs_default_to_calibrated_rgb_backend():
+    for rel_path in (
+        "configs/hardware_b601_dm_dual_rgb.yaml",
+        "configs/hardware_b601_dm.yaml",
+        "configs/sim_mujoco_b601_dm.yaml",
+    ):
+        cfg = load_config(rel_path, root_dir=ROOT)
+        assert cfg.grasp.enabled is True, rel_path
+        assert cfg.grasp.is_wrist_rgb_enabled() is True, rel_path
+        assert cfg.grasp.backend == "calibrated_rgb", rel_path
 
 
 def test_motion_guard_allows_calibrated_rgb_floor_z_safely(tmp_path: Path):

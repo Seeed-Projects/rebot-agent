@@ -184,7 +184,7 @@ kill -9 <PID1> <PID2> ...
 | `configs/default.yaml` | Default lightweight mock config (out-of-the-box, zero API keys, declares `hardware.peripherals` and `mcp.tool_visibility_policy: hide_not_installed`) |
 | `configs/sim_mujoco_b601_dm.yaml` | **Standalone MuJoCo B601-DM physics simulation config** (connects over local HTTP bridge to `rebot-agent sim-mujoco` with wrist/overhead/side rendered cameras; zero `mujoco` dependency in main process) |
 | `configs/workspace_desk.yaml` | Desk geometry, safe workspace envelope, forbidden zones, and non-overlapping functional zones |
-| `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM (24V Damiao motors, 1.5 kg rated payload) with Student6D single-object grasping on PC using wrist RGB and ONNX. No hand-eye calibration file required. |
+| `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM (24V Damiao motors, 1.5 kg rated payload) with calibrated wrist RGB multi-view geometric grasping (`calibrated_rgb`, requires `eye_in_hand` ChArUco hand-eye calibration). |
 | `configs/hardware_b601_rs.yaml` | Seeed reBot Arm B601-RS (48V RobStride motors, 2.5 kg rated payload) |
 | `configs/rk3588_edge.yaml` | Low-resource edge profile for RK3588 / Jetson deployments |
 
