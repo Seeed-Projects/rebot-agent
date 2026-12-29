@@ -73,6 +73,8 @@ calibration:
 grasp:
   enabled: true
   wrist_rgb_enabled: true
+  # 临时测试：启用已标定双 RGB 几何双视角测距抓取（不使用 student6d）；改回 "student6d" 即可恢复原策略
+  backend: "calibrated_rgb"
   preferred_strategy: "manipulation.grasp_wrist_rgb"
   strategy_priority:
     - "manipulation.grasp_wrist_rgb"

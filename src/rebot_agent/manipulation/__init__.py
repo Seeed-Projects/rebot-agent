@@ -8,6 +8,7 @@ from .base import (
     RgbdGraspIO,
     RobotGraspIO,
 )
+from .calibrated_rgb_grasp import CalibratedRgbGraspBackend
 from .models import (
     ArmTelemetrySnapshot,
     GraspOutcome,
@@ -33,6 +34,7 @@ from .rgbd_place import Rgbd3DPlaceBackend
 
 __all__ = [
     "ArmTelemetrySnapshot",
+    "CalibratedRgbGraspBackend",
     "GraspBackend",
     "GraspBackendRegistry",
     "GraspOutcome",

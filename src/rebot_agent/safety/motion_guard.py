@@ -171,7 +171,7 @@ class MotionGuard:
             eff_z_min = float(bounds.z_min)
             if (
                 cmd.metadata.get("allow_grasp_floor_z") is True
-                and cmd.metadata.get("source") in ("rgbd_grasp", "rgbd_place")
+                and cmd.metadata.get("source") in ("rgbd_grasp", "rgbd_place", "calibrated_rgb_grasp")
             ):
                 eff_z_min = min(eff_z_min, max(0.0, float(self._config.grasp.rgbd.floor_z_m)))
             in_bounds = (

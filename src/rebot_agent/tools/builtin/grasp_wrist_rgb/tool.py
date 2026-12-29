@@ -10,7 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from rebot_agent.core.config import GraspConfig
-from rebot_agent.manipulation import GraspBackendRegistry, GraspRequest, GraspTarget
+from rebot_agent.manipulation import GraspBackendRegistry, GraspRequest, GraspTarget, GuardedRgbdGraspIO
 from rebot_agent.manipulation.shared import (
     build_grasp_skill_result,
     check_grasp_gripper_empty,
@@ -192,64 +192,124 @@ class WristRgbGraspSkill(BaseSkill[WristRgbGraspInput, WristRgbGraspOutput]):
                 label=label,
                 object_id=params.object_id,
             )
-            use_detector = not (target.bbox_norm or target.point_norm or target.fg_points_norm)
-            defer_detect = use_detector and params.move_to_obs_first and not params.dry_run
-            if defer_detect:
-                if not target.label or self.detector is None:
-                    return failure(
-                        SkillErrorCode.OBJECT_NOT_FOUND,
-                        "无法定位抓取目标，请提供目标描述或在腕部画面中指定点或框。",
-                    )
-            else:
-                if use_detector and not await self._detect(source, target):
-                    return failure(
-                        SkillErrorCode.OBJECT_NOT_FOUND,
-                        "未能唯一定位目标，请在腕部画面中指定点或框。",
-                    )
-                target.validate_prompt()
-            torque = resolve_grasp_torque_nm(
-                ctx,
-                grip_force=params.grip_force,
-                max_torque_nm=params.max_torque_nm,
-                default_grip_force=c.default_grip_force,
-            )
-            req = GraspRequest(
-                target=target,
-                move_to_obs_first=params.move_to_obs_first,
-                dry_run=params.dry_run,
-                speed_scale=params.speed_scale or c.default_speed_scale,
-                max_torque_nm=torque,
-                trip_torque_nm=c.trip_torque_nm,
-                lift_height_m=params.lift_height_m or c.default_lift_height_m,
-                timeout_sec=params.timeout_sec or c.default_timeout_sec,
-                post_action=params.post_action,
-                task_id=ctx.task_id,
-            )
-            io = GuardedRobotGraspIO(
-                ctx,
-                source,
-                lambda: getattr(backend, "jaw", None),
-                max_torque_nm=torque,
-                dry_run=params.dry_run,
-            )
-            if defer_detect:
-                # Detect only after the wrist camera reaches the observation pose.
+            use_calibrated_pose = bool(getattr(backend, "uses_calibrated_pose_io", False))
+            if use_calibrated_pose:
+                if any((target.bbox_norm, target.point_norm, target.fg_points_norm, target.bg_points_norm)):
+                    target.validate_prompt()
+                torque = resolve_grasp_torque_nm(
+                    ctx,
+                    grip_force=params.grip_force,
+                    max_torque_nm=params.max_torque_nm,
+                    default_grip_force=c.default_grip_force,
+                )
+                req = GraspRequest(
+                    target=target,
+                    move_to_obs_first=params.move_to_obs_first,
+                    dry_run=params.dry_run,
+                    speed_scale=params.speed_scale or c.default_speed_scale,
+                    max_torque_nm=torque,
+                    trip_torque_nm=c.trip_torque_nm,
+                    lift_height_m=params.lift_height_m or c.default_lift_height_m,
+                    timeout_sec=params.timeout_sec or c.default_timeout_sec,
+                    post_action=params.post_action,
+                    task_id=ctx.task_id,
+                )
+                wrist_src = (
+                    self.cameras.resolve_camera("wrist", purpose="grasp_wrist_rgb")
+                    if self.cameras is not None
+                    else None
+                )
+                wrist_cid = wrist_src.camera_id if wrist_src is not None else "camera"
+                cal_io = GuardedRgbdGraspIO(
+                    ctx,
+                    camera_id=wrist_cid,
+                    mount_mode="eye_in_hand",
+                    max_torque_nm=torque,
+                    dry_run=params.dry_run,
+                    source_tag="calibrated_rgb_grasp",
+                )
                 loop = asyncio.get_running_loop()
 
-                def refresh() -> bool:
-                    pending = asyncio.run_coroutine_threadsafe(self._detect(source, req.target), loop)
-                    deadline = time.monotonic() + req.timeout_sec
-                    while not pending.done():
-                        if ctx.cancel_event.wait(0.02) or time.monotonic() >= deadline:
-                            pending.cancel()
-                            return False
-                    return pending.result()
+                def _detect_sync(frame_bgr: Any, query: str) -> Any:
+                    if self.detector is None or not query:
+                        return None
+                    if hasattr(self.detector, "detect_async"):
+                        pending = asyncio.run_coroutine_threadsafe(
+                            self.detector.detect_async(frame_bgr, query=query), loop
+                        )
+                        deadline = time.monotonic() + min(20.0, req.timeout_sec)
+                        while not pending.done():
+                            if ctx.cancel_event.wait(0.02) or time.monotonic() >= deadline:
+                                pending.cancel()
+                                return None
+                        return pending.result()
+                    if hasattr(self.detector, "detect"):
+                        return self.detector.detect(frame_bgr, query=query)
+                    return None
 
-                io.refresh_target = refresh
+                outcome = await run_cancellable_worker(
+                    lambda: backend.execute(req, cal_io, ctx.cancel_event, detect_fn=_detect_sync),
+                    cancel_event=ctx.cancel_event,
+                )
+            else:
+                use_detector = not (target.bbox_norm or target.point_norm or target.fg_points_norm)
+                defer_detect = use_detector and params.move_to_obs_first and not params.dry_run
+                if defer_detect:
+                    if not target.label or self.detector is None:
+                        return failure(
+                            SkillErrorCode.OBJECT_NOT_FOUND,
+                            "无法定位抓取目标，请提供目标描述或在腕部画面中指定点或框。",
+                        )
+                else:
+                    if use_detector and not await self._detect(source, target):
+                        return failure(
+                            SkillErrorCode.OBJECT_NOT_FOUND,
+                            "未能唯一定位目标，请在腕部画面中指定点或框。",
+                        )
+                    target.validate_prompt()
+                torque = resolve_grasp_torque_nm(
+                    ctx,
+                    grip_force=params.grip_force,
+                    max_torque_nm=params.max_torque_nm,
+                    default_grip_force=c.default_grip_force,
+                )
+                req = GraspRequest(
+                    target=target,
+                    move_to_obs_first=params.move_to_obs_first,
+                    dry_run=params.dry_run,
+                    speed_scale=params.speed_scale or c.default_speed_scale,
+                    max_torque_nm=torque,
+                    trip_torque_nm=c.trip_torque_nm,
+                    lift_height_m=params.lift_height_m or c.default_lift_height_m,
+                    timeout_sec=params.timeout_sec or c.default_timeout_sec,
+                    post_action=params.post_action,
+                    task_id=ctx.task_id,
+                )
+                io = GuardedRobotGraspIO(
+                    ctx,
+                    source,
+                    lambda: getattr(backend, "jaw", None),
+                    max_torque_nm=torque,
+                    dry_run=params.dry_run,
+                )
+                if defer_detect:
+                    # Detect only after the wrist camera reaches the observation pose.
+                    loop = asyncio.get_running_loop()
 
-            outcome = await run_cancellable_worker(
-                backend.execute, req, io, ctx.cancel_event, cancel_event=ctx.cancel_event
-            )
+                    def refresh() -> bool:
+                        pending = asyncio.run_coroutine_threadsafe(self._detect(source, req.target), loop)
+                        deadline = time.monotonic() + req.timeout_sec
+                        while not pending.done():
+                            if ctx.cancel_event.wait(0.02) or time.monotonic() >= deadline:
+                                pending.cancel()
+                                return False
+                        return pending.result()
+
+                    io.refresh_target = refresh
+
+                outcome = await run_cancellable_worker(
+                    backend.execute, req, io, ctx.cancel_event, cancel_event=ctx.cancel_event
+                )
             action_end = time.monotonic()
             mode = params.post_verify_mode or c.post_verify_mode
             if (

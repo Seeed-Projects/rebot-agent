@@ -178,7 +178,7 @@ class GuardedRgbdGraspIO:
             metadata={
                 "source": self.source_tag,
                 "require_orientation": require_orientation,
-                "allow_grasp_floor_z": self.source_tag in ("rgbd_grasp", "rgbd_place"),
+                "allow_grasp_floor_z": self.source_tag in ("rgbd_grasp", "rgbd_place", "calibrated_rgb_grasp"),
             },
         )
 
