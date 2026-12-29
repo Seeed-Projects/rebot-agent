@@ -1,5 +1,6 @@
-# Seeed Studio reBot Arm B601-DM 独立进程 MuJoCo 物理仿真配置
+# Seeed Studio reBot Arm B601-DM 独立进程 MuJoCo 物理仿真统一配置
 #
+# 启动后可在 Web 控制台「设备硬件」一键动态切换全部摄像头拓扑（仅腕部 RGB / 双 RGB / 腕部 RGB-D / 全局 RGB-D / 双 RGB-D / 无摄像头）
 # 使用方式（双终端，真机部署时主工程零 mujoco 依赖）：
 #   终端 1（可选 sim 依赖，启动 MuJoCo 3D 窗口 + 仿真相机监控页 :8765）：
 #     uv run --extra sim rebot-agent sim-mujoco
@@ -138,10 +139,30 @@ hardware:
       capabilities: ["force_sensor"]
       driver: "optional_ft_sensor"
 
-# 启用腕部 RGB 多视角几何抓取（与实机共用同一套 grasp_wrist_rgb 工具与 calibrated_rgb 后端）
+calibration:
+  hand_eye_mode: "eye_in_hand"
+  camera_frame: "camera_color_optical_frame"
+  valid: false
+  # 仿真模式允许读取 MuJoCo 相机精确解析外参（仍可随时通过 Web「相机标定」跑 ChArUco 覆盖）
+  allow_nominal_extrinsics: true
+
+# 抓取策略默认配置（启动后可在 Web「设备硬件」一键切至 RGB-D 拓扑并自动热激活 grasp_rgbd / place_rgbd）
 grasp:
   enabled: true
   backend: "calibrated_rgb"
+  preferred_strategy: "auto"
+  strategy_priority:
+    - "manipulation.grasp_rgbd"
+    - "manipulation.grasp_wrist_rgb"
+  rgbd:
+    enabled: false
+    backend: "rgbd_3d"
+    place_backend: "rgbd_place_3d"
+    mount_mode: "auto"
+    preferred_mount: "auto"
+    require_calibration: true
+    refine_at_approach: true
+    floor_z_m: 0.008
 
 safety:
   collision_torque_threshold_nm: 25.0

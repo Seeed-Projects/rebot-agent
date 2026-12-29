@@ -267,7 +267,7 @@ async def _run_mock_benchmarks_with_runtime(
                 },
                 "rk3588_hardware": {
                     "status": "PENDING_VERIFICATION",
-                    "notes": "待在 RK3588 + 算力棒主控及真实 B601 机械臂上按 configs/rk3588_edge.yaml 独立实测。",
+                    "notes": "待在 RK3588 + 算力棒主控及真实 B601 机械臂上独立实测。",
                 },
             },
         }

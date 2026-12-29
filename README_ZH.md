@@ -182,11 +182,10 @@ kill -9 <PID1> <PID2> ...
 | 配置文件 | 说明 |
 |---|---|
 | `configs/default.yaml` | 默认轻量模拟配置（开箱即用、无需 API Key，含 `hardware.peripherals` 与 `mcp.tool_visibility_policy: hide_not_installed`） |
-| `configs/sim_mujoco_b601_dm.yaml` | **MuJoCo B601-DM 独立进程物理仿真配置**（对接 `rebot-agent sim-mujoco` HTTP 桥接与腕部/俯视/第三人称仿真相机，主进程零 `mujoco` 依赖） |
+| `configs/sim_mujoco_b601_dm.yaml` | **MuJoCo B601-DM 物理仿真统一配置**（对接 `rebot-agent sim-mujoco` HTTP 桥接，主进程零 `mujoco` 依赖；启动后在 Web「设备硬件」动态切换任意仿真摄像头拓扑） |
 | `configs/workspace_desk.yaml` | 办公桌面物理尺寸、安全工作空间、禁区与互不重叠功能分区 |
-| `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM（24V 达妙电机，1.5kg 额定负载），启用已标定腕部 RGB 多视角几何抓取（`calibrated_rgb`，需完成 `eye_in_hand` 手眼标定） |
-| `configs/hardware_b601_rs.yaml` | Seeed reBot Arm B601-RS（48V 灵足电机，2.5kg 额定负载） |
-| `configs/rk3588_edge.yaml` | RK3588 / Jetson 边缘低资源部署配置 |
+| `configs/hardware_b601_dm.yaml` | **Seeed reBot Arm B601-DM 实机统一配置**（24V 达妙电机，1.5kg 额定负载）；启动后在 Web 控制台「设备硬件」动态选择摄像头拓扑（单腕部 RGB / 双 RGB / 腕部 D405 / 全局深度 / 双深度 / 无摄像头），自动持久化至 `data/hardware_profile_custom.yaml` |
+| `configs/hardware_b601_rs.yaml` | **Seeed reBot Arm B601-RS 实机统一配置**（48V 灵足电机，2.5kg 额定负载；摄像头拓扑同样在 Web「设备硬件」动态配置） |
 
 运行时用户覆盖（`data/hardware_profile_custom.yaml`、`data/agent_custom.yaml`、`data/models_custom.yaml`、`data/voice_custom.yaml`、`data/workspace_desk_custom.yaml`）自动持久化至 `data/` 目录；API Key 仅存于 Fernet 加密 `SecretStore`，外部 MCP Token 仅落盘 SHA-256 哈希，零明文泄露。
 
@@ -229,7 +228,7 @@ cd web && pnpm typecheck && pnpm build
 vibe_rebot/
 ├── README.md / README_ZH.md     # 双语项目总览（英文主文档 / 中文文档）
 ├── AGENTS.md                    # AI Coding Agent 开发入口与 8 条硬红线
-├── configs/                     # 出厂 YAML 配置模板（default、B601-DM/RS、RK3588、桌面）
+├── configs/                     # 出厂 YAML 配置模板（default、B601-DM/RS、MuJoCo、桌面）
 ├── skills/builtin/              # 内置渐进式 SKILL.md 文档与 workflow.json 声明式工作流
 ├── src/rebot_agent/
 │   ├── agent/                   # AgentGateway、独立 :8002 服务、Pydantic AI / Claude Code / Codex / 外部适配器

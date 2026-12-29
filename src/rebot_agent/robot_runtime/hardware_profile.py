@@ -97,14 +97,14 @@ CAMERA_TOPOLOGY_PRESETS: list[dict[str, Any]] = [
     {
         "preset_id": "wrist_rgb_plus_global_rgb",
         "label": "3. 腕部 RGB + 全局 RGB",
-        "description": "双普通 USB RGB：全局巡检与标定桌面平面定位 + 腕部免标定抓起/跟拍 + 通用放置到桌面区/地标/桌面空位。",
+        "description": "双普通 USB RGB：全局+腕部均标定后支持双视角 3D 三角测高与顶面叠放（vision_triangulate_rgb + grasp_wrist_rgb + place_at_target）、全景巡检与跟拍。",
         "wrist": {"installed": True, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
         "global": {"installed": True, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
     },
     {
         "preset_id": "wrist_rgb_only",
         "label": "4. 仅腕部 RGB（无全局）",
-        "description": "最精简方案：摆姿巡检、人脸/物体跟拍、腕部免标定抓起、放置到已知区域/示教地标与拖动示教。",
+        "description": "最精简方案：完成腕部 eye_in_hand 标定后支持单腕部多视角主动三角测高、3D 抓放叠放、人脸/物体跟拍与拖动示教。",
         "wrist": {"installed": True, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
         "global": {"installed": False, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
     },
@@ -117,10 +117,24 @@ CAMERA_TOPOLOGY_PRESETS: list[dict[str, Any]] = [
     },
     {
         "preset_id": "wrist_rgbd_only",
-        "label": "仅腕部 RGB-D（如单 D405）",
+        "label": "6. 仅腕部 RGB-D（如单 D405）",
         "description": "单腕部深度相机：空爪俯视定位双目标后执行 3D 抓放与悬停近距精修，同时支持跟拍与示教。",
         "wrist": {"installed": True, "modality": "rgbd", "driver_hw": "realsense_d405", "driver_sim": "mujoco_rgbd"},
         "global": {"installed": False, "modality": "rgbd", "driver_hw": "realsense", "driver_sim": "mujoco_rgbd"},
+    },
+    {
+        "preset_id": "global_rgbd_only",
+        "label": "7. 仅全局固定 RGB-D（如单 D435i/Orbbec）",
+        "description": "单全局固定深度相机：机械臂保持避让位即可无遮挡完成全景巡检与精准 3D 抓放、叠放、插孔。",
+        "wrist": {"installed": False, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
+        "global": {"installed": True, "modality": "rgbd", "driver_hw": "realsense", "driver_sim": "mujoco_rgbd"},
+    },
+    {
+        "preset_id": "no_camera",
+        "label": "8. 无摄像头（纯示教/地标/语音动作）",
+        "description": "不启用任何视觉摄像头，专注拖动示教、空间地标、情绪表达与语音动作控制。",
+        "wrist": {"installed": False, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
+        "global": {"installed": False, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
     },
 ]
 
@@ -325,6 +339,10 @@ class HardwareProfileManager:
                 grasp.rgbd.camera_peripheral_id = str(rgbd_ov["camera_peripheral_id"])
             if "dual_rgbd_wrist_refine" in rgbd_ov and rgbd_ov["dual_rgbd_wrist_refine"] is not None:
                 grasp.rgbd.dual_rgbd_wrist_refine = bool(rgbd_ov["dual_rgbd_wrist_refine"])
+            if "min_depth_m" in rgbd_ov and rgbd_ov["min_depth_m"] is not None:
+                grasp.rgbd.min_depth_m = float(rgbd_ov["min_depth_m"])
+            if "max_depth_m" in rgbd_ov and rgbd_ov["max_depth_m"] is not None:
+                grasp.rgbd.max_depth_m = float(rgbd_ov["max_depth_m"])
 
     def _sync_grasp_overrides_from_cameras(self) -> dict[str, Any]:
         """Align `config.grasp` enablement with installed camera topology and store for persistence."""
@@ -371,18 +389,32 @@ class HardwareProfileManager:
         )
         pref_mount = "auto" if both_depth else ("eye_to_hand" if global_depth else ("eye_in_hand" if wrist_depth else "auto"))
 
+        depth_mins = [
+            float((p.metadata or {}).get("min_depth_m", 0.06 if p in wrist_depth else 0.15))
+            for p in (*wrist_depth, *global_depth)
+        ]
+        depth_maxs = [
+            float((p.metadata or {}).get("max_depth_m", 0.60 if p in wrist_depth else 2.00))
+            for p in (*wrist_depth, *global_depth)
+        ]
+
         # Preserve overall grasp.enabled if already enabled, or enable when switching to a depth topology
         grasp_enabled = bool(self._config.grasp.enabled or has_depth)
+        rgbd_ov: dict[str, Any] = {
+            "enabled": bool(has_depth and grasp_enabled),
+            "mount_mode": "auto",
+            "preferred_mount": pref_mount,
+            "camera_peripheral_id": rgbd_cam_id,
+            "dual_rgbd_wrist_refine": both_depth,
+        }
+        if depth_mins:
+            rgbd_ov["min_depth_m"] = min(depth_mins)
+        if depth_maxs:
+            rgbd_ov["max_depth_m"] = max(depth_maxs)
         overrides: dict[str, Any] = {
             "enabled": grasp_enabled,
             "wrist_rgb_enabled": bool(has_wrist) if grasp_enabled else False,
-            "rgbd": {
-                "enabled": bool(has_depth and grasp_enabled),
-                "mount_mode": "auto",
-                "preferred_mount": pref_mount,
-                "camera_peripheral_id": rgbd_cam_id,
-                "dual_rgbd_wrist_refine": both_depth,
-            },
+            "rgbd": rgbd_ov,
         }
         with self._lock:
             self._grasp_overrides = overrides

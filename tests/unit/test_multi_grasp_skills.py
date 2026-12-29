@@ -43,19 +43,24 @@ def _isolated_dual_camera_config(
     wrist_installed: bool = True,
     desk_rgbd_installed: bool = True,
 ) -> AppConfig:
-    cfg = load_config("configs/hardware_b601_dm_dual_camera.yaml", root_dir=ROOT)
+    cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=ROOT)
     cfg.system.data_dir = str(tmp_path / "data")
     cfg.system.sqlite_path = str(tmp_path / "data" / "runtime.db")
     cfg.skills.installed_dir = str(tmp_path / "data" / "installed")
     cfg.agent.sandbox_dir = str(tmp_path / "data" / "sandboxes")
     cfg.mcp.token_store_file = str(tmp_path / "data" / "mcp_tokens.yaml")
+    cfg.calibration.hand_eye_mode = "eye_to_hand"
     cfg.grasp.enabled = True
     cfg.grasp.rgbd.enabled = enable_rgbd
+    cfg.grasp.rgbd.camera_peripheral_id = "desk_rgbd_camera"
+    cfg.grasp.rgbd.mount_mode = "eye_to_hand"
     for p in cfg.hardware.peripherals:
         if p.peripheral_id == "camera":
             p.installed = wrist_installed
         elif p.peripheral_id == "desk_rgbd_camera":
             p.installed = desk_rgbd_installed
+            p.driver = "rgbd_camera"
+            p.capabilities = ["camera", "rgb_camera", "depth_camera", "fixed_camera"]
     if not hardware_mode:
         cfg.system.mode = "simulation"
         cfg.hardware.adapter = "mock"
@@ -150,12 +155,11 @@ def test_multi_grasp_intent_parsing(text, expected_channel, expected_query, expe
     }
 
 
-def test_dual_camera_config_template_loads():
-    cfg = load_config("configs/hardware_b601_dm_dual_camera.yaml", root_dir=ROOT)
+def test_unified_b601_dm_config_template_loads():
+    cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=ROOT)
     periphs = {p.peripheral_id: p for p in cfg.hardware.peripherals}
     assert periphs["camera"].installed and "wrist_camera" in periphs["camera"].capabilities
-    assert periphs["desk_rgbd_camera"].installed
-    assert {"fixed_camera", "depth_camera"}.issubset(periphs["desk_rgbd_camera"].capabilities)
+    assert "desk_rgbd_camera" in periphs and "fixed_camera" in periphs["desk_rgbd_camera"].capabilities
     assert cfg.grasp.is_wrist_rgb_enabled() is True
     assert cfg.grasp.is_rgbd_enabled() is False
     assert cfg.grasp.strategy_priority == ["manipulation.grasp_rgbd", "manipulation.grasp_wrist_rgb"]

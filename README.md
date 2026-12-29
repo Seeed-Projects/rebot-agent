@@ -182,11 +182,10 @@ kill -9 <PID1> <PID2> ...
 | File | Description |
 |---|---|
 | `configs/default.yaml` | Default lightweight mock config (out-of-the-box, zero API keys, declares `hardware.peripherals` and `mcp.tool_visibility_policy: hide_not_installed`) |
-| `configs/sim_mujoco_b601_dm.yaml` | **Standalone MuJoCo B601-DM physics simulation config** (connects over local HTTP bridge to `rebot-agent sim-mujoco` with wrist/overhead/side rendered cameras; zero `mujoco` dependency in main process) |
+| `configs/sim_mujoco_b601_dm.yaml` | **Unified MuJoCo B601-DM physics simulation config** (connects over local HTTP bridge to `rebot-agent sim-mujoco`; switch camera topologies dynamically in Web UI **Hardware & Devices** without extra YAML files) |
 | `configs/workspace_desk.yaml` | Desk geometry, safe workspace envelope, forbidden zones, and non-overlapping functional zones |
-| `configs/hardware_b601_dm.yaml` | Seeed reBot Arm B601-DM (24V Damiao motors, 1.5 kg rated payload) with calibrated wrist RGB multi-view geometric grasping (`calibrated_rgb`, requires `eye_in_hand` ChArUco hand-eye calibration). |
-| `configs/hardware_b601_rs.yaml` | Seeed reBot Arm B601-RS (48V RobStride motors, 2.5 kg rated payload) |
-| `configs/rk3588_edge.yaml` | Low-resource edge profile for RK3588 / Jetson deployments |
+| `configs/hardware_b601_dm.yaml` | **Unified Seeed reBot Arm B601-DM real hardware config** (24V Damiao motors, 1.5 kg rated payload). Choose any camera topology (wrist RGB, dual RGB, wrist D405, global RGB-D, dual RGB-D, or camera-free) dynamically in Web UI **Hardware & Devices** — automatically persisted to `data/hardware_profile_custom.yaml`. |
+| `configs/hardware_b601_rs.yaml` | **Unified Seeed reBot Arm B601-RS real hardware config** (48V RobStride motors, 2.5 kg rated payload; camera topology configured dynamically in Web UI) |
 
 Runtime user overrides (`data/hardware_profile_custom.yaml`, `data/agent_custom.yaml`, `data/models_custom.yaml`, `data/voice_custom.yaml`, `data/workspace_desk_custom.yaml`) persist automatically under `data/`. API keys and MCP tokens are never written in plaintext (`Fernet` encrypted `SecretStore` and SHA-256 token hashes only).
 
@@ -229,7 +228,7 @@ cd web && pnpm typecheck && pnpm build
 vibe_rebot/
 ├── README.md / README_ZH.md     # Bilingual overview (English / Chinese)
 ├── AGENTS.md                    # AI coding agent quick-start & 8 hard invariants
-├── configs/                     # Factory YAML templates (default, B601-DM/RS, RK3588, desk)
+├── configs/                     # Factory YAML templates (default, B601-DM/RS, MuJoCo, desk)
 ├── skills/builtin/              # Built-in progressive SKILL.md docs & workflow.json DAGs
 ├── src/rebot_agent/
 │   ├── agent/                   # AgentGateway, standalone :8002 server, Pydantic AI / Claude Code / Codex / External adapters

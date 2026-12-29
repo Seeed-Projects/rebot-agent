@@ -359,7 +359,6 @@ def test_epipolar_stereo_and_footprint_metric_accuracy(
 
 def test_b601_rgb_configs_default_to_calibrated_rgb_backend():
     for rel_path in (
-        "configs/hardware_b601_dm_dual_rgb.yaml",
         "configs/hardware_b601_dm.yaml",
         "configs/sim_mujoco_b601_dm.yaml",
     ):

@@ -640,11 +640,19 @@ async def test_mujoco_scene_charuco_board_and_simulation_calibration(tmp_path: P
 
     server = MujocoSimHttpServer(engine, host="127.0.0.1", port=0)
     sim_url = server.start_background()
-    cfg = load_config("configs/sim_mujoco_b601_dm_wrist_rgbd.yaml", root_dir=REPO_ROOT)
+    cfg = load_config("configs/sim_mujoco_b601_dm.yaml", root_dir=REPO_ROOT)
     cfg.system.data_dir = str(tmp_path / "data")
     cfg.system.sqlite_path = str(tmp_path / "data" / "mj_calib.db")
     cfg.skills.installed_dir = str(tmp_path / "data" / "installed")
     cfg.hardware.transport["sim_server_url"] = sim_url
+    cfg.hardware.transport["default_camera_source"] = "mujoco_wrist_rgbd"
+    cfg.grasp.rgbd.enabled = True
+    cfg.grasp.rgbd.camera_peripheral_id = "camera"
+    cfg.grasp.rgbd.mount_mode = "eye_in_hand"
+    for p in cfg.hardware.peripherals:
+        if p.peripheral_id == "camera":
+            p.driver = "mujoco_rgbd"
+            p.capabilities = ["camera", "rgb_camera", "depth_camera", "wrist_camera"]
 
     rt = RobotRuntime(config=cfg, root_dir=REPO_ROOT)
     try:

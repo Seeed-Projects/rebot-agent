@@ -36,40 +36,24 @@
    uv run rebot-agent run --config configs/hardware_b601_dm.yaml --with-voice
    ```
 
-### PC + B601-DM 已标定腕部 RGB / 双 RGB 几何抓取与叠放
+### PC + B601-DM 统一配置与 Web 动态摄像头拓扑切换
 
-`configs/hardware_b601_dm.yaml`（单腕部 RGB）与 `configs/hardware_b601_dm_dual_rgb.yaml`（全局 RGB + 腕部 RGB）均启用 `calibrated_rgb` 多视角几何测距抓取后端（不依赖深度相机，也无需专用端到端抓取模型权重）：
+B601-DM 实机统一使用单个配置文件 **`configs/hardware_b601_dm.yaml`**（MuJoCo 仿真统一使用 **`configs/sim_mujoco_b601_dm.yaml`**），**无需为不同摄像头组合维护多套 YAML 文件**：
 
 ```bash
+# 可选：若使用 RealSense 深度相机，先安装可选依赖
+# uv sync --extra hardware --extra realsense
 # 可选：下载本地 FastSAM 分割模型提升不规则物体中心与朝向估计精度
 uv run python scripts/sync_vision_models.py --download-fastsam
 
-# 启动单腕部 RGB 或全局+腕部双 RGB 配置
+# 启动统一的 B601-DM 实机服务
 uv run rebot-agent serve --config configs/hardware_b601_dm.yaml
-# 或：uv run rebot-agent serve --config configs/hardware_b601_dm_dual_rgb.yaml
 ```
 
-- **必须先完成手眼标定**：进入 Web「相机标定」页完成腕部相机 `eye_in_hand` ChArUco 内外参及手眼标定（若同时装配全局固定 RGB，一并完成 `eye_to_hand` 标定）。
-- **单腕部多角度主动双目 & 双 RGB 三角测高**：`grasp_wrist_rgb` 会在抓取前主动移动腕部两视角做极线匹配与射线三角测高（测距不确定时自动安全中止）；需要测未知物体顶面高度进行 3D 叠放时，可调用 `vision_triangulate_rgb`（同时支持全局+腕部双视角与单腕部多视角拍照）配合 `place_at_target` 完成。
-- **首次联调试运行**：先调用 `grasp_wrist_rgb(target_query="白色水杯", dry_run=true, wait=true)` 仅验证定位与规划，不下发物理运动。实机运动前必须按本文件第 4 节逐项完成安全核验，`layer1_safety_record.verified=false` 时禁止实机运动。
-
-若同时装配腕部单目与桌面固定 RGB-D 双摄像头，可参考 `configs/hardware_b601_dm_dual_camera.yaml` 声明双相机外设与 `grasp.strategy_priority`：未完成桌面眼在手外标定或尚未启用 `grasp.rgbd` 时，完成腕部 `eye_in_hand` 标定后系统可降级使用 `grasp-wrist-rgb`；启用 RGB-D 抓取后端并完成 `eye_to_hand` 标定后，`grasp-rgbd` 自动激活成为首选。
-
-### 腕部 RealSense D405（与多厂商深度相机）3D 抓放接入
-
-如需在腕部装配 **Intel RealSense Depth Camera D405**（或后期切换为全局固定 **D435i / D455 / Orbbec / ROS 2 RGB-D**）执行「夹取指定木块并放到指定盒子上」（全程不使用 `grasp-wrist-rgb`）：
-
-```bash
-# 安装实机驱动与 RealSense 可选依赖
-uv sync --extra hardware --extra realsense
-
-# 使用腕部 D405 专用配置启动（已显式设置 grasp.wrist_rgb_enabled: false）
-uv run rebot-agent serve --config configs/hardware_b601_dm_wrist_d405.yaml
-```
-
-- **单管线无争用**：`DepthCameraManager` 通过 `RealSenseDepthCameraAdapter` 独占 `pyrealsense2` 管线，动态读取 D405 0.1 mm 深度标尺（`get_depth_scale()`）与出厂内参，并统一供「相机标定」、`camera_capture`、`vision_localize_3d`、`grasp_rgbd`、`place_rgbd` 与 Web 深度伪彩预览共享。
-- **手眼标定与 CAD 名义外参**：优先在 Web「相机标定」页完成 `eye_in_hand` ChArUco 标定（默认 `allow_nominal_extrinsics: false` 严格门禁）；仅在初期联调或无实机 MuJoCo 仿真（`configs/sim_mujoco_b601_dm_wrist_rgbd.yaml`）时显式开启 `allow_nominal_extrinsics: true`。
-- **后期迁移至全局视角（`eye_to_hand`）**：D405 最佳测距为 7–50 cm，适合腕部或低位近距支架；若后期在高处（70–120 cm）架设全局深度相机（如 RealSense D435i/D455 或奥比中光 Gemini 2），仅需在配置中切换 `driver`、`mount_mode: "eye_to_hand"` 与 `min_depth_m / max_depth_m` 并完成 `eye_to_hand` 标定，上层 `vision_localize_3d` / `grasp_rgbd` / `place_rgbd` 零代码改动自动适配。
+启动后打开 Web 控制台 **「设备硬件」** 页面，直接一键切换摄像头拓扑预设（自动热刷新 MCP 工具列表、抓取后端并持久化至 `data/hardware_profile_custom.yaml`）：
+- **纯 RGB 拓扑（单腕部 RGB / 全局 + 腕部双 RGB）**：完成对应 ChArUco 手眼标定后，自动启用 `calibrated_rgb` 多视角几何抓取（`grasp_wrist_rgb`）与多视角三角测高（`vision_triangulate_rgb`）+ `place_at_target` 完成 3D 顶面叠放；
+- **RGB-D 深度拓扑（腕部 RealSense D405 / 全局固定 D435i·D455·Orbbec / 腕部 D405 + 全局 RGB / 双 RGB-D）**：切换后自动热启用 `grasp.rgbd`（`vision_localize_3d` → `grasp_rgbd` → `place_rgbd`），自动适配 D405 0.06–0.60 m 深度范围与单管线无争用读取；
+- **手眼标定与安全红线**：所有 3D 定位与抓取拓扑均严格要求先在 Web **「相机标定」** 页完成对应 `eye_in_hand` / `eye_to_hand` ChArUco 标定（实机默认 `allow_nominal_extrinsics: false`，仅 MuJoCo 仿真 `configs/sim_mujoco_b601_dm.yaml` 默认开启 `allow_nominal_extrinsics: true`）；实机运动前必须按本文件第 4 节逐项完成安全核验，`layer1_safety_record.verified=false` 时禁止实机运动；首次联调优先传 `dry_run=true`。
 
 ### 路径 B：可选 ROS 2 桥接（需要 MoveIt 2 / RViz 时）
 1. 部署官方 `Seeed-Projects/reBotArmController_ROS2`（Ubuntu 22.04 Humble 或 Ubuntu 24.04 Jazzy）。

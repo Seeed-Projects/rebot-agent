@@ -84,17 +84,47 @@ def _make_topology_config(
     return cfg
 
 
-def test_all_new_topology_yaml_configs_load_cleanly():
+@pytest.mark.asyncio
+async def test_unified_base_configs_and_all_dynamic_topology_presets(tmp_path: Path):
     for rel in (
-        "configs/hardware_b601_dm_wrist_d405_global_rgb.yaml",
-        "configs/hardware_b601_dm_dual_rgb.yaml",
-        "configs/hardware_b601_dm_dual_rgbd.yaml",
-        "configs/sim_mujoco_b601_dm_dual_cameras.yaml",
+        "configs/default.yaml",
+        "configs/hardware_b601_dm.yaml",
+        "configs/hardware_b601_rs.yaml",
+        "configs/sim_mujoco_b601_dm.yaml",
     ):
         cfg = load_config(rel, root_dir=ROOT)
-        assert cfg.system.name
-        cams = [p for p in cfg.hardware.peripherals if p.kind == "camera" and p.installed]
-        assert len(cams) == 2, rel
+        assert cfg.system.name, rel
+
+    # Verify a single unified config can dynamically switch across ALL presets via HardwareProfileService
+    cfg = _make_topology_config(tmp_path, wrist=(True, False), global_cam=(False, False), enable_rgbd=False)
+    rt = RobotRuntime(cfg, root_dir=ROOT)
+    await rt.start()
+    try:
+        for pid in (
+            "wrist_rgbd_plus_global_rgb",
+            "wrist_rgb_plus_global_rgbd",
+            "wrist_rgb_plus_global_rgb",
+            "wrist_rgb_only",
+            "dual_rgbd",
+            "wrist_rgbd_only",
+            "global_rgbd_only",
+            "no_camera",
+        ):
+            snap = rt.hardware_profile.apply_camera_topology_preset(pid)
+            assert snap.camera_topology is not None
+            assert snap.camera_topology.topology_id == pid
+            if pid == "wrist_rgbd_only":
+                assert rt.config.grasp.rgbd.enabled is True
+                assert rt.config.grasp.rgbd.min_depth_m == pytest.approx(0.06)
+            elif pid == "global_rgbd_only":
+                assert rt.config.grasp.rgbd.enabled is True
+                assert rt.config.grasp.rgbd.preferred_mount == "eye_to_hand"
+                assert rt.config.grasp.wrist_rgb_enabled is False
+            elif pid == "no_camera":
+                assert rt.config.grasp.rgbd.enabled is False
+                assert rt.config.grasp.wrist_rgb_enabled is False
+    finally:
+        await rt.stop()
 
 
 @pytest.mark.asyncio
