@@ -1,4 +1,4 @@
-"""Unit tests for depth-free `place_at_target` skill (desk zone, landmark, plane pose, safety)."""
+"""Unit tests for depth-free `place_object` generic placement path (desk zone, landmark, plane pose, safety)."""
 
 from __future__ import annotations
 
@@ -55,20 +55,20 @@ def _pure_rgb_config(tmp_path: Path) -> AppConfig:
 
 
 @pytest.mark.asyncio
-async def test_place_at_target_zone_landmark_plane_and_safety(tmp_path: Path):
+async def test_place_object_zone_landmark_plane_and_safety(tmp_path: Path):
     cfg = _pure_rgb_config(tmp_path)
     rt = RobotRuntime(cfg, root_dir=ROOT, motion_step_delay_sec=0.0)
     await rt.start()
     try:
         # 1. Empty gripper -> refuses placement
-        res_empty = await rt.call_tool("place_at_target", {"target_zone": "left_storage"}, wait=True)
+        res_empty = await rt.call_tool("place_object", {"target_zone": "left_storage"}, wait=True)
         assert not res_empty.ok
         assert "未检测到夹持" in res_empty.message
 
         # 2. Dry-run succeeds with zero robot motion
         before_cnt = rt.robot.motion_dispatch_count
         res_dry = await rt.call_tool(
-            "place_at_target", {"target_zone": "left_storage", "dry_run": True}, wait=True
+            "place_object", {"target_zone": "left_storage", "dry_run": True}, wait=True
         )
         assert res_dry.ok
         assert rt.robot.motion_dispatch_count == before_cnt
@@ -83,7 +83,7 @@ async def test_place_at_target_zone_landmark_plane_and_safety(tmp_path: Path):
         _hold_block()
         assert rt.world.snapshot().gripper_feedback.is_holding_detected
 
-        res_zone = await rt.call_tool("place_at_target", {"target_zone": "left_storage"}, wait=True)
+        res_zone = await rt.call_tool("place_object", {"target_zone": "left_storage"}, wait=True)
         assert res_zone.ok, res_zone.message
         assert res_zone.data["released"] is True
         assert res_zone.data["destination_kind"] == "desk_zone"
@@ -121,7 +121,7 @@ async def test_place_at_target_zone_landmark_plane_and_safety(tmp_path: Path):
             )
         )
         _hold_block()
-        res_lm = await rt.call_tool("place_at_target", {"landmark": "放置托盘"}, wait=True)
+        res_lm = await rt.call_tool("place_object", {"landmark": "放置托盘"}, wait=True)
         assert res_lm.ok, res_lm.message
         assert res_lm.data["destination_kind"] == "landmark"
         assert not rt.world.snapshot().gripper_feedback.is_holding_detected
@@ -129,7 +129,7 @@ async def test_place_at_target_zone_landmark_plane_and_safety(tmp_path: Path):
         # 5. Place at explicit plane pose (e.g., from vision_localize_plane)
         _hold_block()
         res_pose = await rt.call_tool(
-            "place_at_target",
+            "place_object",
             {
                 "target_pose_base": {
                     "x": 0.32,
@@ -147,7 +147,7 @@ async def test_place_at_target_zone_landmark_plane_and_safety(tmp_path: Path):
         # 6. E-STOP blocks placement fail-closed
         _hold_block()
         rt.safety.trigger_estop("test", "estop check")
-        res_estop = await rt.call_tool("place_at_target", {"target_zone": "left_storage"}, wait=True)
+        res_estop = await rt.call_tool("place_object", {"target_zone": "left_storage"}, wait=True)
         assert not res_estop.ok
     finally:
         await rt.stop()

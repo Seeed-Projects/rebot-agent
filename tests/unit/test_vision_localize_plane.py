@@ -199,12 +199,9 @@ async def test_vision_localize_plane_tool_in_dual_rgb_topology(tmp_path: Path):
         assert mid_reached["pitch"] == pytest.approx(1.5708, abs=1e-3)
         assert mid_reached["yaw"] == pytest.approx(-0.07, abs=1e-3)
 
-        # Verify optimized builtin skills all load cleanly and guide global-camera direct aiming
+        # Verify unified builtin skills all load cleanly and guide global-camera direct aiming
         for slug in (
-            "pick-and-place-rgbd",
-            "grasp-rgbd",
-            "pick-and-place-rgb",
-            "grasp-wrist-rgb",
+            "pick-and-place",
             "desk-inspection",
         ):
             sk = rt.skill_manager.load_skill(slug)

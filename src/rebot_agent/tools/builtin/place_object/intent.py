@@ -1,8 +1,8 @@
 """Deterministic offline/no-API-key intent hook for RGB-D pick-and-place commands
 (e.g. "把红色木块夹起来放到白色盒子上" / "夹取蓝色木块并放在白色盒子上").
 
-Strictly builds a Plan-and-Execute DAG using ONLY `vision_localize_3d`, `grasp_rgbd`,
-and `place_rgbd` — NEVER invokes `grasp_wrist_rgb`.
+Builds a Plan-and-Execute DAG using `vision_localize_rgbd`, `grasp_object(mode="rgbd")`,
+and `place_object(mode="rgbd")` when calibrated RGB-D hardware is ready.
 """
 
 from __future__ import annotations
@@ -14,10 +14,11 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 
 from rebot_agent.agent.intent_context import IntentContext
 
-canonical_id = "manipulation.place_rgbd"
+canonical_id = "manipulation.place_object"
 priority = 38
 
 _DRY_RUN_RE = re.compile(r"(?:只)?(?:试运行|仅推理|只推理|不动作|不要动机械臂|dry[ _-]?run)", re.I)
+_EXPLICIT_RGBD_RE = re.compile(r"(?:RGB[- ]?D|深度(?:视觉|摄像头|相机))", re.I)
 
 _PICK_AND_PLACE_RE = re.compile(
     r"(?:请|帮我|麻烦你|给我)?(?:用[^，,。]+?(?:相机|摄像头|RGB[- ]?D|深度))?"
@@ -52,19 +53,29 @@ def _parse_pick_and_place(text: str) -> tuple[str, str, str, bool] | None:
     return obj_q, dest_q, placement_mode, dry_run
 
 
-def _required_hardware(ctx: IntentContext) -> list[str]:
-    for bucket in (ctx.context.tool_definitions, ctx.context.unavailable_tools):
-        for item in bucket:
-            if item.get("canonical_id") == canonical_id:
-                req = item.get("required_hardware")
-                if isinstance(req, list) and req:
-                    return [str(x) for x in req]
-    return ["arm", "gripper", "depth_camera", "camera_calibrated"]
-
-
-def _is_wrist_mount(ctx: IntentContext) -> bool:
-    req = _required_hardware(ctx)
-    return "wrist_camera" in req or "eye_in_hand_calibrated" in req
+def _is_wrist_only_rgbd(ctx: IntentContext) -> bool:
+    rs = ctx.context.robot_state or {}
+    topo = rs.get("camera_topology") or {}
+    cams = topo.get("cameras") or []
+    if isinstance(cams, list) and cams:
+        has_cal_global_depth = any(
+            c.get("mount") == "global"
+            and c.get("has_depth")
+            and c.get("calibration_valid")
+            and c.get("status") in ("online", "degraded")
+            for c in cams
+            if isinstance(c, dict)
+        )
+        if has_cal_global_depth:
+            return False
+        has_wrist_depth = any(
+            c.get("mount") == "wrist" and c.get("has_depth")
+            for c in cams
+            if isinstance(c, dict)
+        )
+        return has_wrist_depth
+    calib = rs.get("calibration") or {}
+    return str(calib.get("hand_eye_mode") or "") == "eye_in_hand"
 
 
 def match(ctx: IntentContext) -> ModelResponse | None:
@@ -73,18 +84,31 @@ def match(ctx: IntentContext) -> ModelResponse | None:
         return None
     obj_q, dest_q, placement_mode, dry_run = parsed
 
-    req_hw = _required_hardware(ctx)
-    miss_msg = ctx.hw_missing_reply(req_hw, "RGB-D 3D 抓取与放置")
+    rgbd_req = ["arm", "gripper", "depth_camera", "depth_camera_calibrated"]
+    needed = {"plan_execute", "vision_localize_rgbd", "grasp_object", "place_object"}
+    miss_msg = ctx.hw_missing_reply(rgbd_req, "RGB-D 3D 抓取与放置")
     if miss_msg:
-        return ModelResponse(parts=[TextPart(content=miss_msg)])
+        # In pure-RGB setups (no depth camera installed) without explicit RGB-D wording,
+        # let non-RGB-D / LLM workflows handle the request rather than claiming RGB-D is mandatory.
+        rs = ctx.context.robot_state or {}
+        hw = rs.get("hardware_profile") or {}
+        installed = set(hw.get("installed_capabilities") or [])
+        topo_caps = ((rs.get("camera_topology") or {}).get("task_capabilities") or {})
+        rgb_tri_ready = (topo_caps.get("rgb_3d_triangulation") or {}).get("status") == "available"
+        explicit_rgbd = bool(_EXPLICIT_RGBD_RE.search(ctx.user_text)) or placement_mode in (
+            "insert_vertical",
+            "stand_upright",
+        )
+        if explicit_rgbd or ("depth_camera" in installed and not rgb_tri_ready):
+            return ModelResponse(parts=[TextPart(content=miss_msg)])
+        return None
 
-    needed = {"plan_execute", "vision_localize_3d", "grasp_rgbd", "place_rgbd"}
     if not needed.issubset(ctx.available_names):
         return None
 
     steps: list[dict[str, Any]] = []
     loc_deps: list[str] = []
-    if _is_wrist_mount(ctx) and "arm_control" in ctx.available_names and not dry_run:
+    if _is_wrist_only_rgbd(ctx) and "arm_control" in ctx.available_names and not dry_run:
         steps.append(
             {
                 "step_id": "s1_look_desk",
@@ -100,7 +124,7 @@ def match(ctx: IntentContext) -> ModelResponse | None:
             {
                 "step_id": "s2_localize_object",
                 "title": f"RGB-D 3D 定位「{obj_q}」",
-                "skill_id": "vision_localize_3d",
+                "skill_id": "vision_localize_rgbd",
                 "params": {"target_query": obj_q, "surface_mode": "grasp"},
                 "depends_on": list(loc_deps),
                 "save_as": "target_obj",
@@ -108,7 +132,7 @@ def match(ctx: IntentContext) -> ModelResponse | None:
             {
                 "step_id": "s3_localize_destination",
                 "title": f"RGB-D 3D 定位「{dest_q}」",
-                "skill_id": "vision_localize_3d",
+                "skill_id": "vision_localize_rgbd",
                 "params": {"target_query": dest_q, "surface_mode": "place_top"},
                 "depends_on": list(loc_deps),
                 "save_as": "target_box",
@@ -116,10 +140,11 @@ def match(ctx: IntentContext) -> ModelResponse | None:
             {
                 "step_id": "s4_grasp_object",
                 "title": f"RGB-D 夹取「{obj_q}」",
-                "skill_id": "manipulation.grasp_rgbd",
+                "skill_id": "manipulation.grasp_object",
                 "params": {
                     "target_query": obj_q,
                     "target_pose_base": {"$ref": "target_obj.grasp_pose_base"},
+                    "mode": "rgbd",
                     "dry_run": dry_run,
                 },
                 "depends_on": ["s2_localize_object", "s3_localize_destination"],
@@ -129,10 +154,11 @@ def match(ctx: IntentContext) -> ModelResponse | None:
             {
                 "step_id": "s5_place_object",
                 "title": f"RGB-D 放置到「{dest_q}」",
-                "skill_id": "manipulation.place_rgbd",
+                "skill_id": "manipulation.place_object",
                 "params": {
                     "target_query": dest_q,
                     "target_pose_base": {"$ref": "target_box.place_top_pose_base"},
+                    "mode": "rgbd",
                     "placement_mode": placement_mode,
                     "object_height_m": {"$ref": "target_obj.height_m"},
                     "object_length_m": {"$ref": "target_obj.length_m"},

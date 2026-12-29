@@ -530,9 +530,9 @@ class SkillManager:
                 candidates.add(ref)
         lower_tags = {t.lower() for t in item.tags}
         if norm in ("rgbd", "depth"):
-            return "rgbd" in lower_tags or "manipulation.grasp_rgbd" in candidates
-        if norm in ("wrist_rgb", "mono_rgb"):
-            return "wrist_rgb" in lower_tags or "manipulation.grasp_wrist_rgb" in candidates
+            return "rgbd" in lower_tags or "manipulation.grasp_object" in candidates
+        if norm in ("rgb", "wrist_rgb", "mono_rgb"):
+            return "rgb" in lower_tags or "manipulation.grasp_object" in candidates
         return norm in candidates
 
     def _preferred_names_by_group(self, items: list[SkillCatalogItem]) -> set[str]:

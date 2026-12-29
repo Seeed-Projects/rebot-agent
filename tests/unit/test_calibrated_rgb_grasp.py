@@ -542,7 +542,7 @@ async def test_calibrated_rgb_grasp_end_to_end_dual_rgb_runtime(tmp_path: Path):
         rt.cameras.register_source("desk_rgbd_camera", global_src)
 
         # 1. Uncalibrated -> rejected cleanly with CALIBRATION_INVALID
-        res_uncal = await rt.call_tool("grasp_wrist_rgb", {"target_query": "绿色木块", "wait": True})
+        res_uncal = await rt.call_tool("grasp_object", {"target_query": "绿色木块", "wait": True})
         assert not res_uncal.ok
         assert res_uncal.error_code == "CALIBRATION_INVALID"
 
@@ -570,7 +570,7 @@ async def test_calibrated_rgb_grasp_end_to_end_dual_rgb_runtime(tmp_path: Path):
         # 2. Dry-run executes ZERO physical motion and returns global estimate
         pose_before_dry = rt.robot.read_arm_state().ee_pose
         res_dry = await rt.call_tool(
-            "grasp_wrist_rgb", {"target_query": "绿色木块", "dry_run": True, "wait": True}
+            "grasp_object", {"target_query": "绿色木块", "dry_run": True, "wait": True}
         )
         assert res_dry.ok, res_dry.message
         assert res_dry.data["backend_used"] == "calibrated_rgb"
@@ -608,7 +608,7 @@ async def test_calibrated_rgb_grasp_end_to_end_dual_rgb_runtime(tmp_path: Path):
         rt.robot.read_gripper_feedback = _sim_read_grip  # type: ignore[method-assign]
 
         res_grasp = await rt.call_tool(
-            "grasp_wrist_rgb",
+            "grasp_object",
             {"target_query": "绿色木块", "post_action": "hold", "wait": True},
         )
         assert res_grasp.ok, res_grasp.message
@@ -631,7 +631,7 @@ async def test_calibrated_rgb_grasp_end_to_end_dual_rgb_runtime(tmp_path: Path):
         rt.robot.set_gripper(1.0)
         rt.world.update_gripper_feedback(rt.robot.read_gripper_feedback())
         res_empty = await rt.call_tool(
-            "grasp_wrist_rgb", {"target_query": "绿色木块", "post_action": "hold", "wait": True}
+            "grasp_object", {"target_query": "绿色木块", "post_action": "hold", "wait": True}
         )
         assert not res_empty.ok
         assert res_empty.error_code == "GRASP_EMPTY"
@@ -643,7 +643,7 @@ async def test_calibrated_rgb_grasp_end_to_end_dual_rgb_runtime(tmp_path: Path):
         rt.world.update_gripper_feedback(rt.robot.read_gripper_feedback())
         rt.safety.trigger_estop(source="test", reason="test estop")
         res_estop = await rt.call_tool(
-            "grasp_wrist_rgb", {"target_query": "绿色木块", "wait": True}
+            "grasp_object", {"target_query": "绿色木块", "wait": True}
         )
         assert not res_estop.ok
     finally:
@@ -936,7 +936,7 @@ async def test_calibrated_rgb_fail_closed_on_uncertain_depth_and_elevated_bbox_o
 
         # 1. Grasp elevated object with ONLY bbox_norm (no target_query)
         res_elev = await rt.call_tool(
-            "grasp_wrist_rgb",
+            "grasp_object",
             {"bbox_norm": obs0.bbox_norm, "post_action": "hold", "wait": True},
         )
         assert res_elev.ok, res_elev.message
@@ -967,7 +967,7 @@ async def test_calibrated_rgb_fail_closed_on_uncertain_depth_and_elevated_bbox_o
 
         wrist_src.read_rgb = _corrupt_after_view1  # type: ignore[method-assign]
         res_uncertain = await rt.call_tool(
-            "grasp_wrist_rgb",
+            "grasp_object",
             {"bbox_norm": obs0.bbox_norm, "post_action": "hold", "wait": True},
         )
         assert not res_uncertain.ok

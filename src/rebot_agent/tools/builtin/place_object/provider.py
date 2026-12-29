@@ -2,7 +2,7 @@ from rebot_agent.manipulation import Rgbd3DPlaceBackend
 from rebot_agent.robot_runtime.capabilities.context import CapabilityContext
 from rebot_agent.robot_runtime.capabilities.provider import Provider
 
-from .tool import PlaceRgbdSkill
+from .tool import PlaceObjectSkill
 
 
 def register(ctx: CapabilityContext) -> None:
@@ -17,20 +17,20 @@ def register(ctx: CapabilityContext) -> None:
         overwrite=True,
     )
     rt.skills.register(
-        PlaceRgbdSkill(
+        PlaceObjectSkill(
             rt.calibration,
-            rgbd_cfg,
+            rt.config.grasp,
             rt.grasp_backends,
             camera_source_resolver=lambda: rt.depth_cameras.get_source(rgbd_cfg.camera_peripheral_id),
             detector=rt.object_detector,
+            landmarks=rt.landmarks,
             cameras=rt.cameras,
         )
     )
 
 
 provider = Provider(
-    "manipulation.place_rgbd",
-    "place_rgbd",
+    "manipulation.place_object",
+    "place_object",
     register,
-    enabled=lambda ctx: ctx.runtime.config.grasp.is_rgbd_enabled(),
 )

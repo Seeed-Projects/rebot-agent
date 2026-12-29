@@ -1,4 +1,4 @@
-"""Read-only RGB-D 3D object localization MCP Tool (`vision_localize_3d`).
+"""Read-only RGB-D 3D object localization MCP Tool (`vision_localize_rgbd`).
 
 Computes metric 3D `base_link` coordinates, top-surface height, dimensions, and parallel-jaw
 orientation for a specified object (e.g. a wooden block or placement box) from an aligned
@@ -38,10 +38,10 @@ if TYPE_CHECKING:
     from rebot_agent.robot_runtime.runtime import RobotRuntime
 
 
-class VisionLocalize3DInput(BaseModel):
+class VisionLocalizeRgbdInput(BaseModel):
     target_query: str | None = Field(
         default=None,
-        description="要 3D 定位的目标自然语言描述（如 '红色木块'、'蓝色积木'、'白色盒子'）。",
+        description="要 RGB-D 3D 定位的目标自然语言描述（如 '红色木块'、'蓝色积木'、'白色盒子'）。",
     )
     bbox_norm: list[float] | None = Field(
         default=None,
@@ -93,16 +93,16 @@ class VisionLocalize3DInput(BaseModel):
 
 
 def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
-    """Register `vision_localize_3d` read-only perception tool into `ToolRegistry`."""
+    """Register `vision_localize_rgbd` read-only perception tool into `ToolRegistry`."""
 
-    async def _vision_localize_3d(args: dict[str, Any], _caller: Any) -> ToolCallResult:
-        params = VisionLocalize3DInput.model_validate(args)
+    async def _vision_localize_rgbd(args: dict[str, Any], _caller: Any) -> ToolCallResult:
+        params = VisionLocalizeRgbdInput.model_validate(args)
         if not any(((params.target_query or "").strip(), params.bbox_norm, params.point_norm, params.fg_points_norm)):
             return ToolCallResult(
                 ok=False,
                 status="rejected",
                 error_code="INVALID_PARAMS",
-                message="vision_localize_3d 需要提供 target_query、bbox_norm、point_norm 或 fg_points_norm。",
+                message="vision_localize_rgbd 需要提供 target_query、bbox_norm、point_norm 或 fg_points_norm。",
             )
 
         requested_cam = (params.camera_id or "").strip() or "auto"
@@ -112,16 +112,15 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
         if cameras_hub is not None:
             resolved_src = cameras_hub.resolve_camera(
                 requested_cam,
-                purpose="localize_3d",
+                purpose="localize_rgbd",
                 require_depth=True,
                 require_calibrated=True,
                 world=rt.world,
             )
             if resolved_src is None:
-                # Check if an uncalibrated depth camera exists so we return exact CALIBRATION_INVALID
                 resolved_src = cameras_hub.resolve_camera(
                     requested_cam,
-                    purpose="localize_3d",
+                    purpose="localize_rgbd",
                     require_depth=True,
                     require_calibrated=False,
                 )
@@ -244,7 +243,7 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
                         ToolMediaAttachment(
                             mime_type="image/jpeg",
                             data_base64=base64.b64encode(jpeg_bytes).decode("ascii"),
-                            label="vision_localize_3d_preview",
+                            label="vision_localize_rgbd_preview",
                         )
                     )
 
@@ -279,18 +278,18 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
     registry.register_native(
         ToolSpec(
             guidance=(
-                '- `vision_localize_3d(target_query=..., bbox_norm=..., point_norm=...)`：'
+                '- `vision_localize_rgbd(target_query=..., bbox_norm=..., point_norm=...)`：'
                 "基于对齐 RGB-D 深度相机与 6-DoF 手眼标定计算目标的精确 `base_link` 3D 抓取位姿（`grasp_pose_base`）、"
                 "顶面放置位姿（`place_top_pose_base`）、高度（`height_m`）与尺寸，适用于腕部 D405 与全局固定深度相机"
             ),
             workflow_allowed=True,
-            name="vision_localize_3d",
-            canonical_id="runtime.vision_localize_3d",
-            title="RGB-D 3D 目标空间定位",
+            name="vision_localize_rgbd",
+            canonical_id="runtime.vision_localize_rgbd",
+            title="RGB-D 深度点云 3D 定位",
             description=(
                 "使用已标定的 RGB-D 深度相机（支持腕部 eye_in_hand 与全局固定 eye_to_hand）结合目标文本描述或画面归一化框/点，"
-                "反投影深度点云并输出 base_link 坐标系下的精确 3D 抓取位姿 grasp_pose_base、盒子顶面放置位姿 place_top_pose_base、"
-                "高度与尺寸。腕部相机执行抓放任务时建议空爪先同时定位木块与盒子，再将输出通过 $ref 传入 grasp_rgbd 与 place_rgbd。"
+                "反投影深度点云并输出 base_link 坐标系下的精确 3D 抓取位姿 grasp_pose_base、顶面放置位姿 place_top_pose_base、"
+                "高度与尺寸。腕部深度相机执行抓放任务时建议空爪先同时定位待抓物体与放置目标，再通过 $ref 传入 grasp_object 与 place_object。"
             ),
             category="vision",
             execution_mode=ToolExecutionMode.REQUEST_RESPONSE,
@@ -301,6 +300,6 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
             timeout_sec=15.0,
             tags=["vision", "rgbd", "depth", "localize", "3d"],
         ),
-        _vision_localize_3d,
-        input_model=VisionLocalize3DInput,
+        _vision_localize_rgbd,
+        input_model=VisionLocalizeRgbdInput,
     )

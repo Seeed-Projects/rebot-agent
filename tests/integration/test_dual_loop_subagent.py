@@ -855,8 +855,8 @@ async def test_tracking_control_adjust_subagent_timeout_does_not_soft_stop_activ
 def test_match_tool_call_entry_handles_out_of_order_parallel_and_fallbacks() -> None:
     """Regression for sub_02bac4cddb: out-of-order parallel tool_result matching."""
     entries: list[dict[str, Any]] = [
-        {"id": "call_00", "name": "vision_localize_3d", "result": None},
-        {"id": "call_01", "name": "vision_localize_3d", "result": None},
+        {"id": "call_00", "name": "vision_localize_rgbd", "result": None},
+        {"id": "call_01", "name": "vision_localize_rgbd", "result": None},
         {"id": "call_02", "name": "camera_capture", "result": None},
     ]
     kw = {
@@ -866,7 +866,7 @@ def test_match_tool_call_entry_handles_out_of_order_parallel_and_fallbacks() -> 
     }
 
     # call_00 finishes BEFORE call_01 & call_02 (exact sub_02bac4cddb failure mode)
-    m0 = match_tool_call_entry(entries, tool_call_id="call_00", tool_name="vision_localize_3d", **kw)
+    m0 = match_tool_call_entry(entries, tool_call_id="call_00", tool_name="vision_localize_rgbd", **kw)
     assert m0 is entries[0]
     m0["result"] = {"target": "green"}
 
@@ -879,13 +879,13 @@ def test_match_tool_call_entry_handles_out_of_order_parallel_and_fallbacks() -> 
     assert m2 is entries[2]
     m2["result"] = {"camera": "wrist"}
 
-    m1 = match_tool_call_entry(entries, tool_call_id="call_01", tool_name="vision_localize_3d", **kw)
+    m1 = match_tool_call_entry(entries, tool_call_id="call_01", tool_name="vision_localize_rgbd", **kw)
     assert m1 is entries[1]
     m1["result"] = {"target": "yellow"}
 
     # Reused hardcoded tool_call_id on a later turn picks the new pending entry, not the old one
-    entries.append({"id": "call_00", "name": "vision_localize_3d", "result": None})
-    m0_next = match_tool_call_entry(entries, tool_call_id="call_00", tool_name="vision_localize_3d", **kw)
+    entries.append({"id": "call_00", "name": "vision_localize_rgbd", "result": None})
+    m0_next = match_tool_call_entry(entries, tool_call_id="call_00", tool_name="vision_localize_rgbd", **kw)
     assert m0_next is entries[3]
     m0_next["result"] = {"target": "green_recheck"}
 
@@ -925,13 +925,13 @@ async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gate
             mcp_token: str,
             **kwargs: Any,
         ) -> AsyncIterator[AgentStreamEvent]:
-            # Emit two parallel calls: call_00 (vision_localize_3d green) & call_01 (skill_manage load)
+            # Emit two parallel calls: call_00 (vision_localize_rgbd green) & call_01 (skill_manage load)
             yield AgentStreamEvent(
                 event_type="tool_call",
                 harness_id=self.harness_id,
                 session_id=session_id,
                 tool_call_id="call_00_green",
-                tool_name="vision_localize_3d",
+                tool_name="vision_localize_rgbd",
                 tool_args={"target_query": "绿色木块", "camera_id": "wrist"},
             )
             yield AgentStreamEvent(
@@ -940,7 +940,7 @@ async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gate
                 session_id=session_id,
                 tool_call_id="call_01_skill",
                 tool_name="skill_manage",
-                tool_args={"action": "load", "skill_name": "pick-and-place-rgbd"},
+                tool_args={"action": "load", "skill_name": "pick-and-place"},
             )
             # call_00 finishes FIRST (this previously overwrote call_01 and orphaned call_00!)
             yield AgentStreamEvent(
@@ -948,7 +948,7 @@ async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gate
                 harness_id=self.harness_id,
                 session_id=session_id,
                 tool_call_id="call_00_green",
-                tool_name="vision_localize_3d",
+                tool_name="vision_localize_rgbd",
                 tool_result={
                     "ok": True,
                     "status": "success",
@@ -966,8 +966,8 @@ async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gate
                 tool_result={
                     "ok": True,
                     "status": "success",
-                    "message": "Loaded skill 'pick-and-place-rgbd'.",
-                    "data": {"name": "pick-and-place-rgbd"},
+                    "message": "Loaded skill 'pick-and-place'.",
+                    "data": {"name": "pick-and-place"},
                 },
             )
             yield AgentStreamEvent(
@@ -1012,8 +1012,8 @@ async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gate
         assert st1.tool_call_id == "call_01_skill"
         assert st1.status == "success"
         assert st1.finished_at is not None and st1.duration_ms is not None
-        assert st1.result is not None and st1.result["data"]["name"] == "pick-and-place-rgbd"
-        assert "pick-and-place-rgbd" in rt.agent_gateway._loaded_skills_by_session["sess_sub_par"]
+        assert st1.result is not None and st1.result["data"]["name"] == "pick-and-place"
+        assert "pick-and-place" in rt.agent_gateway._loaded_skills_by_session["sess_sub_par"]
 
         # 2. Verify AgentGateway (single-loop mode) also preserves both parallel results accurately
         rt.agent_gateway._config.dual_loop_enabled = False
@@ -1026,7 +1026,7 @@ async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gate
         assert turn.tool_calls[0]["tool_call_id"] == "call_00_green"
         assert turn.tool_calls[0]["result"]["data"]["label"] == "绿色木块"
         assert turn.tool_calls[1]["tool_call_id"] == "call_01_skill"
-        assert turn.tool_calls[1]["result"]["data"]["name"] == "pick-and-place-rgbd"
-        assert "pick-and-place-rgbd" in rt.agent_gateway._loaded_skills_by_session["sess_gw_par"]
+        assert turn.tool_calls[1]["result"]["data"]["name"] == "pick-and-place"
+        assert "pick-and-place" in rt.agent_gateway._loaded_skills_by_session["sess_gw_par"]
     finally:
         await rt.stop()

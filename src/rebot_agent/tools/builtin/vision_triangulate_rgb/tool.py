@@ -543,7 +543,7 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
                 '- `vision_triangulate_rgb(...)`：已标定 RGB 多视角 3D 三角测高（无需深度相机，参与测高的相机均须完成手眼标定），'
                 '支持两种模式：① 双 RGB（全局+腕部均标定）传 `global_point_norm` + `wrist_point_norm` (+ `global_image_path`)；'
                 '② 单腕部 RGB（腕部标定）在不同机械臂位姿（平移/环绕 8–15cm）拍 2 张以上 `camera_capture(camera="wrist")` 后传 `views=[{image_path, point_norm}, ...]`。'
-                '输出真实 3D 顶面坐标 `place_top_pose_base`（`z_assumed=false`），可直接传给 `place_at_target` 完成未知高度顶面叠放'
+                '输出真实 3D 顶面坐标 `place_top_pose_base`（`z_assumed=false`），可直接传给 `place_object` 完成未知高度顶面叠放'
             ),
             workflow_allowed=True,
             name="vision_triangulate_rgb",
@@ -551,7 +551,7 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
             title="已标定 RGB 多视角 3D 三角测高定位",
             description=(
                 "使用已完成手眼标定的 RGB 相机进行双视角/多视角射线三角测量，无需深度相机即可求解目标在 base_link 下的真实 3D 坐标与高度（z_assumed=false），"
-                "输出可直接传给 place_at_target 的 place_top_pose_base，并执行基线、交角与射线间隙自检。"
+                "输出可直接传给 place_object 的 place_top_pose_base，并执行基线、交角与射线间隙自检。"
                 "同时兼容：1) 全局 RGB + 腕部 RGB 双标定（传 global_point_norm + wrist_point_norm）；"
                 "2) 仅腕部 RGB 已标定（在 2 个以上不同机械臂位姿拍照后传 views 列表主动三角测高）。"
             ),

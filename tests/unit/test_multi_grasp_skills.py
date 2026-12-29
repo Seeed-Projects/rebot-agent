@@ -1,13 +1,13 @@
-"""Tests for Phase 1 multi-grasp skills foundation and dual-camera coexistence.
+"""Tests for unified `grasp_object` multi-topology routing and dual-camera coexistence.
 
 Covers:
-1. Single wrist RGB camera gating (`grasp_rgbd` hidden from MCP, `grasp-wrist-rgb` preferred)
-2. Dual-camera coexistence without calibration -> graceful degradation to `grasp-wrist-rgb`
-3. Dual-camera coexistence with `eye_to_hand` calibration -> both available, `grasp-rgbd` preferred,
-   ContextBuilder renders `[默认首选]` and multi-grasp guidance, offline routing has zero ambiguity
+1. Single wrist RGB camera gating (`vision_localize_rgbd` hidden from MCP, `pick-and-place` available)
+2. Dual-camera coexistence without calibration -> graceful degradation to `calibrated_rgb`
+3. Dual-camera coexistence with `eye_to_hand` calibration -> auto-routes to RGB-D, explicit wrist routes to RGB,
+   ContextBuilder renders unified `pick-and-place`, offline routing has zero ambiguity
 4. Calibration mode mismatch protection (`eye_in_hand` calibration cannot authorize `eye_to_hand` RGB-D)
-5. Single-camera offline fault tolerance (desktop RGB-D drops offline -> wrist RGB takes over preferred)
-6. Phase 1 RGB-D fail-closed reservation + end-to-end safety/verification/cancellation with fake backend
+5. Single-camera offline fault tolerance (desktop RGB-D drops offline -> wrist RGB takes over automatically)
+6. Unregistered backend fail-closed + end-to-end safety/verification/cancellation with fake backend
 """
 
 from __future__ import annotations
@@ -28,8 +28,7 @@ from rebot_agent.planner.plan_schema import PlanStep, TaskPlan
 from rebot_agent.planner.validator import PlanValidator
 from rebot_agent.robot_runtime.runtime import RobotRuntime
 from rebot_agent.skills.sdk import SkillContext, SkillErrorCode
-from rebot_agent.tools.builtin.grasp_rgbd.tool import RgbdGraspInput, RgbdGraspSkill
-from rebot_agent.tools.builtin.grasp_wrist_rgb.tool import WristRgbGraspSkill
+from rebot_agent.tools.builtin.grasp_object.tool import GraspObjectInput, GraspObjectSkill
 from rebot_agent.world.models import Pose3D
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -141,8 +140,8 @@ class _FakeRgbdBackend:
         ("帮我抓起白色水杯", None, "白色水杯", False),
         ("用深度相机抓起白色水杯", "rgbd", "白色水杯", False),
         ("用桌面RGB-D试运行抓取蓝色积木", "rgbd", "蓝色积木", True),
-        ("用腕部摄像头试运行抓取白色水杯", "wrist_rgb", "白色水杯", True),
-        ("请用腕部单目把红色魔方抓起来", "wrist_rgb", "红色魔方", False),
+        ("用腕部摄像头试运行抓取白色水杯", "rgb", "白色水杯", True),
+        ("请用腕部单目把红色魔方抓起来", "rgb", "红色魔方", False),
         ("深度抓取绿色水瓶，只推理", "rgbd", "绿色水瓶", True),
     ],
 )
@@ -162,7 +161,7 @@ def test_unified_b601_dm_config_template_loads():
     assert "desk_rgbd_camera" in periphs and "fixed_camera" in periphs["desk_rgbd_camera"].capabilities
     assert cfg.grasp.is_wrist_rgb_enabled() is True
     assert cfg.grasp.is_rgbd_enabled() is False
-    assert cfg.grasp.strategy_priority == ["manipulation.grasp_rgbd", "manipulation.grasp_wrist_rgb"]
+    assert cfg.grasp.strategy_priority == ["rgbd", "rgb"]
 
 
 @pytest.mark.asyncio
@@ -185,15 +184,12 @@ async def test_single_wrist_rgb_hides_rgbd_from_mcp(tmp_path: Path, monkeypatch)
             enabled_only=True, mcp_only=True, visibility_policy="hide_not_installed"
         )
         names = {s.name for s in specs}
-        assert "grasp_wrist_rgb" in names
-        assert "grasp_rgbd" not in names
+        assert "grasp_object" in names
+        assert "place_object" in names
+        assert "vision_localize_rgbd" not in names
 
-        wrist_skill = rt.skill_manager.load_skill("grasp-wrist-rgb")
-        rgbd_skill = rt.skill_manager.load_skill("grasp-rgbd")
-        assert wrist_skill is not None and wrist_skill.available and wrist_skill.preferred
-        assert rgbd_skill is not None and not rgbd_skill.available and not rgbd_skill.preferred
-        assert "depth_camera" in rgbd_skill.missing_hardware
-        assert "fixed_camera" in rgbd_skill.missing_hardware
+        pnp_skill = rt.skill_manager.load_skill("pick-and-place")
+        assert pnp_skill is not None and pnp_skill.available and pnp_skill.preferred
     finally:
         await rt.stop()
 
@@ -209,8 +205,8 @@ async def test_dual_camera_degrades_to_wrist_then_switches_to_rgbd_and_routes(
     try:
         wrist_backend = _FakeWristBackend()
         rgbd_backend = _FakeRgbdBackend()
-        rt.grasp_backends.register(wrist_backend)
-        rt.grasp_backends.register(rgbd_backend)
+        rt.grasp_backends.register(wrist_backend, overwrite=True)
+        rt.grasp_backends.register(rgbd_backend, overwrite=True)
 
         async def fake_detect(frame, *, query):
             match = SimpleNamespace(label="cup", bbox_norm=(0.2, 0.3, 0.4, 0.5))
@@ -222,98 +218,75 @@ async def test_dual_camera_degrades_to_wrist_then_switches_to_rgbd_and_routes(
             lambda: (np.zeros((180, 320, 3), np.uint8), None, {"live": True}),
         )
         rt.skills.register(
-            WristRgbGraspSkill(
+            GraspObjectSkill(
                 rt.calibration,
                 cfg.grasp,
                 rt.grasp_backends,
                 detector=SimpleNamespace(detect_async=fake_detect),
-            ),
-            overwrite=True,
-        )
-        rt.skills.register(
-            RgbdGraspSkill(
-                rt.calibration,
-                cfg.grasp.rgbd,
-                rt.grasp_backends,
-                detector=SimpleNamespace(detect_async=fake_detect),
+                cameras=rt.cameras,
             ),
             overwrite=True,
         )
         rt.skill_manager.refresh(notify=False)
 
-        # Phase A: Dual cameras installed, but NOT calibrated -> graceful degradation to grasp-wrist-rgb!
+        # Phase A: Dual cameras installed, but NOT calibrated -> graceful degradation to calibrated_rgb!
         rt.world.set_calibration(valid=False, hand_eye_mode="eye_to_hand")
         rt.hardware_profile.refresh_world_snapshot()
-        wrist_s = rt.skill_manager.load_skill("grasp-wrist-rgb")
-        rgbd_s = rt.skill_manager.load_skill("grasp-rgbd")
-        assert wrist_s.available and wrist_s.preferred
-        assert not rgbd_s.available and not rgbd_s.preferred
-        assert "eye_to_hand_calibrated" in rgbd_s.missing_hardware
+        pnp_s = rt.skill_manager.load_skill("pick-and-place")
+        assert pnp_s is not None and pnp_s.available and pnp_s.preferred
 
         # Generic grasp request smoothly degrades to wrist RGB without ambiguity or error!
         t_fallback = await app.handle_user_input("试运行抓取白色水杯", wait_for_completion=True)
         assert len(wrist_backend.requests) == 1
         assert len(rgbd_backend.requests) == 0
-        assert "腕部单目" in t_fallback["reply"]
+        assert "RGB" in t_fallback["reply"]
 
         # Explicit RGB-D request while uncalibrated honestly reports missing calibration!
         t_explicit_uncal = await app.handle_user_input("用深度相机试运行抓取白色水杯", wait_for_completion=True)
         assert len(rgbd_backend.requests) == 0
         assert "标定" in t_explicit_uncal["reply"] or "不可用" in t_explicit_uncal["reply"]
 
-        # Phase B: Wrong hand-eye calibration mode (`eye_in_hand` vs desktop `eye_to_hand`) MUST stay blocked!
+        # Phase B: Wrong hand-eye calibration mode (`eye_in_hand` vs desktop `eye_to_hand`) MUST block explicit RGB-D!
         rt.world.set_calibration(valid=True, hand_eye_mode="eye_in_hand")
         rt.hardware_profile.refresh_world_snapshot()
-        rgbd_wrong_mode = rt.skill_manager.load_skill("grasp-rgbd")
-        assert not rgbd_wrong_mode.available
-        assert "eye_in_hand" in rgbd_wrong_mode.unavailable_reason
-        step_rgbd = PlanStep(
-            step_id="g1", skill_id="manipulation.grasp_rgbd", params={"target_query": "cup", "dry_run": True}
+        res_wrong = await rt.call_tool(
+            "grasp_object",
+            {"target_query": "cup", "mode": "rgbd", "dry_run": True},
+            wait=True,
         )
-        val_wrong = PlanValidator(cfg).validate(
-            TaskPlan(goal="rgbd grasp", steps=[step_rgbd]),
-            registry=rt.skills,
-            world=rt.world.snapshot(),
-            safety=rt.safety,
-        )
-        assert not val_wrong.valid
+        assert not res_wrong.ok
+        assert "标定" in res_wrong.message
 
-        # Phase C: Complete desktop `eye_to_hand` calibration -> BOTH available, `grasp-rgbd` becomes preferred!
+        # Phase C: Complete desktop `eye_to_hand` calibration -> `grasp_object` auto-routes to RGB-D!
         rt.world.set_calibration(valid=True, hand_eye_mode="eye_to_hand")
         rt.hardware_profile.refresh_world_snapshot()
-        wrist_s2 = rt.skill_manager.load_skill("grasp-wrist-rgb")
-        rgbd_s2 = rt.skill_manager.load_skill("grasp-rgbd")
-        assert wrist_s2.available and not wrist_s2.preferred
-        assert rgbd_s2.available and rgbd_s2.preferred
 
-        # ContextBuilder renders `[默认首选]` and multi-grasp routing guide!
+        # ContextBuilder renders unified `pick-and-place` skill in Skill Catalog!
         bundle = await app.context_builder.build(session_id="s_dual", user_text="抓起白色水杯")
         sys_txt = bundle.render_system_instructions()
-        assert "`grasp-rgbd` (knowledge) [默认首选]" in sys_txt
-        assert "多抓取能力选择原则" in sys_txt
+        assert "`pick-and-place` (knowledge)" in sys_txt
 
-        # Generic request routes cleanly to preferred `grasp_rgbd` with zero tie ambiguity!
+        # Generic request routes cleanly to RGB-D with zero tie ambiguity!
         t_rgbd = await app.handle_user_input("试运行抓取白色水杯", wait_for_completion=True)
         assert len(rgbd_backend.requests) == 1
         assert rgbd_backend.requests[0].target.label == "白色水杯"
         assert "RGB-D" in t_rgbd["reply"]
 
-        # Explicit wrist request routes cleanly to `grasp_wrist_rgb`!
+        # Explicit wrist request routes cleanly to calibrated RGB!
         t_wrist = await app.handle_user_input("用腕部摄像头试运行抓取蓝色积木", wait_for_completion=True)
         assert len(wrist_backend.requests) == 2
         assert wrist_backend.requests[1].target.label == "蓝色积木"
-        assert "腕部单目" in t_wrist["reply"]
+        assert "RGB" in t_wrist["reply"]
 
         # Phase D: Desktop RGB-D drops offline -> automatic failover back to wrist RGB!
         rt.robot.inject_sensor_offline("desk_rgbd_camera", True)
         rt.hardware_profile.refresh_world_snapshot()
-        assert not rt.skill_manager.load_skill("grasp-rgbd").available
-        assert rt.skill_manager.load_skill("grasp-wrist-rgb").preferred
+        assert "depth_camera" not in rt.hardware_profile.snapshot().available_capabilities
 
         t_failover = await app.handle_user_input("试运行抓取绿色水瓶", wait_for_completion=True)
         assert len(wrist_backend.requests) == 3
         assert len(rgbd_backend.requests) == 1
-        assert "腕部单目" in t_failover["reply"]
+        assert "RGB" in t_failover["reply"]
     finally:
         await app.stop()
 
@@ -326,12 +299,15 @@ async def test_rgbd_fail_closed_when_unregistered_and_enforces_safety_and_cancel
     try:
         rt.world.set_calibration(valid=True, hand_eye_mode="eye_to_hand")
         rt.hardware_profile.refresh_world_snapshot()
-        rt.skills.register(RgbdGraspSkill(rt.calibration, cfg.grasp.rgbd, rt.grasp_backends), overwrite=True)
+        rt.skills.register(
+            GraspObjectSkill(rt.calibration, cfg.grasp, rt.grasp_backends, cameras=rt.cameras),
+            overwrite=True,
+        )
 
         # 1. Explicit unregistered backend name -> must fail closed with zero motion!
         res_unreg = await rt.call_tool(
-            "grasp_rgbd",
-            {"target_query": "水杯", "dry_run": True, "backend": "unregistered_backend"},
+            "grasp_object",
+            {"target_query": "水杯", "mode": "rgbd", "dry_run": True, "backend": "unregistered_backend"},
             wait=True,
         )
         assert not res_unreg.ok and res_unreg.error_code == SkillErrorCode.PRECONDITION_FAILED.value
@@ -340,7 +316,7 @@ async def test_rgbd_fail_closed_when_unregistered_and_enforces_safety_and_cancel
         # 2. Fragile object confirmation via `grasp` tag in PlanValidator!
         step_fragile = PlanStep(
             step_id="rgbd_cup",
-            skill_id="manipulation.grasp_rgbd",
+            skill_id="manipulation.grasp_object",
             params={"object_id": "cup_1"},
         )
         val_fragile = PlanValidator(cfg).validate(
@@ -353,13 +329,13 @@ async def test_rgbd_fail_closed_when_unregistered_and_enforces_safety_and_cancel
 
         # 3. Empty grasp conflict detected by PostConditionVerifier even if backend reports held=True!
         backend = _FakeRgbdBackend(report_held=True, move_pose=True)
-        rt.grasp_backends.register(backend)
-        res_empty = await rt.call_tool("grasp_rgbd", {"target_query": "积木"}, wait=True)
+        rt.grasp_backends.register(backend, overwrite=True)
+        res_empty = await rt.call_tool("grasp_object", {"target_query": "积木", "mode": "rgbd"}, wait=True)
         assert not res_empty.ok and res_empty.verification_outcome == "empty_grasp_conflict"
 
         # 4. E-STOP blocks execution before any motion!
         rt.safety.trigger_estop("test", "test")
-        res_estop = await rt.call_tool("grasp_rgbd", {"target_query": "积木"}, wait=True)
+        res_estop = await rt.call_tool("grasp_object", {"target_query": "积木", "mode": "rgbd"}, wait=True)
         assert not res_estop.ok and res_estop.error_code == SkillErrorCode.SAFETY_BLOCKED.value
         rt.safety.reset_safety(operator="test", reason="resume for cancel test")
 
@@ -384,8 +360,8 @@ async def test_rgbd_fail_closed_when_unregistered_and_enforces_safety_and_cancel
             def close(self) -> None:
                 pass
 
-        rt.grasp_backends.register(_WaitingRgbdBackend())
-        skill = rt.skills.get("manipulation.grasp_rgbd")
+        rt.grasp_backends.register(_WaitingRgbdBackend(), overwrite=True)
+        skill = rt.skills.get("manipulation.grasp_object")
         ctx = SkillContext(
             world=rt.world,
             robot=rt.robot,
@@ -396,7 +372,7 @@ async def test_rgbd_fail_closed_when_unregistered_and_enforces_safety_and_cancel
             task_id="t_cancel",
             step_id="s_cancel",
         )
-        task = asyncio.create_task(skill.execute(ctx, RgbdGraspInput(target_query="水杯")))
+        task = asyncio.create_task(skill.execute(ctx, GraspObjectInput(target_query="水杯", mode="rgbd")))
         assert await asyncio.to_thread(entered.wait, 1.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

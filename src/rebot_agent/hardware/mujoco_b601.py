@@ -518,7 +518,7 @@ class MujocoB601Adapter(RobotAdapter):
         """Whether MuJoCo may expose simulator ground-truth object poses / held hints.
 
         Defaults to False so MuJoCo honestly matches a real monocular-wrist B601-DM and
-        forces perception/grasping through rendered camera frames (grasp_wrist_rgb / VLM).
+        forces perception/grasping through rendered camera frames (grasp_object / VLM).
         """
         return bool(self._transport().get("expose_ground_truth_objects", False))
 

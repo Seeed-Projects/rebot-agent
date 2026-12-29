@@ -85,7 +85,7 @@ _TOOL_BLOCK_BEGIN_ZH_MAP: list[tuple[re.Pattern[str], str]] = [
         re.compile(
             r"(?:准备|这一步|接下来|这里|现在).{0,5}(?:抓取工具|抓物工具|夹取工具|自动抓取|用抓取)(.{0,18})"
         ),
-        "grasp_wrist_rgb",
+        "grasp_object",
     ),
     (
         re.compile(r"(?:准备|这一步|接下来|这里|现在).{0,5}(?:视觉检测|检测工具|识别工具|找物品)(.{0,18})"),

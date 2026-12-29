@@ -97,7 +97,7 @@ CAMERA_TOPOLOGY_PRESETS: list[dict[str, Any]] = [
     {
         "preset_id": "wrist_rgb_plus_global_rgb",
         "label": "3. 腕部 RGB + 全局 RGB",
-        "description": "双普通 USB RGB：全局+腕部均标定后支持双视角 3D 三角测高与顶面叠放（vision_triangulate_rgb + grasp_wrist_rgb + place_at_target）、全景巡检与跟拍。",
+        "description": "双普通 USB RGB：全局+腕部均标定后支持双视角 3D 三角测高与顶面叠放（vision_triangulate_rgb + grasp_object + place_object）、全景巡检与跟拍。",
         "wrist": {"installed": True, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
         "global": {"installed": True, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
     },
@@ -1079,10 +1079,10 @@ class HardwareProfileManager:
             "inspect": (online_global or online_wrist).camera_id if (online_global or online_wrist) else None,
             "detect": (online_global or online_wrist).camera_id if (online_global or online_wrist) else None,
             "track": online_wrist.camera_id if online_wrist else None,
-            "grasp_wrist_rgb": online_wrist.camera_id if online_wrist else None,
-            "localize_3d": primary_depth.camera_id if primary_depth else None,
-            "grasp_rgbd": primary_depth.camera_id if primary_depth else None,
-            "grasp_rgbd_refine": refine_depth.camera_id if refine_depth else None,
+            "grasp_rgb": online_wrist.camera_id if online_wrist else None,
+            "localize_rgbd": primary_depth.camera_id if primary_depth else None,
+            "grasp_depth": primary_depth.camera_id if primary_depth else None,
+            "grasp_depth_refine": refine_depth.camera_id if refine_depth else None,
             "localize_plane": (cal_global_any or cal_wrist_any).camera_id if (cal_global_any or cal_wrist_any) else None,
             "triangulate_rgb": (
                 cal_global_any.camera_id
@@ -1166,15 +1166,15 @@ class HardwareProfileManager:
         else:
             if cal_global_any is not None and cal_wrist_any is not None and has_arm_grip:
                 p3d_reason = (
-                    "当前无 RGB-D 深度相机，不支持基于点云的 RGB-D 精密插孔（vision_localize_3d/place_rgbd 不可用）；"
-                    "但全局与腕部双 RGB 均已标定，可通过 rgb_3d_triangulation（vision_triangulate_rgb + grasp_wrist_rgb + place_at_target）"
+                    "当前无 RGB-D 深度相机，不支持基于点云的 RGB-D 精密插孔（vision_localize_rgbd 与 insert_vertical 不可用）；"
+                    "但全局与腕部双 RGB 均已标定，可通过 rgb_3d_triangulation（vision_triangulate_rgb + grasp_object + place_object）"
                     "双视角测量未知物体高度并完成 3D 顶面叠放。"
                 )
             elif cal_wrist_any is not None and has_arm_grip:
                 p3d_reason = (
-                    "当前无 RGB-D 深度相机，不支持基于点云的 RGB-D 精密插孔（vision_localize_3d/place_rgbd 不可用）；"
+                    "当前无 RGB-D 深度相机，不支持基于点云的 RGB-D 精密插孔（vision_localize_rgbd 与 insert_vertical 不可用）；"
                     "但腕部 RGB 已完成 eye_in_hand 标定，可通过 rgb_3d_triangulation（单腕部多视角拍照 + vision_triangulate_rgb）"
-                    "测量目标高度并配合 grasp_wrist_rgb + place_at_target 完成 3D 顶面叠放。"
+                    "测量目标高度并配合 grasp_object + place_object 完成 3D 顶面叠放。"
                 )
             else:
                 p3d_reason = "当前无已标定深度相机，且尚未完成腕部 RGB 手眼标定，不支持测量未知物体高度的 3D 顶面叠放或精密插孔。"
@@ -1190,7 +1190,7 @@ class HardwareProfileManager:
                 reason=(
                     f"全局相机（{cal_global_any.camera_id}/eye_to_hand）与腕部相机（{cal_wrist_any.camera_id}/eye_in_hand）"
                     "均已完成手眼标定，支持调用 vision_triangulate_rgb 双视角（或多视角）三角测量未知物体 3D 顶面高度，"
-                    "并配合 grasp_wrist_rgb 与 place_at_target 完成桌面物体 3D 顶面叠放（若有已标定深度相机仍优先用 pick_and_place_3d）。"
+                    "并配合 grasp_object 与 place_object 完成桌面物体 3D 顶面叠放（若有已标定深度相机仍优先用 pick_and_place_3d）。"
                 ),
                 preferred_camera_id=cal_global_any.camera_id,
                 refine_camera_id=cal_wrist_any.camera_id,
@@ -1201,7 +1201,7 @@ class HardwareProfileManager:
                 reason=(
                     f"腕部相机（{cal_wrist_any.camera_id}/eye_in_hand）已完成手眼标定，支持单腕部多视角主动三角测高："
                     "在 2 个以上不同机械臂位姿（平移/环绕 8–15cm）各调用 camera_capture(camera='wrist')，"
-                    "再传 views 给 vision_triangulate_rgb 求解 3D 顶面高度并配合 grasp_wrist_rgb + place_at_target 完成叠放。"
+                    "再传 views 给 vision_triangulate_rgb 求解 3D 顶面高度并配合 grasp_object + place_object 完成叠放。"
                 ),
                 preferred_camera_id=cal_wrist_any.camera_id,
             )
@@ -1224,7 +1224,7 @@ class HardwareProfileManager:
         if has_arm_grip:
             tasks["place_zone_or_landmark"] = TaskCapabilityStatus(
                 status="available",
-                reason="支持使用 place_at_target 将夹持物体放到预定义桌面分区、示教地标或桌面平面坐标。",
+                reason="支持使用 place_object 将夹持物体放到预定义桌面分区、示教地标或桌面平面坐标。",
             )
         else:
             tasks["place_zone_or_landmark"] = TaskCapabilityStatus(

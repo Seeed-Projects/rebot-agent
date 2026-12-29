@@ -1499,7 +1499,7 @@ class CalibratedRgbGraspBackend:
 
         # 1. Resolve calibrated wrist RGB camera (required for calibrated_rgb grasp)
         wrist_src = (
-            cameras.resolve_camera("wrist", purpose="grasp_wrist_rgb")
+            cameras.resolve_camera("wrist", purpose="grasp_rgb")
             if cameras is not None
             else None
         )

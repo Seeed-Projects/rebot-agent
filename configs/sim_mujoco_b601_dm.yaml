@@ -25,7 +25,7 @@ hardware:
     default_camera_source: "mujoco_wrist"
     # 诚实仿真感知开关（默认 false，严格对齐实机腕部单目 RGB 摄像头，杜绝“上帝视角”真值坐标旁路）：
     # - false: capture_camera_objects() 返回 [] 且不透传 held_object_hint，强制走真实视觉链路
-    #          （grasp_wrist_rgb / camera_capture / VLM）
+    #          （grasp_object / camera_capture / VLM）
     # - true:  仅用于调试或基准对照，允许 vision_inspect 直接读取 MuJoCo 刚体真值坐标 (source=mujoco_scene)
     expose_ground_truth_objects: false
     mujoco_xml_path: "assets/mujoco/b601_dm_desk.xml"
@@ -146,14 +146,14 @@ calibration:
   # 仿真模式允许读取 MuJoCo 相机精确解析外参（仍可随时通过 Web「相机标定」跑 ChArUco 覆盖）
   allow_nominal_extrinsics: true
 
-# 抓取策略默认配置（启动后可在 Web「设备硬件」一键切至 RGB-D 拓扑并自动热激活 grasp_rgbd / place_rgbd）
+# 抓取策略默认配置（启动后可在 Web「设备硬件」一键切至 RGB-D 拓扑，grasp_object / place_object 自动切换深度后端）
 grasp:
   enabled: true
   backend: "calibrated_rgb"
   preferred_strategy: "auto"
   strategy_priority:
-    - "manipulation.grasp_rgbd"
-    - "manipulation.grasp_wrist_rgb"
+    - "rgbd"
+    - "rgb"
   rgbd:
     enabled: false
     backend: "rgbd_3d"

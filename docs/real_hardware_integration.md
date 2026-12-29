@@ -51,8 +51,8 @@ uv run rebot-agent serve --config configs/hardware_b601_dm.yaml
 ```
 
 启动后打开 Web 控制台 **「设备硬件」** 页面，直接一键切换摄像头拓扑预设（自动热刷新 MCP 工具列表、抓取后端并持久化至 `data/hardware_profile_custom.yaml`）：
-- **纯 RGB 拓扑（单腕部 RGB / 全局 + 腕部双 RGB）**：完成对应 ChArUco 手眼标定后，自动启用 `calibrated_rgb` 多视角几何抓取（`grasp_wrist_rgb`）与多视角三角测高（`vision_triangulate_rgb`）+ `place_at_target` 完成 3D 顶面叠放；
-- **RGB-D 深度拓扑（腕部 RealSense D405 / 全局固定 D435i·D455·Orbbec / 腕部 D405 + 全局 RGB / 双 RGB-D）**：切换后自动热启用 `grasp.rgbd`（`vision_localize_3d` → `grasp_rgbd` → `place_rgbd`），自动适配 D405 0.06–0.60 m 深度范围与单管线无争用读取；
+- **纯 RGB 拓扑（单腕部 RGB / 全局 + 腕部双 RGB）**：完成对应 ChArUco 手眼标定后，`grasp_object` 自动启用 `calibrated_rgb` 多视角几何抓取，配合 `vision_triangulate_rgb` + `place_object` 完成 3D 顶面叠放；
+- **RGB-D 深度拓扑（腕部 RealSense D405 / 全局固定 D435i·D455·Orbbec / 腕部 D405 + 全局 RGB / 双 RGB-D）**：切换后自动热启用 `grasp.rgbd`（`vision_localize_rgbd` → `grasp_object` → `place_object`），自动适配 D405 0.06–0.60 m 深度范围与单管线无争用读取；
 - **手眼标定与安全红线**：所有 3D 定位与抓取拓扑均严格要求先在 Web **「相机标定」** 页完成对应 `eye_in_hand` / `eye_to_hand` ChArUco 标定（实机默认 `allow_nominal_extrinsics: false`，仅 MuJoCo 仿真 `configs/sim_mujoco_b601_dm.yaml` 默认开启 `allow_nominal_extrinsics: true`）；实机运动前必须按本文件第 4 节逐项完成安全核验，`layer1_safety_record.verified=false` 时禁止实机运动；首次联调优先传 `dry_run=true`。
 
 ### 路径 B：可选 ROS 2 桥接（需要 MoveIt 2 / RViz 时）

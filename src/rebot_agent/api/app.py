@@ -2243,7 +2243,7 @@ def create_app(
         jpeg_bytes = b""
         meta: dict[str, Any] = {}
         if camera_id:
-            src = rt.robot_runtime.cameras.resolve_camera(camera_id, purpose="localize_3d", require_depth=True)
+            src = rt.robot_runtime.cameras.resolve_camera(camera_id, purpose="localize_rgbd", require_depth=True)
             if src is not None:
                 jpeg_bytes, meta = await asyncio.to_thread(
                     src.render_depth_preview_jpeg,

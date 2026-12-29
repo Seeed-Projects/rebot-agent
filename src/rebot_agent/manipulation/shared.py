@@ -1,7 +1,7 @@
 """Shared grasp precondition, cancellation, telemetry refresh, and result-mapping helpers.
 
-Reused across multiple independent grasp tools (`grasp_wrist_rgb`, `grasp_rgbd`, and future
-grasp paradigms) without any cross-tool imports.
+Reused across manipulation tools (`grasp_object`, `place_object`, and future
+manipulation paradigms) without any cross-tool imports.
 """
 
 from __future__ import annotations

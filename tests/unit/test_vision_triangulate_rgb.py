@@ -295,9 +295,9 @@ async def test_vision_triangulate_rgb_tool_exposure_gating_and_place_handoff(tmp
         assert res.data["saved_path"] and Path(res.data["saved_path"]).is_file()
         assert len(res.media) == 1
 
-        # Verify seamless dry-run + calibration_version handoff to place_at_target
+        # Verify seamless dry-run + calibration_version handoff to place_object
         place_res = await rt.call_tool(
-            "place_at_target",
+            "place_object",
             {
                 "target_pose_base": res.data["place_top_pose_base"],
                 "object_height_m": 0.04,
@@ -317,7 +317,7 @@ async def test_vision_triangulate_rgb_tool_exposure_gating_and_place_handoff(tmp
         rt.robot.set_gripper(0.0, target_object_id="block_1")
         rt.observation.observe_gripper()
         place_real = await rt.call_tool(
-            "place_at_target",
+            "place_object",
             {
                 "target_pose_base": res.data["place_top_pose_base"],
                 "object_height_m": 0.04,

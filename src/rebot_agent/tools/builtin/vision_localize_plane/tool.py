@@ -8,7 +8,7 @@ Empowers:
 - Topology 1 (Wrist RGB-D + Global RGB): Global RGB macro rough-localization ->
   `recommended_wrist_inspect_pose` guides wrist D405 over distant/out-of-view targets!
 - Topology 3 (Wrist RGB + Global RGB): Global RGB calibrated table-plane coordinates ->
-  `place_at_target(target_pose_base=...)` to place grasped objects at visual empty spots.
+  `place_object(target_pose_base=...)` to place grasped objects at visual empty spots.
 
 Honesty invariant: ALWAYS returns `depth_source="plane_assumption"` and `z_assumed=True`.
 """

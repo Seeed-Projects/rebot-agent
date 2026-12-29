@@ -550,11 +550,11 @@ class RgbdGraspConfig(BaseModel):
 class GraspConfig(BaseModel):
     enabled: bool = False
     wrist_rgb_enabled: bool | None = None
-    preferred_strategy: str = "auto"  # "auto" | skill name | canonical_id | tool_name
+    preferred_strategy: str = "auto"  # "auto" | "rgbd" | "rgb" | skill name | canonical_id | tool_name
     strategy_priority: list[str] = Field(
         default_factory=lambda: [
-            "manipulation.grasp_rgbd",
-            "manipulation.grasp_wrist_rgb",
+            "rgbd",
+            "rgb",
         ]
     )
     rgbd: RgbdGraspConfig = Field(default_factory=RgbdGraspConfig)

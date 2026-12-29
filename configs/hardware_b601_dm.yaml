@@ -174,14 +174,14 @@ calibration:
     - [0.0000, -0.8387, -0.5446, 0.111]
     - [0.0000, 0.0000, 0.0000, 1.000]
 
-# 抓取策略默认配置（当在 Web「设备硬件」切换为 RGB-D 拓扑时，grasp.rgbd 会自动热启用并激活 grasp_rgbd / place_rgbd）
+# 抓取策略默认配置（当在 Web「设备硬件」切换为 RGB-D 拓扑时，grasp_object / place_object 自动热路由至 RGB-D 深度后端）
 grasp:
   enabled: true
   backend: "calibrated_rgb"
   preferred_strategy: "auto"
   strategy_priority:
-    - "manipulation.grasp_rgbd"
-    - "manipulation.grasp_wrist_rgb"
+    - "rgbd"
+    - "rgb"
   rgbd:
     enabled: false
     backend: "rgbd_3d"
