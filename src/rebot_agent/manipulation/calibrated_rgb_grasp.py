@@ -1,30 +1,36 @@
 """Calibrated Dual-RGB / Active Wrist-Stereo 3D Grasp Backend (`calibrated_rgb`).
 
-Provides a non-Student6D geometric grasping backend for calibrated RGB camera setups
-(calibrated `eye_in_hand` wrist RGB + optional calibrated `eye_to_hand` global RGB,
-with zero depth sensor required):
+Provides a general-purpose, non-Student6D geometric grasping backend for calibrated RGB
+camera setups (calibrated `eye_in_hand` wrist RGB + optional calibrated `eye_to_hand`
+global RGB, with zero depth sensor required):
 
-1. Coarse Acquisition:
-   - If the target is already visible in the calibrated wrist RGB camera (or explicit
-     wrist-frame `bbox_norm`/`point_norm` was provided), uses the wrist view directly
-     (re-centering to an optimal hover pose when near image edges).
-   - Otherwise, uses the calibrated global RGB camera (`eye_to_hand`) to locate the
-     target on the desk plane and flies the wrist directly into an optimal hover pose
-     computed from the exact calibrated `T_ee_cam` extrinsics (skipping blind `look_desk`).
-2. Active Metric 3D Height & Position Reconstruction (No Depth Camera):
-   - Performs a short, pure lateral wrist translation (~7 cm, same orientation) to form
-     a calibrated stereo pair with identical top-surface appearance and ~15-25 deg baseline.
-   - Runs 1D epipolar-constrained normalized cross-correlation (NCC) along the calibrated
-     ray to measure true metric `(x, y, z_surface)` in `base_link`, cross-checked against
-     FastSAM/color mask triangulation in View 2 (with Global+Wrist triangulation and
-     tabletop-plane fallbacks).
-3. Oriented Grasp Pose & Guarded Execution:
-   - Projects the segmented wrist mask contour onto `z = z_surface` and runs `cv2.minAreaRect`
-     to align parallel-jaw `yaw` with the object's shorter axis and estimate `width_along_jaw_m`.
-   - Executes `pre_open -> approach -> slow vertical descent -> torque-limited close -> lift`
-     strictly through `GuardedRgbdGraspIO -> SafetySupervisor.execute_guarded_motion()`
-     (Hard Invariant #2) with full calibration checks (Hard Invariant #4) and independent
-     post-action sensor verification (Hard Invariant #3).
+1. Segmentation-Driven Geometric Center Selection (`_mask_to_observation`):
+   - Extracts the largest connected component from FastSAM / detector / fallback masks.
+   - Uses 2D OBB (`cv2.minAreaRect`) + moments fusion for convex/compact/straight shapes
+     (blocks, boxes, bottles, cups, pens, screwdrivers, phones, mice) and falls back to
+     a distance-transform interior core (`cv2.distanceTransform`) for concave/curved/L-shaped
+     objects (scissors, pliers, handles) so the tracked & grasped point always lies solidly
+     on the object.
+2. Global + Wrist Macro-to-Micro Aiming & 3D Height Prior:
+   - Uses calibrated global RGB (`eye_to_hand`) when the arm is clear (e.g. at `home`) to
+     locate the target and fly straight to an optimal hover pose computed from exact
+     calibrated `T_ee_cam` extrinsics.
+   - Immediately triangulates Global + Wrist OBB/core rays when both are available to obtain
+     an early coarse 3D height prior (detecting objects stacked on elevated surfaces before
+     lateral stereo scanning).
+3. Smart-Direction, Adaptive-Baseline Masked Epipolar Stereo:
+   - Selects lateral View-2 direction by projecting the full height span of Ray 1 into every
+     candidate Pose 2 and picking the direction that moves the target INWARD toward the image
+     center (never pushing off-center or elevated objects out of frame!).
+   - Adapts baseline magnitude (`4-5 cm` for close/elevated/large objects vs `6.5-7 cm` for
+     normal tabletop items) and runs foreground+silhouette-halo masked 1D epipolar NCC
+     (rejecting multi-depth background clutter such as printed books/boxes beneath stacked
+     targets), with partial-border support and automatic opposite-direction retry.
+4. Fail-Closed 3D Safety & Guarded Execution:
+   - Refuses to blindly fall back to desk height (`z ~= 1.5 cm`) when stereo/triangulation
+     depth confidence is insufficient — preventing collisions with elevated stacks/boxes.
+   - Routes every motion strictly through `GuardedRgbdGraspIO -> SafetySupervisor` with full
+     calibration version checks and independent post-action gripper telemetry verification.
 """
 
 from __future__ import annotations
@@ -73,6 +79,8 @@ class MaskObservation:
     bbox_norm: list[float]
     area_px: int
     method: str
+    center_kind: str = "obb"
+    obb_rect: tuple[tuple[float, float], tuple[float, float], float] | None = None
 
 
 @dataclass
@@ -188,7 +196,7 @@ def compute_optimal_wrist_hover_pose(
     target_xy: tuple[float, float],
     *,
     z_est_m: float = 0.015,
-    hover_z_m: float = 0.17,
+    hover_z_m: float = 0.20,
     wrist_calib: CalibrationTransform,
     intrinsics_k: np.ndarray,
     width: int,
@@ -201,7 +209,7 @@ def compute_optimal_wrist_hover_pose(
     """
     px, py = float(target_xy[0]), float(target_xy[1])
     yaw = math.atan2(py, px) if math.hypot(px, py) > 0.05 else 0.0
-    hz = max(0.13, min(0.28, float(hover_z_m)))
+    hz = max(0.14, min(0.32, float(hover_z_m)))
     r_be = _rpy_to_rotmat(0.0, math.pi / 2.0, yaw)
     t_he = wrist_calib.hand_eye_matrix()
     p_off = r_be @ t_he[:3, 3]
@@ -218,7 +226,7 @@ def compute_optimal_wrist_hover_pose(
 
     if float(d_base[2]) < -0.20:
         t = (float(z_est_m) - (hz + float(p_off[2]))) / float(d_base[2])
-        if 0.06 <= t <= 0.80:
+        if 0.06 <= t <= 0.85:
             hx = px - float(p_off[0]) - t * float(d_base[0])
             hy = py - float(p_off[1]) - t * float(d_base[1])
         else:
@@ -254,19 +262,20 @@ def compute_lateral_stereo_candidates(
     *,
     primary_shift_m: float = 0.070,
     fallback_shift_m: float = 0.050,
+    shifts_m: tuple[float, ...] | None = None,
     bounds: Any | None = None,
 ) -> list[Pose3D]:
     """Generate pure-translation lateral stereo Pose 2 candidates perpendicular to wrist heading."""
     yaw = _ee_top_down_heading_yaw(hover_pose)
-    # `+Y_end` in base_link XY is perpendicular to `+Z_end` (matches wrist image horizontal axis!)
+    # `+Y_end` in base_link XY is perpendicular to `+Z_end` (aligned with wrist image horizontal axis)
     lat_x, lat_y = -math.sin(yaw), math.cos(yaw)
-    # Prefer moving toward desk centerline y=0 for highest IK reachability margin
     pref_sign = -1.0 if (hover_pose.y * lat_y > 0.0) else 1.0
+    mags = shifts_m if shifts_m is not None else (float(primary_shift_m), float(fallback_shift_m))
     candidates: list[Pose3D] = []
-    for mag in (float(primary_shift_m), float(fallback_shift_m)):
+    for mag in mags:
         for sign in (pref_sign, -pref_sign):
-            nx = hover_pose.x + sign * mag * lat_x
-            ny = hover_pose.y + sign * mag * lat_y
+            nx = hover_pose.x + sign * float(mag) * lat_x
+            ny = hover_pose.y + sign * float(mag) * lat_y
             if bounds is not None:
                 if not (
                     float(bounds.x_min) + 0.01 <= nx <= float(bounds.x_max) - 0.01
@@ -288,6 +297,144 @@ def compute_lateral_stereo_candidates(
     return candidates
 
 
+def rank_stereo_pose2_candidates(
+    hover_pose: Pose3D,
+    *,
+    o1: np.ndarray,
+    d1: np.ndarray,
+    obs1: MaskObservation,
+    wrist_calib: CalibrationTransform,
+    intrinsics_k: np.ndarray,
+    dist_coeffs: np.ndarray | None,
+    width: int,
+    height: int,
+    z_max_m: float,
+    z_prior_m: float | None = None,
+    bounds: Any | None = None,
+    reachability_fn: Callable[[Pose3D], bool] | None = None,
+) -> list[tuple[Pose3D, float, int]]:
+    """Rank lateral stereo Pose 2 candidates by exact projected FOV safety across all heights.
+
+    Always prefers the lateral direction that moves the target INWARD toward the image center
+    instead of pushing off-center or elevated objects out of the frame. Adapts baseline for
+    close/large/elevated targets and returns `(pose2, min_edge_margin_norm, direction_sign)`
+    sorted best-first.
+    """
+    bw = max(1, obs1.bbox_px[2] - obs1.bbox_px[0])
+    bh = max(1, obs1.bbox_px[3] - obs1.bbox_px[1])
+    max_dim_ratio = max(bw / float(max(width, 1)), bh / float(max(height, 1)))
+    is_close_or_large = (
+        max_dim_ratio >= 0.20
+        or (z_prior_m is not None and (float(o1[2]) - float(z_prior_m)) < 0.21)
+    )
+    shifts = (0.050, 0.040, 0.065) if is_close_or_large else (0.070, 0.055, 0.045)
+
+    # Sample heights along Ray 1 to verify the entire feasible epipolar curve stays well inside View 2
+    z_hi = max(0.04, min(float(z_max_m), float(o1[2]) - 0.07))
+    if z_prior_m is not None:
+        z_checks = sorted(
+            {
+                max(0.005, min(z_hi, float(z_prior_m) - 0.045)),
+                max(0.005, min(z_hi, float(z_prior_m))),
+                max(0.005, min(z_hi, float(z_prior_m) + 0.045)),
+            }
+        )
+    else:
+        z_checks = [z for z in (0.005, 0.045, 0.095, z_hi) if z <= z_hi + 1e-6]
+        if not z_checks:
+            z_checks = [0.015]
+
+    pts_ray: list[np.ndarray] = []
+    for zc in z_checks:
+        pt = intersect_ray_with_plane(o1, d1, zc)
+        if pt is not None:
+            pts_ray.append(pt)
+    if not pts_ray:
+        return []
+
+    yaw = _ee_top_down_heading_yaw(hover_pose)
+    lat_vec = np.array([-math.sin(yaw), math.cos(yaw)], dtype=np.float64)
+    raw_cands = compute_lateral_stereo_candidates(hover_pose, shifts_m=shifts, bounds=bounds)
+
+    scored: list[tuple[tuple[int, float, float], Pose3D, float, int]] = []
+    for cand in raw_cands:
+        cand = cand.model_copy(update={"calibration_version": wrist_calib.version})
+        if reachability_fn is not None and not reachability_fn(cand):
+            continue
+        arm_cand = ArmState(ee_pose=cand)
+        margins: list[float] = []
+        valid_all = True
+        for pt in pts_ray:
+            uv = project_base_point_to_camera_uv(
+                pt,
+                arm_state=arm_cand,
+                calibration=wrist_calib,
+                intrinsics_k=intrinsics_k,
+                width=width,
+                height=height,
+                dist_coeffs=dist_coeffs,
+                margin_norm=0.0,
+            )
+            if uv is None:
+                valid_all = False
+                margins.append(-1.0)
+            else:
+                margins.append(min(uv[0], 1.0 - uv[0], uv[1], 1.0 - uv[1]))
+        valid_count = sum(1 for m in margins if m >= 0.0)
+        if valid_count == 0:
+            continue
+        min_margin = min(margins) if margins else -1.0
+        pos_margins = [m for m in margins if m >= 0.0]
+        eff_margin = min_margin if valid_all else (min(pos_margins) if pos_margins else -1.0)
+
+        delta_xy = np.array([cand.x - hover_pose.x, cand.y - hover_pose.y], dtype=np.float64)
+        proj_lat = float(np.dot(delta_xy, lat_vec))
+        dir_sign = 1 if proj_lat >= 0.0 else -1
+        baseline_m = float(np.linalg.norm(delta_xy))
+
+        # Prefer: (1) all sampled heights in-bounds, (2) high edge margin >=14%,
+        # (3) mild baseline preference once comfortably framed >= 14% margin
+        safe_tier = 2 if (valid_all and min_margin >= 0.14) else (1 if (valid_all and min_margin >= 0.07) else 0)
+        framing_score = min(eff_margin, 0.24) + (0.25 * baseline_m if safe_tier == 2 else 0.0)
+        scored.append(((valid_count, safe_tier, framing_score, eff_margin), cand, eff_margin, dir_sign))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [(cand, margin, dsign) for _, cand, margin, dsign in scored]
+
+
+def _masked_ncc_overlap(
+    tmpl: np.ndarray,
+    tmpl_mask_bool: np.ndarray,
+    img2: np.ndarray,
+    x0: int,
+    y0: int,
+    min_mask_ratio: float = 0.55,
+) -> float:
+    """Compute exact masked normalized cross-correlation for near-border candidate placements."""
+    th, tw = tmpl.shape[:2]
+    h2, w2 = img2.shape[:2]
+    ox1, oy1 = max(0, x0), max(0, y0)
+    ox2, oy2 = min(w2, x0 + tw), min(h2, y0 + th)
+    if ox2 <= ox1 or oy2 <= oy1:
+        return -1.0
+    tx1, ty1 = ox1 - x0, oy1 - y0
+    tx2, ty2 = tx1 + (ox2 - ox1), ty1 + (oy2 - oy1)
+    sub_m = tmpl_mask_bool[ty1:ty2, tx1:tx2]
+    total_m = int(np.count_nonzero(tmpl_mask_bool))
+    valid_m = int(np.count_nonzero(sub_m))
+    if total_m < 16 or valid_m < max(16, int(min_mask_ratio * total_m)):
+        return -1.0
+    p1 = tmpl[ty1:ty2, tx1:tx2][sub_m].astype(np.float32)
+    p2 = img2[oy1:oy2, ox1:ox2][sub_m].astype(np.float32)
+    p1 = p1 - p1.mean(axis=0, keepdims=True)
+    p2 = p2 - p2.mean(axis=0, keepdims=True)
+    denom = float(np.linalg.norm(p1) * np.linalg.norm(p2))
+    if denom <= 1e-6 or not math.isfinite(denom):
+        return -1.0
+    val = float(np.sum(p1 * p2) / denom)
+    return val if math.isfinite(val) else -1.0
+
+
 def match_epipolar_template_stereo(
     img1_bgr: np.ndarray,
     mask1: np.ndarray,
@@ -300,13 +447,18 @@ def match_epipolar_template_stereo(
     intrinsics_k: np.ndarray,
     dist_coeffs: np.ndarray | None = None,
     z_min_m: float = -0.005,
-    z_max_m: float = 0.16,
+    z_max_m: float = 0.20,
     step_m: float = 0.001,
     perp_tol_px: int = 6,
     min_score: float = 0.55,
 ) -> EpipolarMatchResult | None:
-    """Sweep `z` along the calibrated View-1 ray and match the View-1 target patch along
-    the exact 1D epipolar curve in View 2 via `cv2.matchTemplate(..., TM_CCOEFF_NORMED)`.
+    """Sweep `z` along the calibrated View-1 ray and match the foreground-masked View-1
+    target patch along the exact 1D epipolar curve in View 2.
+
+    Uses a tight foreground + silhouette-edge mask (`dilate(mask1, halo)`) so multi-depth
+    background clutter (such as printed text on a box/notebook beneath an elevated object)
+    does not corrupt correlation, and seamlessly evaluates in-bounds overlap near image edges
+    so the epipolar search is never prematurely truncated.
     """
     h1, w1 = img1_bgr.shape[:2]
     h2, w2 = img2_bgr.shape[:2]
@@ -322,20 +474,26 @@ def match_epipolar_template_stereo(
     if float(d1[2]) >= -0.15:
         return None
 
-    # Build a crisp template around the object (object + small surrounding desk silhouette ring)
+    # Tight template framing the object + small silhouette halo (no distant background)
     bx1, by1, bx2, by2 = bbox1_px
     bw = max(12, bx2 - bx1)
     bh = max(12, by2 - by1)
-    pad = max(10, int(round(0.26 * min(bw, bh))))
-    half_w = min(76, max(16, (bw + 2 * pad) // 2))
-    half_h = min(76, max(16, (bh + 2 * pad) // 2))
+    pad = max(8, min(14, int(round(0.14 * min(bw, bh)))))
+    max_half = 105
+    tx1 = max(0, min(int(round(u1)) - 16, bx1 - pad))
+    ty1 = max(0, min(int(round(v1)) - 16, by1 - pad))
+    tx2 = min(w1, max(int(round(u1)) + 17, bx2 + pad))
+    ty2 = min(h1, max(int(round(v1)) + 17, by2 + pad))
+    # Cap overly huge templates symmetrically around (u1, v1)
+    if (tx2 - tx1) > 2 * max_half:
+        cx_i = int(round(u1))
+        tx1 = max(0, cx_i - max_half)
+        tx2 = min(w1, cx_i + max_half)
+    if (ty2 - ty1) > 2 * max_half:
+        cy_i = int(round(v1))
+        ty1 = max(0, cy_i - max_half)
+        ty2 = min(h1, cy_i + max_half)
 
-    cx1_i = int(round(u1))
-    cy1_i = int(round(v1))
-    tx1 = max(0, cx1_i - half_w)
-    ty1 = max(0, cy1_i - half_h)
-    tx2 = min(w1, cx1_i + half_w + 1)
-    ty2 = min(h1, cy1_i + half_h + 1)
     tw, th = tx2 - tx1, ty2 - ty1
     if tw < 16 or th < 16:
         return None
@@ -344,7 +502,21 @@ def match_epipolar_template_stereo(
     cu_in_tmpl = u1 - float(tx1)
     cv_in_tmpl = v1 - float(ty1)
 
-    # Sample 3D points along Ray 1 for z in [z_min_m, z_max_m]
+    # Build tight foreground + silhouette-edge mask so different-depth background clutter is excluded
+    m1_u8 = (np.asarray(mask1) > 0).astype(np.uint8)
+    if m1_u8.shape[:2] == (h1, w1):
+        sub_m = m1_u8[ty1:ty2, tx1:tx2]
+        halo_r = max(5, min(9, int(round(0.12 * min(bw, bh)))))
+        kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * halo_r + 1, 2 * halo_r + 1))
+        tmpl_mask_u8 = cv2.dilate(sub_m * 255, kern)
+        # Ensure at least some non-zero pixels exist
+        if int(np.count_nonzero(tmpl_mask_u8)) < 24:
+            tmpl_mask_u8 = np.full((th, tw), 255, dtype=np.uint8)
+    else:
+        tmpl_mask_u8 = np.full((th, tw), 255, dtype=np.uint8)
+    tmpl_mask_bool = tmpl_mask_u8 > 0
+
+    # Sample 3D points along Ray 1 for z in [z_min_m, z_hi]
     z_hi = min(float(z_max_m), float(o1[2]) - 0.06)
     if z_hi <= float(z_min_m) + 0.005:
         return None
@@ -376,41 +548,20 @@ def match_epipolar_template_stereo(
     )
     uv2_all = proj_2d.reshape(-1, 2)
 
-    # Filter epipolar points where the full template fits inside img2
-    margin_l = cu_in_tmpl
-    margin_r = float(tw) - cu_in_tmpl
-    margin_t = cv_in_tmpl
-    margin_b = float(th) - cv_in_tmpl
-    in_img2 = (
-        (uv2_all[:, 0] >= margin_l)
-        & (uv2_all[:, 0] <= float(w2) - margin_r)
-        & (uv2_all[:, 1] >= margin_t)
-        & (uv2_all[:, 1] <= float(h2) - margin_b)
+    # Keep EVERY epipolar point whose target center stays inside img2 (never prematurely truncate!)
+    in_center = (
+        (uv2_all[:, 0] >= 12.0)
+        & (uv2_all[:, 0] <= float(w2) - 12.0)
+        & (uv2_all[:, 1] >= 12.0)
+        & (uv2_all[:, 1] <= float(h2) - 12.0)
     )
-    if int(np.count_nonzero(in_img2)) < 5:
+    if int(np.count_nonzero(in_center)) < 5:
         return None
-    z_valid = z_samples[in_img2]
-    uv2_valid = uv2_all[in_img2]
+    z_valid = z_samples[in_center]
+    uv2_valid = uv2_all[in_center]
 
-    # Build tight search ROI in img2 covering the epipolar curve + perpendicular tolerance
+    # Compute epipolar tangent & normal direction in View 2
     ptol = max(1, int(perp_tol_px))
-    u2_min = float(np.min(uv2_valid[:, 0]))
-    u2_max = float(np.max(uv2_valid[:, 0]))
-    v2_min = float(np.min(uv2_valid[:, 1]))
-    v2_max = float(np.max(uv2_valid[:, 1]))
-
-    roi_x0 = max(0, int(math.floor(u2_min - cu_in_tmpl)) - ptol - 2)
-    roi_y0 = max(0, int(math.floor(v2_min - cv_in_tmpl)) - ptol - 2)
-    roi_x1 = min(w2, int(math.ceil(u2_max + (tw - cu_in_tmpl))) + ptol + 2)
-    roi_y1 = min(h2, int(math.ceil(v2_max + (th - cv_in_tmpl))) + ptol + 2)
-    if (roi_x1 - roi_x0) < tw or (roi_y1 - roi_y0) < th:
-        return None
-
-    roi_2 = img2_bgr[roi_y0:roi_y1, roi_x0:roi_x1]
-    res_map = cv2.matchTemplate(roi_2, tmpl, cv2.TM_CCOEFF_NORMED)
-    mh, mw = res_map.shape[:2]
-
-    # Compute epipolar tangent & normal direction in View 2 to restrict perpendicular slack only
     epi_vec = uv2_valid[-1] - uv2_valid[0]
     epi_len = float(np.linalg.norm(epi_vec))
     if epi_len > 1e-3:
@@ -419,60 +570,145 @@ def match_epipolar_template_stereo(
     else:
         n_epi = np.array([0.0, 1.0], dtype=np.float64)
 
+    # Fast OpenCV masked matchTemplate over all interior points where full template fits in img2
+    margin_l = cu_in_tmpl
+    margin_r = float(tw) - cu_in_tmpl
+    margin_t = cv_in_tmpl
+    margin_b = float(th) - cv_in_tmpl
+    full_fit = (
+        (uv2_valid[:, 0] >= margin_l)
+        & (uv2_valid[:, 0] <= float(w2) - margin_r)
+        & (uv2_valid[:, 1] >= margin_t)
+        & (uv2_valid[:, 1] <= float(h2) - margin_b)
+    )
+
     best_score = -2.0
     best_idx = -1
+    best_x0 = 0.0
+    best_y0 = 0.0
+    best_from_map = False
     best_mx = 0
     best_my = 0
+    res_map: np.ndarray | None = None
+    roi_x0 = 0
+    roi_y0 = 0
+
     perp_offsets = np.arange(-ptol, ptol + 1, dtype=np.float64)
 
-    for idx in range(len(z_valid)):
-        u2_i, v2_i = float(uv2_valid[idx, 0]), float(uv2_valid[idx, 1])
-        base_mx = u2_i - cu_in_tmpl - float(roi_x0)
-        base_my = v2_i - cv_in_tmpl - float(roi_y0)
-        for p_off in perp_offsets:
-            mx = int(round(base_mx + p_off * float(n_epi[0])))
-            my = int(round(base_my + p_off * float(n_epi[1])))
-            if 0 <= mx < mw and 0 <= my < mh:
-                sc = float(res_map[my, mx])
+    if np.any(full_fit):
+        uv_fit = uv2_valid[full_fit]
+        u2_min = float(np.min(uv_fit[:, 0]))
+        u2_max = float(np.max(uv_fit[:, 0]))
+        v2_min = float(np.min(uv_fit[:, 1]))
+        v2_max = float(np.max(uv_fit[:, 1]))
+
+        roi_x0 = max(0, int(math.floor(u2_min - cu_in_tmpl)) - ptol - 2)
+        roi_y0 = max(0, int(math.floor(v2_min - cv_in_tmpl)) - ptol - 2)
+        roi_x1 = min(w2, int(math.ceil(u2_max + (tw - cu_in_tmpl))) + ptol + 2)
+        roi_y1 = min(h2, int(math.ceil(v2_max + (th - cv_in_tmpl))) + ptol + 2)
+        if (roi_x1 - roi_x0) >= tw and (roi_y1 - roi_y0) >= th:
+            roi_2 = img2_bgr[roi_y0:roi_y1, roi_x0:roi_x1]
+            # Use 3-channel mask matching BGR template for OpenCV masked TM_CCOEFF_NORMED
+            mask_3ch = cv2.merge([tmpl_mask_u8, tmpl_mask_u8, tmpl_mask_u8])
+            raw_map = cv2.matchTemplate(roi_2, tmpl, cv2.TM_CCOEFF_NORMED, mask=mask_3ch)
+            res_map = np.nan_to_num(raw_map, nan=-1.0, posinf=-1.0, neginf=-1.0)
+            mh, mw = res_map.shape[:2]
+
+            for idx in np.where(full_fit)[0]:
+                u2_i, v2_i = float(uv2_valid[idx, 0]), float(uv2_valid[idx, 1])
+                base_mx = u2_i - cu_in_tmpl - float(roi_x0)
+                base_my = v2_i - cv_in_tmpl - float(roi_y0)
+                for p_off in perp_offsets:
+                    mx = int(round(base_mx + p_off * float(n_epi[0])))
+                    my = int(round(base_my + p_off * float(n_epi[1])))
+                    if 0 <= mx < mw and 0 <= my < mh:
+                        sc = float(res_map[my, mx])
+                        if sc > best_score:
+                            best_score = sc
+                            best_idx = int(idx)
+                            best_mx = mx
+                            best_my = my
+                            best_x0 = float(roi_x0 + mx)
+                            best_y0 = float(roi_y0 + my)
+                            best_from_map = True
+
+    # Evaluate partial-border epipolar points (when an elevated/close object nears an image edge)
+    border_indices = np.where(~full_fit)[0]
+    if border_indices.size > 0:
+        checked_coords: set[tuple[int, int]] = set()
+        # Sample border points at ~2px spacing along the epipolar line, then refine around peak
+        border_perp = np.arange(-ptol, ptol + 1, 2, dtype=np.float64)
+        for idx in border_indices[::2]:
+            u2_i, v2_i = float(uv2_valid[idx, 0]), float(uv2_valid[idx, 1])
+            base_x0 = u2_i - cu_in_tmpl
+            base_y0 = v2_i - cv_in_tmpl
+            for p_off in border_perp:
+                x0_i = int(round(base_x0 + p_off * float(n_epi[0])))
+                y0_i = int(round(base_y0 + p_off * float(n_epi[1])))
+                if (x0_i, y0_i) in checked_coords:
+                    continue
+                checked_coords.add((x0_i, y0_i))
+                sc = _masked_ncc_overlap(tmpl, tmpl_mask_bool, img2_bgr, x0_i, y0_i)
                 if sc > best_score:
                     best_score = sc
-                    best_idx = idx
-                    best_mx = mx
-                    best_my = my
+                    best_idx = int(idx)
+                    best_x0 = float(x0_i)
+                    best_y0 = float(y0_i)
+                    best_from_map = False
+        # Local 1-px refinement if peak came from partial-border region
+        if best_idx >= 0 and not best_from_map:
+            cx0, cy0 = int(round(best_x0)), int(round(best_y0))
+            for dx in (-2, -1, 0, 1, 2):
+                for dy in (-2, -1, 0, 1, 2):
+                    if (cx0 + dx, cy0 + dy) in checked_coords:
+                        continue
+                    sc = _masked_ncc_overlap(tmpl, tmpl_mask_bool, img2_bgr, cx0 + dx, cy0 + dy)
+                    if sc > best_score:
+                        best_score = sc
+                        best_x0 = float(cx0 + dx)
+                        best_y0 = float(cy0 + dy)
 
     if best_idx < 0 or not math.isfinite(best_score):
         return None
 
-    # Sub-pixel parabolic refinement around peak inside res_map
-    sub_x, sub_y = float(best_mx), float(best_my)
-    if 1 <= best_mx < mw - 1:
-        l_v, c_v, r_v = (
-            float(res_map[best_my, best_mx - 1]),
-            float(res_map[best_my, best_mx]),
-            float(res_map[best_my, best_mx + 1]),
-        )
-        denom_x = l_v - 2.0 * c_v + r_v
-        if abs(denom_x) > 1e-6:
-            sub_x += max(-0.5, min(0.5, 0.5 * (l_v - r_v) / denom_x))
-    if 1 <= best_my < mh - 1:
-        t_v, c_v, b_v = (
-            float(res_map[best_my - 1, best_mx]),
-            float(res_map[best_my, best_mx]),
-            float(res_map[best_my + 1, best_mx]),
-        )
-        denom_y = t_v - 2.0 * c_v + b_v
-        if abs(denom_y) > 1e-6:
-            sub_y += max(-0.5, min(0.5, 0.5 * (t_v - b_v) / denom_y))
+    # Sub-pixel parabolic refinement when peak lies cleanly inside res_map
+    if best_from_map and res_map is not None:
+        mh, mw = res_map.shape[:2]
+        sub_x, sub_y = float(best_mx), float(best_my)
+        if 1 <= best_mx < mw - 1:
+            l_v, c_v, r_v = (
+                float(res_map[best_my, best_mx - 1]),
+                float(res_map[best_my, best_mx]),
+                float(res_map[best_my, best_mx + 1]),
+            )
+            denom_x = l_v - 2.0 * c_v + r_v
+            if abs(denom_x) > 1e-6:
+                sub_x += max(-0.5, min(0.5, 0.5 * (l_v - r_v) / denom_x))
+        if 1 <= best_my < mh - 1:
+            t_v, c_v, b_v = (
+                float(res_map[best_my - 1, best_mx]),
+                float(res_map[best_my, best_mx]),
+                float(res_map[best_my + 1, best_mx]),
+            )
+            denom_y = t_v - 2.0 * c_v + b_v
+            if abs(denom_y) > 1e-6:
+                sub_y += max(-0.5, min(0.5, 0.5 * (t_v - b_v) / denom_y))
+        u2_peak = float(roi_x0) + sub_x + cu_in_tmpl
+        v2_peak = float(roi_y0) + sub_y + cv_in_tmpl
+    else:
+        u2_peak = best_x0 + cu_in_tmpl
+        v2_peak = best_y0 + cv_in_tmpl
 
-    u2_peak = float(roi_x0) + sub_x + cu_in_tmpl
-    v2_peak = float(roi_y0) + sub_y + cv_in_tmpl
     o2, d2 = pixel_to_base_ray(u2_peak, v2_peak, intrinsics_k=k, dist_coeffs=dc, t_base_cam=t_bc2)
     tri = triangulate_two_rays(o1, d1, o2, d2, min_cross_angle_deg=5.0)
     if tri is None:
         return None
     p3d, skew_m, cross_ang = tri
 
-    epi_pts = [(float(uv2_valid[i, 0]), float(uv2_valid[i, 1])) for i in range(0, len(uv2_valid), max(1, len(uv2_valid) // 25))]
+    epi_pts = [
+        (float(uv2_valid[i, 0]), float(uv2_valid[i, 1]))
+        for i in range(0, len(uv2_valid), max(1, len(uv2_valid) // 25))
+    ]
     return EpipolarMatchResult(
         ok=best_score >= float(min_score) and skew_m <= 0.025,
         score=round(best_score, 4),
@@ -598,13 +834,31 @@ def _find_color_component_mask(
 
 
 def _mask_to_observation(mask: np.ndarray, *, method: str) -> MaskObservation:
+    """Compute a general-purpose geometric target center from a segmented 2D mask.
+
+    - Retains the largest connected component to reject stray mask noise.
+    - Uses 2D OBB (`cv2.minAreaRect`) + moments fusion for convex/compact/straight shapes
+      (cubes, boxes, cups, bottles, pens, screwdrivers, phones, mice).
+    - Uses a distance-transform interior core (`cv2.distanceTransform`) when the OBB center
+      lies outside a concave/curved/L-shaped silhouette (scissors, pliers, curved handles)
+      so the tracked & grasped point always lands on solid object material.
+    """
     h, w = mask.shape[:2]
-    m_bool = np.asarray(mask, dtype=bool)
+    m_raw = (np.asarray(mask) > 0).astype(np.uint8)
+    num_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(m_raw, connectivity=8)
+    if num_lbl > 2:
+        best_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        m_u8 = (lbls == best_lbl).astype(np.uint8)
+    else:
+        m_u8 = m_raw
+
+    m_bool = m_u8 > 0
     ys, xs = np.nonzero(m_bool)
     if xs.size == 0:
         raise ValueError("Empty mask.")
-    u_med = float(np.median(xs))
-    v_med = float(np.median(ys))
+
+    m_u = float(np.mean(xs))
+    m_v = float(np.mean(ys))
     v_bot = float(np.percentile(ys, 88))
     x1, y1 = int(xs.min()), int(ys.min())
     x2, y2 = int(xs.max()) + 1, int(ys.max()) + 1
@@ -614,14 +868,63 @@ def _mask_to_observation(mask: np.ndarray, *, method: str) -> MaskObservation:
         round(x2 / float(w), 4),
         round(y2 / float(h), 4),
     ]
+
+    center_u, center_v = m_u, m_v
+    center_kind = "mask_centroid"
+    obb_rect: tuple[tuple[float, float], tuple[float, float], float] | None = None
+
+    contours, _ = cv2.findContours(m_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if contours:
+        largest = max(contours, key=cv2.contourArea)
+        area_c = float(cv2.contourArea(largest))
+        if area_c >= 16.0 and largest.shape[0] >= 5:
+            rect = cv2.minAreaRect(largest)
+            (obb_u, obb_v), (rw, rh), ang = rect
+            obb_rect = ((float(obb_u), float(obb_v)), (float(rw), float(rh)), float(ang))
+            hull = cv2.convexHull(largest)
+            hull_area = max(1.0, float(cv2.contourArea(hull)))
+            hull_solidity = area_c / hull_area
+            rect_fill = area_c / max(1.0, float(rw) * float(rh))
+
+            ou_i = max(0, min(w - 1, int(round(obb_u))))
+            ov_i = max(0, min(h - 1, int(round(obb_v))))
+            # Check small 3x3 neighborhood around OBB center for mask membership
+            obb_inside = bool(np.any(m_bool[max(0, ov_i - 1) : min(h, ov_i + 2), max(0, ou_i - 1) : min(w, ou_i + 2)]))
+
+            if obb_inside and hull_solidity >= 0.70 and rect_fill >= 0.45:
+                center_u = 0.75 * float(obb_u) + 0.25 * m_u
+                center_v = 0.75 * float(obb_v) + 0.25 * m_v
+                center_kind = "obb"
+            else:
+                mu_i = max(0, min(w - 1, int(round(m_u))))
+                mv_i = max(0, min(h - 1, int(round(m_v))))
+                centroid_inside = bool(m_bool[mv_i, mu_i])
+                if not obb_inside and not centroid_inside:
+                    # Concave / L-shaped / curved tool: pick interior solid core closest to centroid
+                    dt = cv2.distanceTransform(m_u8, cv2.DIST_L2, 5)
+                    fg_dt = dt[ys, xs]
+                    d_to_cent = np.hypot(xs.astype(np.float64) - m_u, ys.astype(np.float64) - m_v)
+                    span = max(10.0, math.hypot(x2 - x1, y2 - y1))
+                    score = fg_dt.astype(np.float64) / (1.0 + 1.2 * (d_to_cent / span))
+                    best_k = int(np.argmax(score))
+                    center_u = float(xs[best_k])
+                    center_v = float(ys[best_k])
+                    center_kind = "dt_core"
+                elif obb_inside and hull_solidity >= 0.55:
+                    center_u = 0.5 * float(obb_u) + 0.5 * m_u
+                    center_v = 0.5 * float(obb_v) + 0.5 * m_v
+                    center_kind = "obb_blend"
+
     return MaskObservation(
         mask=m_bool,
-        centroid_uv_px=(u_med, v_med),
-        bottom_uv_px=(u_med, v_bot),
+        centroid_uv_px=(round(center_u, 2), round(center_v, 2)),
+        bottom_uv_px=(round(center_u, 2), round(v_bot, 2)),
         bbox_px=(x1, y1, x2, y2),
         bbox_norm=bbox_norm,
         area_px=int(xs.size),
         method=method,
+        center_kind=center_kind,
+        obb_rect=obb_rect,
     )
 
 
@@ -651,8 +954,8 @@ def _draw_stereo_debug_preview(
     epipolar: EpipolarMatchResult | None,
     *,
     label: str,
-    grasp_pose: Pose3D,
-    z_surface_m: float,
+    grasp_pose: Pose3D | None,
+    z_surface_m: float | None,
     width_m: float,
     method: str,
 ) -> np.ndarray:
@@ -660,13 +963,23 @@ def _draw_stereo_debug_preview(
     h, w = left.shape[:2]
     overlay = left.copy()
     overlay[obs1.mask] = (40, 225, 110)
-    cv2.addWeighted(overlay, 0.35, left, 0.65, 0.0, left)
-    cv2.rectangle(left, (obs1.bbox_px[0], obs1.bbox_px[1]), (obs1.bbox_px[2], obs1.bbox_px[3]), (56, 220, 120), 2)
+    cv2.addWeighted(overlay, 0.32, left, 0.68, 0.0, left)
+    if obs1.obb_rect is not None:
+        box_pts = np.rint(cv2.boxPoints(obs1.obb_rect)).astype(np.int32)
+        cv2.polylines(left, [box_pts], True, (56, 220, 120), 2, cv2.LINE_AA)
+    else:
+        cv2.rectangle(left, (obs1.bbox_px[0], obs1.bbox_px[1]), (obs1.bbox_px[2], obs1.bbox_px[3]), (56, 220, 120), 2)
     c1 = (int(round(obs1.centroid_uv_px[0])), int(round(obs1.centroid_uv_px[1])))
     cv2.drawMarker(left, c1, (0, 255, 255), cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA)
-    hud1 = f"V1 [{method}] {label or 'target'} -> ({grasp_pose.x*100:.1f},{grasp_pose.y*100:.1f},{grasp_pose.z*100:.1f})cm"
-    cv2.rectangle(left, (6, 6), (min(w - 6, 610), 32), (16, 20, 28), -1)
-    cv2.putText(left, hud1, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (125, 235, 180), 1, cv2.LINE_AA)
+    if grasp_pose is not None:
+        hud1 = (
+            f"V1 [{method}|{obs1.center_kind}] {label or 'target'} -> "
+            f"({grasp_pose.x*100:.1f},{grasp_pose.y*100:.1f},{grasp_pose.z*100:.1f})cm"
+        )
+    else:
+        hud1 = f"V1 [{method}|{obs1.center_kind}] {label or 'target'} (ABORTED: uncertain depth)"
+    cv2.rectangle(left, (6, 6), (min(w - 6, 620), 32), (16, 20, 28), -1)
+    cv2.putText(left, hud1, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (125, 235, 180), 1, cv2.LINE_AA)
 
     if img2 is None:
         return left
@@ -680,14 +993,17 @@ def _draw_stereo_debug_preview(
             cv2.polylines(right, [pts_i], False, (255, 180, 50), 2, cv2.LINE_AA)
         p2 = (int(round(epipolar.uv2_peak_px[0])), int(round(epipolar.uv2_peak_px[1])))
         cv2.drawMarker(right, p2, (40, 80, 255), cv2.MARKER_TILTED_CROSS, 20, 2, cv2.LINE_AA)
+        z_str = f"{z_surface_m*100:.1f}cm" if z_surface_m is not None else "?"
+        yaw_str = f"{math.degrees(grasp_pose.yaw):.0f}deg" if grasp_pose is not None else "?"
         hud2 = (
             f"V2 NCC={epipolar.score:.3f} skew={epipolar.skew_m*1000:.1f}mm "
-            f"z_top={z_surface_m*100:.1f}cm w={width_m*1000:.0f}mm yaw={math.degrees(grasp_pose.yaw):.0f}deg"
+            f"z_top={z_str} w={width_m*1000:.0f}mm yaw={yaw_str}"
         )
     else:
-        hud2 = f"V2 z_top={z_surface_m*100:.1f}cm w={width_m*1000:.0f}mm yaw={math.degrees(grasp_pose.yaw):.0f}deg"
+        z_str = f"{z_surface_m*100:.1f}cm" if z_surface_m is not None else "?"
+        hud2 = f"V2 z_top={z_str} w={width_m*1000:.0f}mm"
     cv2.rectangle(right, (6, 6), (min(w - 6, 620), 32), (16, 20, 28), -1)
-    cv2.putText(right, hud2, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (140, 210, 255), 1, cv2.LINE_AA)
+    cv2.putText(right, hud2, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (140, 210, 255), 1, cv2.LINE_AA)
     return np.hstack([left, right])
 
 
@@ -724,6 +1040,7 @@ class CalibratedRgbGraspBackend:
         *,
         steps: int = 0,
         first_motion_at: float | None = None,
+        trace_dir: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> GraspOutcome:
         return GraspOutcome(
@@ -736,6 +1053,7 @@ class CalibratedRgbGraspBackend:
             steps_executed=steps,
             reported_held=False,
             first_motion_at=first_motion_at,
+            trace_dir=trace_dir,
             metadata=dict(metadata or {}),
         )
 
@@ -748,7 +1066,6 @@ class CalibratedRgbGraspBackend:
         k_mat: np.ndarray | None = None
         dist: np.ndarray | None = None
 
-        # Prefer exact ChArUco active calibration bundle intrinsics & dist_coeffs
         bundles = getattr(self.calibration_service, "_active_bundles", None)
         bundle = bundles.get(cam_src.camera_id) if isinstance(bundles, dict) else None
         if bundle is not None and getattr(bundle, "mono_left", None) is not None:
@@ -1041,6 +1358,127 @@ class CalibratedRgbGraspBackend:
         except Exception:
             return None
 
+    def _run_single_stereo_attempt(
+        self,
+        *,
+        pose2: Pose3D,
+        req: GraspRequest,
+        io: Any,
+        wrist_src: Any,
+        wrist_cal: CalibrationTransform,
+        k_w: np.ndarray,
+        d_w: np.ndarray,
+        pkt1: Any,
+        obs1: MaskObservation,
+        t_bc1: np.ndarray,
+        o1: np.ndarray,
+        d1: np.ndarray,
+        z_max_m: float,
+        cancel_event: threading.Event,
+    ) -> tuple[
+        bool,
+        str,
+        str,
+        float | None,
+        Any | None,
+        EpipolarMatchResult | None,
+        np.ndarray | None,
+        str,
+        dict[str, Any],
+    ]:
+        """Move to a single Pose 2 candidate and run masked epipolar stereo + View-2 mask fusion."""
+        ok2, code2, msg2, f_ts2 = io.move_to_pose(
+            pose2,
+            speed_scale=min(float(req.speed_scale), 0.45),
+            requires_calibration_check=True,
+        )
+        if not ok2:
+            return False, code2, msg2, f_ts2, None, None, None, "", {}
+
+        if cancel_event.wait(0.14):
+            return False, "CANCELLED", "抓取已取消。", f_ts2, None, None, None, "", {}
+
+        settled2 = time.monotonic()
+        arm2 = io.read_arm_state()
+        pkt2 = self._read_fresh_rgb(wrist_src, after_monotonic=settled2, timeout_s=0.6, cancel_event=cancel_event)
+        if pkt2 is None:
+            return True, "OK", "", f_ts2, None, None, None, "", {}
+
+        t_bc2 = wrist_cal.camera_to_base_matrix(ee_pose=arm2.ee_pose)
+        epi = match_epipolar_template_stereo(
+            pkt1.rgb_bgr,
+            obs1.mask,
+            obs1.centroid_uv_px,
+            obs1.bbox_px,
+            t_bc1,
+            pkt2.rgb_bgr,
+            t_bc2,
+            intrinsics_k=k_w,
+            dist_coeffs=d_w,
+            z_min_m=-0.005,
+            z_max_m=z_max_m,
+        )
+        meta: dict[str, Any] = {}
+        if epi is not None:
+            meta["epipolar_ncc_score"] = epi.score
+            meta["epipolar_skew_mm"] = round(epi.skew_m * 1000.0, 2)
+            meta["epipolar_cross_angle_deg"] = epi.cross_angle_deg
+            meta["epipolar_z_m"] = round(float(epi.point_3d_m[2]), 4)
+
+        p_3d: np.ndarray | None = None
+        loc_method = ""
+        if epi is not None and epi.ok and -0.01 <= float(epi.point_3d_m[2]) <= z_max_m + 0.02:
+            p_3d = epi.point_3d_m.copy()
+            loc_method = "wrist_stereo_ncc"
+
+            # Cross-check with segmented View-2 mask OBB/core center seeded at NCC peak
+            h2, w2 = pkt2.rgb_bgr.shape[:2]
+            pt2_norm = [
+                max(0.0, min(1.0, epi.uv2_peak_px[0] / float(w2))),
+                max(0.0, min(1.0, epi.uv2_peak_px[1] / float(h2))),
+            ]
+            try:
+                mask2, m2_kind = self._extract_mask(
+                    pkt2.rgb_bgr,
+                    bbox_norm=None,
+                    point_norm=pt2_norm,
+                    label=req.target.label or "",
+                )
+                area2 = int(np.count_nonzero(mask2))
+                area_ratio = area2 / float(max(1, obs1.area_px))
+                if m2_kind in ("fastsam_mask", "hsv_color_mask") and 0.45 <= area_ratio <= 2.2:
+                    obs2 = _mask_to_observation(mask2, method=m2_kind)
+                    px_dist = math.hypot(
+                        obs2.centroid_uv_px[0] - epi.uv2_peak_px[0],
+                        obs2.centroid_uv_px[1] - epi.uv2_peak_px[1],
+                    )
+                    bw1 = max(16, obs1.bbox_px[2] - obs1.bbox_px[0])
+                    bh1 = max(16, obs1.bbox_px[3] - obs1.bbox_px[1])
+                    if px_dist <= max(20.0, 0.45 * max(bw1, bh1)):
+                        o2_m, d2_m = pixel_to_base_ray(
+                            obs2.centroid_uv_px[0],
+                            obs2.centroid_uv_px[1],
+                            intrinsics_k=k_w,
+                            dist_coeffs=d_w,
+                            t_base_cam=t_bc2,
+                        )
+                        tri_m = triangulate_two_rays(o1, d1, o2_m, d2_m, min_cross_angle_deg=5.0)
+                        if tri_m is not None:
+                            p_m, skew_m, _ = tri_m
+                            if (
+                                skew_m <= 0.018
+                                and -0.01 <= float(p_m[2]) <= z_max_m + 0.02
+                                and float(np.linalg.norm(p_m - p_3d)) <= 0.022
+                            ):
+                                p_3d = 0.65 * p_3d + 0.35 * p_m
+                                loc_method = "wrist_stereo_ncc_mask"
+                                meta["mask2_area_ratio"] = round(area_ratio, 3)
+                                meta["mask2_center_kind"] = obs2.center_kind
+            except Exception:
+                pass
+
+        return True, "OK", "", f_ts2, pkt2, epi, p_3d, loc_method, meta
+
     def execute(
         self,
         req: GraspRequest,
@@ -1083,7 +1521,7 @@ class CalibratedRgbGraspBackend:
                 f"腕部 RGB 摄像头 '{wrist_src.camera_id}' 尚未完成有效 eye_in_hand 手眼标定，无法执行标定 RGB 抓取。",
             )
 
-        # Resolve optional calibrated global RGB camera for zero-blind-move coarse aiming & cross-check
+        # Resolve optional calibrated global RGB camera for zero-blind-move aiming & 3D prior
         global_src = (
             cameras.resolve_camera(
                 "global",
@@ -1126,7 +1564,7 @@ class CalibratedRgbGraspBackend:
         already_looking_down = (
             not req.move_to_obs_first
             and float(arm_now.ee_pose.pitch) >= 0.85
-            and 0.10 <= float(arm_now.ee_pose.z) <= 0.34
+            and 0.10 <= float(arm_now.ee_pose.z) <= 0.36
         )
 
         # Case A: Explicit wrist prompt OR arm already pitched down over desk -> try current wrist view first
@@ -1165,16 +1603,17 @@ class CalibratedRgbGraspBackend:
                     well_framed = (
                         0.16 <= u_n <= 0.84
                         and 0.16 <= v_n <= 0.72
-                        and 0.11 <= float(arm_now.ee_pose.z) <= 0.24
+                        and 0.11 <= float(arm_now.ee_pose.z) <= 0.28
                     )
-                    if well_framed or req.dry_run or coarse_xy is None:
+                    # Only re-center before View 1 when we have a label to re-detect reliably
+                    can_redetect = bool((req.target.label or req.target.object_id or "").strip())
+                    if well_framed or req.dry_run or coarse_xy is None or (has_explicit_wrist_prompt and not can_redetect):
                         pkt1, arm1, obs1 = pkt_try, arm_now, obs_try
                     else:
-                        # Re-center wrist into optimal hover pose before stereo scan (e.g. target was at v=0.13)
                         hover1 = compute_optimal_wrist_hover_pose(
                             coarse_xy,
                             z_est_m=0.015,
-                            hover_z_m=0.17,
+                            hover_z_m=0.20,
                             wrist_calib=wrist_cal,
                             intrinsics_k=k_w,
                             width=w_w,
@@ -1255,7 +1694,6 @@ class CalibratedRgbGraspBackend:
 
             if req.dry_run:
                 if coarse_xy is not None:
-                    # Pure read-only dry-run estimate from calibrated Global RGB (ZERO physical motion!)
                     dry_pose = _clamp_pose_to_workspace(
                         Pose3D(
                             x=round(coarse_xy[0], 5),
@@ -1297,7 +1735,6 @@ class CalibratedRgbGraspBackend:
                     f"未能在腕部或全局标定 RGB 画面中定位目标「{req.target.label or '目标'}」。",
                 )
 
-            # Ensure wrist intrinsics are loaded before computing hover pose
             pkt_probe = self._read_fresh_rgb(wrist_src, timeout_s=0.4, cancel_event=cancel_event)
             if pkt_probe is None:
                 return self._fail(
@@ -1320,7 +1757,7 @@ class CalibratedRgbGraspBackend:
                 hover1 = compute_optimal_wrist_hover_pose(
                     coarse_xy,
                     z_est_m=0.015,
-                    hover_z_m=0.17,
+                    hover_z_m=0.20,
                     wrist_calib=wrist_cal,
                     intrinsics_k=k_w,
                     width=w_w,
@@ -1400,161 +1837,164 @@ class CalibratedRgbGraspBackend:
         if hit1_est is None:
             return self._fail(
                 GraspPhase.FAILED,
-                "LOCALIZATION_FAILED",
+                "OBJECT_NOT_FOUND",
                 "degenerate_wrist_ray",
                 "腕部相机当前视角射线与桌面夹角过小，无法定位目标。",
                 steps=steps,
                 first_motion_at=first_motion_at,
             )
 
-        # 3. Active Two-View Wrist Lateral Stereo for True Metric 3D (X, Y, Z_surface)
+        # Early Global + Wrist coarse 3D height prior (when global ray was captured cleanly)
+        stereo_meta: dict[str, Any] = {"view1_center_kind": obs1.center_kind}
+        z_gw_prior: float | None = None
+        gw_tri_result: tuple[np.ndarray, float, float] | None = None
+        if global_ray_center is not None:
+            tri_gw = triangulate_two_rays(
+                global_ray_center[0], global_ray_center[1], o1, d1, min_cross_angle_deg=10.0
+            )
+            if tri_gw is not None:
+                p_gw, skew_gw, ang_gw = tri_gw
+                if skew_gw <= 0.035 and -0.01 <= float(p_gw[2]) <= 0.24:
+                    gw_tri_result = tri_gw
+                    z_gw_prior = max(0.0, float(p_gw[2]))
+                    stereo_meta["global_wrist_prior_z_m"] = round(z_gw_prior, 4)
+                    stereo_meta["global_wrist_skew_mm"] = round(skew_gw * 1000.0, 2)
+                    stereo_meta["global_wrist_cross_angle_deg"] = round(ang_gw, 2)
+
+        # Camera sits ~10.5cm above fingertips (`o1[2]`), so safe searchable height can reach `arm1.z - 0.015`
+        z_max_search_m = min(0.22, max(0.14, float(arm1.ee_pose.z) - 0.015))
+        if z_gw_prior is not None:
+            z_max_search_m = min(0.24, max(z_max_search_m, z_gw_prior + 0.06))
+
+        # 3. Active Two-View Wrist Lateral Stereo (smart inward direction + opposite-direction retry)
         p_3d: np.ndarray | None = None
         loc_method = ""
         epipolar_res: EpipolarMatchResult | None = None
         pkt2: Any | None = None
-        stereo_meta: dict[str, Any] = {}
 
         if not req.dry_run:
-            # Choose first reachable Pose 2 where the target stays cleanly inside View 2 FOV
             h_img, w_img = pkt1.rgb_bgr.shape[:2]
-            pose2_chosen: Pose3D | None = None
-            for cand in compute_lateral_stereo_candidates(arm1.ee_pose, bounds=bounds):
-                cand = cand.model_copy(update={"calibration_version": wrist_cal.version})
-                if not io.check_pose_reachable(cand):
-                    continue
-                arm_cand = ArmState(ee_pose=cand)
-                uv_lo = project_base_point_to_camera_uv(
-                    [float(hit1_est[0]), float(hit1_est[1]), 0.005],
-                    arm_state=arm_cand,
-                    calibration=wrist_cal,
-                    intrinsics_k=k_w,
-                    width=w_img,
-                    height=h_img,
-                    dist_coeffs=d_w,
-                    margin_norm=0.08,
-                )
-                uv_hi = project_base_point_to_camera_uv(
-                    [float(hit1_est[0]), float(hit1_est[1]), 0.080],
-                    arm_state=arm_cand,
-                    calibration=wrist_cal,
-                    intrinsics_k=k_w,
-                    width=w_img,
-                    height=h_img,
-                    dist_coeffs=d_w,
-                    margin_norm=0.06,
-                )
-                if uv_lo is not None and uv_hi is not None:
-                    pose2_chosen = cand
-                    break
-
-            if pose2_chosen is not None and not cancel_event.is_set():
-                ok2, code2, msg2, f_ts2 = io.move_to_pose(
-                    pose2_chosen,
-                    speed_scale=min(float(req.speed_scale), 0.45),
-                    requires_calibration_check=True,
-                )
-                first_motion_at = first_motion_at or f_ts2
-                steps += 1
-                if not ok2:
-                    if code2 in ("CANCELLED", "SAFETY_BLOCKED"):
-                        phase = GraspPhase.CANCELLED if code2 == "CANCELLED" else GraspPhase.SAFETY_BLOCKED
-                        return self._fail(phase, code2, "stereo_shift_blocked", f"双视角测距平移失败：{msg2}", steps=steps, first_motion_at=first_motion_at)
-                    logger.warning("Stereo shift pose2 failed (%s); falling back to single/global triangulation.", msg2)
-                else:
-                    if cancel_event.wait(0.14):
-                        return self._fail(GraspPhase.CANCELLED, "CANCELLED", "cancelled", "抓取已取消。", steps=steps, first_motion_at=first_motion_at)
-                    settled2 = time.monotonic()
-                    arm2 = io.read_arm_state()
-                    pkt2 = self._read_fresh_rgb(wrist_src, after_monotonic=settled2, timeout_s=0.6, cancel_event=cancel_event)
-                    if pkt2 is not None:
-                        t_bc2 = wrist_cal.camera_to_base_matrix(ee_pose=arm2.ee_pose)
-                        epipolar_res = match_epipolar_template_stereo(
-                            pkt1.rgb_bgr,
-                            obs1.mask,
-                            obs1.centroid_uv_px,
-                            obs1.bbox_px,
-                            t_bc1,
-                            pkt2.rgb_bgr,
-                            t_bc2,
-                            intrinsics_k=k_w,
-                            dist_coeffs=d_w,
-                            z_min_m=-0.005,
-                            z_max_m=min(0.16, float(arm1.ee_pose.z) - 0.05),
-                        )
-                        if epipolar_res is not None:
-                            stereo_meta["epipolar_ncc_score"] = epipolar_res.score
-                            stereo_meta["epipolar_skew_mm"] = round(epipolar_res.skew_m * 1000.0, 2)
-                            stereo_meta["epipolar_cross_angle_deg"] = epipolar_res.cross_angle_deg
-                            stereo_meta["epipolar_z_m"] = round(float(epipolar_res.point_3d_m[2]), 4)
-
-                        if epipolar_res is not None and epipolar_res.ok and -0.01 <= float(epipolar_res.point_3d_m[2]) <= 0.16:
-                            p_3d = epipolar_res.point_3d_m.copy()
-                            loc_method = "wrist_stereo_ncc"
-                            # Cross-check with FastSAM/color mask in View 2 seeded at NCC peak
-                            h2, w2 = pkt2.rgb_bgr.shape[:2]
-                            pt2_norm = [
-                                max(0.0, min(1.0, epipolar_res.uv2_peak_px[0] / float(w2))),
-                                max(0.0, min(1.0, epipolar_res.uv2_peak_px[1] / float(h2))),
-                            ]
-                            try:
-                                mask2, m2_kind = self._extract_mask(
-                                    pkt2.rgb_bgr,
-                                    bbox_norm=None,
-                                    point_norm=pt2_norm,
-                                    label=req.target.label or "",
-                                )
-                                area2 = int(np.count_nonzero(mask2))
-                                area_ratio = area2 / float(max(1, obs1.area_px))
-                                if m2_kind in ("fastsam_mask", "hsv_color_mask") and 0.45 <= area_ratio <= 2.2:
-                                    obs2 = _mask_to_observation(mask2, method=m2_kind)
-                                    px_dist = math.hypot(
-                                        obs2.centroid_uv_px[0] - epipolar_res.uv2_peak_px[0],
-                                        obs2.centroid_uv_px[1] - epipolar_res.uv2_peak_px[1],
-                                    )
-                                    bw1 = max(16, obs1.bbox_px[2] - obs1.bbox_px[0])
-                                    bh1 = max(16, obs1.bbox_px[3] - obs1.bbox_px[1])
-                                    if px_dist <= max(20.0, 0.45 * max(bw1, bh1)):
-                                        o2_m, d2_m = pixel_to_base_ray(
-                                            obs2.centroid_uv_px[0],
-                                            obs2.centroid_uv_px[1],
-                                            intrinsics_k=k_w,
-                                            dist_coeffs=d_w,
-                                            t_base_cam=t_bc2,
-                                        )
-                                        tri_m = triangulate_two_rays(o1, d1, o2_m, d2_m, min_cross_angle_deg=5.0)
-                                        if tri_m is not None:
-                                            p_m, skew_m, _ = tri_m
-                                            if (
-                                                skew_m <= 0.018
-                                                and -0.01 <= float(p_m[2]) <= 0.16
-                                                and float(np.linalg.norm(p_m - p_3d)) <= 0.022
-                                            ):
-                                                p_3d = 0.65 * p_3d + 0.35 * p_m
-                                                loc_method = "wrist_stereo_ncc_mask"
-                                                stereo_meta["mask2_area_ratio"] = round(area_ratio, 3)
-                            except Exception:
-                                pass
-
-        # Fallback 1: Global + Wrist two-camera triangulation (when global ray was captured cleanly)
-        if p_3d is None and global_ray_center is not None:
-            tri_gw = triangulate_two_rays(
-                global_ray_center[0], global_ray_center[1], o1, d1, min_cross_angle_deg=12.0
+            ranked_cands = rank_stereo_pose2_candidates(
+                arm1.ee_pose,
+                o1=o1,
+                d1=d1,
+                obs1=obs1,
+                wrist_calib=wrist_cal,
+                intrinsics_k=k_w,
+                dist_coeffs=d_w,
+                width=w_img,
+                height=h_img,
+                z_max_m=z_max_search_m,
+                z_prior_m=z_gw_prior,
+                bounds=bounds,
+                reachability_fn=io.check_pose_reachable,
             )
-            if tri_gw is not None:
-                p_gw, skew_gw, ang_gw = tri_gw
-                if skew_gw <= 0.025 and -0.01 <= float(p_gw[2]) <= 0.16:
-                    p_3d = p_gw
-                    loc_method = "global_wrist_triangulation"
-                    stereo_meta["global_wrist_skew_mm"] = round(skew_gw * 1000.0, 2)
-                    stereo_meta["global_wrist_cross_angle_deg"] = round(ang_gw, 2)
 
-        # Fallback 2: Calibrated wrist single-view tabletop plane estimate
+            # Pick best primary candidate + best opposite-direction backup candidate
+            attempt_poses: list[tuple[Pose3D, float, int]] = []
+            if ranked_cands:
+                attempt_poses.append(ranked_cands[0])
+                primary_dir = ranked_cands[0][2]
+                opp = next((item for item in ranked_cands[1:] if item[2] != primary_dir), None)
+                if opp is not None:
+                    attempt_poses.append(opp)
+
+            for attempt_idx, (pose2_cand, margin_est, _dir_sign) in enumerate(attempt_poses):
+                if cancel_event.is_set():
+                    return self._fail(GraspPhase.CANCELLED, "CANCELLED", "cancelled", "抓取已取消。", steps=steps, first_motion_at=first_motion_at)
+                ok_mv, code_mv, msg_mv, f_ts_mv, p2_pkt, epi_cand, p3d_cand, meth_cand, meta_cand = (
+                    self._run_single_stereo_attempt(
+                        pose2=pose2_cand,
+                        req=req,
+                        io=io,
+                        wrist_src=wrist_src,
+                        wrist_cal=wrist_cal,
+                        k_w=k_w,
+                        d_w=d_w,
+                        pkt1=pkt1,
+                        obs1=obs1,
+                        t_bc1=t_bc1,
+                        o1=o1,
+                        d1=d1,
+                        z_max_m=z_max_search_m,
+                        cancel_event=cancel_event,
+                    )
+                )
+                first_motion_at = first_motion_at or f_ts_mv
+                steps += 1
+                if not ok_mv:
+                    if code_mv in ("CANCELLED", "SAFETY_BLOCKED"):
+                        phase = GraspPhase.CANCELLED if code_mv == "CANCELLED" else GraspPhase.SAFETY_BLOCKED
+                        return self._fail(phase, code_mv, "stereo_shift_blocked", f"双视角测距平移失败：{msg_mv}", steps=steps, first_motion_at=first_motion_at)
+                    logger.warning("Stereo shift attempt %d failed (%s); trying next candidate.", attempt_idx + 1, msg_mv)
+                    continue
+
+                pkt2 = p2_pkt
+                epipolar_res = epi_cand
+                stereo_meta.update(meta_cand)
+                stereo_meta["stereo_attempt"] = attempt_idx + 1
+                stereo_meta["stereo_pose2_edge_margin"] = round(margin_est, 3)
+
+                if p3d_cand is not None:
+                    p_3d = p3d_cand
+                    loc_method = meth_cand
+                    break
+                logger.info(
+                    "Stereo attempt %d uncertain (score=%s), retrying opposite lateral direction if available.",
+                    attempt_idx + 1,
+                    epi_cand.score if epi_cand is not None else None,
+                )
+
+        # Fallback 1: Global + Wrist two-camera triangulation (valid 3D height when cross-angle >= 12 deg)
+        if p_3d is None and gw_tri_result is not None:
+            p_gw, skew_gw, ang_gw = gw_tri_result
+            if ang_gw >= 12.0 and skew_gw <= 0.025 and -0.01 <= float(p_gw[2]) <= 0.22:
+                p_3d = p_gw
+                loc_method = "global_wrist_triangulation"
+
+        # Fail-closed safety guard: NEVER blindly descend to assumed desk z=1.5cm when 3D height failed!
         if p_3d is None:
-            p_3d = hit1_est
-            loc_method = "wrist_calibrated_plane_dry_run" if req.dry_run else "wrist_calibrated_plane_fallback"
+            if req.dry_run:
+                p_3d = hit1_est
+                loc_method = "wrist_calibrated_plane_dry_run"
+            else:
+                preview_fail: str | None = None
+                try:
+                    vis_fail = _draw_stereo_debug_preview(
+                        pkt1.rgb_bgr,
+                        obs1,
+                        pkt2.rgb_bgr if pkt2 is not None else None,
+                        epipolar_res,
+                        label=req.target.label or "",
+                        grasp_pose=None,
+                        z_surface_m=None,
+                        width_m=0.0,
+                        method="stereo_uncertain",
+                    )
+                    preview_fail = self._save_preview_if_possible(io, vis_fail)
+                except Exception:
+                    preview_fail = None
+                score_desc = (
+                    f"NCC={epipolar_res.score:.3f}, skew={epipolar_res.skew_m*1000:.1f}mm"
+                    if epipolar_res is not None
+                    else "未获得有效极线匹配"
+                )
+                return self._fail(
+                    GraspPhase.FAILED,
+                    "OBJECT_NOT_FOUND",
+                    "stereo_depth_uncertain",
+                    (
+                        f"双视角 3D 测高置信度不足（{score_desc}），为防止误判物体高度碰撞垫高台面或桌面，"
+                        "已安全中止且未执行下探抓取。请调整观测高度或重新确认目标后重试。"
+                    ),
+                    steps=steps,
+                    first_motion_at=first_motion_at,
+                    trace_dir=preview_fail,
+                    metadata={**stereo_meta, "preview_path": preview_fail},
+                )
 
         # 4. Estimate oriented grasp footprint (jaw yaw & width) from View 1 mask at z_surface
-        z_surface_m = max(0.008, min(0.16, float(p_3d[2])))
+        z_surface_m = max(0.008, min(0.24, float(p_3d[2])))
         width_along_jaw_m = 0.035
         length_m = 0.035
         yaw_rad = 0.0
@@ -1584,7 +2024,10 @@ class CalibratedRgbGraspBackend:
         cur_heading_yaw = _ee_top_down_heading_yaw(cur_ee)
         opt_yaw = _nearest_equivalent_yaw(yaw_rad, cur_heading_yaw, symmetry_step_rad=math.pi)
 
-        grasp_depth_from_top = min(0.014, 0.35 * z_surface_m)
+        # Stereo `z_surface_m` already lies on the visible mid-upper surface (~0.55..0.90 of object height
+        # above its support). Bounding the descent offset by `min(8mm, 0.25*min(z_surface, width))`
+        # works cleanly for both tabletop items AND thin/small objects stacked on elevated boxes/books.
+        grasp_depth_from_top = min(0.008, 0.25 * min(z_surface_m, max(0.012, width_along_jaw_m)))
         z_grasp = max(self._floor_z_m, z_surface_m - grasp_depth_from_top)
 
         grasp_pose = _clamp_pose_to_workspace(
@@ -1635,6 +2078,7 @@ class CalibratedRgbGraspBackend:
         plan_meta: dict[str, Any] = {
             "localization_method": loc_method,
             "view1_mask_method": obs1.method,
+            "view1_center_kind": obs1.center_kind,
             "grasp_pose_base": grasp_pose.model_dump(),
             "approach_pose_base": approach_pose.model_dump(),
             "lift_pose_base": lift_pose.model_dump(),

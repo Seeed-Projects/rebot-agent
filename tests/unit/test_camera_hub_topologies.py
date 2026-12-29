@@ -201,6 +201,7 @@ async def test_topology3_dual_rgb_and_topology4_wrist_only_and_presets(tmp_path:
         snap = rt.hardware_profile.refresh_world_snapshot()
         assert snap.camera_topology.topology_id == "wrist_rgb_plus_global_rgb"
         assert snap.camera_topology.task_capabilities["pick_and_place_3d"].status == "unsupported"
+        assert snap.camera_topology.task_capabilities["rgb_3d_triangulation"].status == "needs_calibration"
         assert snap.camera_topology.task_capabilities["place_zone_or_landmark"].status == "available"
         assert snap.camera_topology.task_capabilities["global_overview"].status == "available"
 

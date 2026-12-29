@@ -125,9 +125,9 @@ class PlaceAtTargetSkill(BaseSkill[PlaceAtTargetInput, PlaceAtTargetOutput]):
     def build_manifest(self) -> SkillManifest:
         return SkillManifest(
             guidance=(
-                "将机械臂当前已夹持的物体安全放到指定桌面分区（`target_zone`）、已记录地标（`landmark`）"
-                "或单目平面定位坐标（`target_pose_base`）时调用 `place_at_target(...)`；无需深度相机。"
-                "严禁用于测量未知高度物体的顶面叠放（该场景需深度相机 `place_rgbd`）。"
+                "将机械臂当前已夹持的物体安全放到指定桌面分区（`target_zone`）、已记录地标（`landmark`）、"
+                "单目平面定位坐标（`target_pose_base`）或双 RGB 三角测高得到的真实 3D 顶面坐标（`vision_triangulate_rgb` 输出的 `place_top_pose_base`，`z_assumed=false`）时调用 `place_at_target(...)`；无需深度相机。"
+                "严禁把未测高的 `z_assumed=true` 桌面平面坐标用于未知高度物体的顶面叠放（叠放必须先用 `vision_triangulate_rgb` 实测顶面高度或使用深度相机 `place_rgbd`）。"
             ),
             skill_id="manipulation.place_at_target",
             tool_name="place_at_target",
