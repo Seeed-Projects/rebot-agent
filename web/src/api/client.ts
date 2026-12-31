@@ -829,6 +829,8 @@ export interface VoiceHardwareStatus {
   }>;
   doa?: ReSpeakerDoaReading;
   wake_word?: WakeWordLiveStatus;
+  stt_recording_dir?: string;
+  stt_saved_count?: number;
   updated_at: number;
 }
 

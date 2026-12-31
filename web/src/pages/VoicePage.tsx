@@ -1116,6 +1116,38 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
               />
               任务执行完成后，自动语音播报最终执行结果（如桌面识别清单 / 视觉分析结果）
             </label>
+            <div className="space-y-1.5 pt-1">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg.save_stt_audio_enabled ?? false)}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setCfg({ ...cfg, save_stt_audio_enabled: next });
+                    if (hwStatus?.listening) {
+                      void api.updateVoiceConfig({ save_stt_audio_enabled: next });
+                    }
+                  }}
+                />
+                保存每次送 STT 的音频切片（6ch 模式下同时保存原始 6ch WAV 与 manifest.jsonl，默认关闭）
+              </label>
+              {Boolean(cfg.save_stt_audio_enabled ?? false) && (
+                <div className="pl-6 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                  <span>保存目录</span>
+                  <input
+                    value={String(cfg.save_stt_audio_dir ?? "data/stt_recordings")}
+                    onChange={(e) => setCfg({ ...cfg, save_stt_audio_dir: e.target.value })}
+                    placeholder="data/stt_recordings"
+                    className="w-64 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-200"
+                  />
+                  {hwStatus?.stt_recording_dir && (
+                    <span className="font-mono text-emerald-300/90">
+                      本次会话已存 {hwStatus.stt_saved_count ?? 0} 条 ({hwStatus.stt_recording_dir})
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Local Wake Word (openWakeWord / Keyword) Configuration */}
