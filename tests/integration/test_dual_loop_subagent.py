@@ -1030,3 +1030,86 @@ async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gate
         assert "pick-and-place" in rt.agent_gateway._loaded_skills_by_session["sess_gw_par"]
     finally:
         await rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_subagent_error_after_partial_text_marks_failed_and_closes_running_step(
+    tmp_path: Path,
+) -> None:
+    """Regression for sub_8386e045e4 & sub_b5093fdc7f:
+    When a Subagent streams narration text (`reply_parts` non-empty) and then aborts with an
+    adapter `error` event while a tool step is still running, SubagentManager MUST mark the job
+    FAILED (never SUCCEEDED), preserve `job.error`, include the error in `final_summary`, and
+    close any orphaned `running` step as `failed`.
+    """
+
+    class _ErrorAfterTextAdapter(AgentAdapter):
+        harness_id = "err_after_text"
+        display_name = "Error After Partial Text"
+        description = "Streams narration text, starts a tool call, then emits an adapter error."
+
+        async def health_check(self, profile: HarnessProfileConfig) -> HarnessHealth:
+            return HarnessHealth(harness_id=self.harness_id, available=True, ready=True)
+
+        async def stream_turn(
+            self,
+            *,
+            session_id: str,
+            context: AgentContextBundle,
+            profile: HarnessProfileConfig,
+            mcp_url: str,
+            mcp_token: str,
+            **kwargs: Any,
+        ) -> AsyncIterator[AgentStreamEvent]:
+            yield AgentStreamEvent(
+                event_type="text_delta",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                text="先尝试抓取蓝色圆棒。",
+            )
+            yield AgentStreamEvent(
+                event_type="tool_call",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                tool_call_id="call_grasp_2",
+                tool_name="grasp_object",
+                tool_args={"target_query": "蓝色圆棒"},
+            )
+            yield AgentStreamEvent(
+                event_type="error",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                text="Pydantic AI 执行失败：Tool 'grasp_object' failed unexpectedly",
+                metadata={"error": "Tool 'grasp_object' failed unexpectedly"},
+            )
+
+        async def interrupt(self, session_id: str) -> None:
+            return None
+
+    rt = _make_runtime(tmp_path)
+    await rt.start()
+    try:
+        adapter = _ErrorAfterTextAdapter()
+        rt.agent_gateway.registry.register(adapter)
+        rt.agent_gateway._config.active_harness = adapter.harness_id
+        rt.agent_gateway._config.harnesses[adapter.harness_id] = HarnessProfileConfig(
+            enabled=True, timeout_sec=30.0
+        )
+
+        disp = await rt.agent_gateway.subagents.dispatch(
+            goal="把蓝色圆棒取出来",
+            parent_session_id="sess_err_after_txt",
+            channel="web",
+        )
+        job = await rt.agent_gateway.subagents.wait_for_job(disp["job_id"], timeout=3.0)
+        assert job is not None
+        assert job.state == SubagentState.FAILED
+        assert job.current_phase == "执行失败"
+        assert "failed unexpectedly" in job.error
+        assert "先尝试抓取蓝色圆棒" in job.final_summary
+        assert "[执行中断]" in job.final_summary
+        assert len(job.steps) == 1
+        assert job.steps[0].status == "failed"
+        assert job.steps[0].finished_at is not None
+    finally:
+        await rt.stop()

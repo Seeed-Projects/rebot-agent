@@ -19,6 +19,149 @@ class MotionGuard:
     def __init__(self, config: AppConfig) -> None:
         self._config = config
 
+    @staticmethod
+    def _transform_local_point(
+        px: float,
+        py: float,
+        pz: float,
+        roll: float,
+        pitch: float,
+        yaw: float,
+        lx: float,
+        ly: float,
+        lz: float,
+    ) -> tuple[float, float, float]:
+        """Pure-math SE(3) local-to-base transform (zero external imports for Hard Invariant #1)."""
+        cr, sr = math.cos(roll), math.sin(roll)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        r00 = cy * cp
+        r01 = cy * sp * sr - sy * cr
+        r02 = cy * sp * cr + sy * sr
+        r10 = sy * cp
+        r11 = sy * sp * sr + cy * cr
+        r12 = sy * sp * cr - cy * sr
+        r20 = -sp
+        r21 = cp * sr
+        r22 = cp * cr
+        return (
+            px + r00 * lx + r01 * ly + r02 * lz,
+            py + r10 * lx + r11 * ly + r12 * lz,
+            pz + r20 * lx + r21 * ly + r22 * lz,
+        )
+
+    def _has_wrist_camera_installed(self, cmd: MotionCommand) -> bool:
+        meta = cmd.metadata or {}
+        if "wrist_camera_mounted" in meta and meta["wrist_camera_mounted"] is not None:
+            return bool(meta["wrist_camera_mounted"])
+        for periph in self._config.hardware.peripherals or []:
+            if not periph.installed or periph.kind != "camera":
+                continue
+            caps = set(periph.capabilities or [])
+            mount = str((periph.metadata or {}).get("mount") or (periph.metadata or {}).get("mount_mode") or "").lower()
+            if "wrist_camera" in caps or mount in ("wrist", "eye_in_hand", "hand"):
+                return True
+        return False
+
+    def _validate_ee_envelope(
+        self,
+        cmd: MotionCommand,
+        *,
+        safety_state: SafetyState,
+    ) -> SafetyVerdict | None:
+        """Verify tilted gripper fingers, palm, and wrist camera bracket do not smash into the desk."""
+        scfg = self._config.safety
+        if not scfg.check_ee_envelope or cmd.target_pose is None:
+            return None
+        pose = cmd.target_pose
+        meta = cmd.metadata or {}
+        req_ori = bool(meta.get("require_orientation", False))
+        has_rpy = abs(pose.roll) > 1e-4 or abs(pose.pitch) > 1e-4 or abs(pose.yaw) > 1e-4
+        if not (req_ori or has_rpy):
+            return None
+
+        allow_grasp_floor = (
+            meta.get("allow_grasp_floor_z") is True
+            and meta.get("source") in ("rgbd_grasp", "rgbd_place", "calibrated_rgb_grasp")
+        )
+        finger_floor_z = 0.0 if allow_grasp_floor else float(scfg.ee_envelope_floor_margin_m)
+        hw = float(scfg.ee_finger_half_width_m)
+
+        # 1. Left & right finger tips in end_link `(0, +-hw, 0)`
+        for side_label, ly in (("left_finger", hw), ("right_finger", -hw)):
+            fx, fy, fz = self._transform_local_point(
+                pose.x, pose.y, pose.z, pose.roll, pose.pitch, pose.yaw, 0.0, ly, 0.0
+            )
+            if fz < finger_floor_z - 1e-4:
+                return SafetyVerdict(
+                    allowed=False,
+                    state=safety_state,
+                    reason=(
+                        f"6-DoF envelope violation: {side_label} tip z={fz:.3f}m dips below "
+                        f"desk clearance {finger_floor_z:.3f}m."
+                    ),
+                )
+            if req_ori:
+                for zone in self._config.workspace.keep_out_zones:
+                    if zone.contains(fx, fy, fz):
+                        return SafetyVerdict(
+                            allowed=False,
+                            state=safety_state,
+                            reason=(
+                                f"6-DoF envelope violation: {side_label} tip intrudes keep-out "
+                                f"zone '{zone.zone_id}' ({zone.label})."
+                            ),
+                        )
+
+        # 2. Gripper palm body `(-0.115, 0, 0)` must clear desk floor
+        palm_off = scfg.ee_palm_offset_m or [-0.115, 0.0, 0.0]
+        _, _, palm_z = self._transform_local_point(
+            pose.x,
+            pose.y,
+            pose.z,
+            pose.roll,
+            pose.pitch,
+            pose.yaw,
+            float(palm_off[0]),
+            float(palm_off[1]),
+            float(palm_off[2]),
+        )
+        if palm_z < 0.015:
+            return SafetyVerdict(
+                allowed=False,
+                state=safety_state,
+                reason=(
+                    f"6-DoF envelope violation: gripper palm z={palm_z:.3f}m dips below "
+                    "minimum 0.015m desk floor clearance."
+                ),
+            )
+
+        # 3. Asymmetric wrist camera bracket `(-0.122, 0, +0.095)` must clear desk when mounted
+        if self._has_wrist_camera_installed(cmd):
+            cam_off = scfg.ee_wrist_camera_offset_m or [-0.122, 0.0, 0.095]
+            cam_rad = float(scfg.ee_wrist_camera_radius_m)
+            _, _, cam_z = self._transform_local_point(
+                pose.x,
+                pose.y,
+                pose.z,
+                pose.roll,
+                pose.pitch,
+                pose.yaw,
+                float(cam_off[0]),
+                float(cam_off[1]),
+                float(cam_off[2]),
+            )
+            if (cam_z - cam_rad) < 0.010:
+                return SafetyVerdict(
+                    allowed=False,
+                    state=safety_state,
+                    reason=(
+                        f"6-DoF envelope violation: wrist camera bracket bottom z={cam_z - cam_rad:.3f}m "
+                        "would collide with desk surface (keep +Z_end camera side facing upward)."
+                    ),
+                )
+        return None
+
     def validate(
         self,
         cmd: MotionCommand,
@@ -195,6 +338,9 @@ class MotionGuard:
                         state=safety_state,
                         reason=f"Target pose intrudes keep-out zone '{zone.zone_id}' ({zone.label}).",
                     )
+            env_verdict = self._validate_ee_envelope(cmd, safety_state=safety_state)
+            if env_verdict is not None:
+                return env_verdict
 
         # 9. Joint angle limits check
         if cmd.target_joints_rad is not None:

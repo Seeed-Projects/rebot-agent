@@ -93,6 +93,94 @@ async def test_pydantic_ai_adapter_over_live_http_mcp(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_pydantic_ai_http_mcp_survives_repeated_tool_errors_without_retry_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for sub_8386e045e4 & sub_b5093fdc7f:
+    Over live Streamable HTTP MCP, calling the SAME tool 3 consecutive times with business-level
+    failures (`isError=True`, `ok=False`) MUST return each structured error cleanly to the LLM
+    via `tool_error_behavior='failed'` instead of crashing with `exceeded max retries count of 1`.
+    """
+    from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+
+    cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "pai_http_err.db")
+    cfg.skills.installed_dir = str(tmp_path / "data" / "installed_skills")
+
+    rrt = RobotRuntime(config=cfg, root_dir=REPO_ROOT, motion_step_delay_sec=0.004)
+    await rrt.start()
+    mcp_srv = RobotMcpServer(rrt, host="127.0.0.1", port=0)
+    await mcp_srv.start_background_http()
+
+    try:
+        lease = rrt.leases.acquire("pydantic_ai", holder_type="harness", scope=LeaseScope.FULL_MOTION)
+        tok, _ = mcp_srv.tokens.issue_ephemeral_token(
+            caller_id="pydantic_ai",
+            caller_type="harness",
+            scope=LeaseScope.FULL_MOTION,
+            lease_epoch=lease.epoch,
+        )
+        builder = ContextBuilder(LocalRobotStateSource(rrt), ConversationManager())
+        ctx = await builder.build(session_id="s_http_err", user_text="测试重复失败恢复", channel="cli")
+
+        call_num = 0
+
+        async def _stream_three_errors_then_recover(messages, _info):
+            nonlocal call_num
+            call_num += 1
+            if call_num <= 3:
+                # `task_control(action="status", task_id="nonexistent_...")` returns ok=False (isError=True)
+                yield {
+                    0: DeltaToolCall(
+                        name="task_control",
+                        json_args=json.dumps({"action": "status", "task_id": f"missing_task_{call_num}"}),
+                        tool_call_id=f"tc_miss_{call_num}",
+                    )
+                }
+            else:
+                yield "三次工具失败均已正常捕获并继续完成恢复。"
+
+        adapter = PydanticAIAdapter(secrets=rrt.secrets)
+        monkeypatch.setattr(
+            adapter,
+            "_resolve_model_candidates",
+            lambda *a, **kw: [
+                (
+                    FunctionModel(stream_function=_stream_three_errors_then_recover, model_name="test-recover"),
+                    "test/recover",
+                    "test",
+                    True,
+                    False,
+                )
+            ],
+        )
+        events = [
+            ev
+            async for ev in adapter.stream_turn(
+                session_id="s_http_err",
+                context=ctx,
+                profile=HarnessProfileConfig(),
+                mcp_url=mcp_srv.mcp_url,
+                mcp_token=tok,
+                wait_for_completion=True,
+                auto_confirm=True,
+            )
+        ]
+        types = [e.event_type for e in events]
+        assert "error" not in types, [e.text for e in events if e.event_type == "error"]
+        assert "turn_complete" in types
+        tool_results = [e for e in events if e.event_type == "tool_result"]
+        assert len(tool_results) == 3
+        assert all((r.tool_result or {}).get("ok") is False for r in tool_results)
+        done = [e for e in events if e.event_type == "turn_complete"][-1]
+        assert "三次工具失败均已正常捕获" in done.text
+    finally:
+        await mcp_srv.stop_background_http()
+        await rrt.stop()
+
+
+@pytest.mark.asyncio
 async def test_claude_code_adapter_sandbox_flags_and_stream_json(tmp_path: Path) -> None:
     """ClaudeCodeAdapter enforces empty sandbox, --tools '', --strict-mcp-config, 0600 file & --resume."""
     record_file = tmp_path / "claude_calls.jsonl"

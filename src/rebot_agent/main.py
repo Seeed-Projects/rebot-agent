@@ -232,7 +232,7 @@ def _handle_voice_cmd(args: argparse.Namespace) -> int:
 
 async def _run_mcp_server(args: argparse.Namespace) -> int:
     root = Path.cwd()
-    cfg = load_config(args.config, root_dir=root)
+    cfg = load_config(args.config, root_dir=root, calibration_path=getattr(args, "calibration", "") or None)
     robot_rt = RobotRuntime(config=cfg, root_dir=root)
     mcp_srv = RobotMcpServer(
         robot_rt,
@@ -339,7 +339,7 @@ async def _run_voice_channel(args: argparse.Namespace) -> int:
 async def _run_headless_all(args: argparse.Namespace) -> int:
     """Headless full-system runner: RobotRuntime + MCP Server + AgentGateway + optional Voice + CLI (NO Web!)."""
     root = Path.cwd()
-    cfg = load_config(args.config, root_dir=root)
+    cfg = load_config(args.config, root_dir=root, calibration_path=getattr(args, "calibration", "") or None)
     if args.harness:
         cfg.agent.active_harness = args.harness
     if args.mcp_port is not None:
@@ -365,7 +365,7 @@ async def _run_headless_all(args: argparse.Namespace) -> int:
 
 async def _run_chat_or_cmd(args: argparse.Namespace, *, one_shot_text: str | None = None) -> int:
     root = Path.cwd()
-    cfg = load_config(args.config, root_dir=root)
+    cfg = load_config(args.config, root_dir=root, calibration_path=getattr(args, "calibration", "") or None)
     if getattr(args, "harness", None):
         cfg.agent.active_harness = args.harness
 
@@ -422,6 +422,11 @@ def cli() -> None:
     # 1. Full-stack convenience mode (independent MCP Server :8001 + optional Web Console :8000)
     serve_p = sub.add_parser("serve", help="Start Robot MCP Server + Agent Gateway + Web Management Console")
     serve_p.add_argument("--config", default="configs/default.yaml", help="Path to YAML config file")
+    serve_p.add_argument(
+        "--calibration",
+        default="",
+        help="Optional calibration YAML/JSON file override (or env REBOT_CALIBRATION_PATH)",
+    )
     serve_p.add_argument("--host", default=None, help="Web Console bind host override")
     serve_p.add_argument("--port", type=int, default=None, help="Web Console bind port override")
     serve_p.add_argument("--mcp-port", type=int, default=None, help="Standalone Robot MCP Server port override")
@@ -429,6 +434,11 @@ def cli() -> None:
     # 2. Headless all-in-one runner (ZERO Web frontend!)
     run_p = sub.add_parser("run", help="Run full headless system (RobotRuntime + MCP + AgentGateway + CLI; NO Web)")
     run_p.add_argument("--config", default="configs/default.yaml", help="Config path")
+    run_p.add_argument(
+        "--calibration",
+        default="",
+        help="Optional calibration YAML/JSON file override (or env REBOT_CALIBRATION_PATH)",
+    )
     run_p.add_argument("--harness", default=None, help="Active harness: pydantic_ai | claude_code | codex | external_mcp")
     run_p.add_argument("--mcp-port", type=int, default=None, help="Robot MCP Server port (default 8001)")
     run_p.add_argument("--with-voice", action="store_true", help="Also start ReSpeaker VoiceChannel listening")
@@ -438,6 +448,11 @@ def cli() -> None:
     # 3. Decoupled standalone Robot Runtime + MCP Server daemon
     mcp_p = sub.add_parser("mcp-server", help="Run standalone headless Robot Runtime + Robot MCP Server (HTTP or stdio)")
     mcp_p.add_argument("--config", default="configs/default.yaml", help="Config path")
+    mcp_p.add_argument(
+        "--calibration",
+        default="",
+        help="Optional calibration YAML/JSON file override (or env REBOT_CALIBRATION_PATH)",
+    )
     mcp_p.add_argument("--host", default=None, help="Bind host (default 127.0.0.1)")
     mcp_p.add_argument("--port", type=int, default=None, help="Bind port (default 8001)")
     mcp_p.add_argument("--transport", choices=["http", "stdio"], default="http", help="MCP transport")
@@ -463,6 +478,11 @@ def cli() -> None:
     # 6. CLI interactive chat & single-shot cmd
     chat_p = sub.add_parser("chat", help="Interactive headless CLI chat controlling the Agent")
     chat_p.add_argument("--config", default="configs/default.yaml", help="Config path")
+    chat_p.add_argument(
+        "--calibration",
+        default="",
+        help="Optional calibration YAML/JSON file override (or env REBOT_CALIBRATION_PATH)",
+    )
     chat_p.add_argument("--gateway-url", default="", help="Connect to running Agent Gateway URL (omit for standalone)")
     chat_p.add_argument("--mcp-url", default="", help="Optional Robot MCP URL for direct /stop & /estop")
     chat_p.add_argument("--mcp-token", default="", help="Optional MCP Bearer token")
@@ -473,6 +493,11 @@ def cli() -> None:
     cmd_p = sub.add_parser("cmd", help="Send a single command to the Agent from CLI")
     cmd_p.add_argument("instruction", help="Natural language instruction to send")
     cmd_p.add_argument("--config", default="configs/default.yaml", help="Config path")
+    cmd_p.add_argument(
+        "--calibration",
+        default="",
+        help="Optional calibration YAML/JSON file override (or env REBOT_CALIBRATION_PATH)",
+    )
     cmd_p.add_argument("--gateway-url", default="", help="Connect to running Agent Gateway URL (omit for standalone)")
     cmd_p.add_argument("--mcp-url", default="", help="Optional Robot MCP URL")
     cmd_p.add_argument("--mcp-token", default="", help="Optional MCP Bearer token")
@@ -551,15 +576,28 @@ def cli() -> None:
     )
     sim_p.add_argument("--model", default="b601_dm", choices=["b601_dm", "b601_rs"], help="Robot model preset")
     sim_p.add_argument("--config", default="", help="Optional YAML config to read mujoco_xml_path / port")
-    sim_p.add_argument("--scene", default="", help="Optional custom MJCF XML path override")
+    sim_p.add_argument(
+        "--scene",
+        "--xml",
+        dest="scene",
+        default="",
+        help="Optional custom MJCF XML path override (alias: --xml)",
+    )
     sim_p.add_argument("--host", default="127.0.0.1", help="Bridge HTTP bind host")
     sim_p.add_argument("--port", type=int, default=8765, help="Bridge HTTP bind port")
     sim_p.add_argument("--headless", action="store_true", help="Disable native 3D viewer (EGL offscreen + web dashboard only)")
+    sim_p.add_argument(
+        "--export-calibration",
+        default="",
+        help="Export exact analytical camera intrinsics & hand-eye extrinsics from the MuJoCo scene to a YAML/JSON file and exit",
+    )
+    sim_p.add_argument("--calib-width", type=int, default=640, help="Camera width used for --export-calibration (default 640)")
+    sim_p.add_argument("--calib-height", type=int, default=480, help="Camera height used for --export-calibration (default 480)")
 
     args = parser.parse_args()
     if args.command == "serve":
         root = Path.cwd()
-        cfg = load_config(args.config, root_dir=root)
+        cfg = load_config(args.config, root_dir=root, calibration_path=args.calibration or None)
         if args.mcp_port is not None:
             cfg.mcp.port = args.mcp_port
         rt = AgentRuntime(config=cfg, root_dir=root)
@@ -591,7 +629,7 @@ def cli() -> None:
     elif args.command == "sim-mujoco":
         from urllib.parse import urlparse
 
-        from rebot_agent.sim.mujoco_server import run_mujoco_sim_cli
+        from rebot_agent.sim.mujoco_server import export_mujoco_scene_calibration, run_mujoco_sim_cli
 
         root = Path.cwd()
         xml_override = (args.scene or "").strip() or None
@@ -608,6 +646,28 @@ def cli() -> None:
                     bind_host = parsed_u.hostname
                 if parsed_u.port:
                     bind_port = int(parsed_u.port)
+        if (args.export_calibration or "").strip():
+            out_path = export_mujoco_scene_calibration(
+                output_path=args.export_calibration.strip(),
+                model_variant=args.model,
+                xml_path=xml_override,
+                width=int(args.calib_width),
+                height=int(args.calib_height),
+                root_dir=root,
+            )
+            suggested_cfg = args.config or (
+                "configs/sim_mujoco_b601_dm_6dof.yaml"
+                if xml_override and Path(xml_override).name == "b601_dm_complex_6dof.xml"
+                else "configs/sim_mujoco_b601_dm.yaml"
+            )
+            print(f"[rebot-agent sim-mujoco] 已导出仿真免标定参数文件: {out_path}", flush=True)
+            print("启动时传入示例:", flush=True)
+            print(
+                f"  uv run rebot-agent serve --config {suggested_cfg} "
+                f"--calibration {args.export_calibration.strip()}",
+                flush=True,
+            )
+            sys.exit(0)
         sys.exit(
             run_mujoco_sim_cli(
                 model_variant=args.model,

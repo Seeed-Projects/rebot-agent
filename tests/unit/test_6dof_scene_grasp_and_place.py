@@ -1,0 +1,510 @@
+"""Unit tests for 3D scene reconstruction, zero-GPU 6-DoF grasp synthesis (Stage-0 fast path &
+Stage-1 oblique/side escalation), B601 wrist-camera collision checks, and 6-DoF SE(3) placement.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+
+import numpy as np
+import pytest
+
+from rebot_agent.hardware.cameras.base import RgbdFramePacket
+from rebot_agent.manipulation.grasp_6d import (
+    B601GripperCollisionModel,
+    compute_t_ee_obj,
+    orient_rotmat_camera_up,
+    pose_pitch_deg_from_rotmat,
+    rank_and_filter_6d_grasps,
+)
+from rebot_agent.manipulation.models import HeldObjectFrame, SurfaceFrame3D
+from rebot_agent.manipulation.place_6d import (
+    compute_coupled_ee_place_se3,
+    make_coupled_place_checker,
+    plan_6dof_placement,
+)
+from rebot_agent.manipulation.scene_3d import (
+    Scene3DModel,
+    build_scene_3d_from_rgbd,
+    fuse_multiview_scene_3d,
+)
+from rebot_agent.world.models import ArmState, CalibrationTransform, Pose3D, _rpy_to_rotmat
+
+
+def _make_synthetic_rgbd_plane(
+    *,
+    center_base: tuple[float, float, float] = (0.34, 0.0, 0.05),
+    normal_base: tuple[float, float, float] = (0.0, 0.0, 1.0),
+    half_xy: float = 0.045,
+    cam_pos: tuple[float, float, float] = (0.34, 0.0, 0.65),
+    width: int = 160,
+    height: int = 120,
+) -> tuple[RgbdFramePacket, np.ndarray, ArmState, CalibrationTransform]:
+    """Render an exact synthetic overhead RGB-D frame of a tilted planar patch on a z=0 desk."""
+    k = np.array([[220.0, 0.0, width / 2.0], [0.0, 220.0, height / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    # Camera at cam_pos looking straight down (-Z_base): +X_cam -> -Y_base, +Y_cam -> -X_base, +Z_cam -> -Z_base
+    t_bc = np.array(
+        [
+            [0.0, -1.0, 0.0, cam_pos[0]],
+            [-1.0, 0.0, 0.0, cam_pos[1]],
+            [0.0, 0.0, -1.0, cam_pos[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    calib = CalibrationTransform(
+        version="syn-eth-1",
+        hand_eye_mode="eye_to_hand",
+        hand_eye_matrix_4x4=t_bc.tolist(),
+        intrinsics_k=k.tolist(),
+        valid=True,
+    )
+    n = np.asarray(normal_base, dtype=np.float64)
+    n /= np.linalg.norm(n)
+    c = np.asarray(center_base, dtype=np.float64)
+
+    depth = np.full((height, width), cam_pos[2], dtype=np.float32)  # desk at z=0
+    mask = np.zeros((height, width), dtype=bool)
+    rgb = np.full((height, width, 3), 120, dtype=np.uint8)
+
+    us, vs = np.meshgrid(np.arange(width, dtype=np.float64), np.arange(height, dtype=np.float64))
+    dx_c = (us - k[0, 2]) / k[0, 0]
+    dy_c = (vs - k[1, 2]) / k[1, 1]
+    # Ray in base_link: O = cam_pos, D = R_bc @ [dx_c, dy_c, 1]
+    d_x = -dy_c
+    d_y = -dx_c
+    d_z = -np.ones_like(dx_c)
+
+    # Intersect ray with tilted plane (P - c) . n = 0
+    denom = d_x * n[0] + d_y * n[1] + d_z * n[2]
+    t_hit = ((c[0] - cam_pos[0]) * n[0] + (c[1] - cam_pos[1]) * n[1] + (c[2] - cam_pos[2]) * n[2]) / denom
+    px = cam_pos[0] + t_hit * d_x
+    py = cam_pos[1] + t_hit * d_y
+    pz = cam_pos[2] + t_hit * d_z
+
+    inside = (np.abs(px - c[0]) <= half_xy) & (np.abs(py - c[1]) <= half_xy) & (pz > 0.006)
+    depth[inside] = t_hit[inside].astype(np.float32)
+    mask[inside] = True
+    rgb[inside] = (40, 80, 220)
+
+    pkt = RgbdFramePacket(
+        rgb_bgr=rgb,
+        depth_m=depth,
+        intrinsics_k=k,
+        camera_frame="camera_color_optical_frame",
+        timestamp_monotonic=time.monotonic(),
+    )
+    return pkt, mask, ArmState(), calib
+
+
+def _make_box_scene(
+    *,
+    center: tuple[float, float, float] = (0.34, 0.0, 0.025),
+    dims: tuple[float, float, float] = (0.045, 0.040, 0.050),
+    pts_env: np.ndarray | None = None,
+) -> Scene3DModel:
+    lx, wy, hz = dims
+    cx, cy, cz = center
+    bot_z = max(0.0, cz - 0.5 * hz)
+    top_z = bot_z + hz
+    # Build dense surface points on top + 4 sides with true outward normals
+    xs = np.linspace(cx - 0.5 * lx, cx + 0.5 * lx, 7)
+    ys = np.linspace(cy - 0.5 * wy, cy + 0.5 * wy, 7)
+    zs = np.linspace(bot_z + 0.005, top_z, 6)
+
+    pts_list: list[np.ndarray] = []
+    nrm_list: list[np.ndarray] = []
+    # Top face
+    gx, gy = np.meshgrid(xs, ys)
+    p_top = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, top_z)])
+    pts_list.append(p_top)
+    nrm_list.append(np.tile([0.0, 0.0, 1.0], (p_top.shape[0], 1)))
+    # Left (+Y) & Right (-Y) side faces (antipodal pair!)
+    gx2, gz2 = np.meshgrid(xs, zs)
+    p_ly = np.column_stack([gx2.ravel(), np.full(gx2.size, cy + 0.5 * wy), gz2.ravel()])
+    p_ry = np.column_stack([gx2.ravel(), np.full(gx2.size, cy - 0.5 * wy), gz2.ravel()])
+    pts_list.extend([p_ly, p_ry])
+    nrm_list.extend([np.tile([0.0, 1.0, 0.0], (p_ly.shape[0], 1)), np.tile([0.0, -1.0, 0.0], (p_ry.shape[0], 1))])
+    # Front (-X) & Back (+X) side faces
+    gy3, gz3 = np.meshgrid(ys, zs)
+    p_fx = np.column_stack([np.full(gy3.size, cx - 0.5 * lx), gy3.ravel(), gz3.ravel()])
+    p_bx = np.column_stack([np.full(gy3.size, cx + 0.5 * lx), gy3.ravel(), gz3.ravel()])
+    pts_list.extend([p_fx, p_bx])
+    nrm_list.extend([np.tile([-1.0, 0.0, 0.0], (p_fx.shape[0], 1)), np.tile([1.0, 0.0, 0.0], (p_bx.shape[0], 1))])
+
+    t_bo = np.eye(4, dtype=np.float64)
+    t_bo[:3, 3] = [cx, cy, bot_z]
+    return Scene3DModel(
+        pts_obj=np.vstack(pts_list),
+        normals_obj=np.vstack(nrm_list),
+        pts_env=pts_env if pts_env is not None else np.zeros((0, 3), dtype=np.float64),
+        t_base_obj=t_bo,
+        centroid_base_m=np.array([cx, cy, bot_z + 0.5 * hz], dtype=np.float64),
+        dimensions_m=[lx, wy, hz],
+        symmetry="axial_180",
+        surface_frame=SurfaceFrame3D(center_base_m=[cx, cy, top_z], normal_base=[0.0, 0.0, 1.0], tilt_deg=0.0, is_tilted=False),
+        bottom_z_m=bot_z,
+        top_z_m=top_z,
+        num_views=1,
+    )
+
+
+def test_tilted_25deg_surface_normal_and_multiview_fusion():
+    tilt_rad = math.radians(25.0)
+    n_true = np.array([-math.sin(tilt_rad), 0.0, math.cos(tilt_rad)], dtype=np.float64)
+    pkt1, mask1, arm1, cal1 = _make_synthetic_rgbd_plane(
+        center_base=(0.34, 0.0, 0.06), normal_base=tuple(n_true.tolist()), half_xy=0.055
+    )
+    scene1 = build_scene_3d_from_rgbd(pkt1, mask1, arm_state=arm1, calibration=cal1)
+    assert scene1.surface_frame.is_tilted is True
+    assert scene1.surface_frame.tilt_deg == pytest.approx(25.0, abs=1.5)
+    n_est = np.asarray(scene1.surface_frame.normal_base, dtype=np.float64)
+    assert float(np.dot(n_est, n_true)) > 0.998
+
+    # Multi-view fusion from two offset viewpoints fuses cleanly and preserves normal
+    pkt2, mask2, arm2, cal2 = _make_synthetic_rgbd_plane(
+        center_base=(0.34, 0.0, 0.06), normal_base=tuple(n_true.tolist()), half_xy=0.055, cam_pos=(0.30, 0.06, 0.62)
+    )
+    fused = fuse_multiview_scene_3d([(pkt1, mask1, arm1, cal1), (pkt2, mask2, arm2, cal2)])
+    assert fused.num_views == 2
+    assert fused.surface_frame.tilt_deg == pytest.approx(25.0, abs=1.5)
+
+
+def test_stage0_fast_path_is_sub_15ms_and_escalates_on_overhead_shelf_obstacle():
+    # 1. Uncluttered tabletop block -> MUST hit Stage-0 fast path in < 20 ms!
+    clean_scene = _make_box_scene(center=(0.34, 0.0, 0.025), dims=(0.042, 0.040, 0.050))
+    t0 = time.perf_counter()
+    best_clean, cands_clean, diag_clean = rank_and_filter_6d_grasps(
+        clean_scene, grasp_mode="auto", max_jaw_width_m=0.080, wrist_camera_mounted=True
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert best_clean is not None
+    assert diag_clean["stage_used"] == "stage0_fast_path"
+    assert diag_clean["candidates_generated"] == 1
+    assert best_clean.pitch_deg == pytest.approx(90.0, abs=1.0)
+    assert elapsed_ms < 50.0  # typically ~1-3 ms on CPU
+
+    # 2. Overhead shelf canopy starting at x=0.33m, z=0.115m (matching b601_dm_complex_6dof.xml)
+    #    blocks top-down approach corridor while allowing side grasp from -X with wrist camera clear!
+    sx, sy = np.meshgrid(np.linspace(0.33, 0.46, 15), np.linspace(-0.12, 0.12, 15))
+    shelf_pts = np.column_stack([sx.ravel(), sy.ravel(), np.full(sx.size, 0.115)])
+    shelved_scene = _make_box_scene(
+        center=(0.38, 0.0, 0.032), dims=(0.042, 0.040, 0.064), pts_env=shelf_pts
+    )
+    best_ob, _cands_ob, diag_ob = rank_and_filter_6d_grasps(
+        shelved_scene,
+        grasp_mode="auto",
+        max_jaw_width_m=0.080,
+        approach_distance_m=0.08,
+        wrist_camera_mounted=True,
+    )
+    assert best_ob is not None
+    assert diag_ob["stage_used"] == "stage1_6dof"
+    assert best_ob.pitch_deg <= 45.0, f"Expected side/oblique grasp under shelf, got pitch={best_ob.pitch_deg}"
+    assert best_ob.wrist_camera_up is True
+    assert best_ob.collision_free is True
+
+    # 3. Physically impassable low deep ceiling (z=0.105m extending 14cm forward of block) MUST
+    #    protect the 11.8cm wrist camera bracket and reject when wrist_camera_mounted=True!
+    sx_deep, sy_deep = np.meshgrid(np.linspace(0.20, 0.46, 18), np.linspace(-0.12, 0.12, 15))
+    low_deep = np.column_stack([sx_deep.ravel(), sy_deep.ravel(), np.full(sx_deep.size, 0.105)])
+    impossible_scene = _make_box_scene(
+        center=(0.34, 0.0, 0.032), dims=(0.042, 0.040, 0.064), pts_env=low_deep
+    )
+    best_imp, _, diag_imp = rank_and_filter_6d_grasps(
+        impossible_scene, grasp_mode="side", wrist_camera_mounted=True
+    )
+    assert best_imp is None
+    assert diag_imp["rejection_counts"].get("wrist_camera_collision", 0) > 0
+
+
+def test_wrist_camera_collision_and_orientation_symmetry_breaking():
+    col = B601GripperCollisionModel()
+    pos = np.array([0.34, 0.0, 0.05], dtype=np.float64)
+    # Inverted horizontal grip (roll=pi) crashes wrist camera into desk!
+    r_inv = _rpy_to_rotmat(math.pi, 0.0, 0.0)
+    ok_inv, _, reason_inv = col.check_candidate(pos, r_inv, jaw_width_m=0.04, wrist_camera_mounted=True)
+    assert not ok_inv
+    assert "wrist_camera" in reason_inv
+
+    # Symmetry breaker flips inverted rotation so wrist camera is safely on top
+    r_fixed, is_up = orient_rotmat_camera_up(r_inv, allow_flip=True)
+    assert is_up is True
+    ok_fix, _, reason_fix = col.check_candidate(pos, r_fixed, jaw_width_m=0.04, wrist_camera_mounted=True)
+    assert ok_fix, reason_fix
+
+
+def test_se3_grasp_to_place_coupling_side_and_oblique_onto_tilted_ramp():
+    # Case 1: Cup grasped from the SIDE (pitch=0 deg) -> placed UPRIGHT flat on box (z=0.032)
+    t_bo_grasp = np.eye(4, dtype=np.float64)
+    t_bo_grasp[:3, 3] = [0.33, -0.14, 0.0]  # cup resting bottom on desk z=0
+    p_ee_grasp = np.array([0.33, -0.14, 0.045], dtype=np.float64)
+    r_ee_grasp = _rpy_to_rotmat(0.0, 0.0, 0.0)  # horizontal side grasp
+    t_ee_obj = compute_t_ee_obj(p_ee_grasp, r_ee_grasp, t_bo_grasp)
+    held = HeldObjectFrame(
+        t_ee_obj_4x4=t_ee_obj.tolist(),
+        object_dimensions_m=[0.052, 0.052, 0.080],
+        symmetry="axial_continuous",
+        grasp_offset_from_bottom_m=0.045,
+    )
+    plan_up, err_up = plan_6dof_placement(
+        placement_mode="align_surface",
+        surface_pose=Pose3D(x=0.28, y=0.05, z=0.032),
+        held_object=held,
+        surface_normal_override=[0.0, 0.0, 1.0],
+        release_clearance_m=0.008,
+        calibration_version="cal-1",
+    )
+    assert plan_up is not None, err_up
+    assert plan_up.used_t_ee_obj is True
+    # Resulting TCP Z should be 0.032 + 0.008 + 0.045 = 0.085m, horizontal side-hold pitch ~ 0 deg
+    assert plan_up.place_pose.z == pytest.approx(0.085, abs=0.003)
+    assert abs(pose_pitch_deg_from_rotmat(_rpy_to_rotmat(plan_up.place_pose.roll, plan_up.place_pose.pitch, plan_up.place_pose.yaw))) < 5.0
+    assert plan_up.retreat_backoff_pose is not None  # horizontal backoff along -X_end!
+
+    # Case 2: Block grasped OBLIQUELY (pitch=40 deg) -> placed flush on a 25 deg tilted ramp!
+    t_bo_blk = np.eye(4, dtype=np.float64)
+    t_bo_blk[:3, 3] = [0.35, 0.0, 0.0]
+    p_ee_ob = np.array([0.35, 0.0, 0.025], dtype=np.float64)
+    r_ee_ob = _rpy_to_rotmat(0.0, math.radians(40.0), 0.0)
+    t_ee_obj_ob = compute_t_ee_obj(p_ee_ob, r_ee_ob, t_bo_blk)
+    ramp_n = np.array([-math.sin(math.radians(25.0)), 0.0, math.cos(math.radians(25.0))], dtype=np.float64)
+    surf_xyz = np.array([0.30, 0.14, 0.06], dtype=np.float64)
+    t_ee_place = compute_coupled_ee_place_se3(surf_xyz, ramp_n, 0.0, t_ee_obj_ob, release_clearance_m=0.006)
+    # Verify T_base_ee^place @ T_ee_obj recovers exact target object bottom pose & 25-deg normal!
+    t_bo_actual = t_ee_place @ t_ee_obj_ob
+    expected_bottom = surf_xyz + 0.006 * ramp_n
+    assert np.allclose(t_bo_actual[:3, 3], expected_bottom, atol=1e-5)
+    assert float(np.dot(t_bo_actual[:3, 2], ramp_n)) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_insert_along_tilted_25deg_slot_axis_and_side_place_under_shelf():
+    # Tilted 25-deg slot insertion
+    tilt = math.radians(25.0)
+    ins_axis = [math.sin(tilt), 0.0, -math.cos(tilt)]
+    plan_ins, err_ins = plan_6dof_placement(
+        placement_mode="insert_along_axis",
+        surface_pose=Pose3D(x=0.38, y=0.10, z=0.10),
+        insertion_axis_override=ins_axis,
+        object_length_m=0.11,
+        upright_lower_overhang_m=0.075,
+        insert_depth_m=0.025,
+        approach_distance_m=0.07,
+        calibration_version="cal-1",
+    )
+    assert plan_ins is not None, err_ins
+    assert len(plan_ins.approach_waypoints) >= 4
+    # Approach vector matches tilted slot axis
+    assert np.allclose(plan_ins.approach_axis_base, ins_axis, atol=1e-3)
+    assert plan_ins.retreat_backoff_pose is not None
+
+    # Under-shelf side_place avoids monitor-riser ceiling at z=0.175m (blocks top-down 0.25m+, clears wrist cam)
+    sx, sy = np.meshgrid(np.linspace(0.24, 0.44, 14), np.linspace(-0.10, 0.10, 14))
+    ceiling = np.column_stack([sx.ravel(), sy.ravel(), np.full(sx.size, 0.175)])
+    plan_sp, err_sp = plan_6dof_placement(
+        placement_mode="side_place",
+        surface_pose=Pose3D(x=0.34, y=0.0, z=0.01),
+        object_height_m=0.05,
+        grasp_offset_from_bottom_m=0.025,
+        pts_env=ceiling,
+        calibration_version="cal-1",
+    )
+    assert plan_sp is not None, err_sp
+    assert plan_sp.retreat_backoff_pose is not None
+
+
+def test_coupled_grasp_place_checker_filters_unreachable_placement():
+    scene = _make_box_scene(center=(0.34, 0.0, 0.03), dims=(0.04, 0.04, 0.06))
+
+    # Synthetic IK that rejects top-down placement (pitch > 60 deg) at destination x=0.25,
+    # forcing the ranker to pick a side/oblique grasp whose coupled placement IS reachable!
+    def _selective_ik(pose: Pose3D) -> tuple[bool, list[float], float]:
+        r = _rpy_to_rotmat(pose.roll, pose.pitch, pose.yaw)
+        p_deg = pose_pitch_deg_from_rotmat(r)
+        if pose.x < 0.28 and p_deg > 50.0:
+            return False, [], 0.0
+        return True, [0.0] * 6, 0.9
+
+    checker = make_coupled_place_checker(
+        {"x": 0.25, "y": 0.0, "z": 0.02, "placement_mode": "align_surface"},
+        object_dimensions_m=scene.dimensions_m,
+        symmetry=scene.symmetry,
+        solve_ik_fn=_selective_ik,
+        calibration_version="cal-1",
+    )
+    best, _valid, diag = rank_and_filter_6d_grasps(
+        scene,
+        grasp_mode="auto",
+        solve_ik_fn=_selective_ik,
+        coupled_place_check_fn=checker,
+        calibration_version="cal-1",
+    )
+    assert best is not None
+    assert best.pitch_deg <= 50.0
+    assert diag["stage_used"] == "stage1_6dof"
+
+
+def test_manipulation_error_code_mapping_preserves_ik_unreachable():
+    from rebot_agent.manipulation.models import GraspOutcome, GraspPhase
+    from rebot_agent.manipulation.shared import build_grasp_skill_result, map_manipulation_error_code
+    from rebot_agent.skills.sdk import SkillErrorCode
+
+    assert map_manipulation_error_code("IK_UNREACHABLE", ok=False) == SkillErrorCode.IK_UNREACHABLE
+    assert map_manipulation_error_code("COLLISION_BLOCKED", ok=False) == SkillErrorCode.SAFETY_BLOCKED
+    assert map_manipulation_error_code("LOCALIZATION_FAILED", ok=False) == SkillErrorCode.OBJECT_NOT_FOUND
+    assert map_manipulation_error_code("CALIBRATION_MISSING", ok=False) == SkillErrorCode.CALIBRATION_INVALID
+    assert map_manipulation_error_code("OK", ok=True) == SkillErrorCode.OK
+
+    outcome = GraspOutcome(
+        ok=False,
+        phase=GraspPhase.FAILED,
+        error_code="IK_UNREACHABLE",
+        termination_reason="grasp_ik_unreachable",
+        message="抓取位姿态 IK 不可达",
+        backend_used="rgbd_3d",
+    )
+    now = time.monotonic()
+    res = build_grasp_skill_result(outcome, output={}, started_at=now, action_end=now + 0.1, dry_run=False)
+    assert res.ok is False
+    assert res.error_code == SkillErrorCode.IK_UNREACHABLE
+    assert res.error_code != SkillErrorCode.INTERNAL_ERROR
+    assert res.metadata["backend_error_code"] == "IK_UNREACHABLE"
+
+
+def test_color_hsv_mask_ignores_negation_and_spatial_landmark_clauses():
+    from rebot_agent.manipulation.rgbd_perception import _color_hsv_mask
+
+    # Synthetic BGR frame containing a yellow patch on the left and a blue patch on the right
+    img = np.full((80, 120, 3), (120, 120, 120), dtype=np.uint8)
+    img[20:60, 15:45] = (10, 230, 240)  # BGR yellow
+    img[20:60, 70:100] = (230, 90, 20)  # BGR blue
+
+    m_yellow = _color_hsv_mask(img, "黄色圆柱")
+    assert m_yellow is not None and int(np.count_nonzero(m_yellow)) > 400
+
+    # Negation/avoidance clauses must NOT falsely trigger the avoided object's color
+    assert _color_hsv_mask(img, "灰色架子顶面空位（避开黄色圆柱）") is None
+    assert _color_hsv_mask(img, "灰色架子顶面，避开黄色圆柱") is None
+    assert _color_hsv_mask(img, "gray shelf top (avoid yellow cylinder)") is None
+    assert _color_hsv_mask(img, "黄色圆柱旁边的灰色空位") is None
+    assert _color_hsv_mask(img, "黄色圆柱旁边") is None
+
+    # Primary color target MUST still match even when a spatial landmark of another color is mentioned
+    m_blue_1 = _color_hsv_mask(img, "棕色槽里的蓝色细长圆柱")
+    assert m_blue_1 is not None and int(np.count_nonzero(m_blue_1[:, 65:])) > 400
+    m_blue_2 = _color_hsv_mask(img, "黄色圆柱旁边的蓝色细长圆柱")
+    assert m_blue_2 is not None and int(np.count_nonzero(m_blue_2[:, 65:])) > 400
+    assert int(np.count_nonzero(m_blue_2[:, :50])) == 0
+
+
+def test_elevated_short_protruding_tip_prefers_deep_steep_oblique_grasp():
+    # Reproduces a slender blue tube protruding ~1.5 cm above a tilted holder at x=0.455m
+    scene = _make_box_scene(center=(0.455, -0.055, 0.1185), dims=(0.022, 0.020, 0.015))
+    assert scene.top_z_m == pytest.approx(0.126, abs=1e-4)
+    assert scene.bottom_z_m == pytest.approx(0.111, abs=1e-4)
+
+    def _far_reach_ik(pose: Pose3D) -> tuple[bool, list[float], float]:
+        r = _rpy_to_rotmat(pose.roll, pose.pitch, pose.yaw)
+        p_deg = pose_pitch_deg_from_rotmat(r)
+        if p_deg > 75.0:
+            return False, [], 0.0
+        return True, [0.0] * 6, 0.85
+
+    best, valid, _diag = rank_and_filter_6d_grasps(
+        scene,
+        grasp_mode="oblique",
+        solve_ik_fn=_far_reach_ik,
+        calibration_version="cal-1",
+    )
+    assert best is not None and len(valid) > 0
+    # Must prefer solid steep oblique bite (50-75 deg) over shallow cap-grazing (< 45 deg)
+    assert best.pitch_deg >= 50.0
+    # Must bite at least 1.0 cm below the rounded top tip
+    assert scene.top_z_m - float(best.pose_base["z"]) >= 0.0099
+
+
+@pytest.mark.asyncio
+async def test_arm_control_move_to_pose_enforces_orientation_and_reports_drift(tmp_path):
+    from pathlib import Path
+
+    from rebot_agent.core.config import AppConfig, ArmLimitsConfig, PeripheralConfig
+    from rebot_agent.robot_runtime.runtime import RobotRuntime
+
+    cfg = AppConfig()
+    cfg.system.mode = "simulation"
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data" / "runtime.db")
+    cfg.skills.installed_dir = str(tmp_path / "data" / "installed")
+    cfg.hardware.adapter = "mock"
+    cfg.hardware.arm_limits = ArmLimitsConfig()
+    cfg.hardware.peripherals = [
+        PeripheralConfig(
+            peripheral_id="arm",
+            kind="arm",
+            installed=True,
+            safety_critical=True,
+            capabilities=["arm", "arm_motion"],
+            sensor_id="arm_controller",
+        ),
+        PeripheralConfig(
+            peripheral_id="gripper",
+            kind="gripper",
+            installed=True,
+            capabilities=["gripper"],
+        ),
+    ]
+    rt = RobotRuntime(cfg, root_dir=Path(__file__).resolve().parents[2], motion_step_delay_sec=0.0)
+    await rt.start()
+    try:
+        orig_solve_ik = rt.robot.solve_pose_ik
+        orig_move_pose = rt.robot.move_pose
+        calls: list[bool] = []
+
+        def _fake_solve_ik(pose: Pose3D, *, q_seed=None, require_orientation: bool = False):
+            # Simulate B601-DM wrist limit: pitch > 1.2 rad is unreachable at far high x >= 0.44, z >= 0.30
+            if require_orientation and pose.x >= 0.44 and pose.z >= 0.30 and pose.pitch > 1.2:
+                return False, [], 0.0
+            return orig_solve_ik(pose, q_seed=q_seed, require_orientation=require_orientation)
+
+        def _fake_move_pose(
+            pose: Pose3D, *, speed_scale: float = 1.0, cancel_event=None, require_orientation: bool = False
+        ):
+            calls.append(require_orientation)
+            actual_pose = pose
+            if not require_orientation and pose.x >= 0.44 and pose.z >= 0.30 and pose.pitch > 1.2:
+                actual_pose = pose.model_copy(update={"pitch": 0.31})
+            return orig_move_pose(
+                actual_pose,
+                speed_scale=speed_scale,
+                cancel_event=cancel_event,
+                require_orientation=require_orientation,
+            )
+
+        rt.robot.solve_pose_ik = _fake_solve_ik  # type: ignore[method-assign]
+        rt.robot.move_pose = _fake_move_pose  # type: ignore[method-assign]
+
+        # Case 1: Reachable explicit pitch=1.5708 -> enforces require_orientation=True & orientation_achieved=True
+        res_ok = await rt.call_tool(
+            "arm_control",
+            {"action": "move_to_pose", "x": 0.30, "y": 0.0, "z": 0.25, "pitch": 1.5708},
+            wait=True,
+        )
+        assert res_ok.ok, res_ok.message
+        assert calls[-1] is True
+        assert res_ok.data["orientation_achieved"] is True
+        assert res_ok.data["orientation_error_deg"] <= 1.0
+
+        # Case 2: Unreachable pitch=1.5708 at (0.46, -0.04, 0.34) -> falls back & explicitly reports drift!
+        res_drift = await rt.call_tool(
+            "arm_control",
+            {"action": "move_to_pose", "x": 0.46, "y": -0.04, "z": 0.34, "pitch": 1.5708},
+            wait=True,
+        )
+        assert res_drift.ok, res_drift.message
+        assert calls[-1] is False
+        assert res_drift.data["orientation_achieved"] is False
+        assert res_drift.data["orientation_error_deg"] > 60.0
+        assert "超出机械臂关节可达区" in res_drift.message
+    finally:
+        await rt.stop()

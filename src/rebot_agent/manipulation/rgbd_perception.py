@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 from typing import Any
 
 import cv2
@@ -48,6 +49,10 @@ class LocalizedObject3D(BaseModel):
     directed_axis: bool = False
     is_cavity: bool = False
     cavity_bottom_z_m: float | None = None
+    object_frame_base_4x4: list[list[float]] | None = None
+    surface_frame_3d: dict[str, Any] | None = None
+    grasp_candidates_6d: list[dict[str, Any]] = Field(default_factory=list)
+    symmetry: str = "axial_180"
     depth_stats: dict[str, Any] = Field(default_factory=dict)
     camera_frame: str = "camera_color_optical_frame"
     calibration_version: str = ""
@@ -107,9 +112,34 @@ def _match_rendered_object_bbox(frame: RgbdFramePacket, query: str) -> tuple[lis
     return best[1], best[2]
 
 
+_PAREN_NEGATION_RE = re.compile(
+    r"[（(][^）)]*(?:避开|不要|不是|除了|除外|远离|勿|排除|不含|avoid|without|except|excluding|\bnot\b)[^）)]*[）)]",
+    flags=re.IGNORECASE,
+)
+_INLINE_NEGATION_RE = re.compile(
+    r"(?:避开|不要|不是|除了|远离|勿碰|勿选|排除|不含)[^,，;；。.）)\n]*"
+    r"|\b(?:avoid|avoiding|without|except|excluding|not)\b[^,;.)\n]*",
+    flags=re.IGNORECASE,
+)
+_SPATIAL_LANDMARK_PREFIX_RE = re.compile(
+    r"[^,，;；。.]*?(?:旁边|附近|周围|边上|对面)的?",
+)
+
+
+def _sanitize_color_query(query: str) -> str:
+    """Strip negation/avoidance and spatial-landmark clauses before matching HSV color keywords."""
+    q = (query or "").strip().lower()
+    if not q:
+        return ""
+    q = _PAREN_NEGATION_RE.sub(" ", q)
+    q = _INLINE_NEGATION_RE.sub(" ", q)
+    q = _SPATIAL_LANDMARK_PREFIX_RE.sub(" ", q)
+    return q.strip()
+
+
 def _color_hsv_mask(rgb_bgr: np.ndarray, query: str) -> np.ndarray | None:
     """Deterministic HSV color-region cue for clean tabletop blocks/boxes when no VLM is configured."""
-    q = (query or "").strip().lower()
+    q = _sanitize_color_query(query)
     if not q:
         return None
     hsv = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2HSV)
@@ -918,8 +948,10 @@ def draw_localized_rgbd_preview(
     *,
     min_depth_m: float = 0.06,
     max_depth_m: float = 1.50,
+    arm_state: ArmState | None = None,
+    calibration: CalibrationTransform | None = None,
 ) -> np.ndarray:
-    """Render side-by-side annotated RGB + Turbo depth diagnostic visualization."""
+    """Render side-by-side annotated RGB + Turbo depth diagnostic visualization (with optional 6-DoF axes)."""
     rgb = frame.rgb_bgr.copy()
     h, w = rgb.shape[:2]
     if mask is not None and mask.shape[:2] == (h, w):
@@ -932,8 +964,64 @@ def draw_localized_rgbd_preview(
         p2 = (int(round(x2 * w)), int(round(y2 * h)))
         cv2.rectangle(rgb, p1, p2, (56, 220, 120), 2)
         cx, cy, cz = localized.centroid_base_m
-        txt = f"{localized.label or 'target'} ({cx*100:.1f}, {cy*100:.1f}, {cz*100:.1f})cm"
-        cv2.putText(rgb, txt, (p1[0], max(18, p1[1] - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (56, 220, 120), 1, cv2.LINE_AA)
+        tilt_tag = ""
+        if localized.surface_frame_3d and localized.surface_frame_3d.get("is_tilted"):
+            tilt_tag = f" tilt={localized.surface_frame_3d.get('tilt_deg', 0):.0f}deg"
+        txt = f"{localized.label or 'target'} ({cx*100:.1f}, {cy*100:.1f}, {cz*100:.1f})cm{tilt_tag}"
+        cv2.putText(rgb, txt, (p1[0], max(18, p1[1] - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (56, 220, 120), 1, cv2.LINE_AA)
+
+    # Optional 6-DoF grasp triad & surface-normal projection overlay when calibration is available
+    if arm_state is not None and calibration is not None and calibration.valid:
+        def _proj(pt_b: list[float] | np.ndarray) -> tuple[int, int] | None:
+            uv = project_base_point_to_camera_uv(
+                pt_b,
+                arm_state=arm_state,
+                calibration=calibration,
+                intrinsics_k=frame.intrinsics_k,
+                width=w,
+                height=h,
+                dist_coeffs=frame.dist_coeffs,
+                margin_norm=0.0,
+            )
+            if uv is None:
+                return None
+            return (int(round(uv[0] * w)), int(round(uv[1] * h)))
+
+        # Draw top 6-DoF grasp candidate triad (+X approach=red, +Y jaw=green, +Z camera=blue)
+        if localized.grasp_candidates_6d:
+            from rebot_agent.world.models import _rpy_to_rotmat
+
+            c0 = localized.grasp_candidates_6d[0]
+            pb = c0.get("pose_base") or {}
+            if all(k in pb for k in ("x", "y", "z")):
+                origin_b = np.array([float(pb["x"]), float(pb["y"]), float(pb["z"])], dtype=np.float64)
+                rot_b = _rpy_to_rotmat(float(pb.get("roll", 0.0)), float(pb.get("pitch", 0.0)), float(pb.get("yaw", 0.0)))
+                o_px = _proj(origin_b)
+                if o_px is not None:
+                    for col_idx, bgr in ((0, (40, 40, 240)), (1, (40, 230, 80)), (2, (240, 140, 40))):
+                        tip_px = _proj(origin_b + 0.045 * rot_b[:, col_idx])
+                        if tip_px is not None:
+                            cv2.arrowedLine(rgb, o_px, tip_px, bgr, 2, tipLength=0.25)
+                    p_deg = float(c0.get("pitch_deg", 90.0))
+                    strat = str(c0.get("strategy", ""))
+                    cv2.putText(
+                        rgb,
+                        f"6D:{strat} p={p_deg:.0f}deg",
+                        (max(6, o_px[0] - 40), min(h - 8, o_px[1] + 18)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.42,
+                        (255, 220, 40),
+                        1,
+                        cv2.LINE_AA,
+                    )
+        elif localized.surface_frame_3d and localized.surface_frame_3d.get("normal_base"):
+            sf = localized.surface_frame_3d
+            sc = np.asarray(sf.get("center_base_m", localized.centroid_base_m), dtype=np.float64)
+            sn = np.asarray(sf["normal_base"], dtype=np.float64)
+            o_px = _proj(sc)
+            t_px = _proj(sc + 0.055 * sn)
+            if o_px is not None and t_px is not None:
+                cv2.arrowedLine(rgb, o_px, t_px, (255, 210, 40), 2, tipLength=0.25)
 
     depth_vis = colorize_depth_m(frame.depth_m, min_depth_m=min_depth_m, max_depth_m=max_depth_m, annotate_center=True)
     if depth_vis.shape[:2] != (h, w):

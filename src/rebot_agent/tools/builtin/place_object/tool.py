@@ -34,6 +34,7 @@ from rebot_agent.manipulation import (
     RgbdPlaceRequest,
 )
 from rebot_agent.manipulation.shared import (
+    map_manipulation_error_code,
     run_cancellable_worker,
     wait_fresh_gripper_telemetry,
 )
@@ -110,13 +111,48 @@ class PlaceObjectInput(BaseModel):
         default=None,
         description="可选指定深度相机（RGB-D 模式有效）：auto（默认，双深度优先全局防持物遮挡）| wrist | global | 或具体 camera_id。",
     )
-    placement_mode: Literal["on_top", "inside", "insert_vertical", "stand_upright"] = Field(
+    placement_mode: Literal[
+        "on_top",
+        "inside",
+        "insert_vertical",
+        "stand_upright",
+        "align_surface",
+        "insert_along_axis",
+        "side_place",
+        "pose_6dof",
+    ] = Field(
         default="on_top",
         description=(
-            "放置方式：on_top（平放在盒子/物体顶面，默认）| inside（放入开口容器内部）| "
-            "insert_vertical（自动高空翻腕至水平侧握 pitch=0°，将横抓的离心管/笔等细长物体垂直插入孔位，松爪后水平后撤，需已标定 RGB-D）| "
-            "stand_upright（自动翻腕至 pitch=0°，将横抓物体竖直立放在桌面/盒面上，松爪后水平后撤，需已标定 RGB-D）。"
+            "放置方式：on_top（平放在盒子/物体顶面，若上游为 6-DoF 斜抓/侧抓或目标面倾斜将自动 SE(3) 耦合校正）| inside（放入开口容器内部）| "
+            "insert_vertical（90° 翻腕垂直插孔，需已标定 RGB-D）| stand_upright（90° 翻腕竖直立放，需已标定 RGB-D）| "
+            "align_surface（6-DoF 沿倾斜表面法向贴合放置，需已标定 RGB-D）| insert_along_axis（6-DoF 沿任意倾角孔/槽轴同轴插入，需已标定 RGB-D）| "
+            "side_place（6-DoF 避障侧向放置与水平后撤，需已标定 RGB-D）| pose_6dof（显式 6-DoF 目标位姿放置，需已标定 RGB-D）。"
         ),
+    )
+    held_object_frame: dict[str, Any] | None = Field(
+        default=None,
+        description="可选上游 grasp_object 输出的 6-DoF 持物相对变换 held_object_frame（T_ee_obj，可通过 $ref 透传；留空时自动读取最近一次抓取缓存）。",
+    )
+    surface_normal_base: list[float] | None = Field(
+        default=None,
+        min_length=3,
+        max_length=3,
+        description="可选目标放置面在 base_link 下的单位法向量 [nx, ny, nz]（用于 align_surface / 斜面放置）。",
+    )
+    insertion_axis_base: list[float] | None = Field(
+        default=None,
+        min_length=3,
+        max_length=3,
+        description="可选目标斜孔/斜槽在 base_link 下的插入单位轴向量 [ax, ay, az]（用于 insert_along_axis）。",
+    )
+    approach_axis_base: list[float] | None = Field(
+        default=None, min_length=3, max_length=3, description="可选自定义 6-DoF 进给单位向量 [ax, ay, az]。"
+    )
+    retreat_axis_base: list[float] | None = Field(
+        default=None, min_length=3, max_length=3, description="可选自定义 6-DoF 释放后撤退单位向量 [rx, ry, rz]。"
+    )
+    approach_distance_m: float | None = Field(
+        default=None, ge=0.02, le=0.22, description="可选沿 6-DoF 进给轴的预放置距离（米）。"
     )
     object_height_m: float = Field(
         default=0.04,
@@ -186,6 +222,9 @@ class PlaceObjectOutput(BaseModel):
     steps_executed: int = 0
     released: bool = False
     placed_pose: dict[str, Any] | None = None
+    is_6dof_place: bool = False
+    used_t_ee_obj: bool = False
+    surface_normal_base: list[float] | None = None
 
 
 def _validate_target_pose_base(pose: dict[str, Any]) -> None:
@@ -398,10 +437,17 @@ class PlaceObjectSkill(BaseSkill[PlaceObjectInput, PlaceObjectOutput]):
             return "rgbd", ""
 
         if params.mode == "generic":
-            if params.placement_mode in ("insert_vertical", "stand_upright"):
+            if params.placement_mode in (
+                "insert_vertical",
+                "stand_upright",
+                "align_surface",
+                "insert_along_axis",
+                "side_place",
+                "pose_6dof",
+            ):
                 return (
                     "generic",
-                    "insert_vertical / stand_upright 竖直翻腕放置需要已标定的 RGB-D 深度相机，不支持纯通用放置模式。",
+                    f"placement_mode='{params.placement_mode}' 复杂 6-DoF 放置需要已标定的 RGB-D 深度相机，不支持纯通用放置模式。",
                 )
             if not (has_zone or has_pose):
                 return (
@@ -414,7 +460,14 @@ class PlaceObjectSkill(BaseSkill[PlaceObjectInput, PlaceObjectOutput]):
             return "rgbd", ""
 
         # mode == "auto"
-        if params.placement_mode in ("insert_vertical", "stand_upright"):
+        if params.placement_mode in (
+            "insert_vertical",
+            "stand_upright",
+            "align_surface",
+            "insert_along_axis",
+            "side_place",
+            "pose_6dof",
+        ):
             return "rgbd", ""
 
         if has_visual_prompt and not (has_pose or has_zone):
@@ -509,6 +562,12 @@ class PlaceObjectSkill(BaseSkill[PlaceObjectInput, PlaceObjectOutput]):
             target_pose_base=dict(params.target_pose_base) if params.target_pose_base is not None else None,
             target_zone=(params.target_zone or "").strip() or None,
             placement_mode=params.placement_mode,
+            held_object_frame=dict(params.held_object_frame) if params.held_object_frame is not None else None,
+            surface_normal_base=list(params.surface_normal_base) if params.surface_normal_base is not None else None,
+            insertion_axis_base=list(params.insertion_axis_base) if params.insertion_axis_base is not None else None,
+            approach_axis_base=list(params.approach_axis_base) if params.approach_axis_base is not None else None,
+            retreat_axis_base=list(params.retreat_axis_base) if params.retreat_axis_base is not None else None,
+            approach_distance_m=params.approach_distance_m,
             object_height_m=float(params.object_height_m),
             object_length_m=params.object_length_m,
             grasp_offset_from_bottom_m=params.grasp_offset_from_bottom_m,
@@ -564,13 +623,16 @@ class PlaceObjectSkill(BaseSkill[PlaceObjectInput, PlaceObjectOutput]):
             steps_executed=outcome.steps_executed,
             released=outcome.released,
             placed_pose=outcome.placed_pose,
+            is_6dof_place=bool((outcome.metadata or {}).get("is_6dof_place", False)),
+            used_t_ee_obj=bool((outcome.metadata or {}).get("used_t_ee_obj", False)),
+            surface_normal_base=(outcome.metadata or {}).get("surface_normal_base"),
         )
         self._last_status = "success" if outcome.ok else "error"
         self._last_error = "" if outcome.ok else outcome.message
-        code = SkillErrorCode.__members__.get(outcome.error_code, SkillErrorCode.INTERNAL_ERROR)
-        if not outcome.ok and code == SkillErrorCode.OK:
-            code = SkillErrorCode.INTERNAL_ERROR
+        code = map_manipulation_error_code(outcome.error_code, ok=outcome.ok)
         meta = dict(outcome.metadata or {})
+        if not outcome.ok and outcome.error_code:
+            meta.setdefault("backend_error_code", str(outcome.error_code))
         meta["dry_run"] = bool(params.dry_run)
         return SkillResult(
             ok=outcome.ok,

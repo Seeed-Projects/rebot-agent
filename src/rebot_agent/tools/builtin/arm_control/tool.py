@@ -46,6 +46,28 @@ if TYPE_CHECKING:
     from rebot_agent.robot_runtime.landmarks import SkillLandmarkManager
 
 
+def _rpy_to_rot3(roll: float, pitch: float, yaw: float) -> tuple[tuple[float, float, float], ...]:
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return (
+        (cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr),
+        (sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr),
+        (-sp, cp * sr, cp * cr),
+    )
+
+
+def _so3_angle_error_deg(
+    rpy_a: tuple[float, float, float],
+    rpy_b: tuple[float, float, float],
+) -> float:
+    ra = _rpy_to_rot3(*rpy_a)
+    rb = _rpy_to_rot3(*rpy_b)
+    trace = sum(ra[i][j] * rb[i][j] for i in range(3) for j in range(3))
+    cos_theta = max(-1.0, min(1.0, 0.5 * (trace - 1.0)))
+    return math.degrees(math.acos(cos_theta))
+
+
 class ArmControlInput(BaseModel):
     action: Literal[
         "home",
@@ -826,10 +848,38 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
             speed_scale=params.speed_scale,
             requires_calibration_check=params.calibration_version is not None,
         )
+        explicit_orientation = any(v is not None for v in (raw_roll, raw_pitch, raw_yaw))
+        strict_orientation = False
+        if explicit_orientation and hasattr(ctx.robot, "solve_pose_ik"):
+            ok_strict, _, _ = await asyncio.to_thread(
+                ctx.robot.solve_pose_ik,
+                pose,
+                require_orientation=True,
+            )
+            strict_orientation = bool(ok_strict)
+            # If caller only specified pitch (e.g. pitch=1.5708 for downward view) and yaw=0 hits wrist
+            # limits at y != 0, try natural radial yaw = atan2(y, x) while keeping strict orientation.
+            if not strict_orientation and raw_pitch is not None and raw_roll is None and raw_yaw is None:
+                radial_pose = pose.model_copy(update={"yaw": round(math.atan2(y_val, x_val), 5)})
+                ok_rad, _, _ = await asyncio.to_thread(
+                    ctx.robot.solve_pose_ik,
+                    radial_pose,
+                    require_orientation=True,
+                )
+                if ok_rad:
+                    pose = radial_pose
+                    cmd = cmd.model_copy(update={"target_pose": pose})
+                    strict_orientation = True
+
         verdict, res = await asyncio.to_thread(
             ctx.safety.execute_guarded_motion,
             cmd,
-            lambda spd: ctx.robot.move_pose(pose, speed_scale=spd, cancel_event=ctx.cancel_event),
+            lambda spd: ctx.robot.move_pose(
+                pose,
+                speed_scale=spd,
+                cancel_event=ctx.cancel_event,
+                require_orientation=strict_orientation,
+            ),
         )
         if not verdict.allowed:
             return self._fail_blocked(verdict.reason, started)
@@ -838,15 +888,35 @@ class ArmControlSkill(BaseSkill[ArmControlInput, ArmControlOutput]):
         after = await asyncio.to_thread(ctx.robot.read_arm_state)
         self._last_status = "idle"
         self._last_error = ""
+        output: dict[str, Any] = {
+            "action": "move_to_pose",
+            "reached_pose": after.ee_pose.model_dump(),
+            "measured_joints_rad": [round(v, 4) for v in after.joint_positions_rad],
+        }
+        msg = f"末端已移动至 ({pose.x:.3f}, {pose.y:.3f}, {pose.z:.3f})m。"
+        if explicit_orientation:
+            if raw_pitch is not None and raw_roll is None and raw_yaw is None:
+                orient_err_deg = abs(math.degrees(after.ee_pose.pitch - pitch_val))
+            else:
+                orient_err_deg = _so3_angle_error_deg(
+                    (pose.roll, pose.pitch, pose.yaw),
+                    (after.ee_pose.roll, after.ee_pose.pitch, after.ee_pose.yaw),
+                )
+            orientation_achieved = orient_err_deg <= 15.0
+            output["orientation_achieved"] = orientation_achieved
+            output["orientation_error_deg"] = round(orient_err_deg, 1)
+            if not orientation_achieved:
+                msg = (
+                    f"末端已移动至 ({after.ee_pose.x:.3f}, {after.ee_pose.y:.3f}, {after.ee_pose.z:.3f})m，"
+                    f"但请求姿态 (roll={roll_val:.2f}, pitch={pitch_val:.2f}, yaw={yaw_val:.2f})rad 在该位置超出机械臂关节可达区，"
+                    f"已降级为位置优先到达（实测 pitch={after.ee_pose.pitch:.2f}rad，姿态偏差 {orient_err_deg:.1f}°）；"
+                    "如需保持俯视或目标姿态，请减小前伸距离/高度或使用 look_desk 预设。"
+                )
         return SkillResult(
             ok=True,
             error_code=SkillErrorCode.OK,
-            message=f"末端已移动至 ({pose.x:.3f}, {pose.y:.3f}, {pose.z:.3f})m。",
-            output={
-                "action": "move_to_pose",
-                "reached_pose": after.ee_pose.model_dump(),
-                "measured_joints_rad": [round(v, 4) for v in after.joint_positions_rad],
-            },
+            message=msg,
+            output=output,
             started_at=started,
             finished_at=time.monotonic(),
             first_motion_at=res.first_motion_at,

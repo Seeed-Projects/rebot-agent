@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import math
 import time
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -21,8 +22,10 @@ from pydantic import BaseModel, Field
 
 from rebot_agent.manipulation import (
     GraspTarget,
+    build_scene_3d_from_rgbd,
     draw_localized_rgbd_preview,
     localize_target_in_rgbd_async,
+    rank_and_filter_6d_grasps,
 )
 from rebot_agent.robot_runtime.services.captures import _save_snapshot_jpeg, resolve_captures_dir
 from rebot_agent.robot_runtime.tools.models import (
@@ -81,6 +84,22 @@ class VisionLocalizeRgbdInput(BaseModel):
     surface_mode: Literal["auto", "grasp", "place_top"] = Field(
         default="auto",
         description="返回侧重点：auto（同时返回抓取位姿与顶面放置位姿）| grasp | place_top。",
+    )
+    estimate_6dof_grasps: bool = Field(
+        default=False,
+        description="是否同时计算无碰撞且 IK 可达的 6-DoF 斜抓/侧抓候选列表（grasp_candidates_6d）与物体规范坐标系。",
+    )
+    grasp_mode: Literal["auto", "top_down", "oblique", "side"] = Field(
+        default="auto",
+        description="estimate_6dof_grasps=true 时的抓取姿态策略：auto | top_down | oblique（斜抓）| side（侧抓）。",
+    )
+    approach_hint: Literal["auto", "top", "front", "left", "right", "oblique", "side"] = Field(
+        default="auto",
+        description="estimate_6dof_grasps=true 时的可选进给方向偏好。",
+    )
+    estimate_surface_normal: bool = Field(
+        default=False,
+        description="是否拟合放置目标的 3D 表面法向/斜孔插入轴（surface_frame_3d，用于 align_surface / insert_along_axis）。",
     )
     save_annotated: bool = Field(
         default=True,
@@ -215,6 +234,67 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
                 message=f"RGB-D 3D 定位失败：{exc}",
             )
 
+        grasp_6d_diag: dict[str, Any] | None = None
+        if params.estimate_6dof_grasps or params.estimate_surface_normal:
+            try:
+                scene_3d = await asyncio.to_thread(
+                    build_scene_3d_from_rgbd,
+                    frame,
+                    mask,
+                    arm_state=arm_state,
+                    calibration=calib,
+                    min_depth_m=min(d_min, rt.config.grasp.rgbd.min_depth_m),
+                    max_depth_m=max(d_max, rt.config.grasp.rgbd.max_depth_m),
+                    floor_z_m=rt.config.grasp.rgbd.floor_z_m,
+                )
+                localized.object_frame_base_4x4 = [
+                    [round(float(v), 6) for v in row] for row in scene_3d.t_base_obj.tolist()
+                ]
+                localized.surface_frame_3d = scene_3d.surface_frame.model_dump()
+                localized.symmetry = scene_3d.symmetry
+                localized.place_top_pose_base["surface_frame_3d"] = localized.surface_frame_3d
+                localized.grasp_pose_base["object_frame_base_4x4"] = localized.object_frame_base_4x4
+                localized.grasp_pose_base["symmetry"] = scene_3d.symmetry
+                if params.estimate_6dof_grasps:
+                    hw_snap = rt.world.snapshot().hardware_profile
+                    wrist_mounted = (
+                        "wrist_camera" in (hw_snap.installed_capabilities or [])
+                        if hw_snap is not None
+                        else mount_mode == "eye_in_hand"
+                    )
+                    best_c, valid_cands, grasp_6d_diag = await asyncio.to_thread(
+                        rank_and_filter_6d_grasps,
+                        scene_3d,
+                        grasp_mode=params.grasp_mode,
+                        approach_hint=params.approach_hint,
+                        max_jaw_width_m=float(rt.config.grasp.rgbd.max_jaw_opening_mm) / 1000.0,
+                        approach_distance_m=float(rt.config.grasp.rgbd.approach_offset_z_m),
+                        floor_z_m=float(rt.config.grasp.rgbd.floor_z_m),
+                        fast_path_max_tilt_deg=float(rt.config.grasp.rgbd.fast_path_max_tilt_deg),
+                        wrist_camera_mounted=wrist_mounted,
+                        keep_out_zones=list(rt.config.workspace.keep_out_zones or []),
+                        workspace_bounds=rt.config.workspace.safe_workspace_bounds,
+                        calibration_version=calib.version,
+                        solve_ik_fn=lambda p: rt.robot.solve_pose_ik(p, require_orientation=True),
+                    )
+                    localized.grasp_candidates_6d = [c.model_dump() for c in valid_cands[:5]]
+                    if best_c is not None:
+                        if grasp_6d_diag.get("stage_used") != "stage0_fast_path":
+                            localized.grasp_pose_base = {
+                                **best_c.pose_base,
+                                "object_frame_base_4x4": localized.object_frame_base_4x4,
+                                "symmetry": scene_3d.symmetry,
+                                "width_along_jaw_m": best_c.jaw_width_m,
+                                "object_dimensions_m": scene_3d.dimensions_m,
+                                "object_height_m": scene_3d.dimensions_m[2],
+                                "grasp_strategy": best_c.strategy,
+                            }
+                        localized.grasp_pose_base["ik_verified"] = True
+                    else:
+                        localized.grasp_pose_base["ik_verified"] = False
+            except Exception:
+                grasp_6d_diag = {"error": "scene_3d_failed"}
+
         saved_path: str | None = None
         filename: str | None = None
         preview_url: str | None = None
@@ -227,6 +307,8 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
                 mask,
                 min_depth_m=d_min,
                 max_depth_m=d_max,
+                arm_state=arm_state,
+                calibration=calib,
             )
             ok_enc, buf = await asyncio.to_thread(
                 cv2.imencode, ".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 82]
@@ -258,9 +340,27 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
                 "saved_path": saved_path,
                 "filename": filename,
                 "preview_url": preview_url,
+                "grasp_6d_diagnostics": grasp_6d_diag,
             }
         )
         cx, cy, cz = localized.centroid_base_m
+        grasp_6d_note = ""
+        if params.estimate_6dof_grasps and isinstance(grasp_6d_diag, dict) and "error" not in grasp_6d_diag:
+            if localized.grasp_candidates_6d:
+                top_c = localized.grasp_candidates_6d[0]
+                top_pitch_deg = round(math.degrees(float(top_c.get("pose_base", {}).get("pitch", 0.0))), 1)
+                grasp_6d_note = (
+                    f"；6-DoF 规划已选出 {len(localized.grasp_candidates_6d)} 个无碰撞且姿态 IK 可达候选"
+                    f"（首选策略 {top_c.get('strategy', 'auto')}，pitch={top_pitch_deg:.1f}°，已同步至 grasp_pose_base）。"
+                )
+            else:
+                cf_cnt = int(grasp_6d_diag.get("collision_free", 0))
+                ik_rej = int(grasp_6d_diag.get("ik_rejected", 0))
+                grasp_6d_note = (
+                    f"；注意：当前视角未找到无碰撞且姿态 IK 可达的 6-DoF 候选"
+                    f"（collision_free={cf_cnt}, ik_rejected={ik_rej}），"
+                    "默认 grasp_pose_base 尚未通过 6-DoF IK/避障验证，建议切换全局视角或改用不同进给角度。"
+                )
         return ToolCallResult(
             ok=True,
             status="success",
@@ -269,7 +369,8 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
                 f"已通过 RGB-D 3D 定位「{localized.label or '目标'}」："
                 f"base_link 中心 ({cx:.3f}, {cy:.3f}, {cz:.3f})m，"
                 f"顶面高度 {localized.top_surface_z_m * 100:.1f}cm，"
-                f"尺寸 {localized.dimensions_m[0] * 100:.1f}×{localized.dimensions_m[1] * 100:.1f}×{localized.height_m * 100:.1f}cm。"
+                f"尺寸 {localized.dimensions_m[0] * 100:.1f}×{localized.dimensions_m[1] * 100:.1f}×{localized.height_m * 100:.1f}cm"
+                f"{grasp_6d_note or '。'}"
             ),
             data=payload,
             media=media,

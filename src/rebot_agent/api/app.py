@@ -963,6 +963,12 @@ def create_app(
             "routing": rt.models.routing_table(),
         }
 
+    @app.put("/api/v1/models/routing")
+    async def update_routing(body: RoutingUpdateBody) -> dict[str, Any]:
+        updated = rt.models.update_routing(body.routing)
+        rt.save_models_config()
+        return {"ok": True, "routing": updated}
+
     @app.put("/api/v1/models/{provider_id}")
     async def update_model(provider_id: str, body: ProviderUpsertBody) -> dict[str, Any]:
         body.provider_id = provider_id
@@ -985,12 +991,6 @@ def create_app(
             return await rt.models.test_provider(provider_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    @app.put("/api/v1/models/routing")
-    async def update_routing(body: RoutingUpdateBody) -> dict[str, Any]:
-        updated = rt.models.update_routing(body.routing)
-        rt.save_models_config()
-        return {"ok": True, "routing": updated}
 
     @app.post("/api/v1/models/network-mode")
     async def set_network_mode(body: NetworkModeBody) -> dict[str, Any]:
@@ -1654,6 +1654,8 @@ def create_app(
         snap = rt.hardware_profile.reset_to_default()
         await asyncio.to_thread(rt.robot_runtime.cameras.connect_all)
         rt.robot_runtime.capabilities.sync_dynamic_providers()
+        if rt.config.calibration.allow_nominal_extrinsics:
+            rt.calibration.load_persisted_calibration()
         rt.skill_manager.refresh(notify=True)
         return {
             "ok": True,
@@ -2056,6 +2058,8 @@ def create_app(
                 if modality_or_install_changed
                 else {"activated": [], "enabled": [], "disabled": []}
             )
+            if rt.config.calibration.allow_nominal_extrinsics:
+                rt.calibration.load_persisted_calibration()
             if not rt.robot.is_simulation:
                 await asyncio.to_thread(
                     rt.hardware_profile.probe_peripherals,

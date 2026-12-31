@@ -522,7 +522,14 @@ class PydanticAIAdapter(AgentAdapter):
                     url=mcp_url,
                     headers={"Authorization": f"Bearer {mcp_token}"} if mcp_token else None,
                 )
-                mcp_toolset = MCPToolset(transport, cache_tools=False)
+                # Return MCP `isError=True` tool outcomes (e.g., OBJECT_NOT_FOUND / IK_UNREACHABLE)
+                # cleanly to the model via `ToolFailed` without burning Pydantic AI's per-tool
+                # `ModelRetry` quota (default max_retries=1 would abort the whole Agent loop after 2 misses).
+                mcp_toolset = MCPToolset(
+                    transport,
+                    cache_tools=False,
+                    tool_error_behavior="failed",
+                )
             else:
                 assert self._in_process_mcp_server is not None
                 caller = self._in_process_mcp_server.tokens.authenticate_bearer(f"Bearer {mcp_token}")

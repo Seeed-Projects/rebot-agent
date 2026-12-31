@@ -74,6 +74,25 @@ async def wait_fresh_gripper_telemetry(
         await asyncio.sleep(0.005)
 
 
+_MANIPULATION_ERROR_CODE_ALIASES: dict[str, SkillErrorCode] = {
+    "IK_UNREACHABLE": SkillErrorCode.IK_UNREACHABLE,
+    "COLLISION_BLOCKED": SkillErrorCode.SAFETY_BLOCKED,
+    "LOCALIZATION_FAILED": SkillErrorCode.OBJECT_NOT_FOUND,
+    "CALIBRATION_MISSING": SkillErrorCode.CALIBRATION_INVALID,
+}
+
+
+def map_manipulation_error_code(error_code: str | None, *, ok: bool) -> SkillErrorCode:
+    """Map manipulation backend error codes cleanly to SkillErrorCode without mislabeling as INTERNAL_ERROR."""
+    if ok:
+        return SkillErrorCode.OK
+    raw = str(error_code or "").strip().upper()
+    code = SkillErrorCode.__members__.get(raw) or _MANIPULATION_ERROR_CODE_ALIASES.get(raw)
+    if code is None or code == SkillErrorCode.OK:
+        return SkillErrorCode.INTERNAL_ERROR
+    return code
+
+
 def build_grasp_skill_result(
     outcome: GraspOutcome,
     *,
@@ -83,10 +102,10 @@ def build_grasp_skill_result(
     dry_run: bool,
 ) -> SkillResult:
     """Convert a GraspOutcome into a standardized SkillResult preserving honest dry_run metadata."""
-    code = SkillErrorCode.__members__.get(outcome.error_code, SkillErrorCode.INTERNAL_ERROR)
-    if not outcome.ok and code == SkillErrorCode.OK:
-        code = SkillErrorCode.INTERNAL_ERROR
+    code = map_manipulation_error_code(outcome.error_code, ok=outcome.ok)
     metadata = dict(outcome.metadata)
+    if not outcome.ok and outcome.error_code:
+        metadata.setdefault("backend_error_code", str(outcome.error_code))
     # Only a caller-requested dry run may bypass post-action sensor verification.
     metadata["dry_run"] = bool(dry_run)
     return SkillResult(

@@ -1183,6 +1183,44 @@ class HardwareProfileManager:
                 reason=p3d_reason,
             )
 
+        # 4.2 Complex 6-DoF oblique/side grasping & tilted/coaxial placement (strictly RGB-D calibrated topologies!)
+        if primary_depth is not None and has_arm_grip:
+            if refine_depth is not None:
+                r6d_txt = (
+                    f"双 RGB-D 6-DoF 顶配就绪（推荐标杆）：全局深度（{primary_depth.camera_id}）全局避障与放点法向感知 + "
+                    f"腕部深度（{refine_depth.camera_id}）局部精修，完整支持斜抓/侧抓、斜面贴合与斜插孔。"
+                )
+            elif topo_id == "wrist_rgbd_plus_global_rgb":
+                r6d_txt = (
+                    f"腕部 RGB-D（{primary_depth.camera_id}）+ 全局 RGB 6-DoF 高性价比组合就绪："
+                    "全局全景避障引导 + 腕部近距 6-DoF 斜抓/侧抓与可选多视角补点融合。"
+                )
+            else:
+                r6d_txt = (
+                    f"已标定深度相机（{primary_depth.camera_id}, {primary_depth.mount_mode}）支持 6-DoF 斜抓/侧抓、"
+                    "斜面放置（align_surface）、斜插孔（insert_along_axis）与避障侧放（side_place）。"
+                )
+            tasks["grasp_place_6dof"] = TaskCapabilityStatus(
+                status="available",
+                reason=r6d_txt,
+                preferred_camera_id=primary_depth.camera_id,
+                refine_camera_id=refine_depth.camera_id if refine_depth else None,
+            )
+        elif any_depth is not None:
+            tasks["grasp_place_6dof"] = TaskCapabilityStatus(
+                status="needs_calibration",
+                reason=f"深度相机（{any_depth.camera_id}）在线，完成 {any_depth.mount_mode} 手眼标定后即可启用复杂 6-DoF 斜抓斜放。",
+                preferred_camera_id=any_depth.camera_id,
+            )
+        else:
+            tasks["grasp_place_6dof"] = TaskCapabilityStatus(
+                status="unsupported",
+                reason=(
+                    "复杂 6-DoF 斜抓/侧抓与斜面/斜孔放置需要稠密 3D 点云防撞与法向估计，仅支持已标定 RGB-D 拓扑"
+                    "（推荐双 RGB-D 或腕部 RGB-D + 全局 RGB）；当前无深度相机，请使用常规垂直抓放或示教地标。"
+                ),
+            )
+
         # 4.5 Calibrated RGB multi-view 3D triangulation & top-surface stacking (dual-RGB or wrist-only multi-pose)
         if cal_global_any is not None and cal_wrist_any is not None and has_arm_grip:
             tasks["rgb_3d_triangulation"] = TaskCapabilityStatus(

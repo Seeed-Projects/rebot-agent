@@ -114,6 +114,28 @@ SIM_MODEL_PRESETS: dict[str, dict[str, Any]] = {
                 "mass_kg": 0.174,
                 "fragile": False,
             },
+            # Complex 6-DoF benchmark scene (`assets/mujoco/b601_dm_complex_6dof.xml`) manipulable bodies
+            "shelf_block": {
+                "category": "block",
+                "label": "货架红色木块",
+                "dimensions_m": [0.040, 0.040, 0.048],
+                "mass_kg": 0.075,
+                "fragile": False,
+            },
+            "tall_cup": {
+                "category": "cup",
+                "label": "黄色高杯",
+                "dimensions_m": [0.050, 0.050, 0.090],
+                "mass_kg": 0.140,
+                "fragile": True,
+            },
+            "slender_tube": {
+                "category": "tube",
+                "label": "蓝色细管",
+                "dimensions_m": [0.130, 0.020, 0.020],
+                "mass_kg": 0.035,
+                "fragile": False,
+            },
         },
     },
     "b601_rs": {
@@ -481,6 +503,11 @@ class MujocoSimEngine:
                 self._object_body_ids[obj_id] = bid
                 self._body_id_to_obj_name[bid] = obj_id
 
+        # Auto-discover any additional manipulable `<freejoint>` bodies in custom `--scene` XMLs
+        # so gripper contact force & `is_holding_detected` work seamlessly on custom scenes while
+        # excluding static furniture/fixtures (desk, shelves, ramps, holders).
+        self._discover_freejoint_objects(mujoco)
+
         # Available cameras
         self._camera_modes: dict[str, str] = dict(preset.get("cameras") or {})
         self._available_cameras: list[str] = []
@@ -553,6 +580,85 @@ class MujocoSimEngine:
 
         self._apply_reset_on_sim_thread()
         self._publish_snapshot()
+
+    def _discover_freejoint_objects(self, mj: Any) -> None:
+        """Auto-register any `<freejoint>` bodies absent from the static model preset."""
+        excluded_bodies = {0, self._ee_body_id, *self._finger_body_ids}
+        for jid in range(int(self._model.njnt)):
+            if int(self._model.jnt_type[jid]) != int(mj.mjtJoint.mjJNT_FREE):
+                continue
+            bid = int(self._model.jnt_bodyid[jid])
+            if bid in excluded_bodies or bid in self._body_id_to_obj_name:
+                continue
+            bname = mj.mj_id2name(self._model, mj.mjtObj.mjOBJ_BODY, bid)
+            if not bname:
+                continue
+            if bname not in self._object_meta:
+                dims = self._estimate_body_dimensions_m(mj, bid)
+                mass_kg = float(self._model.body_mass[bid])
+                if not math.isfinite(mass_kg) or mass_kg <= 0.0:
+                    mass_kg = 0.05
+                lower = bname.lower()
+                if any(k in lower for k in ("cup", "mug", "glass", "bottle")):
+                    category = "cup"
+                    fragile = True
+                elif any(k in lower for k in ("tube", "pen", "rod", "stick")):
+                    category = "tube"
+                    fragile = False
+                elif "cyl" in lower:
+                    category = "cylinder"
+                    fragile = False
+                elif "box" in lower:
+                    category = "box"
+                    fragile = False
+                else:
+                    category = "block"
+                    fragile = False
+                self._object_meta[bname] = {
+                    "category": category,
+                    "label": bname,
+                    "dimensions_m": [round(float(v), 4) for v in dims],
+                    "mass_kg": round(mass_kg, 4),
+                    "fragile": fragile,
+                }
+            self._object_body_ids[bname] = bid
+            self._body_id_to_obj_name[bid] = bname
+
+    def _estimate_body_dimensions_m(self, mj: Any, body_id: int) -> list[float]:
+        gstart = int(self._model.body_geomadr[body_id])
+        gnum = int(self._model.body_geomnum[body_id])
+        if gnum <= 0:
+            return [0.04, 0.04, 0.04]
+        col_gids = [
+            gid
+            for gid in range(gstart, gstart + gnum)
+            if int(self._model.geom_contype[gid]) != 0 or int(self._model.geom_conaffinity[gid]) != 0
+        ]
+        target_gids = col_gids or list(range(gstart, gstart + gnum))
+        max_dims = [0.0, 0.0, 0.0]
+        for gid in target_gids:
+            gtype = int(self._model.geom_type[gid])
+            sz = self._model.geom_size[gid]
+            if gtype == int(mj.mjtGeom.mjGEOM_BOX):
+                d = [2.0 * float(sz[0]), 2.0 * float(sz[1]), 2.0 * float(sz[2])]
+            elif gtype == int(mj.mjtGeom.mjGEOM_CYLINDER):
+                d = [2.0 * float(sz[0]), 2.0 * float(sz[0]), 2.0 * float(sz[1])]
+            elif gtype == int(mj.mjtGeom.mjGEOM_CAPSULE):
+                r = float(sz[0])
+                h = float(sz[1])
+                d = [2.0 * (h + r), 2.0 * r, 2.0 * r]
+            elif gtype == int(mj.mjtGeom.mjGEOM_SPHERE):
+                r = float(sz[0])
+                d = [2.0 * r, 2.0 * r, 2.0 * r]
+            elif gtype == int(mj.mjtGeom.mjGEOM_ELLIPSOID):
+                d = [2.0 * float(sz[0]), 2.0 * float(sz[1]), 2.0 * float(sz[2])]
+            else:
+                rb = float(self._model.geom_rbound[gid])
+                d = [2.0 * rb, 2.0 * rb, 2.0 * rb]
+            for i in range(3):
+                if math.isfinite(d[i]) and d[i] > max_dims[i]:
+                    max_dims[i] = d[i]
+        return [v if v > 1e-4 else 0.04 for v in max_dims]
 
     @property
     def model_variant(self) -> str:
@@ -1797,6 +1903,98 @@ class MujocoSimHttpServer:
         self.engine.stop()
 
 
+def export_mujoco_scene_calibration(
+    *,
+    output_path: str | Path,
+    model_variant: str = "b601_dm",
+    xml_path: str | Path | None = None,
+    width: int = 640,
+    height: int = 480,
+    root_dir: str | Path | None = None,
+) -> Path:
+    """Compute exact analytical camera intrinsics & hand-eye extrinsics from an MJCF scene and write YAML/JSON."""
+    import yaml
+
+    variant = (model_variant or "b601_dm").strip().lower()
+    if variant not in SIM_MODEL_PRESETS:
+        raise ValueError(f"Unsupported MuJoCo model variant '{variant}'. Available: {sorted(SIM_MODEL_PRESETS)}")
+    preset = dict(SIM_MODEL_PRESETS[variant])
+    base_dir = Path(root_dir) if root_dir is not None else Path.cwd()
+    raw_xml = Path(xml_path) if xml_path else Path(str(preset["xml_path"]))
+    if not raw_xml.is_absolute():
+        raw_xml = (base_dir / raw_xml).resolve()
+    if not raw_xml.is_file():
+        raise FileNotFoundError(f"MuJoCo scene XML not found: {raw_xml}")
+
+    try:
+        import mujoco
+    except ImportError as exc:
+        raise RuntimeError(
+            "MuJoCo 未安装。请执行：uv sync --extra sim 或 uv run --extra sim rebot-agent sim-mujoco ..."
+        ) from exc
+
+    model = mujoco.MjModel.from_xml_path(str(raw_xml))
+    data = mujoco.MjData(model)
+    ee_body = str(preset.get("ee_body") or "end_link")
+    for idx, jname in enumerate(preset.get("arm_joints") or []):
+        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, str(jname))
+        if jid >= 0 and idx < len(preset.get("home_joints_rad") or []):
+            data.qpos[int(model.jnt_qposadr[jid])] = float(preset["home_joints_rad"][idx])
+    mujoco.mj_forward(model, data)
+
+    cam_mapping = (
+        ("wrist_rgb", "camera", "eye_in_hand"),
+        ("overhead_rgb", "desk_rgbd_camera", "eye_to_hand"),
+    )
+    per_camera: dict[str, dict[str, Any]] = {}
+    scene_stem = raw_xml.stem
+    for mj_cam, periph_id, mode in cam_mapping:
+        if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, mj_cam) < 0:
+            continue
+        geom = _compute_camera_geometry(mujoco, model, data, mj_cam, int(width), int(height), ee_body_name=ee_body)
+        mat = geom.get("t_ee_cam_4x4") if mode == "eye_in_hand" else geom.get("t_base_cam_4x4")
+        if mat is None:
+            continue
+        per_camera[periph_id] = {
+            "version": f"sim-{scene_stem}-{mj_cam}-nominal",
+            "hand_eye_mode": mode,
+            "allow_nominal_extrinsics": True,
+            "nominal_hand_eye_matrix_4x4": mat,
+            "nominal_intrinsics_k": geom["intrinsics_k"],
+        }
+
+    payload: dict[str, Any] = {
+        "allow_nominal_extrinsics": True,
+        "camera_frame": "camera_color_optical_frame",
+        "base_frame": "base_link",
+        "per_camera": per_camera,
+    }
+    out = Path(output_path)
+    if not out.is_absolute():
+        out = (base_dir / out).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.suffix.lower() == ".json":
+        out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    else:
+        rel_xml = str(raw_xml)
+        try:
+            rel_xml = str(raw_xml.relative_to(base_dir.resolve()))
+        except ValueError:
+            pass
+        suggested_cfg = (
+            "configs/sim_mujoco_b601_dm_6dof.yaml"
+            if raw_xml.name == "b601_dm_complex_6dof.xml"
+            else "configs/sim_mujoco_b601_dm.yaml"
+        )
+        header = (
+            f"# Auto-exported MuJoCo simulation analytical camera calibration parameters\n"
+            f"# Scene XML : {rel_xml} ({int(width)}x{int(height)})\n"
+            f"# Usage     : uv run rebot-agent serve --config {suggested_cfg} --calibration {output_path}\n"
+        )
+        out.write_text(header + yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return out
+
+
 def run_mujoco_sim_cli(
     *,
     model_variant: str = "b601_dm",
@@ -1828,8 +2026,13 @@ def run_mujoco_sim_cli(
     print(f"  桥接地址   : {url}", flush=True)
     print(f"  实时监控页 : {url}/  (腕部/俯视/第三人称三视角 + 关节遥测)", flush=True)
     print(f"  3D 交互窗  : {'开启 (mujoco.viewer)' if use_viewer else '无头 EGL 模式 (--headless)'}", flush=True)
+    suggested_cfg = (
+        "configs/sim_mujoco_b601_dm_6dof.yaml"
+        if engine.xml_path.name == "b601_dm_complex_6dof.xml"
+        else "configs/sim_mujoco_b601_dm.yaml"
+    )
     print("  连接方式   : 在另一个终端运行", flush=True)
-    print("               uv run rebot-agent serve --config configs/sim_mujoco_b601_dm.yaml", flush=True)
+    print(f"               uv run rebot-agent serve --config {suggested_cfg}", flush=True)
     print("=" * 72, flush=True)
 
     def _handle_sig(_signum: int, _frame: Any) -> None:

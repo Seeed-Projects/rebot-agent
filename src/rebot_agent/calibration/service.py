@@ -338,7 +338,12 @@ class CalibrationService:
         data_dir = Path(config.system.data_dir)
         if not data_dir.is_absolute():
             data_dir = self._root_dir / data_dir
-        self._storage = CalibrationStorage(data_dir / "calibrations")
+        adapter_name = str(
+            getattr(robot, "adapter_name", "") or config.hardware.adapter or ""
+        ).strip()
+        # Isolate MuJoCo simulation calibrations from real-hardware `data/calibrations/` (Hard Invariant #8)
+        cal_subdir = f"calibrations_{adapter_name}" if adapter_name.startswith("mujoco_") else "calibrations"
+        self._storage = CalibrationStorage(data_dir / cal_subdir)
         saved_cam_cfg = self._storage.load_camera_config()
         default_src_raw = str((config.hardware.transport or {}).get("default_camera_source") or "").strip().lower()
         default_explicit_src: StereoCameraSourceType | None = None
@@ -717,10 +722,43 @@ class CalibrationService:
             self._config.calibration.tcp_offset_xyz_rpy = list(applied_tcp)
             self._world.set_calibration(tcp_offset_xyz_rpy=applied_tcp)
 
+        expected_sim = bool(self._robot.is_simulation)
+        cal_cfg = self._config.calibration
+        override_persisted = bool(getattr(cal_cfg, "override_persisted", False))
+        override_cams: set[str] = set()
+        if override_persisted:
+            override_cams.update(str(k) for k in (cal_cfg.per_camera or {}).keys())
+            if (
+                not override_cams
+                and (cal_cfg.nominal_hand_eye_matrix_4x4 is not None or cal_cfg.nominal_hand_eye_xyz_m is not None)
+            ):
+                if self._cameras is not None:
+                    override_cams.update(self._cameras.list_camera_ids())
+                override_cams.add(self._config.grasp.rgbd.camera_peripheral_id or "camera")
+
         bundles = self._storage.load_active_bundles()
-        calibrated_bundles = {
-            cid: b for cid, b in bundles.items() if b.is_calibrated
-        }
+        calibrated_bundles: dict[str, CalibrationBundle] = {}
+        for cid, b in bundles.items():
+            if not b.is_calibrated:
+                continue
+            if bool(b.is_simulation) != expected_sim:
+                logger.info(
+                    "Skipping persisted calibration '%s' for camera '%s' (bundle is_simulation=%s != runtime %s)",
+                    b.calibration_version,
+                    cid,
+                    b.is_simulation,
+                    expected_sim,
+                )
+                continue
+            if override_persisted and cid in override_cams:
+                logger.info(
+                    "Skipping persisted calibration '%s' for camera '%s' due to explicit --calibration override",
+                    b.calibration_version,
+                    cid,
+                )
+                continue
+            calibrated_bundles[cid] = b
+
         primary_bundle: CalibrationBundle | None = None
         if calibrated_bundles:
             # Order oldest -> newest so the most recently calibrated bundle becomes legacy primary
@@ -747,6 +785,11 @@ class CalibrationService:
             primary_bundle = ordered[-1][1]
         else:
             legacy = self._storage.load_active_bundle()
+            if legacy is not None and (
+                bool(legacy.is_simulation) != expected_sim
+                or (override_persisted and (legacy.camera_id or "camera") in override_cams)
+            ):
+                legacy = None
             with self._lock:
                 self._active_bundle = legacy
                 self._active_bundles = {}
@@ -813,6 +856,8 @@ class CalibrationService:
             raw_mat_cfg = cam_ov.get("nominal_hand_eye_matrix_4x4")
             raw_xyz_cfg = cam_ov.get("nominal_hand_eye_xyz_m")
             raw_rpy_cfg = cam_ov.get("nominal_hand_eye_rpy_rad")
+            raw_k_cfg = cam_ov.get("nominal_intrinsics_k")
+            override_persisted = bool(getattr(cal_cfg, "override_persisted", False))
 
             # Use top-level nominal matrix ONLY if this camera matches top-level hand_eye_mode (or single camera)
             is_top_match = (
@@ -820,42 +865,92 @@ class CalibrationService:
                 or (cal_cfg.hand_eye_mode and cal_cfg.hand_eye_mode == mode)
                 or cid == (self._config.grasp.rgbd.camera_peripheral_id or "camera")
             )
-            if raw_mat_cfg is not None:
-                mat_4x4 = np.asarray(raw_mat_cfg, dtype=np.float64).reshape(4, 4)
-            elif raw_xyz_cfg is not None:
-                xyz = np.asarray(raw_xyz_cfg[:3], dtype=np.float64)
-                rpy = raw_rpy_cfg or [0.0, 0.0, 0.0]
-                mat_4x4 = make_transform_4x4(euler_rpy_to_matrix(rpy[0], rpy[1], rpy[2]), xyz)
-            elif is_top_match and cal_cfg.nominal_hand_eye_matrix_4x4 is not None:
-                mat_4x4 = np.asarray(cal_cfg.nominal_hand_eye_matrix_4x4, dtype=np.float64).reshape(4, 4)
-            elif is_top_match and cal_cfg.nominal_hand_eye_xyz_m is not None:
-                xyz = np.asarray(cal_cfg.nominal_hand_eye_xyz_m[:3], dtype=np.float64)
-                rpy = cal_cfg.nominal_hand_eye_rpy_rad or [0.0, 0.0, 0.0]
-                mat_4x4 = make_transform_4x4(euler_rpy_to_matrix(rpy[0], rpy[1], rpy[2]), xyz)
-            elif depth_src is not None and depth_src.is_simulation:
-                pkt = depth_src.read_rgbd(timeout_s=0.5)
-                if pkt is not None:
-                    raw_mat = pkt.meta.get("t_ee_cam_4x4") if mode == "eye_in_hand" else pkt.meta.get("t_base_cam_4x4")
-                    if raw_mat is not None:
-                        mat_4x4 = np.asarray(raw_mat, dtype=np.float64).reshape(4, 4)
-                    if pkt.intrinsics_k is not None:
-                        intr_k = [[round(float(v), 4) for v in row] for row in pkt.intrinsics_k]
-                elif hasattr(depth_src, "hand_eye_matrix"):
-                    mat_4x4 = np.asarray(depth_src.hand_eye_matrix(), dtype=np.float64).reshape(4, 4)
-            elif src is not None and src.is_simulation:
-                pkt_rgb = src.read_rgb(timeout_s=0.5)
-                if pkt_rgb is not None:
-                    raw_mat = pkt_rgb.meta.get("t_ee_cam_4x4") if mode == "eye_in_hand" else pkt_rgb.meta.get("t_base_cam_4x4")
-                    if raw_mat is not None:
-                        mat_4x4 = np.asarray(raw_mat, dtype=np.float64).reshape(4, 4)
-                    if pkt_rgb.intrinsics_k is not None:
-                        intr_k = [[round(float(v), 4) for v in row] for row in pkt_rgb.intrinsics_k]
-                elif hasattr(src, "hand_eye_matrix"):
-                    mat_4x4 = np.asarray(src.hand_eye_matrix(), dtype=np.float64).reshape(4, 4)
+
+            def _read_live_sim_geometry(
+                _dsrc: Any = depth_src,
+                _rsrc: Any = src,
+                _mode: str = mode,
+            ) -> tuple[np.ndarray | None, list[list[float]] | None]:
+                if _dsrc is not None and _dsrc.is_simulation:
+                    pkt = _dsrc.read_rgbd(timeout_s=0.5)
+                    if pkt is not None:
+                        raw_m = pkt.meta.get("t_ee_cam_4x4") if _mode == "eye_in_hand" else pkt.meta.get("t_base_cam_4x4")
+                        m_out = np.asarray(raw_m, dtype=np.float64).reshape(4, 4) if raw_m is not None else None
+                        k_out = (
+                            [[round(float(v), 4) for v in row] for row in pkt.intrinsics_k]
+                            if pkt.intrinsics_k is not None
+                            else None
+                        )
+                        return m_out, k_out
+                if _rsrc is not None and _rsrc.is_simulation:
+                    pkt_rgb = _rsrc.read_rgb(timeout_s=0.5)
+                    if pkt_rgb is not None:
+                        raw_m = (
+                            pkt_rgb.meta.get("t_ee_cam_4x4")
+                            if _mode == "eye_in_hand"
+                            else pkt_rgb.meta.get("t_base_cam_4x4")
+                        )
+                        m_out = np.asarray(raw_m, dtype=np.float64).reshape(4, 4) if raw_m is not None else None
+                        k_out = (
+                            [[round(float(v), 4) for v in row] for row in pkt_rgb.intrinsics_k]
+                            if pkt_rgb.intrinsics_k is not None
+                            else None
+                        )
+                        return m_out, k_out
+                return None, None
+
+            is_live_mujoco = (
+                (
+                    depth_src is not None
+                    and depth_src.is_simulation
+                    and "mujoco" in str(depth_src.driver_name or "").lower()
+                    and depth_src.is_online()
+                )
+                or (
+                    src is not None
+                    and src.is_simulation
+                    and "mujoco" in str(src.driver_name or "").lower()
+                    and src.is_online()
+                )
+            )
+            # For an already-online MuJoCo simulator without an explicit CLI `--calibration` override,
+            # read exact analytical poses directly from the loaded MJCF scene first (so any XML camera
+            # change stays auto-aligned); otherwise use explicit YAML calibration parameters seamlessly.
+            if (not override_persisted) and is_live_mujoco:
+                mat_4x4, intr_k = _read_live_sim_geometry()
+
+            if mat_4x4 is None:
+                if raw_mat_cfg is not None:
+                    mat_4x4 = np.asarray(raw_mat_cfg, dtype=np.float64).reshape(4, 4)
+                elif raw_xyz_cfg is not None:
+                    xyz = np.asarray(raw_xyz_cfg[:3], dtype=np.float64)
+                    rpy = raw_rpy_cfg or [0.0, 0.0, 0.0]
+                    mat_4x4 = make_transform_4x4(euler_rpy_to_matrix(rpy[0], rpy[1], rpy[2]), xyz)
+                elif is_top_match and cal_cfg.nominal_hand_eye_matrix_4x4 is not None:
+                    mat_4x4 = np.asarray(cal_cfg.nominal_hand_eye_matrix_4x4, dtype=np.float64).reshape(4, 4)
+                elif is_top_match and cal_cfg.nominal_hand_eye_xyz_m is not None:
+                    xyz = np.asarray(cal_cfg.nominal_hand_eye_xyz_m[:3], dtype=np.float64)
+                    rpy = cal_cfg.nominal_hand_eye_rpy_rad or [0.0, 0.0, 0.0]
+                    mat_4x4 = make_transform_4x4(euler_rpy_to_matrix(rpy[0], rpy[1], rpy[2]), xyz)
+                elif depth_src is not None and depth_src.is_simulation:
+                    mat_4x4, intr_k = _read_live_sim_geometry()
+                    if mat_4x4 is None and hasattr(depth_src, "hand_eye_matrix"):
+                        mat_4x4 = np.asarray(depth_src.hand_eye_matrix(), dtype=np.float64).reshape(4, 4)
+                elif src is not None and src.is_simulation:
+                    mat_4x4, intr_k = _read_live_sim_geometry()
+                    if mat_4x4 is None and hasattr(src, "hand_eye_matrix"):
+                        mat_4x4 = np.asarray(src.hand_eye_matrix(), dtype=np.float64).reshape(4, 4)
 
             if mat_4x4 is None:
                 continue
 
+            if intr_k is None and raw_k_cfg is not None:
+                intr_k = [[round(float(v), 4) for v in row] for row in np.asarray(raw_k_cfg, dtype=np.float64).reshape(3, 3)]
+            if intr_k is None and is_top_match and cal_cfg.nominal_intrinsics_k is not None:
+                intr_k = [
+                    [round(float(v), 4) for v in row]
+                    for row in np.asarray(cal_cfg.nominal_intrinsics_k, dtype=np.float64).reshape(3, 3)
+                ]
             if intr_k is None and src is not None:
                 intr_obj = src.get_intrinsics()
                 if intr_obj is not None:
@@ -865,7 +960,7 @@ class CalibrationService:
             rr, rp, ry = matrix_to_euler_rpy(mat_4x4[:3, :3])
             rpy_list = [round(rr, 6), round(rp, 6), round(ry, 6)]
             mat_list = [[round(float(v), 6) for v in row] for row in mat_4x4]
-            ver = f"nominal-cad-{cid}-{mode}"
+            ver = str(cam_ov.get("version") or f"nominal-cad-{cid}-{mode}")
             set_primary = not has_primary
             self._world.set_calibration(
                 version=ver,

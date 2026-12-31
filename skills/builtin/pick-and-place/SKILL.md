@@ -71,6 +71,23 @@ status: active
    - `manipulation.place_object(target_pose_base=hole.place_top_pose_base, placement_mode="insert_vertical", object_length_m=tube.length_m, upright_lower_overhang_m=tube.upright_lower_overhang_m, insert_depth_m=0.025, post_action="home")`（桌面/盒面竖直立放改用 `placement_mode="stand_upright"`）。
    - 后端会自动高空抬升 → 翻腕至水平侧握 `pitch=0°` 6-DoF 对齐孔心 → 分段慢速垂直插入 → 松爪 → 沿 `-X_end` **水平后撤**（防止垂直上抬勾倒管盖）并回 `home`。
 
+### 3. 复杂场景 6-DoF 斜抓 / 侧抓与斜面 / 斜插 / 避障侧放（仅 `grasp_place_6dof == available` 的已标定 RGB-D 拓扑）
+
+推荐拓扑：**双 RGB-D（拓扑 5，顶配无遮挡）** 与 **腕部 RGB-D + 全局 RGB（拓扑 1，性价比首选）**（底层统一 `base_link` 点云同步兼容拓扑 2/6/7；纯 RGB 拓扑不支持复杂 6-DoF 抓放）：
+
+- **三级快路径（简单木块零降速）**：默认 `grasp_mode="auto"` 先做 `<5ms` 垂直俯抓无碰撞快检，空旷木块直接命中短路，与常规俯抓完全同速；仅在上方有遮挡、紧贴障碍、目标面倾斜或显式指定 `grasp_mode="oblique"|"side"` 时自动升至 6-DoF 斜抓/侧抓并校验夹爪 + 腕部相机支架（`+Z_end`）全包络避障。
+- **6-DoF 抓取参数**：
+  - 障碍旁/隔层下/水杯侧壁抓握：`grasp_object(target_query=..., grasp_mode="side"|"oblique", approach_hint="front"|"left"|"right"|"oblique"|"side", place_target_hint=可选放点提示)`；
+  - 单腕部深度遇到严重侧面盲区时，可按需开启 `enable_multiview_scan=true` 补拍 1–2 个斜视角融合局部点云；
+  - 可先调用 `vision_localize_rgbd(..., estimate_6dof_grasps=true, estimate_surface_normal=true)` 预检 6-DoF 候选（`grasp_candidates_6d`）与目标表面法向/斜孔轴（`surface_frame_3d`）。
+- **6-DoF 抓-放 $T_{\text{ee\_obj}}$ 自动耦合与复杂放置**：
+  - `grasp_object` 成功后会自动输出 `held_object_frame`（并缓存至 `WorldStateStore`，空爪后自动清空）；在 DAG 中也可通过 `held_object_frame={"$ref": "s_grasp.held_object_frame"}` 显式透传给 `place_object`；
+  - **斜抓正放 / 侧抓正放**：直接 `place_object(target_query=..., placement_mode="on_top")`，后端检测到非垂直抓握后自动通过 $T_{\text{base\_ee}}^{\text{place}} = T_{\text{base\_obj}}^{\text{place}} \cdot T_{\text{ee\_obj}}^{-1}$ 校正姿态并水平后撤；
+  - **斜面贴合放置**：`place_object(..., placement_mode="align_surface", surface_normal_base=可选法向)`；
+  - **倾斜笔筒/斜槽同轴插放**：`place_object(..., placement_mode="insert_along_axis", insertion_axis_base=可选斜轴, insert_depth_m=0.025)`；
+  - **隔层/避障侧向放置**：`place_object(..., placement_mode="side_place")`（松爪后沿 `-X_end` 水平/斜向后撤再抬升）；
+  - **显式 6-DoF 位姿放置**：`place_object(target_pose_base={x,y,z,roll,pitch,yaw}, placement_mode="pose_6dof")`。
+
 ---
 
 ## 三、已标定纯 RGB 多视角 3D 测高与顶面叠放（`rgb_3d_triangulation == available`，无已标定深度）

@@ -167,9 +167,11 @@ class CalibrationConfig(BaseModel):
     hand_eye_mode: str = ""  # "" | "eye_in_hand" | "eye_to_hand"
     hand_eye_matrix_4x4: list[list[float]] | None = None
     allow_nominal_extrinsics: bool = False
+    override_persisted: bool = False
     nominal_hand_eye_xyz_m: list[float] | None = None
     nominal_hand_eye_rpy_rad: list[float] | None = None
     nominal_hand_eye_matrix_4x4: list[list[float]] | None = None
+    nominal_intrinsics_k: list[list[float]] | None = None
     per_camera: dict[str, dict[str, Any]] = Field(default_factory=dict)
     joint_zero_offsets_rad: list[float] = Field(default_factory=list)
     tcp_offset_xyz_rpy: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
@@ -188,6 +190,13 @@ class SafetyConfig(BaseModel):
     collision_torque_debounce_ticks: int = 1
     high_risk_payload_kg: float = 0.8
     require_confirmation_for_fragile: bool = True
+    # 6-DoF end-effector & wrist-camera bracket floor-clearance envelope protection
+    check_ee_envelope: bool = True
+    ee_wrist_camera_offset_m: list[float] = Field(default_factory=lambda: [-0.122, 0.0, 0.095])
+    ee_wrist_camera_radius_m: float = Field(default=0.025, ge=0.0, le=0.10)
+    ee_palm_offset_m: list[float] = Field(default_factory=lambda: [-0.115, 0.0, 0.0])
+    ee_finger_half_width_m: float = Field(default=0.042, ge=0.01, le=0.10)
+    ee_envelope_floor_margin_m: float = Field(default=0.002, ge=-0.02, le=0.05)
 
 
 class WorldConfig(BaseModel):
@@ -525,6 +534,15 @@ class RgbdGraspConfig(BaseModel):
     obs_preset_eye_to_hand: str = "home"
     floor_z_m: float = Field(default=0.005, ge=0.0, le=0.20)
     max_jaw_opening_mm: float = Field(default=80.0, ge=25.0, le=120.0)
+    # 6-DoF oblique/side grasping & placement settings (RGB-D topologies)
+    enable_6dof: bool = True
+    fast_path_max_tilt_deg: float = Field(default=15.0, ge=2.0, le=45.0)
+    grasp_6d_min_pitch_deg: float = Field(default=0.0, ge=0.0, le=90.0)
+    grasp_6d_max_pitch_deg: float = Field(default=90.0, ge=0.0, le=90.0)
+    cartesian_step_m: float = Field(default=0.018, ge=0.005, le=0.05)
+    multiview_scan_enabled: bool = False
+    neural_grasp_endpoint: str = ""
+    neural_grasp_timeout_sec: float = Field(default=3.0, ge=0.2, le=30.0)
 
     def required_hardware(self) -> list[str]:
         if self.mount_mode == "auto":
@@ -582,6 +600,7 @@ class AppConfig(BaseModel):
     system: SystemConfig = Field(default_factory=SystemConfig)
     workspace_config: str = "configs/workspace_desk.yaml"
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
+    calibration_file: str | None = None
     hardware: HardwareConfig = Field(default_factory=HardwareConfig)
     calibration: CalibrationConfig = Field(default_factory=CalibrationConfig)
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
@@ -610,8 +629,13 @@ def _load_yaml_with_extends(path: Path, root_dir: Path) -> dict[str, Any]:
     return raw
 
 
-def load_config(config_path: str | Path | None = None, root_dir: str | Path | None = None) -> AppConfig:
-    """Load AppConfig from YAML with optional `extends` and workspace file."""
+def load_config(
+    config_path: str | Path | None = None,
+    root_dir: str | Path | None = None,
+    *,
+    calibration_path: str | Path | None = None,
+) -> AppConfig:
+    """Load AppConfig from YAML with optional `extends`, workspace file, and calibration override file."""
     base_dir = Path(root_dir) if root_dir is not None else Path.cwd()
     env_path = os.getenv("REBOT_CONFIG_PATH")
     target = Path(config_path or env_path or "configs/default.yaml")
@@ -626,5 +650,28 @@ def load_config(config_path: str | Path | None = None, root_dir: str | Path | No
     if ws_path.exists():
         with ws_path.open("r", encoding="utf-8") as fh:
             raw["workspace"] = yaml.safe_load(fh) or {}
+
+    # Optional calibration parameter file (CLI `--calibration` > env `REBOT_CALIBRATION_PATH` > YAML `calibration_file`)
+    env_cal = (os.getenv("REBOT_CALIBRATION_PATH") or "").strip()
+    explicit_cal = str(calibration_path).strip() if calibration_path else env_cal
+    cal_file_rel = explicit_cal or str(raw.get("calibration_file") or "").strip()
+    if cal_file_rel:
+        cal_path = Path(cal_file_rel)
+        if not cal_path.is_absolute():
+            cal_path = base_dir / cal_path
+        if not cal_path.is_file():
+            if explicit_cal:
+                raise FileNotFoundError(f"Calibration file not found: {cal_path}")
+        else:
+            with cal_path.open("r", encoding="utf-8") as fh:
+                cal_raw = yaml.safe_load(fh) or {}
+            if not isinstance(cal_raw, dict):
+                raise ValueError(f"Calibration file must contain a mapping: {cal_path}")
+            cal_section = cal_raw.get("calibration") if isinstance(cal_raw.get("calibration"), dict) else cal_raw
+            merged_cal = _deep_merge(dict(raw.get("calibration") or {}), dict(cal_section))
+            if explicit_cal:
+                merged_cal["override_persisted"] = True
+            raw["calibration"] = merged_cal
+            raw["calibration_file"] = str(cal_file_rel)
 
     return AppConfig.model_validate(raw)

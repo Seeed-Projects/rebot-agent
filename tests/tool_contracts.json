@@ -77,7 +77,7 @@
         "gripper"
       ],
       true,
-      "e3a63f0444320a3dbbeaca8f773571f4dea7618e9ece157623ddb53f22cf61df"
+      "7e38d56e3e45a070bb1d5ae039d561abdb97cc3b0ab3aa41131e2973b07cf499"
     ],
     "runtime.memory_manage": [
       "memory_manage",
@@ -226,7 +226,7 @@
         "depth_camera_calibrated"
       ],
       true,
-      "13565f0f5e5fed0ebb44818b33a53d9c32b6ee2e24022453ac4be7c1d260f184"
+      "ac3ff0820903df241d426d0dc759736d3f7c808fe17b8915fa1b3fe2449dd3c3"
     ],
     "runtime.vision_segment": [
       "vision_segment",
@@ -340,7 +340,7 @@
         "camera"
       ],
       true,
-      "9f99321659e81744028940243039dae96ebe77327f22575f463cc43ce15c805f"
+      "7d267e9936e36b0d9aed8aa289459f9e4a3b3500b0399d094169f52cbde8b0a2"
     ],
     "manipulation.place_object": [
       "place_object",
@@ -352,7 +352,7 @@
         "gripper"
       ],
       true,
-      "e3a63f0444320a3dbbeaca8f773571f4dea7618e9ece157623ddb53f22cf61df"
+      "7e38d56e3e45a070bb1d5ae039d561abdb97cc3b0ab3aa41131e2973b07cf499"
     ],
     "runtime.memory_manage": [
       "memory_manage",
@@ -501,7 +501,7 @@
         "depth_camera_calibrated"
       ],
       true,
-      "13565f0f5e5fed0ebb44818b33a53d9c32b6ee2e24022453ac4be7c1d260f184"
+      "ac3ff0820903df241d426d0dc759736d3f7c808fe17b8915fa1b3fe2449dd3c3"
     ],
     "runtime.vision_segment": [
       "vision_segment",

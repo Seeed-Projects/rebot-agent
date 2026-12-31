@@ -89,8 +89,30 @@ class GraspObjectInput(BaseModel):
         default=None,
         description="可选指定相机：auto（默认）| wrist | global | 或具体 camera_id。",
     )
-    grasp_mode: Literal["auto", "top_down", "side"] = Field(
-        default="auto", description="期望抓取姿态策略：auto | top_down（俯抓）| side（侧抓）。"
+    grasp_mode: Literal["auto", "top_down", "oblique", "side", "pose_6dof"] = Field(
+        default="auto",
+        description=(
+            "期望抓取姿态策略：auto（默认三级快路径：简单木块直接垂直俯抓零降速；遇障碍/倾斜自动升至 6-DoF 斜抓/侧抓）"
+            "| top_down（俯抓）| oblique（6-DoF 斜抓，需已标定 RGB-D）| side（6-DoF 侧抓，需已标定 RGB-D）"
+            "| pose_6dof（按显式 6-DoF target_pose_base 执行，需已标定 RGB-D）。"
+        ),
+    )
+    approach_hint: Literal["auto", "top", "front", "left", "right", "oblique", "side"] = Field(
+        default="auto",
+        description="可选 6-DoF 进给方向偏好（auto | top | front | left | right | oblique | side），仅 RGB-D 6-DoF 有效。",
+    )
+    approach_distance_m: float | None = Field(
+        default=None, ge=0.02, le=0.22, description="可选沿抓取进给轴的预抓取回退距离（米，默认复用 approach_offset_z_m）。"
+    )
+    min_pitch_deg: float | None = Field(default=None, ge=0.0, le=90.0, description="可选 6-DoF 抓取最小俯仰角（度，0°=水平侧抓）。")
+    max_pitch_deg: float | None = Field(default=None, ge=0.0, le=90.0, description="可选 6-DoF 抓取最大俯仰角（度，90°=垂直俯抓）。")
+    enable_multiview_scan: bool = Field(
+        default=False,
+        description="腕部 RGB-D 是否主动补拍 1–2 个斜视角融合点云（默认 false，仅严重侧面遮挡时按需开启）。",
+    )
+    place_target_hint: dict[str, Any] | None = Field(
+        default=None,
+        description="可选下游放置目标提示 {x, y, z, placement_mode?, surface_normal_base?}，用于在抓点阶段联合筛除导致放不下去的抓姿。",
     )
     move_to_obs_first: bool = Field(
         default=False,
@@ -132,6 +154,11 @@ class GraspObjectOutput(BaseModel):
     grasp_offset_from_bottom_m: float | None = None
     upright_lower_overhang_m: float | None = None
     directed_axis: bool = False
+    is_6dof_grasp: bool = False
+    grasp_strategy: str | None = None
+    grasp_pitch_deg: float | None = None
+    approach_axis_base: list[float] | None = None
+    held_object_frame: dict[str, Any] | None = None
     dual_rgbd_refined: bool = False
     coarse_camera_id: str | None = None
     refine_camera_id: str | None = None
@@ -311,7 +338,23 @@ class GraspObjectSkill(BaseSkill[GraspObjectInput, GraspObjectOutput]):
         if params.mode == "rgbd":
             return "rgbd", ""
         if params.mode == "rgb":
+            if params.grasp_mode in ("oblique", "side", "pose_6dof"):
+                return (
+                    "rgb",
+                    f"grasp_mode='{params.grasp_mode}' 复杂 6-DoF 斜抓/侧抓需要已标定 RGB-D 深度相机（推荐双 RGB-D 或腕部 RGB-D + 全局 RGB），不支持纯 RGB 拓扑。",
+                )
             return "rgb", ""
+
+        # Explicit 6-DoF modes require calibrated RGB-D (honest capability gating)
+        if params.grasp_mode in ("oblique", "side", "pose_6dof"):
+            rgbd_ok, rgbd_reason, _, _, _, _ = self._check_rgbd_ready(ctx, params.camera_id)
+            if rgbd_ok:
+                return "rgbd", ""
+            return (
+                "rgbd",
+                rgbd_reason
+                or f"grasp_mode='{params.grasp_mode}' 复杂 6-DoF 抓取需要已标定 RGB-D 深度相机（推荐双 RGB-D 或腕部 RGB-D + 全局 RGB）。",
+            )
 
         # mode == "auto": if RGB-D target_pose_base or top_end_point_norm is passed, prefer RGB-D
         rgbd_ok, rgbd_reason, _, _, _, _ = self._check_rgbd_ready(ctx, params.camera_id)
@@ -430,6 +473,12 @@ class GraspObjectSkill(BaseSkill[GraspObjectInput, GraspObjectOutput]):
                     target=target,
                     target_pose_base=dict(params.target_pose_base) if params.target_pose_base is not None else None,
                     grasp_mode=params.grasp_mode,
+                    approach_hint=params.approach_hint,
+                    approach_distance_m=params.approach_distance_m,
+                    min_pitch_deg=params.min_pitch_deg,
+                    max_pitch_deg=params.max_pitch_deg,
+                    enable_multiview_scan=params.enable_multiview_scan,
+                    place_target_hint=dict(params.place_target_hint) if params.place_target_hint is not None else None,
                     move_to_obs_first=params.move_to_obs_first,
                     refine_at_approach=params.refine_at_approach,
                     approach_offset_z_m=params.approach_offset_z_m or c_rgbd.approach_offset_z_m,
@@ -485,6 +534,11 @@ class GraspObjectSkill(BaseSkill[GraspObjectInput, GraspObjectOutput]):
                     grasp_offset_from_bottom_m=meta_out.get("grasp_offset_from_bottom_m"),
                     upright_lower_overhang_m=meta_out.get("upright_lower_overhang_m"),
                     directed_axis=bool(meta_out.get("directed_axis", False)),
+                    is_6dof_grasp=bool(meta_out.get("is_6dof_grasp", False)),
+                    grasp_strategy=meta_out.get("grasp_strategy"),
+                    grasp_pitch_deg=meta_out.get("grasp_pitch_deg"),
+                    approach_axis_base=meta_out.get("approach_axis_base"),
+                    held_object_frame=meta_out.get("held_object_frame"),
                     dual_rgbd_refined=bool(meta_out.get("dual_rgbd_refined", False)),
                     coarse_camera_id=meta_out.get("camera_id") or active_cid,
                     refine_camera_id=meta_out.get("refine_camera_id"),

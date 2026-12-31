@@ -656,11 +656,29 @@ class SubagentManager:
 
                 # Post-run finalization
                 job.adapter_meta = adapter_meta
-                if error_msg and not reply_parts:
-                    is_timeout = "超时" in error_msg or "request_limit" in error_msg or "timeout" in error_msg.lower()
+                if error_msg:
+                    now_err = time.time()
+                    for st in job.steps:
+                        if st.status == "running":
+                            st.status = "failed"
+                            st.finished_at = now_err
+                            if st.started_at:
+                                st.duration_ms = round((now_err - st.started_at) * 1000.0, 1)
+                            st.summary = error_msg[:180]
+                    is_timeout = (
+                        "超时" in error_msg
+                        or "request_limit" in error_msg
+                        or "步数上限" in error_msg
+                        or "timeout" in error_msg.lower()
+                    )
                     job.state = SubagentState.TIMED_OUT if is_timeout else SubagentState.FAILED
                     job.error = error_msg
-                    job.final_summary = error_msg
+                    partial = "".join(reply_parts).strip()
+                    job.final_summary = (
+                        f"{partial}\n\n[执行中断] {error_msg}"
+                        if partial and error_msg not in partial
+                        else error_msg
+                    )
                     job.current_phase = "执行超时" if is_timeout else "执行失败"
                 else:
                     if job.needs_confirmation and auto_confirm and job.active_robot_task_id:

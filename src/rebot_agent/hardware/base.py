@@ -314,6 +314,21 @@ class RobotAdapter(ABC):
         _ = (pose, require_orientation)
         return True
 
+    def solve_pose_ik(
+        self,
+        pose: Pose3D,
+        *,
+        q_seed: list[float] | None = None,
+        require_orientation: bool = False,
+    ) -> tuple[bool, list[float], float]:
+        """Read-only 6-DoF IK query returning `(ok, joints_rad, quality_score in [0, 1])`.
+
+        Adapters without an internal kinematic model return `(True, current_joints, 0.8)`.
+        """
+        _ = (pose, require_orientation)
+        q = list(q_seed) if q_seed is not None else list(self.read_arm_state().joint_positions_rad)
+        return True, q, 0.8
+
     @abstractmethod
     def move_joints(
         self,

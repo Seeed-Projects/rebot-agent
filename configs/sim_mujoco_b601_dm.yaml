@@ -7,6 +7,7 @@
 #   终端 2（启动完整 rebot-agent 框架 + Web 控制台 :8000）：
 #     uv run rebot-agent serve --config configs/sim_mujoco_b601_dm.yaml
 extends: "configs/default.yaml"
+calibration_file: "configs/calibrations/sim_b601_dm_desk.yaml"
 
 system:
   name: "rebot-agent-mujoco-b601-dm"

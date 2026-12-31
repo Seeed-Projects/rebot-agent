@@ -1,0 +1,69 @@
+# Auto-exported MuJoCo simulation analytical camera calibration parameters
+# Scene XML : assets/mujoco/b601_dm_desk.xml (640x480)
+# Usage     : uv run rebot-agent serve --config configs/sim_mujoco_b601_dm.yaml --calibration configs/calibrations/sim_b601_dm_desk.yaml
+allow_nominal_extrinsics: true
+camera_frame: camera_color_optical_frame
+base_frame: base_link
+per_camera:
+  camera:
+    version: sim-b601_dm_desk-wrist_rgb-nominal
+    hand_eye_mode: eye_in_hand
+    allow_nominal_extrinsics: true
+    nominal_hand_eye_matrix_4x4:
+    - - 0.0
+      - -0.565831
+      - 0.824521
+      - -0.107
+    - - -1.0
+      - -0.0
+      - 0.0
+      - 0.0
+    - - 0.0
+      - -0.824521
+      - -0.565831
+      - 0.096
+    - - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+    nominal_intrinsics_k:
+    - - 551.9622
+      - 0.0
+      - 320.0
+    - - 0.0
+      - 551.9622
+      - 240.0
+    - - 0.0
+      - 0.0
+      - 1.0
+  desk_rgbd_camera:
+    version: sim-b601_dm_desk-overhead_rgb-nominal
+    hand_eye_mode: eye_to_hand
+    allow_nominal_extrinsics: true
+    nominal_hand_eye_matrix_4x4:
+    - - 0.0
+      - -1.0
+      - 0.0
+      - 0.33
+    - - -1.0
+      - -0.0
+      - 0.0
+      - 0.0
+    - - 0.0
+      - 0.0
+      - -1.0
+      - 0.86
+    - - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+    nominal_intrinsics_k:
+    - - 471.0265
+      - 0.0
+      - 320.0
+    - - 0.0
+      - 471.0265
+      - 240.0
+    - - 0.0
+      - 0.0
+      - 1.0
