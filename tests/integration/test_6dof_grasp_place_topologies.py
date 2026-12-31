@@ -726,7 +726,7 @@ def test_6dof_thin_tube_next_to_tilted_holder_finds_collision_free_ik_grasp_and_
     assert not ok_bad, "Crashing pose over tilted_holder & desk_shelf must be rejected"
     assert any(k in rsn_bad for k in ("palm", "wrist_camera", "finger")), rsn_bad
 
-    # 2. Verify updated 6-DoF planner finds a genuine collision-free & IK-reachable grasp!
+    # 2. Verify updated 6-DoF planner escalates to Stage-1 and finds a genuine collision-free & IK-reachable grasp!
     best, _, diag = rank_and_filter_6d_grasps(
         scene,
         grasp_mode="auto",
@@ -736,4 +736,19 @@ def test_6dof_thin_tube_next_to_tilted_holder_finds_collision_free_ik_grasp_and_
         solve_ik_fn=_ik,
     )
     assert best is not None, f"Expected valid 6-DoF grasp on thin tube next to holder: {diag}"
-    assert best.pitch_deg < 85.0
+    assert diag["stage_used"] == "stage1_6dof"
+    assert best.collision_free and best.ik_reachable
+    # Verify actual MuJoCo forward kinematics has ZERO contacts between the robot and holder/shelf/desk!
+    ok_sol, q_sol, _ = _ik(Pose3D(**best.pose_base))
+    assert ok_sol
+    for i, jn in enumerate(("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")):
+        d.qpos[int(m.jnt_qposadr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, jn)])] = q_sol[i]
+    mujoco.mj_forward(m, d)
+    for ci in range(d.ncon):
+        con = d.contact[ci]
+        g1 = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, con.geom1) or ""
+        g2 = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, con.geom2) or ""
+        pair = {g1, g2}
+        involves_robot = any(k in g for g in pair for k in ("finger", "gripper", "link", "wrist_cam"))
+        involves_obstacle = any(k in g for g in pair for k in ("holder", "shelf", "desk_top"))
+        assert not (involves_robot and involves_obstacle), f"Unexpected robot-obstacle contact: {g1} <-> {g2}"

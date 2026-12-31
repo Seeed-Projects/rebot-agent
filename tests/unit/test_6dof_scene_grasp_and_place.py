@@ -703,3 +703,390 @@ def test_top_down_grasp_held_object_frame_does_not_tilt_flat_on_top_place():
     assert out.metadata.get("used_t_ee_obj") is False
     assert out.placed_pose is not None
     assert float(out.placed_pose["pitch"]) == pytest.approx(math.pi / 2.0, abs=1e-3)
+
+
+def test_cylindrical_centrifuge_tube_recovers_full_diameter_and_midline_grasp_z():
+    """Regression for sub_424e57996b: overhead RGB-D only sees upper half-arc of a 3cm round tube."""
+    from rebot_agent.manipulation.models import GraspTarget
+    from rebot_agent.manipulation.rgbd_perception import localize_target_in_rgbd
+
+    width, height = 160, 120
+    k = np.array([[180.0, 0.0, width / 2.0], [0.0, 180.0, height / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    cam_pos = np.array([0.30, 0.0, 0.30], dtype=np.float64)
+    t_bc = np.array(
+        [
+            [0.0, -1.0, 0.0, cam_pos[0]],
+            [-1.0, 0.0, 0.0, cam_pos[1]],
+            [0.0, 0.0, -1.0, cam_pos[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    calib = CalibrationTransform(
+        version="syn-tube-1",
+        hand_eye_mode="eye_to_hand",
+        hand_eye_matrix_4x4=t_bc.tolist(),
+        intrinsics_k=k.tolist(),
+        valid=True,
+    )
+    arm_state = ArmState(sampled_at=time.monotonic())
+
+    # Simulate desk at z_desk=0.020 m (like minor Z offset) and a 3.0cm diameter horizontal cylinder
+    # (radius=0.015 m, length=0.10 m) resting directly on z_desk -> crest at z=0.050 m, equator at z=0.035 m.
+    z_desk = 0.020
+    radius = 0.015
+    cx, cy = 0.30, 0.0
+    us, vs = np.meshgrid(np.arange(width, dtype=np.float64), np.arange(height, dtype=np.float64))
+    dx_c = (us - k[0, 2]) / k[0, 0]
+    dy_c = (vs - k[1, 2]) / k[1, 1]
+
+    # Start with desk plane at z_desk
+    d_desk = float(cam_pos[2]) - z_desk
+    depth = np.full((height, width), d_desk, dtype=np.float32)
+    mask = np.zeros((height, width), dtype=bool)
+    rgb = np.full((height, width, 3), 50, dtype=np.uint8)
+
+    # Project pixels onto upper half-cylinder (axis along X, center y=cy, z_center=z_desk+radius)
+    # Approximate with desk-plane XY then refine exact z on upper semicircle
+    z_mid_d = float(cam_pos[2]) - (z_desk + 1.5 * radius)
+    px = cam_pos[0] - dy_c * z_mid_d
+    py = cam_pos[1] - dx_c * z_mid_d
+    on_tube = (np.abs(px - cx) <= 0.050) & (np.abs(py - cy) <= radius * 0.92)
+    dy_tube = py[on_tube] - cy
+    z_surf = (z_desk + radius) + np.sqrt(np.maximum(0.0, radius**2 - dy_tube**2))
+    depth[on_tube] = (float(cam_pos[2]) - z_surf).astype(np.float32)
+    mask[on_tube] = True
+    rgb[on_tube] = (220, 160, 60)
+
+    pkt = RgbdFramePacket(
+        rgb_bgr=rgb,
+        depth_m=depth,
+        intrinsics_k=k,
+        camera_frame="camera_color_optical_frame",
+        timestamp_monotonic=time.monotonic(),
+    )
+    ys, xs = np.nonzero(mask)
+    bbox = [float(xs.min()) / width, float(ys.min()) / height, float(xs.max()) / width, float(ys.max()) / height]
+
+    loc, seg_mask = localize_target_in_rgbd(
+        pkt,
+        GraspTarget(label="离心管", bbox_norm=bbox),
+        arm_state=arm_state,
+        calibration=calib,
+        floor_z_m=0.005,
+    )
+    # Must recover full ~3.0 cm diameter (not 1.5 cm half-arc!) and aim near cylinder midline (~3.5 cm)
+    assert loc.height_m >= 0.026, f"Expected full tube diameter (~0.030m), got height_m={loc.height_m}"
+    assert loc.bottom_z_m == pytest.approx(z_desk, abs=0.004)
+    bite_depth = loc.top_surface_z_m - float(loc.grasp_pose_base["z"])
+    assert bite_depth >= 0.013, f"Expected midline bite >= 1.3cm below crest, got {bite_depth*100:.2f}cm"
+
+    # Scene3D + Stage-0 fast path must ALSO recover full diameter and exclude the flat z=0.020 desk from pts_env
+    scene = build_scene_3d_from_rgbd(pkt, mask, arm_state=arm_state, calibration=calib, floor_z_m=0.005)
+    assert scene.dimensions_m[2] >= 0.026
+    assert scene.pts_env.shape[0] == 0
+    best, _valid, _diag = rank_and_filter_6d_grasps(scene, grasp_mode="auto", floor_z_m=0.005, calibration_version="syn-tube-1")
+    assert best is not None
+    assert (scene.top_z_m - float(best.pose_base["z"])) >= 0.013
+
+
+def test_eye_to_hand_activation_preserves_authoritative_eye_in_hand_joint_zero_offsets(tmp_path):
+    """Regression for sub_424e57996b: activating global eye_to_hand must not overwrite wrist joint_zero_offsets."""
+    from pathlib import Path
+
+    from rebot_agent.calibration.models import (
+        CalibrationBundle,
+        CameraMode,
+        HandEyeCalibrationResult,
+        HandEyeMode,
+        MonoIntrinsicsResult,
+    )
+    from rebot_agent.calibration.service import CalibrationService
+    from rebot_agent.core.config import load_config
+    from rebot_agent.core.event_bus import EventBus
+    from rebot_agent.hardware.mock_robot import MockRobotAdapter
+    from rebot_agent.safety.supervisor import SafetySupervisor
+    from rebot_agent.world.state_store import WorldStateStore
+
+    cfg = load_config("configs/default.yaml", root_dir=Path(__file__).resolve().parents[2])
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data/runtime.db")
+    bus = EventBus()
+    robot = MockRobotAdapter(cfg, motion_step_delay_sec=0.0)
+    robot.connect()
+    world = WorldStateStore(cfg)
+    safety = SafetySupervisor(cfg, robot, world, bus)
+    svc = CalibrationService(cfg, robot, world, safety, bus)
+
+    wrist_dq = [0.0, -0.041, 0.028, 0.040, 0.0, 0.0]
+    global_dq = [0.0, -0.022, 0.010, 0.057, 0.0, 0.0]
+    mono = MonoIntrinsicsResult(
+        camera_role="mono",
+        image_width=640,
+        image_height=480,
+        camera_matrix=[[400.0, 0.0, 320.0], [0.0, 400.0, 240.0], [0.0, 0.0, 1.0]],
+        dist_coeffs=[0.0] * 5,
+        fx=400.0,
+        fy=400.0,
+        cx=320.0,
+        cy=240.0,
+        reprojection_error_px=0.1,
+        used_samples=20,
+        passed=True,
+    )
+    wrist_bundle = CalibrationBundle(
+        calibration_version="wrist_v1",
+        camera_id="camera",
+        camera_mode=CameraMode.MONOCULAR,
+        hand_eye_mode=HandEyeMode.EYE_IN_HAND,
+        is_simulation=True,
+        mono_left=mono,
+        hand_eye=HandEyeCalibrationResult(
+            mode=HandEyeMode.EYE_IN_HAND,
+            parent_frame="ee_link",
+            rotation_matrix=np.eye(3).tolist(),
+            translation_m=[-0.10, 0.01, 0.10],
+            rotation_rpy_rad=[0.0, 0.0, 0.0],
+            transform_4x4=np.eye(4).tolist(),
+            translation_consistency_mm=1.4,
+            rotation_consistency_deg=0.35,
+            used_samples=20,
+            joint_zero_offsets_rad=wrist_dq,
+            passed=True,
+        ),
+        is_calibrated=True,
+        updated_at=100.0,
+    )
+    global_bundle = CalibrationBundle(
+        calibration_version="global_v1",
+        camera_id="desk_rgbd_camera",
+        camera_mode=CameraMode.MONOCULAR,
+        hand_eye_mode=HandEyeMode.EYE_TO_HAND,
+        is_simulation=True,
+        mono_left=mono,
+        hand_eye=HandEyeCalibrationResult(
+            mode=HandEyeMode.EYE_TO_HAND,
+            parent_frame="base_link",
+            rotation_matrix=np.eye(3).tolist(),
+            translation_m=[0.54, -0.20, 0.58],
+            rotation_rpy_rad=[0.0, 0.0, 0.0],
+            transform_4x4=np.eye(4).tolist(),
+            translation_consistency_mm=3.9,
+            rotation_consistency_deg=0.8,
+            used_samples=20,
+            joint_zero_offsets_rad=global_dq,
+            passed=True,
+        ),
+        is_calibrated=True,
+        updated_at=200.0,  # Calibrated AFTER wrist camera!
+    )
+
+    try:
+        svc._storage.save_active_bundle(wrist_bundle)
+        svc._storage.save_active_bundle(global_bundle)
+        svc._active_bundles["camera"] = wrist_bundle
+        svc._apply_bundle_to_world(wrist_bundle, camera_id_override="camera", set_as_primary=True)
+        assert robot.get_joint_zero_offsets() == pytest.approx(wrist_dq, abs=1e-5)
+
+        # Now activate global eye_to_hand -> MUST preserve authoritative wrist_dq!
+        svc._active_bundles["desk_rgbd_camera"] = global_bundle
+        svc._apply_bundle_to_world(global_bundle, camera_id_override="desk_rgbd_camera", set_as_primary=True)
+        assert robot.get_joint_zero_offsets() == pytest.approx(wrist_dq, abs=1e-5)
+
+        # Restart & reload from disk -> wrist_dq MUST still take precedence over newer global_bundle!
+        robot.set_joint_zero_offsets([0.0] * 6)
+        svc.load_persisted_calibration()
+        assert robot.get_joint_zero_offsets() == pytest.approx(wrist_dq, abs=1e-5)
+    finally:
+        svc.close()
+
+
+@pytest.mark.asyncio
+async def test_soft_grip_force_pre_open_applies_safe_opening_torque_floor(tmp_path):
+    """Regression for sub_424e57996b Step 15: soft grip (0.40 Nm) must not starve empty-gripper pre-open."""
+    from pathlib import Path
+
+    from rebot_agent.core.config import AppConfig, ArmLimitsConfig, PeripheralConfig
+    from rebot_agent.manipulation.rgbd_io import GuardedRgbdGraspIO
+    from rebot_agent.robot_runtime.runtime import RobotRuntime
+    from rebot_agent.skills.sdk import SkillContext
+
+    cfg = AppConfig()
+    cfg.system.mode = "simulation"
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg.system.sqlite_path = str(tmp_path / "data/runtime.db")
+    cfg.skills.installed_dir = str(tmp_path / "data/installed")
+    cfg.hardware.adapter = "mock"
+    cfg.hardware.arm_limits = ArmLimitsConfig()
+    cfg.hardware.peripherals = [
+        PeripheralConfig(peripheral_id="arm", kind="arm", installed=True, safety_critical=True, capabilities=["arm", "arm_motion"], sensor_id="arm_controller"),
+        PeripheralConfig(peripheral_id="gripper", kind="gripper", installed=True, capabilities=["gripper"]),
+    ]
+    rt = RobotRuntime(cfg, root_dir=Path(__file__).resolve().parents[2], motion_step_delay_sec=0.0)
+    await rt.start()
+    try:
+        recorded: list[tuple[float, float | None]] = []
+        orig_set_gripper = rt.robot.set_gripper
+
+        def _spy_set_gripper(open_ratio: float, *, target_object_id=None, max_torque_nm=None):
+            recorded.append((float(open_ratio), max_torque_nm))
+            return orig_set_gripper(open_ratio, target_object_id=target_object_id, max_torque_nm=max_torque_nm)
+
+        rt.robot.set_gripper = _spy_set_gripper  # type: ignore[method-assign]
+        ctx = SkillContext(
+            task_id="t-soft",
+            step_id="s-1",
+            world=rt.world,
+            robot=rt.robot,
+            safety=rt.safety,
+            observation=rt.observation,
+            event_bus=rt.event_bus,
+        )
+        io = GuardedRgbdGraspIO(ctx, max_torque_nm=0.40, source_tag="rgbd_grasp")
+
+        # 1. Pre-open (open_ratio=0.75, max_torque_nm=None) -> lifted to safe opening floor (>= 1.0 Nm)
+        ok_o, _, msg_o, _ = io.set_gripper(0.75)
+        assert ok_o, msg_o
+        assert recorded[-1][0] == pytest.approx(0.75)
+        assert recorded[-1][1] is not None and recorded[-1][1] >= 1.0
+
+        # 2. Gentle soft close (open_ratio=0.0, max_torque_nm=0.40) -> strictly preserves 0.40 Nm!
+        ok_c, _, msg_c, _ = io.set_gripper(0.0, max_torque_nm=0.40)
+        assert ok_c, msg_c
+        assert recorded[-1][0] == pytest.approx(0.0)
+        assert recorded[-1][1] == pytest.approx(0.40)
+    finally:
+        await rt.stop()
+
+
+def test_top_down_fingertip_grasp_z_wraps_small_objects_and_protects_tall_palm():
+    """Verify B601 end_link (distal fingertip) wraps close to object bottom on small items,
+    respects elevated supports (boxes/coasters), and caps bite on tall objects to protect the palm.
+    """
+    from rebot_agent.manipulation.scene_3d import compute_top_down_fingertip_grasp_z
+
+    # 1. Small 1.5 cm pen & 2.0 cm cube & 3.0 cm round tube on desk (z=0) -> descend to floor_z_m=5 mm
+    assert compute_top_down_fingertip_grasp_z(top_z_m=0.015, bottom_z_m=0.0, floor_z_m=0.005) == pytest.approx(0.005)
+    assert compute_top_down_fingertip_grasp_z(top_z_m=0.020, bottom_z_m=0.0, floor_z_m=0.005) == pytest.approx(0.005)
+    assert compute_top_down_fingertip_grasp_z(top_z_m=0.030, bottom_z_m=0.0, floor_z_m=0.005) == pytest.approx(0.005)
+
+    # 2. Small 2.0 cm cube on a +1.1 cm biased dark desk (bias confirmed = 0.011 m) -> still descends to 5 mm
+    assert compute_top_down_fingertip_grasp_z(
+        top_z_m=0.031, bottom_z_m=0.011, floor_z_m=0.005, desk_z_bias_m=0.011
+    ) == pytest.approx(0.005)
+
+    # 3. 3.0 cm cube stacked on top of a 4.0 cm lower block -> fingertip stops 3 mm above lower block
+    assert compute_top_down_fingertip_grasp_z(top_z_m=0.070, bottom_z_m=0.040, floor_z_m=0.005) == pytest.approx(0.043)
+
+    # 4. 10.0 cm tall bottle on desk -> caps bite at 4.5 cm (z=5.5 cm; palm at 12.3 cm clears bottle top)
+    assert compute_top_down_fingertip_grasp_z(top_z_m=0.100, bottom_z_m=0.0, floor_z_m=0.005) == pytest.approx(0.055)
+
+
+def test_dark_desk_depth_bias_compensation_and_coaster_safety():
+    """Regression for sub_bc1ccc0332:
+    1. When D405 has a uniform +1.1 cm positive depth bias across a dark desk (with under-desk floor
+       noise at -0.30 m), BOTH `localize_target_in_rgbd` and `build_scene_3d_from_rgbd` + 6-DoF
+       planner must cancel the bias so a 2.0 cm small block is grasped at `z = 0.005 m` (not 2.1 cm!).
+    2. When a small block sits on a REAL 1.2 cm coaster on a zero-bias desk (broader desk at z=0.0),
+       bias compensation MUST stay 0.0 and fingertips MUST stop at ~1.5 cm to clear the coaster.
+    """
+    from rebot_agent.manipulation.models import GraspTarget
+    from rebot_agent.manipulation.rgbd_perception import localize_target_in_rgbd
+
+    width, height = 160, 120
+    k = np.array([[180.0, 0.0, width / 2.0], [0.0, 180.0, height / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    cam_pos = np.array([0.30, 0.0, 0.30], dtype=np.float64)
+    t_bc = np.array(
+        [
+            [0.0, -1.0, 0.0, cam_pos[0]],
+            [-1.0, 0.0, 0.0, cam_pos[1]],
+            [0.0, 0.0, -1.0, cam_pos[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    calib = CalibrationTransform(
+        version="d405-bias-test",
+        hand_eye_mode="eye_to_hand",
+        hand_eye_matrix_4x4=t_bc.tolist(),
+        intrinsics_k=k.tolist(),
+        valid=True,
+    )
+    arm_state = ArmState(sampled_at=time.monotonic())
+
+    # --- Case A: Uniform +1.1 cm D405 dark-desk bias + under-desk floor at right edge ---
+    bias_m = 0.011
+    obj_h = 0.020
+    depth_a = np.full((height, width), float(cam_pos[2]) - bias_m, dtype=np.float32)
+    # Rightmost 20 columns look off the edge of the desk onto the floor (-0.30 m)
+    depth_a[:, -20:] = float(cam_pos[2]) + 0.30
+    mask_a = np.zeros((height, width), dtype=bool)
+    mask_a[52:68, 64:84] = True
+    depth_a[mask_a] = float(cam_pos[2]) - (bias_m + obj_h)
+    rgb = np.full((height, width, 3), 40, dtype=np.uint8)
+    rgb[mask_a] = (40, 180, 220)
+    pkt_a = RgbdFramePacket(
+        rgb_bgr=rgb,
+        depth_m=depth_a,
+        intrinsics_k=k,
+        camera_frame="camera_color_optical_frame",
+        timestamp_monotonic=time.monotonic(),
+    )
+    bbox_a = [64 / width, 52 / height, 84 / width, 68 / height]
+
+    loc_a, _ = localize_target_in_rgbd(
+        pkt_a,
+        GraspTarget(label="小木块", bbox_norm=bbox_a),
+        arm_state=arm_state,
+        calibration=calib,
+        floor_z_m=0.005,
+    )
+    assert loc_a.depth_stats["desk_z_bias_m"] == pytest.approx(bias_m, abs=0.001)
+    assert float(loc_a.grasp_pose_base["z"]) == pytest.approx(0.005, abs=0.001)
+    assert loc_a.top_surface_z_m == pytest.approx(obj_h, abs=0.003)
+    assert loc_a.bottom_z_m == pytest.approx(0.0, abs=0.002)
+
+    scene_a = build_scene_3d_from_rgbd(pkt_a, mask_a, arm_state=arm_state, calibration=calib, floor_z_m=0.005)
+    assert scene_a.desk_z_bias_m == pytest.approx(bias_m, abs=0.001)
+    best_a, _, _ = rank_and_filter_6d_grasps(
+        scene_a, grasp_mode="auto", floor_z_m=0.005, calibration_version="d405-bias-test"
+    )
+    assert best_a is not None
+    assert float(best_a.pose_base["z"]) == pytest.approx(0.005, abs=0.001)
+
+    # Also verify Stage-1 canonical 6-DoF top-down candidate respects floor_z_m=0.005 (not old 0.008)
+    best_a_s1, _, _ = rank_and_filter_6d_grasps(
+        scene_a, grasp_mode="top_down", floor_z_m=0.005, calibration_version="d405-bias-test", fast_path_max_tilt_deg=-1.0
+    )
+    assert best_a_s1 is not None
+    assert float(best_a_s1.pose_base["z"]) == pytest.approx(0.005, abs=0.001)
+
+    # --- Case B: Real 1.2 cm coaster on a zero-bias desk (z_desk=0.0) ---
+    coaster_h = 0.012
+    depth_b = np.full((height, width), float(cam_pos[2]), dtype=np.float32)
+    # Coaster covers the local support ring around the object, while broader desk stays at z=0.0
+    depth_b[34:86, 46:102] = float(cam_pos[2]) - coaster_h
+    depth_b[mask_a] = float(cam_pos[2]) - (coaster_h + obj_h)
+    pkt_b = RgbdFramePacket(
+        rgb_bgr=rgb,
+        depth_m=depth_b,
+        intrinsics_k=k,
+        camera_frame="camera_color_optical_frame",
+        timestamp_monotonic=time.monotonic(),
+    )
+    loc_b, _ = localize_target_in_rgbd(
+        pkt_b,
+        GraspTarget(label="杯垫上的小木块", bbox_norm=bbox_a),
+        arm_state=arm_state,
+        calibration=calib,
+        floor_z_m=0.005,
+    )
+    assert loc_b.depth_stats["desk_z_bias_m"] == pytest.approx(0.0, abs=1e-4)
+    assert float(loc_b.grasp_pose_base["z"]) == pytest.approx(coaster_h + 0.003, abs=0.002)
+    scene_b = build_scene_3d_from_rgbd(pkt_b, mask_a, arm_state=arm_state, calibration=calib, floor_z_m=0.005)
+    assert scene_b.desk_z_bias_m == pytest.approx(0.0, abs=1e-4)
+    best_b, _, _ = rank_and_filter_6d_grasps(
+        scene_b, grasp_mode="auto", floor_z_m=0.005, calibration_version="d405-bias-test"
+    )
+    assert best_b is not None
+    assert float(best_b.pose_base["z"]) == pytest.approx(coaster_h + 0.003, abs=0.002)

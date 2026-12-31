@@ -644,9 +644,10 @@ class Rgbd3DGraspBackend:
                 else:
                     grasp_pose = _pose_from_dict(selected_cand_6d.pose_base, calibration_version=calib.version)
                     width_along_jaw_m = float(selected_cand_6d.jaw_width_m)
-                    grasp_offset_from_bottom_m = max(
-                        0.008, grasp_pose.z - float(scene_3d.bottom_z_m if scene_3d else localized.bottom_z_m)
+                    eff_scene_bot = (
+                        float(scene_3d.bottom_z_m) if scene_3d is not None else float(localized.bottom_z_m)
                     )
+                    grasp_offset_from_bottom_m = max(0.005, grasp_pose.z - eff_scene_bot)
             elif req.grasp_mode in ("oblique", "side") or (
                 planner_6d_ran and int(grasp_6d_diag.get("candidates_generated", 0)) > 0
             ):

@@ -25,7 +25,7 @@ import numpy as np
 
 from rebot_agent.hardware.kinematics import rotmat_to_rpy
 from rebot_agent.manipulation.models import GraspCandidate6D
-from rebot_agent.manipulation.scene_3d import Scene3DModel
+from rebot_agent.manipulation.scene_3d import Scene3DModel, compute_top_down_fingertip_grasp_z
 from rebot_agent.world.models import Pose3D, _rpy_to_rotmat
 
 SolveIkFn = Callable[[Pose3D], tuple[bool, list[float], float]]
@@ -261,11 +261,22 @@ class B601GripperCollisionModel:
             if wrist_camera_mounted and self._count_in_box(pts_local, cam_lo, cam_hi, m) > max_env_hits:
                 return False, 0.0, "wrist_camera_collision"
 
-            # Swept approach corridor along -X_end (detects overhead shelves & side walls blocking entry!)
+            # Swept approach corridor along -X_end:
+            # 1) Swept palm body above the fingers (`x <= palm_x_max_m`): catches overhead shelves & overhanging walls
+            #    without falsely colliding with target-object border pixels sitting inside the open finger pocket.
+            # 2) Swept left/right finger entry rails (`|y| >= half_open`): catches side walls / neighbor obstacles.
             app_d = max(0.03, float(approach_distance_m))
-            corr_lo = (self.finger_x_min_m - app_d, -(half_open + self.finger_thick_y_m), -self.palm_half_z_m)
-            corr_hi = (-0.015, half_open + self.finger_thick_y_m, self.palm_half_z_m)
-            if self._count_in_box(pts_local, corr_lo, corr_hi, m) > max_env_hits + 2:
+            palm_corr_lo = (self.palm_x_max_m - app_d, -(half_open + self.finger_thick_y_m), -self.palm_half_z_m)
+            palm_corr_hi = (self.palm_x_max_m, half_open + self.finger_thick_y_m, self.palm_half_z_m)
+            left_corr_lo = (self.finger_x_min_m - app_d, half_open, -self.finger_half_z_m)
+            left_corr_hi = (-0.015, half_open + self.finger_thick_y_m, self.finger_half_z_m)
+            right_corr_lo = (self.finger_x_min_m - app_d, -(half_open + self.finger_thick_y_m), -self.finger_half_z_m)
+            right_corr_hi = (-0.015, -half_open, self.finger_half_z_m)
+            if (
+                self._count_in_box(pts_local, palm_corr_lo, palm_corr_hi, m) > max_env_hits + 2
+                or self._count_in_box(pts_local, left_corr_lo, left_corr_hi, m) > max_env_hits + 2
+                or self._count_in_box(pts_local, right_corr_lo, right_corr_hi, m) > max_env_hits + 2
+            ):
                 return False, 0.0, "approach_corridor_blocked"
 
             # Estimate continuous nearest clearance outside the grasp pocket for ranking
@@ -359,14 +370,16 @@ class Geometric6DGraspGenerator:
         """Build the single Stage-0 fast-path top-down grasp candidate (< 0.5 ms)."""
         dims = scene.dimensions_m
         width_y = float(dims[1]) if len(dims) >= 2 else 0.04
-        height_z = float(dims[2]) if len(dims) >= 3 else 0.04
         if width_y > float(max_jaw_width_m) + 0.006:
             return None
 
         cx = float(override_xy[0]) if override_xy is not None else float(scene.centroid_base_m[0])
         cy = float(override_xy[1]) if override_xy is not None else float(scene.centroid_base_m[1])
-        grasp_depth_from_top = min(0.018, 0.45 * height_z)
-        cz = max(float(floor_z_m), float(scene.top_z_m) - grasp_depth_from_top)
+        cz = compute_top_down_fingertip_grasp_z(
+            top_z_m=float(scene.top_z_m),
+            bottom_z_m=float(scene.bottom_z_m),
+            floor_z_m=float(floor_z_m),
+        )
 
         if override_yaw is not None:
             rot = _rpy_to_rotmat(0.0, math.pi / 2.0, float(override_yaw))
@@ -396,6 +409,7 @@ class Geometric6DGraspGenerator:
         max_pitch_deg: float,
         approach_distance_m: float,
         calibration_version: str | None,
+        floor_z_m: float = 0.005,
     ) -> list[GraspCandidate6D]:
         pts = scene.pts_obj
         norms = scene.normals_obj
@@ -450,6 +464,11 @@ class Geometric6DGraspGenerator:
             if float(np.dot(e2, base_to_obj)) < 0.0:
                 e2 = -e2
 
+            wrap_z = compute_top_down_fingertip_grasp_z(
+                top_z_m=float(scene.top_z_m),
+                bottom_z_m=float(scene.bottom_z_m),
+                floor_z_m=float(floor_z_m),
+            )
             for ang_deg in (0.0, 25.0, -25.0, 50.0, -50.0, 75.0, 90.0):
                 ar = math.radians(ang_deg)
                 x_app = math.cos(ar) * e1 + math.sin(ar) * e2
@@ -459,12 +478,18 @@ class Geometric6DGraspGenerator:
                 p_deg = pose_pitch_deg_from_rotmat(rot)
                 if not (float(min_pitch_deg) - 2.0 <= p_deg <= float(max_pitch_deg) + 2.0):
                     continue
+                cand_pos = mid.copy()
+                # For steep top-down antipodal grasps, `mid` lies on the visible top surface;
+                # advance `end_link` (distal fingertip) along `x_app` to wrap around the object body.
+                if p_deg >= 70.0 and float(cand_pos[2]) > wrap_z and float(x_app[2]) < -0.5:
+                    adv = min(0.045, (float(cand_pos[2]) - wrap_z) / (-float(x_app[2])))
+                    cand_pos = cand_pos + adv * x_app
                 # Slight bonus for approaching from robot side (front-facing)
                 front_align = 0.5 * (1.0 + float(np.dot(_unit(np.array([x_app[0], x_app[1], 0.0]), base_to_obj), base_to_obj)))
                 g_score = 0.65 * antipodal_q + 0.20 * front_align + 0.15 * max(0.0, 1.0 - jaw_w / max(max_jaw_width_m, 0.02))
                 candidates.append(
                     self._make_candidate(
-                        mid,
+                        cand_pos,
                         rot,
                         jaw_width_m=jaw_w,
                         approach_distance_m=approach_distance_m,
@@ -486,6 +511,7 @@ class Geometric6DGraspGenerator:
         approach_distance_m: float,
         calibration_version: str | None,
         override_xy: tuple[float, float] | None = None,
+        floor_z_m: float = 0.005,
     ) -> list[GraspCandidate6D]:
         """Generate structured surface-normal, oblique, and horizontal side grasps from 3D OBB."""
         candidates: list[GraspCandidate6D] = []
@@ -506,8 +532,13 @@ class Geometric6DGraspGenerator:
         if len_x <= max_jaw_width_m + 0.004 and (len_x <= wid_y * 1.35 or not jaw_pairs):
             jaw_pairs.append((x_obj, len_x))
 
+        floor_z = float(floor_z_m)
+        eff_bot_z = max(0.0, float(scene.bottom_z_m))
+        eff_top_z = max(eff_bot_z + 0.010, float(scene.top_z_m))
+        eff_h_z = max(0.012, eff_top_z - eff_bot_z)
+
         is_elevated_short_tip = (
-            float(scene.bottom_z_m) >= 0.035
+            eff_bot_z >= 0.035
             and h_z < 0.030
             and min(len_x, wid_y) <= 0.050
         )
@@ -517,11 +548,15 @@ class Geometric6DGraspGenerator:
             # B601GripperCollisionModel checks jaw/palm clearance against `scene.pts_env`.
             top_bite = min(0.018, max(0.010, 0.72 * h_z))
             mid_bite = min(0.020, max(0.013, 0.85 * h_z))
-            top_z = max(0.008, float(scene.top_z_m) - top_bite)
-            mid_z = max(0.008, float(scene.top_z_m) - mid_bite)
+            top_z = max(floor_z, eff_top_z - top_bite)
+            mid_z = max(floor_z, eff_top_z - mid_bite)
         else:
-            top_z = max(0.008, float(scene.top_z_m) - min(0.018, 0.45 * h_z))
-            mid_z = max(0.010, float(scene.bottom_z_m) + 0.55 * h_z)
+            top_z = compute_top_down_fingertip_grasp_z(
+                top_z_m=eff_top_z,
+                bottom_z_m=eff_bot_z,
+                floor_z_m=floor_z,
+            )
+            mid_z = max(floor_z + 0.003, eff_bot_z + min(0.016, 0.40 * eff_h_z), eff_top_z - 0.045)
 
         # Build anchor XY list: primary anchor plus ±30% along long axis for elongated objects
         # (so tubes/pens whose middle is blocked by a neighbor can still be grasped cleanly at the open end!)
@@ -671,6 +706,7 @@ class Geometric6DGraspGenerator:
         approach_distance_m: float = 0.08,
         calibration_version: str | None = None,
         override_xy: tuple[float, float] | None = None,
+        floor_z_m: float = 0.005,
     ) -> list[GraspCandidate6D]:
         lo_p, hi_p = float(min_pitch_deg), float(max_pitch_deg)
         if grasp_mode == "top_down":
@@ -692,6 +728,7 @@ class Geometric6DGraspGenerator:
                 approach_distance_m=approach_distance_m,
                 calibration_version=calibration_version,
                 override_xy=override_xy,
+                floor_z_m=floor_z_m,
             )
         )
         if override_xy is not None:
@@ -705,6 +742,7 @@ class Geometric6DGraspGenerator:
                     approach_distance_m=approach_distance_m,
                     calibration_version=calibration_version,
                     override_xy=None,
+                    floor_z_m=floor_z_m,
                 )
             )
         cands.extend(
@@ -715,6 +753,7 @@ class Geometric6DGraspGenerator:
                 max_pitch_deg=hi_p,
                 approach_distance_m=approach_distance_m,
                 calibration_version=calibration_version,
+                floor_z_m=floor_z_m,
             )
         )
 
@@ -961,8 +1000,10 @@ def rank_and_filter_6d_grasps(
         "approach_distance_m": approach_distance_m,
         "calibration_version": calibration_version,
     }
-    if isinstance(gen, Geometric6DGraspGenerator) and override_fast_xy is not None:
-        gen_kwargs["override_xy"] = override_fast_xy
+    if isinstance(gen, Geometric6DGraspGenerator):
+        gen_kwargs["floor_z_m"] = floor_z_m
+        if override_fast_xy is not None:
+            gen_kwargs["override_xy"] = override_fast_xy
     raw_cands = gen.generate(scene, **gen_kwargs)
     diag["candidates_generated"] = len(raw_cands)
 

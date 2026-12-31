@@ -526,38 +526,40 @@ export const AgentPage: React.FC<{ onRefreshGlobal?: () => void }> = ({ onRefres
                 <input
                   type="number"
                   min={1}
-                  max={20}
+                  max={50}
                   value={fgMaxSteps}
                   onChange={(e) => setFgMaxSteps(Number(e.target.value) || 4)}
+                  title="范围：1–50 步"
                   className="w-1/2 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-slate-100"
                 />
                 <input
                   type="number"
                   min={5}
-                  max={120}
+                  max={600}
                   value={fgTimeoutSec}
                   onChange={(e) => setFgTimeoutSec(Number(e.target.value) || 20)}
+                  title="范围：5–600 秒"
                   className="w-1/2 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-slate-100"
                 />
               </div>
             </label>
             <label className="space-y-1">
-              <span className="text-slate-400">Subagent 步数上限</span>
+              <span className="text-slate-400">Subagent 步数上限 (1–300)</span>
               <input
                 type="number"
                 min={1}
-                max={60}
+                max={300}
                 value={subMaxSteps}
                 onChange={(e) => setSubMaxSteps(Number(e.target.value) || 20)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
               />
             </label>
             <label className="space-y-1">
-              <span className="text-slate-400">Subagent 超时(s)</span>
+              <span className="text-slate-400">Subagent 超时(s) (10–7200)</span>
               <input
                 type="number"
                 min={10}
-                max={600}
+                max={7200}
                 value={subTimeoutSec}
                 onChange={(e) => setSubTimeoutSec(Number(e.target.value) || 120)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"

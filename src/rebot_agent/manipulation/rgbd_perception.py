@@ -24,6 +24,10 @@ from pydantic import BaseModel, Field
 
 from rebot_agent.hardware.cameras.base import RgbdFramePacket, colorize_depth_m
 from rebot_agent.manipulation.models import GraspTarget
+from rebot_agent.manipulation.scene_3d import (
+    compute_top_down_fingertip_grasp_z,
+    estimate_tabletop_desk_z_bias,
+)
 from rebot_agent.vision.detectors import match_coco_classes
 from rebot_agent.world.models import ArmState, CalibrationTransform, Pose3D
 
@@ -458,19 +462,17 @@ def _compute_localized_object_from_mask(
 
     center_x = float(np.median(pts_top[:, 0]))
     center_y = float(np.median(pts_top[:, 1]))
-    bottom_z = max(0.0, float(np.percentile(pts_obj[:, 2], 5)))
-    # Objects resting on the desk have physical bottom at z=0 when only top surface is visible
-    if bottom_z > 0.008 and (top_z - bottom_z) < 0.012:
-        bottom_z = 0.0
-    height_m = max(0.012, top_z - bottom_z)
+    raw_bottom_z = max(0.0, float(np.percentile(pts_obj[:, 2], 5)))
+    bottom_z = raw_bottom_z
 
     # Detect recessed cavities / rack holes (e.g. FastSAM masking ONLY the dark pit inside a tube-rack
-    # socket at z~2cm while the surrounding rack rim sits at z~8cm!):
-    # Check an enclosing collar ring immediately outside `mask`. An enclosed hole has its MEDIAN collar
-    # height significantly higher than the masked interior (`rim_med > top_z + 1.5cm`), whereas a solid
-    # block next to a taller neighbor still has desk (z~0) across most of its collar so never triggers!
+    # socket at z~2cm while the surrounding rack rim sits at z~8cm!) and sample the surrounding
+    # support surface height `support_z_m` so cylinders/tubes resting on a desk or shelf recover
+    # their full diameter instead of only their visible upper half-arc!
     is_cavity = False
     cavity_bottom_z_m: float | None = None
+    support_z_m: float | None = None
+    inner_u8: np.ndarray | None = None
     place_top_z = top_z
     mask_u8 = mask.astype(np.uint8)
     mask_ys, mask_xs = np.where(mask)
@@ -510,6 +512,84 @@ def _compute_localized_object_from_mask(
                 is_cavity = True
                 cavity_bottom_z_m = round(max(0.0, float(np.percentile(pts_obj[:, 2], 15))), 4)
                 place_top_z = rim_p80_z
+        # Sample an outer support-surface ring strictly outside the full object footprint
+        # (for bbox_interior, exclude the entire bbox_norm so we never sample the tube's own sides!)
+        if not is_cavity:
+            if bbox_norm is not None and method == "bbox_interior":
+                inner_u8 = np.zeros((h, w), dtype=np.uint8)
+                bx1 = max(0, min(w - 1, int(round(float(bbox_norm[0]) * w))))
+                by1 = max(0, min(h - 1, int(round(float(bbox_norm[1]) * h))))
+                bx2 = max(bx1 + 1, min(w, int(round(float(bbox_norm[2]) * w))))
+                by2 = max(by1 + 1, min(h, int(round(float(bbox_norm[3]) * h))))
+                inner_u8[by1:by2, bx1:bx2] = 1
+            else:
+                inner_r = max(3, min(10, int(round(0.18 * span_px))))
+                inner_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * inner_r + 1, 2 * inner_r + 1))
+                inner_u8 = (cv2.dilate(mask_u8, inner_k) > 0).astype(np.uint8)
+            outer_r = max(10, min(28, int(round(0.45 * span_px)) + 6))
+            outer_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * outer_r + 1, 2 * outer_r + 1))
+            outer_ring = (
+                (cv2.dilate(inner_u8, outer_k) > 0)
+                & (inner_u8 == 0)
+                & np.isfinite(depth)
+                & (depth >= float(min_depth_m))
+                & (depth <= float(max_depth_m))
+            )
+            if int(np.count_nonzero(outer_ring)) >= 16:
+                s_ys, s_xs = np.where(outer_ring)
+                s_ds = depth[s_ys, s_xs].astype(np.float64)
+                if s_ds.size > 1500:
+                    s_stride = max(1, s_ds.size // 1500)
+                    s_ys, s_xs, s_ds = s_ys[::s_stride], s_xs[::s_stride], s_ds[::s_stride]
+                s_pts_cam = np.stack(
+                    [
+                        (s_xs.astype(np.float64) - cx) * s_ds / fx,
+                        (s_ys.astype(np.float64) - cy) * s_ds / fy,
+                        s_ds,
+                    ],
+                    axis=-1,
+                )
+                s_pts_base = calibration.camera_points_to_base(s_pts_cam, ee_pose=arm_state.ee_pose)
+                support_z_m = max(0.0, float(np.percentile(s_pts_base[:, 2], 15)))
+
+    # Detect minor uniform positive tabletop depth zero-bias (e.g. D405 reading +5..15 mm on dark desk)
+    # by cross-checking the object's outer support ring against the broader visible tabletop plane.
+    desk_z_bias_m = 0.0
+    if not is_cavity and support_z_m is not None and inner_u8 is not None and 0.002 < support_z_m <= 0.016:
+        bg_stride = max(2, min(4, min(h, w) // 80))
+        d_sub = depth[::bg_stride, ::bg_stride]
+        exc_sub = inner_u8[::bg_stride, ::bg_stride] > 0
+        bg_valid = (~exc_sub) & np.isfinite(d_sub) & (d_sub >= float(min_depth_m)) & (d_sub <= float(max_depth_m))
+        if int(np.count_nonzero(bg_valid)) >= 40:
+            by_s, bx_s = np.where(bg_valid)
+            bg_ys = (by_s * bg_stride).astype(np.float64)
+            bg_xs = (bx_s * bg_stride).astype(np.float64)
+            bg_ds = d_sub[by_s, bx_s].astype(np.float64)
+            if bg_ds.size > 2500:
+                step_bg = max(1, bg_ds.size // 2500)
+                bg_ys, bg_xs, bg_ds = bg_ys[::step_bg], bg_xs[::step_bg], bg_ds[::step_bg]
+            bg_pts_cam = np.stack(
+                [(bg_xs - cx) * bg_ds / fx, (bg_ys - cy) * bg_ds / fy, bg_ds],
+                axis=-1,
+            )
+            bg_pts_base = calibration.camera_points_to_base(bg_pts_cam, ee_pose=arm_state.ee_pose)
+            desk_z_bias_m = estimate_tabletop_desk_z_bias(
+                bg_pts_base[:, 2],
+                support_z_m=support_z_m,
+                is_cavity=is_cavity,
+            )
+
+    # Recover full resting height for objects whose lower half is self-occluded from overhead:
+    # - flat-topped blocks (top_z - raw_bottom_z < 1.2 cm) resting on desk or shelf (`support_z_m`)
+    # - round cylinders / tubes (e.g. 50mL centrifuge tube whose equator sits ~1.5 cm above support)
+    if not is_cavity and support_z_m is not None and support_z_m < raw_bottom_z - 0.003:
+        if (top_z - raw_bottom_z) < 0.012 and (top_z - support_z_m) <= 0.075:
+            bottom_z = support_z_m
+        elif (raw_bottom_z - support_z_m) <= 0.025 and (top_z - support_z_m) <= 0.085:
+            bottom_z = support_z_m
+    elif not is_cavity and raw_bottom_z > 0.008 and (top_z - raw_bottom_z) < 0.012:
+        bottom_z = 0.0
+    height_m = max(0.012, top_z - bottom_z)
 
     # Compute minimal oriented bounding rectangle in base_link XY plane (mm precision via cv2.minAreaRect)
     xy_mm = (pts_top[:, :2] * 1000.0).astype(np.float32)
@@ -572,10 +652,17 @@ def _compute_localized_object_from_mask(
     grasp_y = center_y + shift_m * math.sin(yaw_rad)
     upright_lower_overhang_m = max(0.010, (0.5 + axis_ratio) * length_m)
 
-    # Compute safe top-down grasp Z (upper-mid body, safely above floor_z_m)
-    grasp_depth_from_top = min(0.018, 0.45 * height_m)
-    z_grasp = max(float(floor_z_m), top_z - grasp_depth_from_top)
-    grasp_offset_from_bottom = max(0.005, z_grasp - bottom_z)
+    # Compute safe top-down fingertip grasp Z (`end_link` is the distal fingertip in ReBot_Arm_DM.urdf;
+    # gripping pad spans 6.5 cm upward, so wrap close to bottom_z while clearing desk floor & tall tops).
+    z_grasp = compute_top_down_fingertip_grasp_z(
+        top_z_m=top_z,
+        bottom_z_m=bottom_z,
+        floor_z_m=floor_z_m,
+        desk_z_bias_m=desk_z_bias_m,
+    )
+    eff_bottom_z = max(0.0, bottom_z - desk_z_bias_m)
+    eff_place_top_z = max(eff_bottom_z + 0.005, place_top_z - desk_z_bias_m) if not is_cavity else place_top_z
+    grasp_offset_from_bottom = max(0.005, z_grasp - eff_bottom_z)
 
     # B601 end_link top-down convention: pitch = +pi/2 (+X_end straight down along -Z_base)
     top_down_pitch = math.pi / 2.0
@@ -594,7 +681,7 @@ def _compute_localized_object_from_mask(
     place_top_pose = Pose3D(
         x=round(center_x, 5),
         y=round(center_y, 5),
-        z=round(place_top_z, 5),
+        z=round(eff_place_top_z, 5),
         roll=0.0,
         pitch=round(top_down_pitch, 6),
         yaw=round(yaw_rad, 6),
@@ -634,12 +721,12 @@ def _compute_localized_object_from_mask(
             round(0.5 * (bbox_norm[0] + bbox_norm[2]), 4),
             round(0.5 * (bbox_norm[1] + bbox_norm[3]), 4),
         ],
-        centroid_base_m=[round(center_x, 4), round(center_y, 4), round(bottom_z + 0.5 * height_m, 4)],
+        centroid_base_m=[round(center_x, 4), round(center_y, 4), round(eff_bottom_z + 0.5 * height_m, 4)],
         grasp_pose_base=grasp_pose_dict,
         place_top_pose_base=place_top_dict,
         dimensions_m=[round(length_m, 4), round(width_along_jaw, 4), round(height_m, 4)],
-        top_surface_z_m=round(place_top_z, 4),
-        bottom_z_m=round(bottom_z, 4),
+        top_surface_z_m=round(eff_place_top_z, 4),
+        bottom_z_m=round(eff_bottom_z, 4),
         height_m=round(height_m, 4),
         length_m=round(length_m, 4),
         yaw_rad=round(yaw_rad, 4),
@@ -655,6 +742,7 @@ def _compute_localized_object_from_mask(
             "max_m": round(float(np.max(ds)), 4),
             "valid_points": valid_px,
             "valid_ratio": round(valid_px / float(total_mask_px), 3),
+            "desk_z_bias_m": round(desk_z_bias_m, 4),
         },
         camera_frame=frame.camera_frame,
         calibration_version=calibration.version,

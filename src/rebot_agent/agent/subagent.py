@@ -166,8 +166,8 @@ class SubagentManager:
             return {"ok": False, "status": "error", "message": "缺少需要执行的任务目标 (goal)。"}
 
         cfg = self._gateway.config
-        eff_max_steps = max(1, min(60, int(max_steps or cfg.subagent_default_max_steps)))
-        eff_timeout = max(10.0, min(600.0, float(timeout_sec or cfg.subagent_default_timeout_sec)))
+        eff_max_steps = max(1, min(300, int(max_steps or cfg.subagent_default_max_steps)))
+        eff_timeout = max(10.0, min(7200.0, float(timeout_sec or cfg.subagent_default_timeout_sec)))
 
         replaced_id: str | None = None
         async with self._lock:

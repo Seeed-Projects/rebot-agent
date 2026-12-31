@@ -34,6 +34,73 @@ class Scene3DModel:
     bottom_z_m: float
     top_z_m: float
     num_views: int = 1
+    desk_z_bias_m: float = 0.0
+
+
+def estimate_tabletop_desk_z_bias(
+    bg_z_base: np.ndarray,
+    *,
+    support_z_m: float | None,
+    is_cavity: bool = False,
+    min_bias_m: float = 0.002,
+    max_bias_m: float = 0.016,
+) -> float:
+    """Detect minor uniform positive tabletop depth bias (e.g. D405 reading +5..15 mm on dark desks).
+
+    Only activates when BOTH the local support ring around the object (`support_z_m`) AND the
+    broader flat tabletop visible in the frame agree within 5 mm in `(min_bias_m, max_bias_m]`.
+    Never fires on real elevated trays/coasters resting on a zero-bias desk (where the broader
+    tabletop stays near `z = 0.0`), nor on blocks/shelves above `max_bias_m`.
+    """
+    if is_cavity or support_z_m is None:
+        return 0.0
+    sup = float(support_z_m)
+    if not (float(min_bias_m) < sup <= float(max_bias_m)):
+        return 0.0
+    zs = np.asarray(bg_z_base, dtype=np.float64).reshape(-1)
+    if zs.size == 0:
+        return 0.0
+    # Isolate candidate tabletop surface pixels (exclude under-desk floor & elevated obstacles)
+    desk_zs = zs[(zs >= -0.008) & (zs <= 0.025)]
+    if desk_zs.size < 40:
+        return 0.0
+    p15 = float(np.percentile(desk_zs, 15))
+    p50 = float(np.percentile(desk_zs, 50))
+    if (p50 - p15) > 0.008:
+        return 0.0
+    if not (float(min_bias_m) < p15 <= float(max_bias_m)):
+        return 0.0
+    if abs(sup - p15) > 0.005:
+        return 0.0
+    return round(min(sup, p15), 5)
+
+
+def compute_top_down_fingertip_grasp_z(
+    *,
+    top_z_m: float,
+    bottom_z_m: float,
+    floor_z_m: float = 0.005,
+    support_clearance_m: float = 0.003,
+    max_finger_bite_m: float = 0.045,
+    desk_z_bias_m: float = 0.0,
+) -> float:
+    """Compute safe B601 top-down `end_link` (distal fingertip) grasp Z in `base_link`.
+
+    In `ReBot_Arm_DM.urdf`, `end_link` (`x = 0`) is already the very distal fingertip while the
+    gripping pad extends 6.5 cm upward (`x ∈ [-0.065, 0]`) and the palm begins at 6.8 cm.
+    Descending `end_link` close to `bottom_z + 3 mm` (floored at `floor_z_m`, capped at
+    `max_finger_bite_m = 4.5 cm` below `top_z`) lets the finger pad wrap solidly around small
+    blocks, thin pens, and below the equator of horizontal round tubes while keeping the palm
+    safely clear of tall objects.
+    """
+    bias = max(0.0, float(desk_z_bias_m))
+    eff_bottom = max(0.0, float(bottom_z_m) - bias)
+    eff_top = max(eff_bottom + 0.010, float(top_z_m) - bias)
+    height = max(0.012, eff_top - eff_bottom)
+    floor_z = float(floor_z_m)
+    z_wrap = max(floor_z, eff_bottom + float(support_clearance_m), eff_top - float(max_finger_bite_m))
+    z_upper_cap = max(floor_z, eff_top - min(0.008, 0.50 * height))
+    return float(min(z_wrap, z_upper_cap))
 
 
 def _normalize(v: np.ndarray, fallback: np.ndarray) -> np.ndarray:
@@ -382,6 +449,7 @@ def estimate_canonical_object_frame(
     *,
     surface_frame: SurfaceFrame3D | None = None,
     floor_z_m: float = 0.0,
+    support_z_m: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[float], Literal["none", "axial_continuous", "axial_180", "axial_90"], float, float]:
     """Estimate canonical object SE(3) frame `T_base_obj` (origin at resting bottom-center, `+Z_obj` upward).
 
@@ -396,8 +464,16 @@ def estimate_canonical_object_frame(
 
     top_z = float(np.percentile(p[:, 2], 95))
     raw_bot_z = max(0.0, float(np.percentile(p[:, 2], 5)))
-    # Top-view only sees top face of an object resting on desk -> infer desk support bottom_z = 0
-    bottom_z = 0.0 if (raw_bot_z > 0.008 and (top_z - raw_bot_z) < 0.014) else raw_bot_z
+    is_cav = bool(surface_frame is not None and surface_frame.is_cavity)
+    bottom_z = raw_bot_z
+    if not is_cav and support_z_m is not None and support_z_m < raw_bot_z - 0.003:
+        if (top_z - raw_bot_z) < 0.014 and (top_z - support_z_m) <= 0.075:
+            bottom_z = max(0.0, float(support_z_m))
+        elif (raw_bot_z - support_z_m) <= 0.025 and (top_z - support_z_m) <= 0.085:
+            bottom_z = max(0.0, float(support_z_m))
+    elif not is_cav and raw_bot_z > 0.008 and (top_z - raw_bot_z) < 0.014:
+        # Top-view only sees top face of an object resting on desk -> infer desk support bottom_z = 0
+        bottom_z = 0.0
     height_z = max(0.012, top_z - bottom_z)
 
     # Choose canonical +Z_obj: tilted surface normal if object is clearly planar & tilted, else world +Z
@@ -490,8 +566,8 @@ def _extract_view_obj_and_env(
     max_depth_m: float = 2.00,
     floor_z_m: float = 0.005,
     env_radius_m: float = 0.28,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, bool, float | None]:
-    """Extract `(pts_obj, normals_obj, pts_env, pts_collar, is_cavity, cavity_bottom_z)` from one RGB-D view."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, bool, float | None, float | None]:
+    """Extract `(pts_obj, normals_obj, pts_env, pts_collar, is_cavity, cavity_bottom_z, support_z_m)` from one RGB-D view."""
     h, w = frame.depth_m.shape[:2]
     stride = 2 if (h * w) >= 240_000 else 1
     pts_hw3, n_hw3, valid_hw = compute_ordered_depth_normals(
@@ -542,9 +618,10 @@ def _extract_view_obj_and_env(
         pts_obj = pts_obj[inliers]
         normals_obj = normals_obj[inliers]
 
-    # Check enclosing rim collar for recessed cavities / tilted holders
+    # Check enclosing rim collar for recessed cavities / tilted holders, and local support surface Z
     is_cavity = False
     cavity_bottom_z: float | None = None
+    support_z_m: float | None = None
     pts_collar: np.ndarray | None = None
     ys, xs = np.nonzero(mask_ds)
     if ys.size >= 12:
@@ -562,6 +639,16 @@ def _extract_view_obj_and_env(
                 is_cavity = True
                 cavity_bottom_z = max(0.0, float(np.percentile(pts_obj[:, 2], 15)))
                 pts_collar = c_pts
+        if not is_cavity:
+            # Outer support ring well clear of the object's own sloped perimeter (e.g. bbox_interior tube sides)
+            inner_r = max(3, min(10, int(round(0.22 * span_px))))
+            outer_r = max(8, min(24, int(round(0.55 * span_px)) + 4))
+            kern_in = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * inner_r + 1, 2 * inner_r + 1))
+            kern_out = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * outer_r + 1, 2 * outer_r + 1))
+            in_dil = cv2.dilate(mask_ds.astype(np.uint8), kern_in) > 0
+            out_ring = (cv2.dilate(mask_ds.astype(np.uint8), kern_out) > 0) & (~in_dil) & valid_hw
+            if int(np.count_nonzero(out_ring)) >= 12:
+                support_z_m = max(0.0, float(np.percentile(pts_hw3[out_ring][:, 2], 15)))
 
     # Surrounding obstacle point cloud: exclude dilated target mask + capture-time self-EE gripper/wrist
     # silhouette (dilated in 2D image space to also strip D405 stereo flying-pixel skirts around fingers)
@@ -589,16 +676,38 @@ def _extract_view_obj_and_env(
 
     env_mask = (~mask_exc) & valid_hw
     env_raw = pts_hw3[env_mask]
+    desk_z_bias_m = estimate_tabletop_desk_z_bias(
+        env_raw[:, 2] if env_raw.shape[0] > 0 else np.empty((0,), dtype=np.float64),
+        support_z_m=support_z_m,
+        is_cavity=is_cavity,
+    )
     if env_raw.shape[0] > 0:
         obj_center = np.median(pts_obj, axis=0)
         d_xy = np.linalg.norm(env_raw[:, :2] - obj_center[:2][None, :], axis=1)
-        # Keep elevated obstacles (neighbors, container walls, overhead shelves) within env_radius_m
-        env_keep = (d_xy <= float(env_radius_m)) & (env_raw[:, 2] >= (float(floor_z_m) + 0.008))
+        # Keep elevated obstacles (neighbors, container walls, overhead shelves) within env_radius_m.
+        # Account for minor tabletop Z drift (<= 3.5 cm) so flat desk surface is never misclassified as obstacles.
+        eff_floor_z = (
+            max(float(floor_z_m), float(support_z_m))
+            if (support_z_m is not None and support_z_m <= 0.035)
+            else float(floor_z_m)
+        )
+        env_keep = (d_xy <= float(env_radius_m)) & (env_raw[:, 2] >= (eff_floor_z + 0.008))
         pts_env = env_raw[env_keep]
     else:
         pts_env = np.zeros((0, 3), dtype=np.float64)
 
-    return pts_obj, normals_obj, pts_env, pts_collar, is_cavity, cavity_bottom_z
+    # Apply confirmed uniform tabletop depth zero-bias consistently to scene points & support height
+    # so canonical frame, antipodal candidates, and collision checks all share bias-free physical Z.
+    if desk_z_bias_m > 0.0:
+        pts_obj = pts_obj.copy()
+        pts_obj[:, 2] = np.maximum(0.0, pts_obj[:, 2] - desk_z_bias_m)
+        if pts_env.shape[0] > 0:
+            pts_env = pts_env.copy()
+            pts_env[:, 2] = np.maximum(0.0, pts_env[:, 2] - desk_z_bias_m)
+        if support_z_m is not None:
+            support_z_m = max(0.0, float(support_z_m) - desk_z_bias_m)
+
+    return pts_obj, normals_obj, pts_env, pts_collar, is_cavity, cavity_bottom_z, support_z_m, desk_z_bias_m
 
 
 def build_scene_3d_from_rgbd(
@@ -614,15 +723,17 @@ def build_scene_3d_from_rgbd(
     voxel_size_m: float = 0.004,
 ) -> Scene3DModel:
     """Build a single-view metric `Scene3DModel` from an aligned RGB-D frame and target mask."""
-    pts_obj, normals_obj, pts_env, pts_collar, is_cavity, cavity_bottom_z = _extract_view_obj_and_env(
-        frame,
-        mask,
-        arm_state=arm_state,
-        calibration=calibration,
-        min_depth_m=min_depth_m,
-        max_depth_m=max_depth_m,
-        floor_z_m=floor_z_m,
-        env_radius_m=env_radius_m,
+    pts_obj, normals_obj, pts_env, pts_collar, is_cavity, cavity_bottom_z, support_z_m, desk_z_bias_m = (
+        _extract_view_obj_and_env(
+            frame,
+            mask,
+            arm_state=arm_state,
+            calibration=calibration,
+            min_depth_m=min_depth_m,
+            max_depth_m=max_depth_m,
+            floor_z_m=floor_z_m,
+            env_radius_m=env_radius_m,
+        )
     )
     pts_obj_ds, n_obj_ds = voxel_downsample_points(pts_obj, normals_obj, voxel_size_m=voxel_size_m)
     assert n_obj_ds is not None
@@ -636,7 +747,10 @@ def build_scene_3d_from_rgbd(
         cavity_bottom_z_m=cavity_bottom_z,
     )
     t_base_obj, centroid, dims, sym, bot_z, top_z = estimate_canonical_object_frame(
-        pts_obj_ds, surface_frame=surface_frame, floor_z_m=floor_z_m
+        pts_obj_ds,
+        surface_frame=surface_frame,
+        floor_z_m=floor_z_m,
+        support_z_m=support_z_m,
     )
     return Scene3DModel(
         pts_obj=pts_obj_ds,
@@ -650,6 +764,7 @@ def build_scene_3d_from_rgbd(
         bottom_z_m=bot_z,
         top_z_m=top_z,
         num_views=1,
+        desk_z_bias_m=desk_z_bias_m,
     )
 
 
@@ -688,10 +803,12 @@ def fuse_multiview_scene_3d(
     all_collar: list[np.ndarray] = []
     any_cavity = False
     cavity_bottoms: list[float] = []
+    support_zs: list[float] = []
+    desk_biases: list[float] = []
 
     for frame, mask, arm_state, calib in views:
         try:
-            po, no, pe, pc, is_cav, cav_bot = _extract_view_obj_and_env(
+            po, no, pe, pc, is_cav, cav_bot, sup_z, d_bias = _extract_view_obj_and_env(
                 frame,
                 mask,
                 arm_state=arm_state,
@@ -711,6 +828,10 @@ def fuse_multiview_scene_3d(
                 any_cavity = True
                 if cav_bot is not None:
                     cavity_bottoms.append(cav_bot)
+            else:
+                if sup_z is not None:
+                    support_zs.append(sup_z)
+                desk_biases.append(d_bias)
         except Exception:
             continue
 
@@ -735,6 +856,7 @@ def fuse_multiview_scene_3d(
 
     pts_collar = np.vstack(all_collar) if all_collar else None
     cav_bot_m = float(np.median(cavity_bottoms)) if cavity_bottoms else None
+    fused_sup_z = float(np.median(support_zs)) if support_zs else None
     surface_frame = fit_surface_or_slot_frame(
         pts_obj_ds,
         pts_collar,
@@ -743,8 +865,12 @@ def fuse_multiview_scene_3d(
         cavity_bottom_z_m=cav_bot_m,
     )
     t_base_obj, centroid, dims, sym, bot_z, top_z = estimate_canonical_object_frame(
-        pts_obj_ds, surface_frame=surface_frame, floor_z_m=floor_z_m
+        pts_obj_ds,
+        surface_frame=surface_frame,
+        floor_z_m=floor_z_m,
+        support_z_m=fused_sup_z,
     )
+    fused_desk_bias = float(np.median(desk_biases)) if (desk_biases and not any_cavity) else 0.0
     return Scene3DModel(
         pts_obj=pts_obj_ds,
         normals_obj=n_obj_ds,
@@ -757,6 +883,7 @@ def fuse_multiview_scene_3d(
         bottom_z_m=bot_z,
         top_z_m=top_z,
         num_views=len(all_obj),
+        desk_z_bias_m=fused_desk_bias,
     )
 
 
@@ -764,7 +891,9 @@ __all__ = [
     "Scene3DModel",
     "build_scene_3d_from_rgbd",
     "compute_ordered_depth_normals",
+    "compute_top_down_fingertip_grasp_z",
     "estimate_canonical_object_frame",
+    "estimate_tabletop_desk_z_bias",
     "fit_plane_ransac",
     "fit_surface_or_slot_frame",
     "fuse_multiview_scene_3d",

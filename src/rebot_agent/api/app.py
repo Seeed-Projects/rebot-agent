@@ -369,10 +369,10 @@ class HarnessSwitchBody(BaseModel):
 class AgentConfigUpdateBody(BaseModel):
     dual_loop_enabled: bool | None = None
     foreground_model: str | None = None
-    foreground_max_steps: int | None = Field(default=None, ge=1, le=20)
-    foreground_timeout_sec: float | None = Field(default=None, ge=5.0, le=120.0)
-    subagent_default_max_steps: int | None = Field(default=None, ge=1, le=60)
-    subagent_default_timeout_sec: float | None = Field(default=None, ge=10.0, le=600.0)
+    foreground_max_steps: int | None = Field(default=None, ge=1, le=50)
+    foreground_timeout_sec: float | None = Field(default=None, ge=5.0, le=600.0)
+    subagent_default_max_steps: int | None = Field(default=None, ge=1, le=300)
+    subagent_default_timeout_sec: float | None = Field(default=None, ge=10.0, le=7200.0)
     prefer_plan_for_multi_step: bool | None = None
     local_fast_stop_enabled: bool | None = None
     wakeup_on_replan: bool | None = None

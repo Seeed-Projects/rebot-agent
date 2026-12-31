@@ -761,8 +761,13 @@ class CalibrationService:
 
         primary_bundle: CalibrationBundle | None = None
         if calibrated_bundles:
-            # Order oldest -> newest so the most recently calibrated bundle becomes legacy primary
-            ordered = sorted(calibrated_bundles.items(), key=lambda kv: kv[1].updated_at)
+            # Order eye_to_hand before eye_in_hand (and oldest -> newest within each group) so a
+            # high-precision wrist eye_in_hand calibration's joint zero offsets take precedence over
+            # a fixed global camera's offsets on startup.
+            ordered = sorted(
+                calibrated_bundles.items(),
+                key=lambda kv: (1 if kv[1].hand_eye_mode == HandEyeMode.EYE_IN_HAND else 0, kv[1].updated_at),
+            )
             with self._lock:
                 self._active_bundles = dict(calibrated_bundles)
                 self._active_bundle = ordered[-1][1]
@@ -1011,6 +1016,29 @@ class CalibrationService:
                 self._active_bundle.tcp_offset_xyz_rpy = list(applied)
         return applied
 
+    def _authoritative_eye_in_hand_zero_offsets(
+        self,
+        *,
+        exclude_camera_id: str | None = None,
+    ) -> list[float] | None:
+        """Return calibrated non-zero `joint_zero_offsets_rad` from an active `eye_in_hand` bundle, if any."""
+        with self._lock:
+            bundles = dict(self._active_bundles)
+        cands = [
+            b
+            for cid, b in bundles.items()
+            if cid != exclude_camera_id
+            and b.is_calibrated
+            and b.hand_eye_mode == HandEyeMode.EYE_IN_HAND
+            and b.hand_eye is not None
+            and b.hand_eye.joint_zero_offsets_rad
+            and any(abs(float(v)) > 1e-6 for v in b.hand_eye.joint_zero_offsets_rad)
+        ]
+        if not cands:
+            return None
+        cands.sort(key=lambda b: b.updated_at)
+        return [float(v) for v in cands[-1].hand_eye.joint_zero_offsets_rad]  # type: ignore[union-attr]
+
     def _apply_bundle_to_world(
         self,
         bundle: CalibrationBundle,
@@ -1035,6 +1063,23 @@ class CalibrationService:
         if bundle.mono_left is not None and bundle.mono_left.camera_matrix:
             intr_k = [list(r) for r in bundle.mono_left.camera_matrix]
 
+        cam_id = (
+            (camera_id_override or "").strip()
+            or (bundle.camera_id or "").strip()
+            or self._resolve_camera_id(hand_eye_mode=bundle.hand_eye_mode)
+        )
+        # Never let a fixed global `eye_to_hand` bundle overwrite or zero out the authoritative
+        # joint zero offsets already calibrated by a wrist `eye_in_hand` camera on the same arm!
+        if bundle.hand_eye_mode == HandEyeMode.EYE_TO_HAND:
+            eih_offsets = self._authoritative_eye_in_hand_zero_offsets(exclude_camera_id=cam_id)
+            if eih_offsets is not None:
+                logger.info(
+                    "Preserving authoritative eye_in_hand joint_zero_offsets_rad %s while activating eye_to_hand '%s'",
+                    [round(v, 5) for v in eih_offsets],
+                    bundle.calibration_version,
+                )
+                joint_offsets = eih_offsets
+
         applied_offsets = self._robot.set_joint_zero_offsets(joint_offsets)
         if preserve_explicit_tcp:
             applied_tcp = self._robot.get_tcp_offset()
@@ -1042,12 +1087,6 @@ class CalibrationService:
             applied_tcp = self._robot.set_tcp_offset(bundle.tcp_offset_xyz_rpy)
         else:
             applied_tcp = self._robot.get_tcp_offset()
-
-        cam_id = (
-            (camera_id_override or "").strip()
-            or (bundle.camera_id or "").strip()
-            or self._resolve_camera_id(hand_eye_mode=bundle.hand_eye_mode)
-        )
         self._world.set_calibration(
             version=bundle.calibration_version,
             valid=bundle.is_calibrated,
@@ -2006,10 +2045,19 @@ class CalibrationService:
             used_factory = bundle.mono_left.camera_role == "factory_rgbd"
         assert bundle.mono_left is not None
 
-        fk_fn = self._robot.forward_kinematics if optimize_joint_zero_offsets else None
+        # When calibrating a global `eye_to_hand` camera on a robot that ALREADY has an active
+        # `eye_in_hand` calibration with joint zero offsets, lock to those existing offsets so both
+        # cameras solve into the exact same kinematic `base_link` frame instead of diverging!
+        locked_eih_offsets: list[float] | None = None
+        if session.hand_eye_mode == HandEyeMode.EYE_TO_HAND:
+            locked_eih_offsets = self._authoritative_eye_in_hand_zero_offsets(
+                exclude_camera_id=(session.camera_id or None)
+            )
+        eff_opt_zero = bool(optimize_joint_zero_offsets and locked_eih_offsets is None)
+        fk_fn = self._robot.forward_kinematics if eff_opt_zero else None
         cand_indices = (
             self._robot.calibratable_zero_offset_joint_indices()
-            if optimize_joint_zero_offsets
+            if eff_opt_zero
             else None
         )
         he: HandEyeCalibrationResult = await asyncio.to_thread(
@@ -2019,9 +2067,11 @@ class CalibrationService:
             bundle.mono_left,
             method=method,
             fk_fn=fk_fn,
-            optimize_joint_zero_offsets=optimize_joint_zero_offsets,
+            optimize_joint_zero_offsets=eff_opt_zero,
             calibratable_joint_indices=cand_indices,
         )
+        if locked_eih_offsets is not None:
+            he.joint_zero_offsets_rad = list(locked_eih_offsets)
         bundle.hand_eye = he
         bundle.tcp_offset_xyz_rpy = list(self._robot.get_tcp_offset())
         bundle.updated_at = time.time()

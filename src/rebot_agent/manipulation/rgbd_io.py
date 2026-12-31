@@ -396,6 +396,18 @@ class GuardedRgbdGraspIO:
         target_object_id: str | None = None,
     ) -> MotionReply:
         torque = self.max_torque_nm if max_torque_nm is None else max_torque_nm
+        # Empty-gripper opening (pre_open / release) needs enough torque to overcome B601 linkage
+        # friction (~0.35-0.45 Nm) even when caller requested gentle `soft` (0.40 Nm) closing force.
+        if float(open_ratio) >= 0.45 and max_torque_nm is None and torque is not None and float(torque) < 1.0:
+            cfg_ref = getattr(self.ctx.world, "_config", None)
+            safe_cap = float(
+                getattr(
+                    getattr(getattr(cfg_ref, "hardware", None), "arm_limits", None),
+                    "gripper_max_torque_nm",
+                    2.0,
+                )
+            )
+            torque = min(safe_cap, max(float(torque), 1.0))
         cmd = MotionCommand(
             command_type=MotionCommandType.SET_GRIPPER,
             gripper_open_ratio=float(open_ratio),

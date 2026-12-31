@@ -525,27 +525,30 @@ def test_subagent_rest_api_and_dual_loop_config_persistence(tmp_path: Path) -> N
             json={
                 "dual_loop_enabled": True,
                 "foreground_model": "deepseek-flash",
-                "foreground_max_steps": 5,
-                "foreground_timeout_sec": 25.0,
-                "subagent_default_max_steps": 18,
-                "subagent_default_timeout_sec": 90.0,
+                "foreground_max_steps": 30,
+                "foreground_timeout_sec": 240.0,
+                "subagent_default_max_steps": 180,
+                "subagent_default_timeout_sec": 3000.0,
             },
         )
         assert r_upd.status_code == 200
         cfg = r_upd.json()["config"]
         assert cfg["foreground_model"] == "deepseek-flash"
-        assert cfg["foreground_max_steps"] == 5
-        assert cfg["subagent_default_max_steps"] == 18
+        assert cfg["foreground_max_steps"] == 30
+        assert cfg["foreground_timeout_sec"] == 240.0
+        assert cfg["subagent_default_max_steps"] == 180
+        assert cfg["subagent_default_timeout_sec"] == 3000.0
 
-    # Restart -> persisted dual-loop config loads cleanly
+    # Restart -> persisted dual-loop config loads cleanly (including expanded complex-task limits)
     rt2 = _make_runtime(tmp_path)
     app2 = create_app(runtime=rt2, root_dir=REPO_ROOT)
     with TestClient(app2) as client2:
         cfg2 = client2.get("/api/v1/agent/config").json()["config"]
         assert cfg2["foreground_model"] == "deepseek-flash"
-        assert cfg2["foreground_max_steps"] == 5
-        assert cfg2["subagent_default_max_steps"] == 18
-        assert cfg2["subagent_default_timeout_sec"] == 90.0
+        assert cfg2["foreground_max_steps"] == 30
+        assert cfg2["foreground_timeout_sec"] == 240.0
+        assert cfg2["subagent_default_max_steps"] == 180
+        assert cfg2["subagent_default_timeout_sec"] == 3000.0
 
 
 @pytest.mark.asyncio
