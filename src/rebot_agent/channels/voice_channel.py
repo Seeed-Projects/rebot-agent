@@ -151,7 +151,11 @@ class VoiceChannel:
             data_dir=data_dir,
             root_dir=root_dir,
         )
-        self.audio_hw = HardwareAudioController(event_bus)
+        self.audio_hw = HardwareAudioController(
+            event_bus,
+            data_dir=data_dir,
+            root_dir=root_dir,
+        )
         self._target = target
         self._shim = _TargetRuntimeShim(
             target,

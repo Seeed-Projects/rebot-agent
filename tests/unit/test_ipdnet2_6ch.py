@@ -14,6 +14,7 @@ import pytest
 from rebot_agent.core.config import VoiceConfig
 from rebot_agent.voice.audio_io import FRAME_BYTES, HardwareAudioController, extract_6ch_channel_pcm16
 from rebot_agent.voice.ipdnet2_doa import (
+    BUNDLED_DOA_MODEL_PATH,
     DEFAULT_67MM_MIC_POS,
     SAMPLE_RATE,
     SPEED_OF_SOUND,
@@ -424,18 +425,57 @@ def test_build_capture_cmd_uses_direct_alsa_arecord_for_6ch_hw(monkeypatch) -> N
     assert "--channels=6" in cmd_pa
 
 
-def test_real_67mm_ipdnet2_onnx_model_loads_and_infers_if_present() -> None:
-    """Smoke test the installed 67mm INT8 streaming IPDnet2 ONNX model in data/models/doa."""
-    root = Path(__file__).resolve().parents[2]
-    model_path = resolve_doa_model_path("", root_dir=root)
-    if not model_path.is_file():
-        pytest.skip(f"67mm IPDnet2 ONNX model not installed at {model_path}")
+def test_real_67mm_ipdnet2_onnx_model_loads_and_infers_if_present(tmp_path: Path) -> None:
+    """Verify package-bundled 67mm INT8 streaming IPDnet2 ONNX model loads & infers from any CWD."""
+    assert BUNDLED_DOA_MODEL_PATH.is_file(), f"Bundled model missing: {BUNDLED_DOA_MODEL_PATH}"
+    # Even from an empty isolated root_dir / data_dir, resolve_doa_model_path falls back to bundled asset
+    model_path = resolve_doa_model_path("", root_dir=tmp_path, data_dir=tmp_path / "data")
+    assert model_path == BUNDLED_DOA_MODEL_PATH
 
     engine = IPDnet2ONNXDoaEngine(model_path, num_threads=2)
     step = engine.push_and_infer(np.zeros((1600, 4), dtype=np.float32))
     assert 0.0 <= step.raw_azi_deg < 360.0
     assert step.speech_detected is False
     assert step.mse > engine.mse_thresh
+
+
+def test_resolve_doa_model_path_portable_fallbacks_and_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify portable resolution order: explicit/env > data_dir override > bundled voice asset."""
+    monkeypatch.delenv("REBOT_DOA_MODEL_PATH", raising=False)
+    empty_root = tmp_path / "work"
+    empty_data = tmp_path / "isolated_data"
+    empty_root.mkdir()
+
+    # 1. Clean environment without data/models/doa -> falls back to bundled asset
+    assert resolve_doa_model_path("", root_dir=empty_root, data_dir=empty_data) == BUNDLED_DOA_MODEL_PATH
+
+    # 2. Bare bundled filename resolves cleanly to bundled asset
+    assert (
+        resolve_doa_model_path("ipdnet2_67mm_stream_int8.onnx", root_dir=empty_root, data_dir=empty_data)
+        == BUNDLED_DOA_MODEL_PATH
+    )
+
+    # 3. Runtime override placed under data_dir/models/doa/ takes priority over bundled asset
+    custom_override = empty_data / "models" / "doa" / "ipdnet2_67mm_stream_int8.onnx"
+    custom_override.parent.mkdir(parents=True, exist_ok=True)
+    custom_override.write_bytes(b"fake-override")
+    assert resolve_doa_model_path("", root_dir=empty_root, data_dir=empty_data) == custom_override
+
+    # 4. REBOT_DOA_MODEL_PATH env var with $VAR expansion overrides default search
+    env_model = tmp_path / "custom_env_dir" / "my_doa.onnx"
+    env_model.parent.mkdir(parents=True, exist_ok=True)
+    env_model.write_bytes(b"fake-env")
+    monkeypatch.setenv("CUSTOM_DOA_DIR", str(env_model.parent))
+    monkeypatch.setenv("REBOT_DOA_MODEL_PATH", "$CUSTOM_DOA_DIR/my_doa.onnx")
+    assert resolve_doa_model_path("", root_dir=empty_root, data_dir=empty_data) == env_model
+
+    # 5. Explicit missing filename does NOT silently load bundled asset
+    monkeypatch.delenv("REBOT_DOA_MODEL_PATH", raising=False)
+    missing = resolve_doa_model_path("nonexistent_custom.onnx", root_dir=empty_root, data_dir=empty_data)
+    assert not missing.is_file()
+    assert missing == empty_root / "nonexistent_custom.onnx"
 
 
 def test_6ch_processor_ds_speech_source_survives_crushed_ch1_and_soft_clips() -> None:
@@ -1206,6 +1246,75 @@ async def test_6ch_retro_preroll_and_companion_6ch_wav_persistence(monkeypatch, 
             assert wf.getnchannels() == 6
             assert wf.getframerate() == SAMPLE_RATE
             assert wf.getsampwidth() == 2
+    finally:
+        loop_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop_task
+
+
+@pytest.mark.asyncio
+async def test_save_stt_audio_default_relative_dir_respects_isolated_data_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Default `save_stt_audio_dir='data/stt_recordings'` must resolve inside `data_dir`, not CWD."""
+    reader = asyncio.StreamReader()
+    fake_proc = SimpleNamespace(stdout=reader, returncode=None, terminate=lambda: None, kill=lambda: None)
+
+    async def fake_spawn(*_args, **_kwargs):
+        return fake_proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+
+    done = asyncio.Event()
+
+    async def fake_transcribe(_wav: bytes, **_kwargs):
+        return SimpleNamespace(text="hello", confidence=0.95, latency_ms=10.0)
+
+    async def fake_turn(_text: str, **_kwargs):
+        done.set()
+        return {"reply_text": "ok", "tts_chunks": []}
+
+    isolated_data = tmp_path / "isolated_data"
+    cfg = VoiceConfig(
+        vad_provider="energy_vad",
+        vad_rms_threshold=200.0,
+        vad_silence_sec=0.18,
+        vad_min_speech_sec=0.12,
+        wake_word_enabled=False,
+        audio_input_channel="mono",
+        doa_enabled=False,
+        hardware_playback_enabled=False,
+        save_stt_audio_enabled=True,
+        save_stt_audio_dir="data/stt_recordings",
+    )
+    pipeline = SimpleNamespace(
+        config=cfg,
+        transcribe=fake_transcribe,
+        process_voice_turn=fake_turn,
+        _data_dir=isolated_data,
+        _root_dir=tmp_path,
+    )
+    hw = HardwareAudioController(Mock(), data_dir=isolated_data, root_dir=tmp_path)
+    hw._listening = True
+    loop_task = asyncio.create_task(
+        hw._listen_loop(Mock(), pipeline, "", "", "sess_isolated", input_channel="mono")
+    )
+
+    def _chunk_mono(amp: int, n_frames: int) -> bytes:
+        n_samp = (FRAME_BYTES // 2) * n_frames
+        if amp <= 0:
+            return bytes(n_samp * 2)
+        t = np.arange(n_samp, dtype=np.float32) / SAMPLE_RATE
+        return (np.sin(2.0 * np.pi * 650.0 * t) * amp).astype(np.int16).tobytes()
+
+    try:
+        reader.feed_data(_chunk_mono(0, 4) + _chunk_mono(2500, 10) + _chunk_mono(0, 12))
+        await asyncio.wait_for(done.wait(), timeout=3.0)
+        await asyncio.sleep(0.15)
+        rec_dir = Path(hw._stt_recording_dir)
+        assert rec_dir.is_dir()
+        assert rec_dir.parent == isolated_data / "stt_recordings"
+        assert (rec_dir / "manifest.jsonl").is_file()
     finally:
         loop_task.cancel()
         with pytest.raises(asyncio.CancelledError):

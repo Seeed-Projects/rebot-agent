@@ -23,10 +23,10 @@ from rebot_agent.voice.audio_focus import (
 from rebot_agent.voice.audio_io import HardwareAudioController
 
 SAMPLE_BUSCTL_LIST = """\
-org.freedesktop.DBus                                     900 dbus-daemon     stringwind -             -                 - -
-org.mpris.MediaPlayer2.edge.instance7825                7825 msedge          stringwind :1.125        user@1000.service - -
-org.mpris.MediaPlayer2.netease-cloud-music              9102 netease-cloud   stringwind :1.210        user@1000.service - -
-org.mpris.MediaPlayer2.vlc                              9300 vlc             stringwind :1.250        user@1000.service - -
+org.freedesktop.DBus                                     900 dbus-daemon     robot -             -                 - -
+org.mpris.MediaPlayer2.edge.instance7825                7825 msedge          robot :1.125        user@1000.service - -
+org.mpris.MediaPlayer2.netease-cloud-music              9102 netease-cloud   robot :1.210        user@1000.service - -
+org.mpris.MediaPlayer2.vlc                              9300 vlc             robot :1.250        user@1000.service - -
 """
 
 SAMPLE_PACTL_SINK_INPUTS = f"""\
@@ -187,7 +187,7 @@ def test_audio_focus_manager_deduplicates_mpris_vs_pipewire_and_honors_suppress_
     def fake_check_output(cmd: list[str], **_kwargs: object) -> str:
         if cmd[:4] == ["busctl", "--user", "--no-legend", "list"]:
             return (
-                "org.mpris.MediaPlayer2.edge.instance7825 7825 msedge stringwind :1.125 user@1000.service - -\n"
+                "org.mpris.MediaPlayer2.edge.instance7825 7825 msedge robot :1.125 user@1000.service - -\n"
             )
         if cmd[:3] == ["busctl", "--user", "get-property"]:
             prop = cmd[6]

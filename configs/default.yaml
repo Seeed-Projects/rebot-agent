@@ -198,7 +198,7 @@ voice:
   audio_6ch_retro_preroll_ms: 450
   doa_enabled: true
   doa_provider: "respeaker_usb" # respeaker_usb | ipdnet2_onnx (6ch 模式自动启用)
-  doa_onnx_model_path: ""
+  doa_onnx_model_path: "" # 留空自动使用内置 67mm IPDnet2 ONNX（支持 data/models/doa/ 或 REBOT_DOA_MODEL_PATH 覆盖）
   doa_barge_in_enabled: true
   doa_usb_vid: 0x2886
   doa_usb_pid: null

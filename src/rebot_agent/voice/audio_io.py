@@ -577,11 +577,15 @@ class HardwareAudioController:
         doa_reader: ReSpeakerDoaReader | None = None,
         audio_focus: AudioFocusManager | None = None,
         processor_6ch_factory: Callable[..., ReSpeaker6ChProcessor] | None = None,
+        data_dir: Path | None = None,
+        root_dir: Path | None = None,
     ) -> None:
         self._event_bus = event_bus
         self._doa_reader = doa_reader or ReSpeakerDoaReader()
         self._audio_focus = audio_focus or AudioFocusManager(event_bus=event_bus)
         self._processor_6ch_factory = processor_6ch_factory
+        self._data_dir: Path | None = Path(data_dir) if data_dir is not None else None
+        self._root_dir: Path | None = Path(root_dir) if root_dir is not None else None
         self._processor_6ch: ReSpeaker6ChProcessor | None = None
         self._doa_source: str = "respeaker_usb"
         self._doa_barge_in_count: int = 0
@@ -922,14 +926,26 @@ class HardwareAudioController:
             pcm = extract_channel_pcm16(raw_pcm, extract_target) if capture_channels == 2 else raw_pcm
         return pcm_to_wav_bytes(pcm)
 
-    def _create_6ch_processor(self, cfg: VoiceConfig | None) -> ReSpeaker6ChProcessor | None:
+    def _create_6ch_processor(
+        self,
+        cfg: VoiceConfig | None,
+        *,
+        voice_pipeline: Any | None = None,
+    ) -> ReSpeaker6ChProcessor | None:
         if self._processor_6ch_factory is not None:
             return self._processor_6ch_factory(cfg)
         model_spec = str(getattr(cfg, "doa_onnx_model_path", "") or "") if cfg is not None else ""
-        model_path = resolve_doa_model_path(model_spec)
+        eff_root_dir = self._root_dir or getattr(voice_pipeline, "_root_dir", None)
+        eff_data_dir = self._data_dir or getattr(voice_pipeline, "_data_dir", None)
+        model_path = resolve_doa_model_path(
+            model_spec,
+            root_dir=eff_root_dir,
+            data_dir=eff_data_dir,
+        )
         if not model_path.is_file():
             logger.warning("IPDnet2 ONNX DoA model not found at '%s'; 6ch DOA/MVDR disabled.", model_path)
             return None
+        logger.info("Using 6ch IPDnet2 ONNX DoA model: %s", model_path)
         mse_th = getattr(cfg, "doa_mse_threshold", None) if cfg is not None else None
         num_threads = int(getattr(cfg, "doa_onnx_num_threads", 2)) if cfg is not None else 2
         offset = float(getattr(cfg, "doa_angle_offset_deg", 0.0)) if cfg is not None else 0.0
@@ -1172,10 +1188,21 @@ class HardwareAudioController:
         def _resolve_stt_session_dir(cfg_obj: Any) -> Path | None:
             if not bool(getattr(cfg_obj, "save_stt_audio_enabled", False)):
                 return None
-            raw_dir = str(getattr(cfg_obj, "save_stt_audio_dir", "data/stt_recordings") or "data/stt_recordings").strip()
-            base_dir = Path(raw_dir)
-            if not base_dir.is_absolute():
-                base_dir = Path.cwd() / base_dir
+            raw_dir = str(
+                getattr(cfg_obj, "save_stt_audio_dir", "data/stt_recordings") or "data/stt_recordings"
+            ).strip()
+            expanded = Path(os.path.expandvars(raw_dir)).expanduser()
+            if expanded.is_absolute():
+                base_dir = expanded
+            else:
+                eff_data_dir = self._data_dir or getattr(voice_pipeline, "_data_dir", None)
+                eff_root_dir = self._root_dir or getattr(voice_pipeline, "_root_dir", None) or Path.cwd()
+                norm_raw = raw_dir.replace("\\", "/")
+                if eff_data_dir is not None and (norm_raw == "data" or norm_raw.startswith("data/")):
+                    sub = norm_raw[len("data/") :] if norm_raw.startswith("data/") else ""
+                    base_dir = (Path(eff_data_dir) / sub) if sub else Path(eff_data_dir)
+                else:
+                    base_dir = Path(eff_root_dir) / expanded
             return base_dir / f"{session_started_stamp}_{safe_sid}"
 
         def _write_stt_wav_sync(path: Path, data: bytes) -> None:
@@ -2008,7 +2035,11 @@ class HardwareAudioController:
             processor_6ch: ReSpeaker6ChProcessor | None = None
             if ch_mode == "6ch":
                 try:
-                    processor_6ch = await asyncio.to_thread(self._create_6ch_processor, voice_pipeline.config)
+                    processor_6ch = await asyncio.to_thread(
+                        self._create_6ch_processor,
+                        voice_pipeline.config,
+                        voice_pipeline=voice_pipeline,
+                    )
                 except Exception as exc:
                     logger.warning("Failed to initialize 6ch IPDnet2 DOA processor (%s); falling back to CH1/CH3.", exc)
                     processor_6ch = None

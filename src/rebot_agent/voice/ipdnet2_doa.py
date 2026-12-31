@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+import os
 import time
 from collections import deque
 from collections.abc import Callable
@@ -47,31 +48,87 @@ DEFAULT_67MM_MIC_POS = np.array(
 # onnxruntime >= 1.27 on arm64 runs batch-1 convs through KleidiAI kernels that can return wrong values
 _DISABLE_KLEIDIAI_KEY = "mlas.disable_kleidiai"
 
-DEFAULT_DOA_MODEL_REL = Path("data") / "models" / "doa" / "ipdnet2_67mm_stream_int8.onnx"
+BUNDLED_VOICE_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+DEFAULT_DOA_MODEL_FILENAME = "ipdnet2_67mm_stream_int8.onnx"
+DEFAULT_DOA_MODEL_REL = Path("data") / "models" / "doa" / DEFAULT_DOA_MODEL_FILENAME
+BUNDLED_DOA_MODEL_PATH = BUNDLED_VOICE_ASSETS_DIR / DEFAULT_DOA_MODEL_FILENAME
+BUNDLED_DOA_META_PATH = BUNDLED_VOICE_ASSETS_DIR / "stream_meta.npz"
+_DEFAULT_DOA_MODEL_FILENAMES = (
+    DEFAULT_DOA_MODEL_FILENAME,
+    "ipdnet2_stream_int8.onnx",
+    "ipdnet2_stream_fp32.onnx",
+)
+
+
+def _repo_root_hint() -> Path | None:
+    parents = Path(__file__).resolve().parents
+    return parents[3] if len(parents) > 3 else None
 
 
 def resolve_doa_model_path(
     model_path: str | Path = "",
     *,
     root_dir: Path | None = None,
+    data_dir: Path | None = None,
 ) -> Path:
-    """Resolve IPDnet2 streaming ONNX model path (explicit path or default data/models/doa/)."""
-    base_root = root_dir or Path.cwd()
-    raw = str(model_path or "").strip()
-    if raw:
-        p = Path(raw)
-        return p if p.is_absolute() else (base_root / p)
+    """Resolve IPDnet2 streaming ONNX model path with portable fallbacks.
 
-    candidates = [
-        base_root / DEFAULT_DOA_MODEL_REL,
-        base_root / "data" / "models" / "doa" / "ipdnet2_stream_int8.onnx",
-        base_root / "data" / "models" / "doa" / "ipdnet2_stream_fp32.onnx",
-        Path(__file__).resolve().parents[3] / DEFAULT_DOA_MODEL_REL,
-    ]
-    for cand in candidates:
-        if cand.is_file():
-            return cand
-    return candidates[0]
+    Search order:
+      1. Explicit `model_path` (or `REBOT_DOA_MODEL_PATH` env var when omitted), supporting
+         `~` and `$ENV` expansion plus relative lookup against `root_dir`, `data_dir`,
+         editable repo root, and bundled `voice/assets/`.
+      2. Custom/runtime overrides in `<data_dir>/models/doa/` and `<root_dir>/data/models/doa/`.
+      3. Package-bundled default model `src/rebot_agent/voice/assets/ipdnet2_67mm_stream_int8.onnx`.
+    """
+    base_root = Path(root_dir) if root_dir is not None else Path.cwd()
+    eff_data_dir = Path(data_dir) if data_dir is not None else None
+    repo_root = _repo_root_hint() if root_dir is None else None
+
+    raw = str(model_path or "").strip() or os.environ.get("REBOT_DOA_MODEL_PATH", "").strip()
+    if raw:
+        expanded = Path(os.path.expandvars(raw)).expanduser()
+        if expanded.is_absolute():
+            return expanded
+
+        explicit_candidates: list[Path] = []
+        norm_raw = raw.replace("\\", "/")
+        if eff_data_dir is not None:
+            if norm_raw.startswith("data/"):
+                explicit_candidates.append(eff_data_dir / norm_raw[len("data/") :])
+            explicit_candidates.append(eff_data_dir / "models" / "doa" / expanded)
+        explicit_candidates.append(base_root / expanded)
+        if repo_root is not None:
+            explicit_candidates.append(repo_root / expanded)
+        explicit_candidates.append(BUNDLED_VOICE_ASSETS_DIR / expanded)
+
+        for cand in explicit_candidates:
+            if cand.is_file():
+                return cand
+        return base_root / expanded
+
+    search_dirs: list[Path] = []
+    if eff_data_dir is not None:
+        search_dirs.append(eff_data_dir / "models" / "doa")
+    search_dirs.append(base_root / "data" / "models" / "doa")
+    if repo_root is not None and eff_data_dir is None:
+        search_dirs.append(repo_root / "data" / "models" / "doa")
+    search_dirs.append(BUNDLED_VOICE_ASSETS_DIR)
+
+    seen_dirs: set[Path] = set()
+    for d in search_dirs:
+        try:
+            key = d.resolve()
+        except OSError:
+            key = d
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        for fname in _DEFAULT_DOA_MODEL_FILENAMES:
+            cand = d / fname
+            if cand.is_file():
+                return cand
+
+    return BUNDLED_DOA_MODEL_PATH
 
 
 def map_doa_angle(raw_deg: float, *, offset_deg: float = 0.0, flip_sign: bool = False) -> float:
@@ -123,8 +180,12 @@ class IPDnet2ONNXDoaEngine:
         flip_sign: bool = False,
         session_factory: Callable[..., Any] | None = None,
     ) -> None:
-        self.onnx_path = Path(onnx_path)
-        self.meta_path = Path(meta_path) if meta_path is not None else self.onnx_path.parent / "stream_meta.npz"
+        self.onnx_path = Path(os.path.expandvars(str(onnx_path))).expanduser()
+        if meta_path is not None:
+            self.meta_path = Path(os.path.expandvars(str(meta_path))).expanduser()
+        else:
+            sibling_meta = self.onnx_path.parent / "stream_meta.npz"
+            self.meta_path = sibling_meta if sibling_meta.is_file() else BUNDLED_DOA_META_PATH
         if not self.onnx_path.is_file():
             raise FileNotFoundError(f"未找到 IPDnet2 ONNX 模型文件: {self.onnx_path}")
         if not self.meta_path.is_file():

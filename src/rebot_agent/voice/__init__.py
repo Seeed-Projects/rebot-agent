@@ -8,6 +8,8 @@ from rebot_agent.voice.audio_focus import (
     PipeWireFallbackFocusBackend,
 )
 from rebot_agent.voice.ipdnet2_doa import (
+    BUNDLED_DOA_MODEL_PATH,
+    BUNDLED_VOICE_ASSETS_DIR,
     DEFAULT_67MM_MIC_POS,
     IPDnet2DoaStep,
     IPDnet2ONNXDoaEngine,
@@ -66,6 +68,8 @@ from rebot_agent.voice.wakeword import (
 __all__ = [
     "AudioFocusBackend",
     "AudioFocusManager",
+    "BUNDLED_DOA_MODEL_PATH",
+    "BUNDLED_VOICE_ASSETS_DIR",
     "DEFAULT_67MM_MIC_POS",
     "DEFAULT_VID",
     "FocusLease",
