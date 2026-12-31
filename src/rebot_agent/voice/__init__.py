@@ -7,6 +7,16 @@ from rebot_agent.voice.audio_focus import (
     MprisAudioFocusBackend,
     PipeWireFallbackFocusBackend,
 )
+from rebot_agent.voice.ipdnet2_doa import (
+    DEFAULT_67MM_MIC_POS,
+    IPDnet2DoaStep,
+    IPDnet2ONNXDoaEngine,
+    ReSpeaker6ChProcessor,
+    SpeechGatedLinearAGC,
+    StreamingDelayAndSum,
+    StreamingMVDRBeamformer,
+    resolve_doa_model_path,
+)
 from rebot_agent.voice.livekit_kws import (
     LIVEKIT_KWS_FRAME_BYTES,
     LIVEKIT_KWS_FRAME_SAMPLES,
@@ -22,6 +32,7 @@ from rebot_agent.voice.respeaker_doa import (
     ReSpeakerDevice,
     ReSpeakerDoaReader,
     ReSpeakerDoaReading,
+    configure_respeaker_6ch_mode,
     find_respeaker,
 )
 from rebot_agent.voice.sherpa_kws import (
@@ -55,8 +66,11 @@ from rebot_agent.voice.wakeword import (
 __all__ = [
     "AudioFocusBackend",
     "AudioFocusManager",
+    "DEFAULT_67MM_MIC_POS",
     "DEFAULT_VID",
     "FocusLease",
+    "IPDnet2DoaStep",
+    "IPDnet2ONNXDoaEngine",
     "LIVEKIT_KWS_FRAME_BYTES",
     "LIVEKIT_KWS_FRAME_SAMPLES",
     "LiveKitKwsWakeWordProvider",
@@ -65,6 +79,7 @@ __all__ = [
     "OpenWakeWordProvider",
     "PARAMETERS",
     "PipeWireFallbackFocusBackend",
+    "ReSpeaker6ChProcessor",
     "ReSpeakerDevice",
     "ReSpeakerDoaReader",
     "ReSpeakerDoaReading",
@@ -75,7 +90,11 @@ __all__ = [
     "SILERO_VAD_VERSION",
     "SherpaKwsWakeWordProvider",
     "SileroVadProvider",
+    "SpeechGatedLinearAGC",
+    "StreamingDelayAndSum",
+    "StreamingMVDRBeamformer",
     "compile_sherpa_keywords",
+    "configure_respeaker_6ch_mode",
     "delete_custom_wakeword_model",
     "delete_livekit_kws_model",
     "download_openwakeword_models",
@@ -86,6 +105,7 @@ __all__ = [
     "is_sherpa_onnx_installed",
     "list_livekit_kws_models",
     "list_openwakeword_models",
+    "resolve_doa_model_path",
     "resolve_livekit_models_dir",
     "resolve_sherpa_kws_model_dir",
     "resolve_silero_model_path",

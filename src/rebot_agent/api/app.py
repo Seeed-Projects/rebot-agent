@@ -140,6 +140,18 @@ class VoiceConfigUpdateBody(BaseModel):
     livekit_kws_model_thresholds: dict[str, float] | None = None
     livekit_kws_num_threads: int | None = Field(default=None, ge=1, le=8)
     doa_enabled: bool | None = None
+    doa_provider: str | None = None
+    doa_onnx_model_path: str | None = None
+    doa_mse_threshold: float | None = Field(default=None, ge=0.02, le=0.95)
+    doa_flip_sign: bool | None = None
+    doa_onnx_num_threads: int | None = Field(default=None, ge=1, le=8)
+    doa_barge_in_enabled: bool | None = None
+    doa_barge_in_frames: int | None = Field(default=None, ge=1, le=10)
+    doa_barge_in_window_frames: int | None = Field(default=None, ge=1, le=12)
+    doa_barge_in_mse_threshold: float | None = Field(default=None, ge=0.02, le=0.50)
+    doa_barge_in_max_spread_deg: float | None = Field(default=None, ge=5.0, le=180.0)
+    doa_barge_in_min_kws_rms: float | None = Field(default=None, ge=0.0, le=5000.0)
+    doa_barge_in_grace_sec: float | None = Field(default=None, ge=0.0, le=3.0)
     doa_usb_vid: int | None = None
     doa_usb_pid: int | None = None
     doa_poll_interval_sec: float | None = Field(default=None, ge=0.05, le=5.0)
@@ -152,6 +164,7 @@ class VoiceConfigUpdateBody(BaseModel):
     tts_model: str | None = None
     tts_voice: str | None = None
     barge_in_enabled: bool | None = None
+    barge_in_mode: str | None = None
     language: str | None = None
     remote_stt_base_url: str | None = None
     remote_tts_base_url: str | None = None
@@ -159,6 +172,11 @@ class VoiceConfigUpdateBody(BaseModel):
     tts_api_key: str | None = None
     audio_input_device: str | None = None
     audio_input_channel: str | None = None
+    audio_6ch_speech_source: str | None = None
+    audio_6ch_speech_gain: float | None = Field(default=None, ge=0.5, le=12.0)
+    audio_6ch_speech_hpf_hz: float | None = Field(default=None, ge=0.0, le=400.0)
+    audio_6ch_pem_floor: float | None = Field(default=None, ge=0.05, le=1.0)
+    audio_6ch_retro_preroll_ms: int | None = Field(default=None, ge=0, le=1000)
     audio_output_device: str | None = None
     hardware_playback_enabled: bool | None = None
     playback_volume_percent: int | None = Field(default=None, ge=0, le=100)
@@ -1033,6 +1051,8 @@ def create_app(
         updates = body.model_dump(exclude_none=True)
         if "doa_usb_pid" in body.model_fields_set and body.doa_usb_pid is None:
             updates["doa_usb_pid"] = None
+        if "doa_mse_threshold" in body.model_fields_set and body.doa_mse_threshold is None:
+            updates["doa_mse_threshold"] = None
         if "vad_neg_threshold" in body.model_fields_set and body.vad_neg_threshold is None:
             updates["vad_neg_threshold"] = None
         stt_key = updates.pop("stt_api_key", None)
@@ -1047,6 +1067,18 @@ def create_app(
         if audio_hw._listening and (
             updated.audio_input_device != prev_cfg.audio_input_device
             or updated.audio_input_channel != prev_cfg.audio_input_channel
+            or updated.doa_provider != prev_cfg.doa_provider
+            or updated.doa_onnx_model_path != prev_cfg.doa_onnx_model_path
+            or (
+                updated.audio_input_channel == "6ch"
+                and (
+                    updated.audio_6ch_speech_source != prev_cfg.audio_6ch_speech_source
+                    or updated.audio_6ch_speech_gain != prev_cfg.audio_6ch_speech_gain
+                    or updated.audio_6ch_speech_hpf_hz != prev_cfg.audio_6ch_speech_hpf_hz
+                    or updated.audio_6ch_pem_floor != prev_cfg.audio_6ch_pem_floor
+                    or updated.audio_6ch_retro_preroll_ms != prev_cfg.audio_6ch_retro_preroll_ms
+                )
+            )
         ):
             active_sess = audio_hw._session_id or "respeaker_live"
             try:
