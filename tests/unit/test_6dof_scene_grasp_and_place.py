@@ -1090,3 +1090,291 @@ def test_dark_desk_depth_bias_compensation_and_coaster_safety():
     )
     assert best_b is not None
     assert float(best_b.pose_base["z"]) == pytest.approx(coaster_h + 0.003, abs=0.002)
+
+
+def test_bridging_slender_pen_over_hollow_box_keeps_elevated_grasp_z():
+    """Regression for sub_0157a02946 Steps #15-#17:
+    A slender ~1.8 cm pen bridging across a 4.0 cm hollow white paper box has desk/box-floor pixels
+    at z ≈ 0.005 m in its outer support ring, yet its physical thickness cannot be 4.5 cm.
+    Both `localize_target_in_rgbd` and `build_scene_3d_from_rgbd` + 6-DoF planner must keep `bottom_z`
+    near the pen's underside (~2.9 cm) instead of plunging fingers to z=0.005 m through the box.
+    """
+    from rebot_agent.manipulation.models import GraspTarget
+    from rebot_agent.manipulation.rgbd_perception import localize_target_in_rgbd
+
+    width, height = 160, 120
+    k = np.array([[220.0, 0.0, width / 2.0], [0.0, 220.0, height / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    cam_pos = np.array([0.26, 0.05, 0.25], dtype=np.float64)
+    t_bc = np.array(
+        [
+            [0.0, -1.0, 0.0, cam_pos[0]],
+            [-1.0, 0.0, 0.0, cam_pos[1]],
+            [0.0, 0.0, -1.0, cam_pos[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    calib = CalibrationTransform(
+        version="pen-box-test",
+        hand_eye_mode="eye_to_hand",
+        hand_eye_matrix_4x4=t_bc.tolist(),
+        intrinsics_k=k.tolist(),
+        valid=True,
+    )
+    arm_state = ArmState(sampled_at=time.monotonic())
+
+    # Flat desk + hollow box interior at z=0.004 m; box thin rim walls at z=0.040 m around a 10×10 cm square
+    z_floor = 0.004
+    depth = np.full((height, width), float(cam_pos[2]) - z_floor, dtype=np.float32)
+    # Draw hollow 10×10 cm box walls (4 cm tall) well clear of pen sides in XY
+    depth[20:100, 34:38] = float(cam_pos[2]) - 0.040
+    depth[20:100, 122:126] = float(cam_pos[2]) - 0.040
+    depth[20:24, 34:126] = float(cam_pos[2]) - 0.040
+    depth[96:100, 34:126] = float(cam_pos[2]) - 0.040
+
+    # Slender pen (~13.5 cm long × ~1.6 cm wide) bridging across box at z = 0.045 m
+    mask_pen = np.zeros((height, width), dtype=bool)
+    mask_pen[18:102, 74:86] = True
+    depth[mask_pen] = float(cam_pos[2]) - 0.045
+    rgb = np.full((height, width, 3), 230, dtype=np.uint8)
+    rgb[mask_pen] = (50, 50, 55)
+
+    pkt = RgbdFramePacket(
+        rgb_bgr=rgb,
+        depth_m=depth,
+        intrinsics_k=k,
+        camera_frame="camera_color_optical_frame",
+        timestamp_monotonic=time.monotonic(),
+    )
+    bbox = [74 / width, 18 / height, 86 / width, 102 / height]
+
+    loc, _ = localize_target_in_rgbd(
+        pkt,
+        GraspTarget(label="笔", bbox_norm=bbox),
+        arm_state=arm_state,
+        calibration=calib,
+        floor_z_m=0.005,
+    )
+    assert loc.bottom_z_m >= 0.024, f"Bridging pen bottom_z must not collapse to floor, got {loc.bottom_z_m}"
+    assert float(loc.grasp_pose_base["z"]) >= 0.027, (
+        f"Bridging pen grasp Z must stay elevated near rim, got {loc.grasp_pose_base['z']}"
+    )
+
+    scene = build_scene_3d_from_rgbd(pkt, mask_pen, arm_state=arm_state, calibration=calib, floor_z_m=0.005)
+    assert scene.bottom_z_m >= 0.024
+    best, _, diag = rank_and_filter_6d_grasps(
+        scene, grasp_mode="auto", floor_z_m=0.005, calibration_version="pen-box-test"
+    )
+    assert best is not None, f"Expected collision-free grasp on bridging pen: {diag}"
+    assert float(best.pose_base["z"]) >= 0.027
+
+
+def test_explicit_target_pose_precheck_excludes_self_gripper_and_blocks_real_wall():
+    """Regression for sub_0157a02946 Steps #20 & #22:
+    1. Explicit `target_pose_base` obstacle pre-check must exclude capture-time self-gripper pixels
+       and use a slim default jaw envelope when `width_along_jaw_m` is omitted, so a pen inside a
+       10 cm open box is NOT falsely blocked by `left_finger_collision`.
+    2. A real obstacle wall 1.5 cm beside the left finger MUST still be blocked with `SAFETY_BLOCKED`.
+    """
+    import threading
+
+    from rebot_agent.core.config import BoundingBox3D, RgbdGraspConfig
+    from rebot_agent.manipulation.models import GraspTarget, RgbdGraspRequest
+    from rebot_agent.manipulation.rgbd_grasp import Rgbd3DGraspBackend
+
+    width, height = 160, 120
+    k = np.array([[220.0, 0.0, width / 2.0], [0.0, 220.0, height / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    ee_cap = Pose3D(x=0.26, y=0.05, z=0.10, roll=0.0, pitch=math.pi / 2.0, yaw=0.0)
+    # Wrist camera mounted 10 cm above `end_link` looking straight down (+Z_cam = +X_end = -Z_base,
+    # +X_cam = -Y_end = -Y_base, +Y_cam = -Z_end = -X_base; det = +1).
+    t_ec = np.array(
+        [
+            [0.0, 0.0, 1.0, -0.10],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    calib = CalibrationTransform(
+        version="wrist-precheck",
+        hand_eye_mode="eye_in_hand",
+        hand_eye_matrix_4x4=t_ec.tolist(),
+        intrinsics_k=k.tolist(),
+        valid=True,
+    )
+
+    def _make_pkt(*, add_side_wall: bool) -> RgbdFramePacket:
+        # Desk at z=0.0 (depth = 0.20 m from cam at z=0.20 m)
+        depth = np.full((height, width), 0.20, dtype=np.float32)
+        # Pen along X at (0.26, 0.05, 0.042) -> 15.8 cm from cam
+        depth[25:95, 76:84] = 0.158
+        # Visible capture-time self-gripper left finger at bottom-left of wrist view (z=0.105 m -> depth=0.095 m)
+        depth[96:118, 20:60] = 0.095
+        if add_side_wall:
+            # Real obstacle wall sitting ~2.0..3.6 cm to the left (+Y_base -> u < cx) of the pen at z=0.055 m
+            depth[20:80, 24:54] = 0.145
+        rgb = np.full((height, width, 3), 120, dtype=np.uint8)
+        return RgbdFramePacket(
+            rgb_bgr=rgb,
+            depth_m=depth,
+            intrinsics_k=k,
+            camera_frame="camera_color_optical_frame",
+            timestamp_monotonic=time.monotonic(),
+        )
+
+    class _PrecheckIO:
+        mount_mode = "eye_in_hand"
+        camera_id = "camera"
+
+        def __init__(self, pkt: RgbdFramePacket) -> None:
+            self._pkt = pkt
+
+        def calibration_transform(self) -> CalibrationTransform:
+            return calib
+
+        def workspace_bounds(self) -> BoundingBox3D:
+            return BoundingBox3D(x_min=0.10, x_max=0.58, y_min=-0.40, y_max=0.40, z_min=0.02, z_max=0.50)
+
+        def read_arm_state(self) -> ArmState:
+            return ArmState(ee_pose=ee_cap, sampled_at=time.monotonic())
+
+        def read_rgbd(self, *, timeout_s: float = 0.5) -> RgbdFramePacket:
+            return self._pkt
+
+        def has_wrist_camera_mounted(self) -> bool:
+            return True
+
+        def keep_out_zones(self) -> list:
+            return []
+
+        def solve_pose_ik(self, pose: Pose3D, *, require_orientation: bool = False):
+            return True, [0.0] * 6, 0.9
+
+        def set_gripper(self, open_ratio: float, **kwargs):
+            return True, "OK", "ok", time.monotonic()
+
+        def move_to_pose(self, pose: Pose3D, **kwargs):
+            return True, "OK", "ok", time.monotonic()
+
+        def read_telemetry(self):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(is_holding_detected=True, opening_m=0.014, torques_nm=np.array([0.0] * 6 + [0.8]))
+
+    backend = Rgbd3DGraspBackend(
+        RgbdGraspConfig(enabled=True, require_calibration=False, refine_at_approach=False, min_depth_m=0.06)
+    )
+    req = RgbdGraspRequest(
+        target=GraspTarget(label="笔"),
+        target_pose_base={"x": 0.26, "y": 0.05, "z": 0.036, "roll": 0.0, "pitch": math.pi / 2.0, "yaw": 0.0},
+        grasp_mode="top_down",
+        dry_run=False,
+    )
+
+    # 1. Self-gripper visible in frame only -> NOT blocked
+    out_clean = backend.execute(req, _PrecheckIO(_make_pkt(add_side_wall=False)), threading.Event())
+    assert out_clean.ok is True, f"Self-gripper should not block explicit grasp: {out_clean.message}"
+
+    # 2. Real obstacle wall right next to left finger -> MUST still be blocked!
+    out_wall = backend.execute(req, _PrecheckIO(_make_pkt(add_side_wall=True)), threading.Event())
+    assert out_wall.ok is False
+    assert out_wall.error_code == "SAFETY_BLOCKED"
+
+
+def test_insert_vertical_prevalidates_backoff_ik_and_falls_back_cleanly_on_j4_limit():
+    """Regression for sub_0157a02946 Step #49:
+    1. During planning/dry_run, `insert_vertical` must check `retreat_backoff_pose` reachability and
+       automatically shorten backoff (or choose a reachable yaw / straight-up retract) when 6 cm
+       backoff would exceed B601 J4 limit (`-1.520 rad`).
+    2. Even if horizontal backoff fails IK at runtime AFTER opening the gripper, `place_object`
+       must fall back to straight upward retraction instead of aborting with `HARDWARE_ERROR`.
+    """
+    import threading
+    from types import SimpleNamespace
+
+    from rebot_agent.core.config import BoundingBox3D, RgbdGraspConfig
+    from rebot_agent.manipulation.models import GraspTarget, RgbdPlaceRequest
+    from rebot_agent.manipulation.rgbd_place import Rgbd3DPlaceBackend
+
+    calib = CalibrationTransform(version="place-bo-test", hand_eye_mode="eye_in_hand", valid=True)
+    bounds = BoundingBox3D(x_min=0.10, x_max=0.58, y_min=-0.42, y_max=0.42, z_min=0.02, z_max=0.55)
+
+    # Case A: 6 cm backoff at yaw≈0 is unreachable (simulating J4 < -1.52 rad), while 2.5 cm backoff is OK
+    class _BackoffSelectIO:
+        mount_mode = "eye_in_hand"
+        camera_id = "camera"
+
+        def __init__(self) -> None:
+            self.moved_poses: list[Pose3D] = []
+            self.released = False
+
+        def calibration_transform(self) -> CalibrationTransform:
+            return calib
+
+        def workspace_bounds(self) -> BoundingBox3D:
+            return bounds
+
+        def read_arm_state(self) -> ArmState:
+            return ArmState(
+                ee_pose=Pose3D(x=0.35, y=0.0, z=0.22, roll=0.0, pitch=0.0, yaw=0.0),
+                sampled_at=time.monotonic(),
+            )
+
+        def read_telemetry(self):
+            return SimpleNamespace(is_holding_detected=not self.released, opening_m=0.05 if self.released else 0.01)
+
+        def check_pose_reachable(self, pose: Pose3D, *, require_orientation: bool = False) -> bool:
+            # Reject poses pulled back > 3.5 cm from x=0.488 at low release height z <= 0.14
+            if pose.z <= 0.14 and pose.x < 0.455:
+                return False
+            return True
+
+        def move_to_pose(self, pose: Pose3D, **kwargs):
+            if not self.check_pose_reachable(pose, require_orientation=bool(kwargs.get("require_orientation", False))):
+                return False, "HARDWARE_ERROR", "Joint J4 target -1.597rad outside [-1.520, 1.570]", time.monotonic()
+            self.moved_poses.append(pose)
+            return True, "OK", "ok", time.monotonic()
+
+        def set_gripper(self, open_ratio: float, **kwargs):
+            if open_ratio >= 0.9:
+                self.released = True
+            return True, "OK", "ok", time.monotonic()
+
+        def move_to_preset(self, preset: str, **kwargs):
+            return True, "OK", "ok", time.monotonic()
+
+    backend = Rgbd3DPlaceBackend(RgbdGraspConfig(enabled=True, require_calibration=False))
+    req = RgbdPlaceRequest(
+        target=GraspTarget(label="橙色管架空孔"),
+        target_pose_base={"x": 0.4884, "y": -0.026, "z": 0.080, "roll": 0.0, "pitch": math.pi / 2.0, "yaw": 0.0},
+        placement_mode="insert_vertical",
+        object_length_m=0.136,
+        upright_lower_overhang_m=0.068,
+        insert_depth_m=0.045,
+        retreat_backoff_m=0.06,
+        post_action="retract",
+        dry_run=False,
+    )
+    io_a = _BackoffSelectIO()
+    out_a = backend.execute(req, io_a, threading.Event())
+    assert out_a.ok is True, f"Expected insert_vertical to choose reachable shorter backoff: {out_a.message}"
+    assert out_a.released is True
+
+    # Case B: Runtime backoff suddenly fails IK after release -> must fall back to upward retract cleanly!
+    class _RuntimeFallbackIO(_BackoffSelectIO):
+        def check_pose_reachable(self, pose: Pose3D, *, require_orientation: bool = False) -> bool:
+            return True
+
+        def move_to_pose(self, pose: Pose3D, **kwargs):
+            # Fail horizontal backoff move (x < 0.46 at low z) after release
+            if self.released and pose.z <= 0.14 and pose.x < 0.46:
+                return False, "HARDWARE_ERROR", "Joint J4 target -1.597rad outside [-1.520, 1.570]", time.monotonic()
+            self.moved_poses.append(pose)
+            return True, "OK", "ok", time.monotonic()
+
+    io_b = _RuntimeFallbackIO()
+    out_b = backend.execute(req, io_b, threading.Event())
+    assert out_b.ok is True, f"Expected graceful upward retract fallback after release: {out_b.message}"
+    assert out_b.released is True
+    assert io_b.moved_poses[-1].z >= out_b.placed_pose["z"] + 0.05

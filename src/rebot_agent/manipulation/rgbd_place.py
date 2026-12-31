@@ -435,7 +435,16 @@ class Rgbd3DPlaceBackend:
                 z_approach_floor = base_z_release + max(0.055, float(req.approach_offset_z_m))
 
             check_reachable = getattr(io, "check_pose_reachable", None)
-            chosen_plan: tuple[Pose3D, Pose3D, list[Pose3D], float] | None = None
+            req_backoff_m = max(0.0, float(req.retreat_backoff_m))
+            backoff_ladder = [d for d in (req_backoff_m, 0.04, 0.025) if 0.0 < d <= req_backoff_m + 1e-6]
+            # Deduplicate preserving descending order
+            backoff_trials: list[float] = []
+            for d_try in backoff_ladder:
+                if not any(abs(d_try - prev) < 1e-4 for prev in backoff_trials):
+                    backoff_trials.append(d_try)
+
+            chosen_plan: tuple[Pose3D, Pose3D, list[Pose3D], float, Pose3D | None, Pose3D] | None = None
+            fallback_plan: tuple[Pose3D, Pose3D, list[Pose3D], float, Pose3D | None, Pose3D] | None = None
             for z_rel_cand in z_candidates:
                 z_app_cand = max(z_rel_cand + 0.045, z_approach_floor)
                 for y_off_deg in yaw_offsets_deg:
@@ -484,10 +493,81 @@ class Rgbd3DPlaceBackend:
                             check_reachable(wp, require_orientation=True) for wp in desc_waypoints
                         ):
                             continue
-                    chosen_plan = (p_app_cand, p_place_cand, desc_waypoints, cand_yaw)
-                    break
+
+                    # Pre-validate post-release horizontal backoff & retract IK during planning/dry_run
+                    # so we never release an object and then hit a J4 joint limit on retreat!
+                    retract_dz = min(float(req.retract_height_m), 0.08)
+                    cand_backoff: Pose3D | None = None
+                    cand_retract: Pose3D | None = None
+                    if callable(check_reachable):
+                        for d_bo in backoff_trials:
+                            bx_c = float(p_place_cand.x) - d_bo * math.cos(cand_yaw)
+                            by_c = float(p_place_cand.y) - d_bo * math.sin(cand_yaw)
+                            p_bo = _clamp_pose_to_workspace(
+                                p_place_cand.model_copy(update={"x": round(bx_c, 5), "y": round(by_c, 5)}),
+                                bounds,
+                                floor_z_m=self.config.floor_z_m,
+                            )
+                            p_ret = _clamp_pose_to_workspace(
+                                p_bo.model_copy(update={"z": float(p_bo.z) + retract_dz}),
+                                bounds,
+                                floor_z_m=self.config.floor_z_m,
+                            )
+                            if check_reachable(p_bo, require_orientation=True) and (
+                                check_reachable(p_ret, require_orientation=True)
+                                or check_reachable(p_ret, require_orientation=False)
+                            ):
+                                cand_backoff = p_bo
+                                cand_retract = p_ret
+                                break
+                        if cand_backoff is not None and cand_retract is not None:
+                            chosen_plan = (
+                                p_app_cand,
+                                p_place_cand,
+                                desc_waypoints,
+                                cand_yaw,
+                                cand_backoff,
+                                cand_retract,
+                            )
+                            break
+                        if fallback_plan is None:
+                            # Fallback if no horizontal backoff clears J4: lift straight up cleanly from release pose
+                            p_ret_up = _clamp_pose_to_workspace(
+                                p_place_cand.model_copy(update={"z": float(p_place_cand.z) + retract_dz}),
+                                bounds,
+                                floor_z_m=self.config.floor_z_m,
+                            )
+                            if check_reachable(p_ret_up, require_orientation=True) or check_reachable(
+                                p_ret_up, require_orientation=False
+                            ):
+                                fallback_plan = (
+                                    p_app_cand,
+                                    p_place_cand,
+                                    desc_waypoints,
+                                    cand_yaw,
+                                    None,
+                                    p_ret_up,
+                                )
+                    else:
+                        bx_c = float(p_place_cand.x) - req_backoff_m * math.cos(cand_yaw)
+                        by_c = float(p_place_cand.y) - req_backoff_m * math.sin(cand_yaw)
+                        p_bo = _clamp_pose_to_workspace(
+                            p_place_cand.model_copy(update={"x": round(bx_c, 5), "y": round(by_c, 5)}),
+                            bounds,
+                            floor_z_m=self.config.floor_z_m,
+                        )
+                        p_ret = _clamp_pose_to_workspace(
+                            p_bo.model_copy(update={"z": float(p_bo.z) + retract_dz}),
+                            bounds,
+                            floor_z_m=self.config.floor_z_m,
+                        )
+                        chosen_plan = (p_app_cand, p_place_cand, desc_waypoints, cand_yaw, p_bo, p_ret)
+                        break
                 if chosen_plan is not None:
                     break
+
+            if chosen_plan is None:
+                chosen_plan = fallback_plan
 
             if chosen_plan is None:
                 return self._fail(
@@ -502,29 +582,11 @@ class Rgbd3DPlaceBackend:
                     first_motion_at=first_motion_at,
                 )
 
-            approach_pose, place_pose, descent_waypoints, chosen_yaw = chosen_plan
+            approach_pose, place_pose, descent_waypoints, chosen_yaw, retreat_backoff_pose, retract_pose = chosen_plan
             surface_pose = surface_pose.model_copy(
                 update={"roll": target_roll, "pitch": target_pitch, "yaw": round(chosen_yaw, 6)}
             )
             require_orientation = True
-
-            # Horizontal backoff along `-X_end` after release so open jaws pull cleanly off the side
-            # of a standing tube / bottle cap instead of dragging it upward!
-            backoff_m = float(req.retreat_backoff_m)
-            bx = float(place_pose.x) - backoff_m * math.cos(chosen_yaw)
-            by = float(place_pose.y) - backoff_m * math.sin(chosen_yaw)
-            retreat_backoff_pose = _clamp_pose_to_workspace(
-                place_pose.model_copy(update={"x": round(bx, 5), "y": round(by, 5)}),
-                bounds,
-                floor_z_m=self.config.floor_z_m,
-            )
-            retract_pose = _clamp_pose_to_workspace(
-                retreat_backoff_pose.model_copy(
-                    update={"z": float(retreat_backoff_pose.z) + min(float(req.retract_height_m), 0.08)}
-                ),
-                bounds,
-                floor_z_m=self.config.floor_z_m,
-            )
         else:
             if req.placement_mode == "on_top":
                 z_release = float(surface_pose.z) + grasp_to_bottom + float(req.release_clearance_m)
@@ -717,7 +779,9 @@ class Rgbd3DPlaceBackend:
         # 8. Safe retreat:
         # - Vertical / side / oblique 6-DoF modes with backoff: pull back along `-X_end` first so open
         #   jaws clear upright objects / shelves cleanly, then lift/retract.
-        # - Classic top-down modes: retract straight upward.
+        # - If horizontal backoff hits a joint limit AFTER release, gracefully fall back to straight
+        #   upward retraction from `place_pose` rather than aborting with the jaws stuck over the hole.
+        backoff_succeeded = False
         if retreat_backoff_pose is not None:
             check_reachable = getattr(io, "check_pose_reachable", None)
             backoff_req_orient = bool(
@@ -732,8 +796,24 @@ class Rgbd3DPlaceBackend:
             )
             first_motion_at = first_motion_at or f_ts
             steps += 1
-            if not ok:
+            if ok:
+                backoff_succeeded = True
+            elif code in ("CANCELLED", "SAFETY_BLOCKED"):
                 return self._fail(code, "retract_failed", f"释放后安全后撤失败：{msg}", steps=steps, first_motion_at=first_motion_at, metadata=plan_meta)
+            else:
+                logger.warning("Post-release horizontal backoff hit IK/joint limit (%s); falling back to straight upward retract.", msg)
+                retract_pose = _clamp_pose_to_workspace(
+                    place_pose.model_copy(
+                        update={
+                            "z": float(place_pose.z) + min(float(req.retract_height_m), 0.08),
+                            "roll": 0.0,
+                            "pitch": 0.0,
+                            "yaw": 0.0,
+                        }
+                    ),
+                    bounds,
+                    floor_z_m=self.config.floor_z_m,
+                )
 
         ok, code, msg, f_ts = io.move_to_pose(
             retract_pose,
@@ -742,6 +822,27 @@ class Rgbd3DPlaceBackend:
         )
         first_motion_at = first_motion_at or f_ts
         steps += 1
+        if not ok and code not in ("CANCELLED", "SAFETY_BLOCKED") and not backoff_succeeded:
+            # Final orientation-free upward retract fallback so a released gripper never stalls over the rack
+            retract_up_free = _clamp_pose_to_workspace(
+                place_pose.model_copy(
+                    update={
+                        "z": float(place_pose.z) + min(float(req.retract_height_m), 0.08),
+                        "roll": 0.0,
+                        "pitch": 0.0,
+                        "yaw": 0.0,
+                    }
+                ),
+                bounds,
+                floor_z_m=self.config.floor_z_m,
+            )
+            ok, code, msg, f_ts = io.move_to_pose(
+                retract_up_free,
+                speed_scale=req.speed_scale,
+                requires_calibration_check=self.config.require_calibration,
+            )
+            first_motion_at = first_motion_at or f_ts
+            steps += 1
         if not ok:
             return self._fail(code, "retract_failed", f"释放后撤退失败：{msg}", steps=steps, first_motion_at=first_motion_at, metadata=plan_meta)
 

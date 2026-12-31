@@ -75,6 +75,48 @@ def estimate_tabletop_desk_z_bias(
     return round(min(sup, p15), 5)
 
 
+def recover_resting_bottom_z(
+    *,
+    top_z_m: float,
+    raw_bottom_z_m: float,
+    support_z_m: float | None,
+    length_m: float,
+    width_m: float,
+    is_cavity: bool = False,
+    flat_span_thresh_m: float = 0.012,
+) -> float:
+    """Recover resting `bottom_z` for self-occluded tabletop blocks & cylinders without
+    falsely pulling slender bridging objects (e.g. a pen lying across a 4 cm hollow box rim)
+    down to the floor underneath.
+    """
+    top_z = float(top_z_m)
+    raw_bot = max(0.0, float(raw_bottom_z_m))
+    if is_cavity:
+        return raw_bot
+    minor_w = max(0.010, min(float(length_m), float(width_m)))
+    major_l = max(float(length_m), float(width_m))
+    is_slender = (minor_w <= 0.032) and (major_l >= 2.2 * minor_w)
+    max_plausible_h = max(0.016, 1.45 * minor_w) if is_slender else 0.085
+
+    if support_z_m is not None and float(support_z_m) < raw_bot - 0.003:
+        sup = max(0.0, float(support_z_m))
+        span_to_sup = top_z - sup
+        if is_slender and span_to_sup > max_plausible_h:
+            # Slender pen/rod bridging across a hollow box or elevated rim: keep bottom near its
+            # own cylindrical underside rather than plunging fingers through the support below.
+            est_bot = max(sup, top_z - min(minor_w, 0.016))
+            return min(raw_bot, est_bot) if raw_bot > est_bot else raw_bot
+        if (top_z - raw_bot) < float(flat_span_thresh_m) and span_to_sup <= min(0.075, max_plausible_h):
+            return sup
+        if (raw_bot - sup) <= 0.025 and span_to_sup <= max_plausible_h:
+            return sup
+    elif raw_bot > 0.008 and (top_z - raw_bot) < float(flat_span_thresh_m):
+        if is_slender and top_z > max_plausible_h:
+            return max(0.0, top_z - min(minor_w, 0.016))
+        return 0.0
+    return raw_bot
+
+
 def compute_top_down_fingertip_grasp_z(
     *,
     top_z_m: float,
@@ -465,15 +507,26 @@ def estimate_canonical_object_frame(
     top_z = float(np.percentile(p[:, 2], 95))
     raw_bot_z = max(0.0, float(np.percentile(p[:, 2], 5)))
     is_cav = bool(surface_frame is not None and surface_frame.is_cavity)
-    bottom_z = raw_bot_z
-    if not is_cav and support_z_m is not None and support_z_m < raw_bot_z - 0.003:
-        if (top_z - raw_bot_z) < 0.014 and (top_z - support_z_m) <= 0.075:
-            bottom_z = max(0.0, float(support_z_m))
-        elif (raw_bot_z - support_z_m) <= 0.025 and (top_z - support_z_m) <= 0.085:
-            bottom_z = max(0.0, float(support_z_m))
-    elif not is_cav and raw_bot_z > 0.008 and (top_z - raw_bot_z) < 0.014:
-        # Top-view only sees top face of an object resting on desk -> infer desk support bottom_z = 0
-        bottom_z = 0.0
+    # Estimate horizontal footprint before bottom_z recovery so slender bridging objects
+    # (e.g. a 1.8 cm pen spanning across a 4 cm open box) are not stretched down to floor level.
+    xy_mm_init = (p[:, :2] * 1000.0).astype(np.float32)
+    if xy_mm_init.shape[0] >= 5:
+        _, (rw0, rh0), _ = cv2.minAreaRect(xy_mm_init)
+        fp_len = max(0.012, float(max(rw0, rh0)) / 1000.0)
+        fp_wid = max(0.012, float(min(rw0, rh0)) / 1000.0)
+    else:
+        span_xy0 = np.ptp(p[:, :2], axis=0)
+        fp_len = max(0.015, float(max(span_xy0[0], span_xy0[1])))
+        fp_wid = max(0.015, float(min(span_xy0[0], span_xy0[1])))
+    bottom_z = recover_resting_bottom_z(
+        top_z_m=top_z,
+        raw_bottom_z_m=raw_bot_z,
+        support_z_m=support_z_m,
+        length_m=fp_len,
+        width_m=fp_wid,
+        is_cavity=is_cav,
+        flat_span_thresh_m=0.014,
+    )
     height_z = max(0.012, top_z - bottom_z)
 
     # Choose canonical +Z_obj: tilted surface normal if object is clearly planar & tilted, else world +Z
@@ -897,5 +950,6 @@ __all__ = [
     "fit_plane_ransac",
     "fit_surface_or_slot_frame",
     "fuse_multiview_scene_3d",
+    "recover_resting_bottom_z",
     "voxel_downsample_points",
 ]

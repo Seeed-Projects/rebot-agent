@@ -730,22 +730,67 @@ class Rgbd3DGraspBackend:
                         d_hi = float(env_pkt.meta.get("max_depth_m", self.config.max_depth_m))
                         m_ok = np.isfinite(d_sub) & (d_sub >= d_lo) & (d_sub <= d_hi)
                         if int(np.count_nonzero(m_ok)) >= 20:
-                            z_c = d_sub[m_ok].astype(np.float64)
                             k_m = np.asarray(env_pkt.intrinsics_k, dtype=np.float64)
-                            x_c = (uu[m_ok] - k_m[0, 2]) * z_c / max(k_m[0, 0], 1e-6)
-                            y_c = (vv[m_ok] - k_m[1, 2]) * z_c / max(k_m[1, 1], 1e-6)
-                            pts_b = env_cal.camera_points_to_base(
-                                np.column_stack([x_c, y_c, z_c]), ee_pose=env_arm.ee_pose
+                            z_hw = np.where(m_ok, d_sub.astype(np.float64), 0.0)
+                            x_hw = (uu.astype(np.float64) - k_m[0, 2]) * z_hw / max(k_m[0, 0], 1e-6)
+                            y_hw = (vv.astype(np.float64) - k_m[1, 2]) * z_hw / max(k_m[1, 1], 1e-6)
+                            pts_cam_hw = np.stack([x_hw, y_hw, z_hw], axis=-1)
+                            pts_hw3 = env_cal.camera_points_to_base(
+                                pts_cam_hw.reshape(-1, 3), ee_pose=env_arm.ee_pose
+                            ).reshape(pts_cam_hw.shape)
+
+                            # Exclude capture-time self-EE gripper/wrist silhouette (dilated in 2D image space
+                            # to strip D405 stereo skirts around visible fingers in close-range wrist views).
+                            ee_c = env_arm.ee_pose
+                            p_ee_c = np.array([float(ee_c.x), float(ee_c.y), float(ee_c.z)], dtype=np.float64)
+                            if float(np.linalg.norm(p_ee_c)) > 0.05:
+                                r_ee_c = _rpy_to_rotmat(float(ee_c.roll), float(ee_c.pitch), float(ee_c.yaw))
+                                p_in_ee = np.einsum("hwj,jk->hwk", pts_hw3 - p_ee_c[None, None, :], r_ee_c)
+                                self_ee = (
+                                    m_ok
+                                    & (p_in_ee[..., 0] >= -0.24)
+                                    & (p_in_ee[..., 0] <= 0.025)
+                                    & (np.abs(p_in_ee[..., 1]) <= 0.105)
+                                    & (p_in_ee[..., 2] >= -0.050)
+                                    & (p_in_ee[..., 2] <= 0.135)
+                                )
+                                if np.any(self_ee):
+                                    import cv2
+
+                                    kern_s = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+                                    self_ee = cv2.dilate(self_ee.astype(np.uint8), kern_s) > 0
+                                    m_ok = m_ok & (~self_ee)
+
+                            pts_b = pts_hw3[m_ok]
+                            explicit_w_supplied = bool(
+                                req.target_pose_base.get("width_along_jaw_m") is not None
+                                or req.target_pose_base.get("object_dimensions_m") is not None
+                            )
+                            precheck_jaw_w = width_along_jaw_m if explicit_w_supplied else 0.022
+                            p_chk = np.array([grasp_pose.x, grasp_pose.y, grasp_pose.z], dtype=np.float64)
+                            r_chk = _rpy_to_rotmat(grasp_pose.roll, grasp_pose.pitch, grasp_pose.yaw)
+                            pts_in_grasp = (pts_b - p_chk[None, :]) @ r_chk
+                            # Exclude points belonging to the target object itself inside the jaw-opening pocket
+                            # along its principal axis (+Z_end under top-down grasp), while keeping all side walls,
+                            # box rims, shelves, and neighbors outside the jaw pocket.
+                            half_target_len = 0.5 * max(0.065, float(obj_length_m or 0.065)) + 0.010
+                            in_target_strip = (
+                                (np.abs(pts_in_grasp[:, 1]) <= (0.5 * precheck_jaw_w + 0.008))
+                                & (np.abs(pts_in_grasp[:, 2]) <= half_target_len)
+                                & (pts_in_grasp[:, 0] >= -0.055)
+                                & (pts_in_grasp[:, 0] <= 0.015)
                             )
                             d_xy = np.hypot(pts_b[:, 0] - grasp_pose.x, pts_b[:, 1] - grasp_pose.y)
-                            pts_obs = pts_b[(d_xy >= 0.032) & (d_xy <= 0.28) & (pts_b[:, 2] >= self.config.floor_z_m + 0.014)]
+                            pts_obs = pts_b[
+                                (~in_target_strip)
+                                & (d_xy <= 0.28)
+                                & (pts_b[:, 2] >= self.config.floor_z_m + 0.014)
+                            ]
                             if pts_obs.shape[0] >= 12:
-                                p_chk = np.array([grasp_pose.x, grasp_pose.y, grasp_pose.z], dtype=np.float64)
-                                r_chk = _rpy_to_rotmat(grasp_pose.roll, grasp_pose.pitch, grasp_pose.yaw)
                                 ok_c, _, col_rsn = self.collision_model.check_candidate(
                                     p_chk,
                                     r_chk,
-                                    jaw_width_m=width_along_jaw_m,
+                                    jaw_width_m=precheck_jaw_w,
                                     approach_distance_m=approach_dist_m,
                                     pts_env=pts_obs,
                                     floor_z_m=self.config.floor_z_m,
@@ -765,7 +810,7 @@ class Rgbd3DGraspBackend:
                                     ok_alt, _, _ = self.collision_model.check_candidate(
                                         p_chk,
                                         r_alt,
-                                        jaw_width_m=width_along_jaw_m,
+                                        jaw_width_m=precheck_jaw_w,
                                         approach_distance_m=approach_dist_m,
                                         pts_env=pts_obs,
                                         floor_z_m=self.config.floor_z_m,
