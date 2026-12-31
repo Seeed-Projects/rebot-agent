@@ -1,5 +1,12 @@
 """Pluggable voice interaction subsystem (VAD, WakeWord/openWakeWord, ReSpeaker DoA, STT, TTS, streaming & barge-in)."""
 
+from rebot_agent.voice.audio_focus import (
+    AudioFocusBackend,
+    AudioFocusManager,
+    FocusLease,
+    MprisAudioFocusBackend,
+    PipeWireFallbackFocusBackend,
+)
 from rebot_agent.voice.livekit_kws import (
     LIVEKIT_KWS_FRAME_BYTES,
     LIVEKIT_KWS_FRAME_SAMPLES,
@@ -46,13 +53,18 @@ from rebot_agent.voice.wakeword import (
 )
 
 __all__ = [
+    "AudioFocusBackend",
+    "AudioFocusManager",
     "DEFAULT_VID",
+    "FocusLease",
     "LIVEKIT_KWS_FRAME_BYTES",
     "LIVEKIT_KWS_FRAME_SAMPLES",
     "LiveKitKwsWakeWordProvider",
+    "MprisAudioFocusBackend",
     "OWW_BUILTIN_MODELS",
     "OpenWakeWordProvider",
     "PARAMETERS",
+    "PipeWireFallbackFocusBackend",
     "ReSpeakerDevice",
     "ReSpeakerDoaReader",
     "ReSpeakerDoaReading",

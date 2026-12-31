@@ -19,6 +19,11 @@ from collections import deque
 from typing import TYPE_CHECKING, Any
 
 from rebot_agent.core.stop_keywords import classify_stop_intent
+from rebot_agent.voice.audio_focus import (
+    PAPLAY_CLIENT_NAME,
+    PAPLAY_STREAM_NAME,
+    AudioFocusManager,
+)
 from rebot_agent.voice.providers import pcm16_rms
 from rebot_agent.voice.respeaker_doa import ReSpeakerDoaReader, ReSpeakerDoaReading
 from rebot_agent.voice.wakeword import OWW_CHUNK_BYTES
@@ -200,6 +205,8 @@ class StreamingAudioPlayer:
             raise RuntimeError("未找到系统播放工具 paplay（pulseaudio-utils）。")
         cmd = [
             "paplay",
+            f"--client-name={PAPLAY_CLIENT_NAME}",
+            f"--stream-name={PAPLAY_STREAM_NAME}",
             f"--volume={round(65536 * self._volume_percent / 100)}",
             "--latency-msec=40",
             "--raw",
@@ -225,6 +232,8 @@ class StreamingAudioPlayer:
             raise RuntimeError("播放流式 MP3 需要系统工具 ffmpeg。")
         play_cmd = [
             "paplay",
+            f"--client-name={PAPLAY_CLIENT_NAME}",
+            f"--stream-name={PAPLAY_STREAM_NAME}",
             f"--volume={round(65536 * self._volume_percent / 100)}",
             "--latency-msec=40",
             "--raw",
@@ -356,9 +365,11 @@ class HardwareAudioController:
         event_bus: EventBus,
         *,
         doa_reader: ReSpeakerDoaReader | None = None,
+        audio_focus: AudioFocusManager | None = None,
     ) -> None:
         self._event_bus = event_bus
         self._doa_reader = doa_reader or ReSpeakerDoaReader()
+        self._audio_focus = audio_focus or AudioFocusManager(event_bus=event_bus)
         self._listen_task: asyncio.Task[None] | None = None
         self._record_proc: asyncio.subprocess.Process | None = None
         self._play_proc: subprocess.Popen[bytes] | None = None
@@ -563,6 +574,7 @@ class HardwareAudioController:
                 "last_wake_doa_deg": self._last_wake_doa_deg,
                 "last_wake_reply": self._last_wake_reply,
             },
+            "audio_focus": self._audio_focus.status_snapshot(),
             "updated_at": self._updated_at,
         }
 
@@ -655,6 +667,20 @@ class HardwareAudioController:
         pcm = extract_channel_pcm16(raw_pcm, extract_target) if capture_channels == 2 else raw_pcm
         return pcm_to_wav_bytes(pcm)
 
+    @property
+    def audio_focus(self) -> AudioFocusManager:
+        return self._audio_focus
+
+    def _own_playback_pids(self) -> set[int]:
+        pids: set[int] = {os.getpid()}
+        if self._play_proc is not None and self._play_proc.pid:
+            pids.add(self._play_proc.pid)
+        if self._stream_player is not None:
+            sp_proc = getattr(self._stream_player, "_play_proc", None)
+            if sp_proc is not None and getattr(sp_proc, "pid", None):
+                pids.add(int(sp_proc.pid))
+        return pids
+
     def stop_playback(self) -> bool:
         """Immediately halt any active speaker playback (used by Barge-in & stop)."""
         stopped = False
@@ -680,7 +706,13 @@ class HardwareAudioController:
         out_dev = output_device
         if not out_dev or out_dev == "auto":
             _, out_dev = self.resolve_devices("auto", output_device)
-        cmd = ["paplay", f"--volume={round(65536 * volume_percent / 100)}", "--latency-msec=60"]
+        cmd = [
+            "paplay",
+            f"--client-name={PAPLAY_CLIENT_NAME}",
+            f"--stream-name={PAPLAY_STREAM_NAME}",
+            f"--volume={round(65536 * volume_percent / 100)}",
+            "--latency-msec=60",
+        ]
         if out_dev:
             cmd.append(f"--device={out_dev}")
 
@@ -794,6 +826,7 @@ class HardwareAudioController:
                 await self._listen_task
             self._listen_task = None
         self._record_proc = None
+        await asyncio.to_thread(self._audio_focus.release_voice_focus, reason="listening_stopped")
         self._current_rms = 0.0
         self._current_vad_prob = 0.0
         self._peak_vad_prob = 0.0
@@ -1383,6 +1416,7 @@ class HardwareAudioController:
 
                 # Layer-0 high-priority stop bypass: NEVER wait behind any foreground turn or USB DoA read!
                 if stop_kind is not None:
+                    self._audio_focus.suppress_resume(reason=f"stop_intent:{stop_kind}")
                     if hasattr(voice_pipeline, "interrupt_tts"):
                         voice_pipeline.interrupt_tts()
                     self.stop_playback()
@@ -1656,10 +1690,17 @@ class HardwareAudioController:
                                 self._last_wake_at = time.time()
                                 wake_doa: int | None = None
                                 self._last_wake_doa_deg = None
-                                if playing and cfg.barge_in_enabled:
-                                    if hasattr(voice_pipeline, "interrupt_tts"):
-                                        voice_pipeline.interrupt_tts()
-                                    self.stop_playback()
+                                acquired_leases = []
+                                if cfg.barge_in_enabled:
+                                    if playing:
+                                        if hasattr(voice_pipeline, "interrupt_tts"):
+                                            voice_pipeline.interrupt_tts()
+                                        self.stop_playback()
+                                    acquired_leases = await asyncio.to_thread(
+                                        self._audio_focus.acquire_voice_focus,
+                                        reason=f"wake:{match.model_name}",
+                                        own_pids=self._own_playback_pids(),
+                                    )
                                 # Start command capture fresh right after the wake phrase
                                 if live_stt is not None:
                                     await abort_live_stt()
@@ -1682,6 +1723,7 @@ class HardwareAudioController:
                                         "threshold": match.threshold,
                                         "doa_deg": wake_doa,
                                         "reply_text": reply_text if cfg.wake_word_reply_enabled else "",
+                                        "suspended_media": [lease.to_dict() for lease in acquired_leases],
                                         "session_id": session_id,
                                     },
                                     source=cfg.wake_word_provider,
@@ -1719,8 +1761,14 @@ class HardwareAudioController:
                             if self._awake_until_mono > 0.0:
                                 self._awake_until_mono = 0.0
                             reset_vad_stream(vad_provider)
-                            if not has_active_turn() and self._state != "awaiting_wake":
-                                self._set_state("awaiting_wake")
+                            if not has_active_turn():
+                                if self._audio_focus.is_focused or self._audio_focus.active_leases:
+                                    await asyncio.to_thread(
+                                        self._audio_focus.release_voice_focus,
+                                        reason="awake_timeout",
+                                    )
+                                if self._state != "awaiting_wake":
+                                    self._set_state("awaiting_wake")
                             continue
                 else:
                     loaded_wake_provider = None
@@ -1893,6 +1941,7 @@ class HardwareAudioController:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await bg_task
             self.stop_playback()
+            await asyncio.to_thread(self._audio_focus.release_voice_focus, reason="loop_exit")
             if self._record_proc is not None and self._record_proc.returncode is None:
                 with contextlib.suppress(Exception):
                     self._record_proc.terminate()
