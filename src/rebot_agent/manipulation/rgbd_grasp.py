@@ -873,8 +873,7 @@ class Rgbd3DGraspBackend:
             if ok_g_ori and ok_a_ori:
                 strict_orient_approach = True
                 strict_orient_grasp = True
-                if _solve_ik_for_ranker(lift_pose)[0]:
-                    strict_orient_lift = True
+                strict_orient_lift = bool(_solve_ik_for_ranker(lift_pose)[0])
             elif not ok_g_ori or not ok_a_ori:
                 which = "抓取位" if not ok_g_ori else "预抓取悬停位"
                 return self._fail(
@@ -893,7 +892,19 @@ class Rgbd3DGraspBackend:
         # Compute SE(3) grasp-to-object coupling frame (`T_ee_obj`) for downstream 6-DoF placement
         r_be_final = _rpy_to_rotmat(grasp_pose.roll, grasp_pose.pitch, grasp_pose.yaw)
         p_be_final = np.array([grasp_pose.x, grasp_pose.y, grasp_pose.z], dtype=np.float64)
-        if t_base_obj_4x4 is None:
+        grasp_strategy_final = (
+            selected_cand_6d.strategy
+            if selected_cand_6d is not None
+            else ("pose_6dof" if is_6dof_oblique_or_side else "top_down")
+        )
+        grasp_pitch_final_deg = pose_pitch_deg_from_rotmat(r_be_final)
+        # For standard vertical top-down grasps on non-tilted objects, keep canonical +Z_obj strictly
+        # upright so noisy single-view normals never inject a phantom tilt into `T_ee_obj`.
+        if t_base_obj_4x4 is None or (
+            not is_6dof_oblique_or_side
+            and grasp_pitch_final_deg >= 82.0
+            and (scene_3d is None or not scene_3d.surface_frame.is_tilted)
+        ):
             t_base_obj_4x4 = np.eye(4, dtype=np.float64)
             t_base_obj_4x4[:3, :3] = _rpy_to_rotmat(0.0, 0.0, grasp_pose.yaw)
             t_base_obj_4x4[:3, 3] = [
@@ -908,6 +919,8 @@ class Rgbd3DGraspBackend:
             t_ee_obj_4x4=[[round(float(v), 6) for v in row] for row in t_ee_obj_mat.tolist()],
             t_base_obj_grasp_4x4=[[round(float(v), 6) for v in row] for row in t_base_obj_4x4.tolist()],
             grasp_pose_base=grasp_pose.model_dump(),
+            grasp_is_6dof=bool(is_6dof_oblique_or_side),
+            grasp_strategy=grasp_strategy_final,
             object_dimensions_m=[round(float(v), 4) for v in obj_dims[:3]],
             symmetry=obj_symmetry,  # type: ignore[arg-type]
             grasp_offset_from_bottom_m=round(float(grasp_offset_from_bottom_m), 4),
@@ -927,13 +940,9 @@ class Rgbd3DGraspBackend:
             "lift_pose_base": lift_pose.model_dump(),
             "approach_axis_base": [round(float(v), 5) for v in approach_axis],
             "retreat_axis_base": [round(float(v), 5) for v in retreat_axis],
-            "grasp_pitch_deg": round(pose_pitch_deg_from_rotmat(r_be_final), 2),
+            "grasp_pitch_deg": round(grasp_pitch_final_deg, 2),
             "is_6dof_grasp": bool(is_6dof_oblique_or_side),
-            "grasp_strategy": (
-                selected_cand_6d.strategy
-                if selected_cand_6d is not None
-                else ("pose_6dof" if is_6dof_oblique_or_side else "top_down")
-            ),
+            "grasp_strategy": grasp_strategy_final,
             "grasp_6d_diagnostics": grasp_6d_diag,
             "held_object_frame": held_frame_obj.model_dump(),
             "object_dimensions_m": obj_dims,
@@ -1094,6 +1103,25 @@ class Rgbd3DGraspBackend:
                             round(grasp_pose.y - prev_y, 4),
                             round(grasp_pose.z - prev_z, 4),
                         ]
+                        # Keep `held_object_frame` synchronized with the refined executed grasp pose
+                        t_base_obj_ref = t_base_obj_4x4.copy()
+                        t_base_obj_ref[0, 3] += grasp_pose.x - prev_x
+                        t_base_obj_ref[1, 3] += grasp_pose.y - prev_y
+                        t_base_obj_ref[2, 3] = max(0.0, t_base_obj_ref[2, 3] + (grasp_pose.z - prev_z))
+                        r_be_ref = _rpy_to_rotmat(grasp_pose.roll, grasp_pose.pitch, grasp_pose.yaw)
+                        p_be_ref = np.array([grasp_pose.x, grasp_pose.y, grasp_pose.z], dtype=np.float64)
+                        t_ee_obj_ref = compute_t_ee_obj(p_be_ref, r_be_ref, t_base_obj_ref)
+                        held_frame_obj = held_frame_obj.model_copy(
+                            update={
+                                "t_ee_obj_4x4": [[round(float(v), 6) for v in row] for row in t_ee_obj_ref.tolist()],
+                                "t_base_obj_grasp_4x4": [[round(float(v), 6) for v in row] for row in t_base_obj_ref.tolist()],
+                                "grasp_pose_base": grasp_pose.model_dump(),
+                                "captured_at": time.monotonic(),
+                            }
+                        )
+                        plan_meta["held_object_frame"] = held_frame_obj.model_dump()
+                        if hasattr(io, "solve_pose_ik"):
+                            strict_orient_lift = bool(_solve_ik_for_ranker(lift_pose)[0])
                         if proj_uv is not None:
                             plan_meta["refine_projected_uv"] = [round(proj_uv[0], 4), round(proj_uv[1], 4)]
                         # Re-center slightly above the refined pose before descent when shifted > 3mm

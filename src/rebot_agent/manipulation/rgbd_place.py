@@ -275,12 +275,17 @@ class Rgbd3DPlaceBackend:
             except Exception:
                 held_obj = None
 
-        # Check whether the held object was grasped at a non-vertical 6-DoF angle (oblique/side)
+        # Check whether the held object was grasped at a non-vertical 6-DoF angle (oblique/side).
+        # If the upstream grasp explicitly recorded a standard top-down grasp (`grasp_is_6dof=False`),
+        # do NOT trigger 6-DoF tilt compensation on flat `on_top` stacking due to noisy normals.
         held_is_non_top_down = False
         if held_obj is not None:
-            t_eo = np.asarray(held_obj.t_ee_obj_4x4, dtype=np.float64).reshape(4, 4)
-            # For standard top-down grasp, +X_end aligns with -Z_obj => |t_eo[0, 2]| ~= 1.0
-            held_is_non_top_down = abs(float(t_eo[0, 2])) < 0.90
+            if held_obj.grasp_is_6dof is False:
+                held_is_non_top_down = False
+            else:
+                t_eo = np.asarray(held_obj.t_ee_obj_4x4, dtype=np.float64).reshape(4, 4)
+                # For standard top-down grasp, +X_end aligns with -Z_obj => |t_eo[0, 2]| ~= 1.0
+                held_is_non_top_down = abs(float(t_eo[0, 2])) < 0.90
 
         use_6dof_place = bool(
             req.placement_mode in ("align_surface", "insert_along_axis", "side_place", "pose_6dof")

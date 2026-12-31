@@ -508,3 +508,198 @@ async def test_arm_control_move_to_pose_enforces_orientation_and_reports_drift(t
         assert "超出机械臂关节可达区" in res_drift.message
     finally:
         await rt.stop()
+
+
+def test_obliquely_viewed_cube_l_corner_does_not_produce_false_tilted_normal():
+    from rebot_agent.manipulation.scene_3d import (
+        estimate_canonical_object_frame,
+        fit_surface_or_slot_frame,
+    )
+
+    # Reproduce real-hardware D405 look_desk view of a 3cm flat cube:
+    # horizontal top face (z=0.030) + vertical side face (x=0.283, z=0.005..0.030).
+    gx, gy = np.meshgrid(np.linspace(0.283, 0.313, 10), np.linspace(-0.070, -0.040, 10))
+    top_pts = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, 0.030)])
+    top_n = np.tile(np.array([0.0, 0.0, 1.0]), (top_pts.shape[0], 1))
+
+    sy, sz = np.meshgrid(np.linspace(-0.070, -0.040, 10), np.linspace(0.005, 0.028, 8))
+    side_pts = np.column_stack([np.full(sy.size, 0.283), sy.ravel(), sz.ravel()])
+    side_n = np.tile(np.array([-1.0, 0.0, 0.0]), (side_pts.shape[0], 1))
+
+    pts_l = np.vstack([top_pts, side_pts])
+    n_l = np.vstack([top_n, side_n])
+
+    # 1. With ordered depth normals -> side wall rejected, crisp horizontal top face
+    sf_n = fit_surface_or_slot_frame(pts_l, normals_target=n_l)
+    assert sf_n.is_tilted is False
+    assert sf_n.tilt_deg < 5.0
+    t_obj_n, _, _, _, _, _ = estimate_canonical_object_frame(pts_l, surface_frame=sf_n)
+    assert float(t_obj_n[2, 2]) > 0.99
+
+    # 2. Even without normals -> top-cap guard catches the L-corner and recovers horizontal top
+    sf_pts = fit_surface_or_slot_frame(pts_l)
+    assert sf_pts.is_tilted is False
+    assert sf_pts.tilt_deg < 5.0
+
+    # 3. Genuine 25-deg tilted cube (25-deg top face + orthogonal 65-deg side wall) MUST remain tilted!
+    ang = math.radians(25.0)
+    r_tilt = np.array(
+        [[math.cos(ang), 0.0, math.sin(ang)], [0.0, 1.0, 0.0], [-math.sin(ang), 0.0, math.cos(ang)]]
+    )
+    origin = np.array([0.30, 0.0, 0.04])
+    pts_tilted = (pts_l - np.array([0.298, -0.055, 0.015])) @ r_tilt.T + origin
+    n_tilted = n_l @ r_tilt.T
+    sf_tilt = fit_surface_or_slot_frame(pts_tilted, normals_target=n_tilted)
+    assert sf_tilt.is_tilted is True
+    assert 20.0 <= sf_tilt.tilt_deg <= 30.0
+
+
+def test_eye_in_hand_self_gripper_points_excluded_from_pts_env():
+    # Wrist camera at look_desk (x=0.240, y=0.0, z=0.156, pitch=pi/2 looking straight down):
+    # camera optical frame sits slightly above fingertips at (0.27, 0.0, 0.22) looking down (-Z_base).
+    width, height = 160, 120
+    # Wide-angle D405-like intrinsics (~72 deg HFOV) so green block, self fingers, and red neighbor are all visible
+    k = np.array([[110.0, 0.0, width / 2.0], [0.0, 110.0, height / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    cam_pos = np.array([0.240, 0.0, 0.220], dtype=np.float64)
+    # T_base_cam: +X_cam -> -Y_base, +Y_cam -> -X_base, +Z_cam -> -Z_base
+    t_bc = np.array(
+        [
+            [0.0, -1.0, 0.0, cam_pos[0]],
+            [-1.0, 0.0, 0.0, cam_pos[1]],
+            [0.0, 0.0, -1.0, cam_pos[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    ee_pose = Pose3D(x=0.240, y=0.0, z=0.156, roll=0.0, pitch=math.pi / 2.0, yaw=0.0)
+    t_be = np.eye(4, dtype=np.float64)
+    t_be[:3, :3] = _rpy_to_rotmat(ee_pose.roll, ee_pose.pitch, ee_pose.yaw)
+    t_be[:3, 3] = [ee_pose.x, ee_pose.y, ee_pose.z]
+    t_ec = np.linalg.inv(t_be) @ t_bc
+    calib = CalibrationTransform(
+        version="syn-eih-self",
+        hand_eye_mode="eye_in_hand",
+        hand_eye_matrix_4x4=t_ec.tolist(),
+        intrinsics_k=k.tolist(),
+        valid=True,
+    )
+    arm_state = ArmState(ee_pose=ee_pose, sampled_at=time.monotonic())
+
+    depth = np.full((height, width), float(cam_pos[2]), dtype=np.float32)  # desk z=0
+    mask = np.zeros((height, width), dtype=bool)
+    rgb = np.full((height, width, 3), 40, dtype=np.uint8)
+
+    us, vs = np.meshgrid(np.arange(width, dtype=np.float64), np.arange(height, dtype=np.float64))
+    dx_c = (us - k[0, 2]) / k[0, 0]
+    dy_c = (vs - k[1, 2]) / k[1, 1]
+
+    def _paint_box(cx: float, cy: float, z_top: float, half_xy: float, *, is_target: bool = False) -> None:
+        z_cam = float(cam_pos[2]) - z_top
+        px = cam_pos[0] - dy_c * z_cam
+        py = cam_pos[1] - dx_c * z_cam
+        hit = (np.abs(px - cx) <= half_xy) & (np.abs(py - cy) <= half_xy)
+        depth[hit] = z_cam
+        if is_target:
+            mask[hit] = True
+
+    # 1. Target green cube on desk at (0.234, -0.076, z=0.030)
+    _paint_box(0.234, -0.076, 0.030, 0.015, is_target=True)
+    # 2. Robot's OWN black gripper fingers hovering at look_desk (0.240, -0.035, z=0.145)
+    _paint_box(0.240, -0.035, 0.145, 0.016, is_target=False)
+    # 3. Genuine neighboring red block on desk at (0.260, +0.095, z=0.035)
+    _paint_box(0.260, 0.095, 0.035, 0.018, is_target=False)
+
+    pkt = RgbdFramePacket(
+        rgb_bgr=rgb,
+        depth_m=depth,
+        intrinsics_k=k,
+        camera_frame="camera_color_optical_frame",
+        timestamp_monotonic=time.monotonic(),
+    )
+    scene = build_scene_3d_from_rgbd(pkt, mask, arm_state=arm_state, calibration=calib, floor_z_m=0.005)
+    # Self-gripper points at z~0.145 MUST be excluded from pts_env!
+    if scene.pts_env.shape[0] > 0:
+        assert not np.any(scene.pts_env[:, 2] > 0.10), f"Self gripper leaked into pts_env: max_z={scene.pts_env[:, 2].max()}"
+        # Real neighboring red block at y~+0.095 MUST remain in pts_env!
+        assert np.any((scene.pts_env[:, 1] > 0.06) & (scene.pts_env[:, 2] > 0.02))
+    else:
+        pytest.fail("Expected real neighboring red block to remain in pts_env")
+
+    # Top-down grasp on the open green cube must succeed without false palm_collision!
+    best, _valid, diag = rank_and_filter_6d_grasps(
+        scene,
+        grasp_mode="top_down",
+        floor_z_m=0.005,
+        calibration_version="syn-eih-self",
+    )
+    assert best is not None, f"Unexpected false collision blocking top_down grasp: {diag}"
+    assert best.pitch_deg >= 85.0
+
+
+def test_top_down_grasp_held_object_frame_does_not_tilt_flat_on_top_place():
+    import threading
+
+    from rebot_agent.core.config import RgbdGraspConfig
+    from rebot_agent.manipulation.models import RgbdPlaceRequest
+    from rebot_agent.manipulation.rgbd_place import Rgbd3DPlaceBackend
+
+    # Even if a cached HeldObjectFrame carries a noisy off-vertical T_ee_obj (like task_d5cce9fc63),
+    # marking `grasp_is_6dof=False` prevents `on_top` placement on a flat target from tilting to 42 deg!
+    noisy_held = HeldObjectFrame(
+        label="绿色木块",
+        t_ee_obj_4x4=[
+            [-0.090782, -0.731971, -0.67526, 0.015697],
+            [0.995871, -0.066725, -0.061556, -0.003027],
+            [0.0, -0.67806, 0.735006, -0.008005],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        grasp_is_6dof=False,
+        grasp_strategy="top_down",
+        object_dimensions_m=[0.03, 0.03, 0.03],
+        symmetry="axial_90",
+        grasp_offset_from_bottom_m=0.018,
+    )
+
+    class _DryPlaceIO:
+        def calibration_transform(self):
+            return CalibrationTransform(
+                version="cal-place-1",
+                hand_eye_mode="eye_in_hand",
+                hand_eye_matrix_4x4=np.eye(4).tolist(),
+                intrinsics_k=np.eye(3).tolist(),
+                valid=True,
+            )
+
+        def is_calibrated(self):
+            return True
+
+        def mount_mode(self):
+            return "eye_in_hand"
+
+        def workspace_bounds(self):
+            return None
+
+        def read_arm_state(self):
+            return ArmState(
+                ee_pose=Pose3D(x=0.28, y=0.0, z=0.14, roll=0.0, pitch=math.pi / 2.0, yaw=0.0),
+                sampled_at=time.monotonic(),
+            )
+
+        def read_held_object_frame(self):
+            return noisy_held.model_dump()
+
+    backend = Rgbd3DPlaceBackend(RgbdGraspConfig())
+    req = RgbdPlaceRequest(
+        target_pose_base={"x": 0.308, "y": 0.072, "z": 0.033, "roll": 0.0, "pitch": math.pi / 2.0, "yaw": 0.714},
+        placement_mode="on_top",
+        object_height_m=0.031,
+        grasp_offset_from_bottom_m=0.018,
+        release_clearance_m=0.012,
+        dry_run=True,
+    )
+    out = backend.execute(req, _DryPlaceIO(), threading.Event())
+    assert out.ok, out.message
+    assert out.metadata.get("is_6dof_place") is False
+    assert out.metadata.get("used_t_ee_obj") is False
+    assert out.placed_pose is not None
+    assert float(out.placed_pose["pitch"]) == pytest.approx(math.pi / 2.0, abs=1e-3)

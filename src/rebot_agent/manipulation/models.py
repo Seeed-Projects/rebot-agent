@@ -142,6 +142,8 @@ class HeldObjectFrame(BaseModel):
     t_ee_obj_4x4: list[list[float]]
     t_base_obj_grasp_4x4: list[list[float]] | None = None
     grasp_pose_base: dict[str, Any] | None = None
+    grasp_is_6dof: bool | None = None
+    grasp_strategy: str | None = None
     object_dimensions_m: list[float] = Field(default_factory=lambda: [0.04, 0.04, 0.04])
     symmetry: Literal["none", "axial_continuous", "axial_180", "axial_90"] = "axial_180"
     grasp_offset_from_bottom_m: float = 0.02

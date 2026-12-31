@@ -16,7 +16,7 @@ import numpy as np
 
 from rebot_agent.hardware.cameras.base import RgbdFramePacket
 from rebot_agent.manipulation.models import SurfaceFrame3D
-from rebot_agent.world.models import ArmState, CalibrationTransform
+from rebot_agent.world.models import ArmState, CalibrationTransform, _rpy_to_rotmat
 
 
 @dataclass
@@ -114,12 +114,14 @@ def compute_ordered_depth_normals(
     valid = np.isfinite(depth) & (depth >= float(min_depth_m)) & (depth <= float(max_depth_m))
 
     # Mild edge-preserving depth smoothing on valid pixels to stabilize surface normals
+    # without blurring across sharp depth discontinuities (prevents mid-air flying halo pixels!).
     d_fill = np.where(valid, depth, 0.0).astype(np.float32)
     w_fill = valid.astype(np.float32)
     if h >= 5 and w >= 5:
         d_blur = cv2.GaussianBlur(d_fill, (3, 3), 0.8)
         w_blur = cv2.GaussianBlur(w_fill, (3, 3), 0.8)
-        d_smooth = np.where(valid & (w_blur > 0.25), d_blur / np.maximum(w_blur, 1e-6), d_fill)
+        d_cand = np.where(valid & (w_blur > 0.25), d_blur / np.maximum(w_blur, 1e-6), d_fill)
+        d_smooth = np.where(valid & (np.abs(d_cand - depth) <= 0.010), d_cand, d_fill)
     else:
         d_smooth = d_fill
 
@@ -237,6 +239,7 @@ def fit_surface_or_slot_frame(
     pts_target: np.ndarray,
     pts_collar: np.ndarray | None = None,
     *,
+    normals_target: np.ndarray | None = None,
     is_cavity: bool = False,
     cavity_bottom_z_m: float | None = None,
 ) -> SurfaceFrame3D:
@@ -245,6 +248,12 @@ def fit_surface_or_slot_frame(
     if p_tgt.shape[0] < 3:
         c = np.mean(p_tgt, axis=0) if p_tgt.shape[0] > 0 else np.zeros(3, dtype=np.float64)
         return SurfaceFrame3D(center_base_m=[round(float(v), 5) for v in c])
+
+    n_tgt: np.ndarray | None = None
+    if normals_target is not None:
+        n_arr = np.asarray(normals_target, dtype=np.float64).reshape(-1, 3)
+        if n_arr.shape[0] == p_tgt.shape[0]:
+            n_tgt = n_arr
 
     if is_cavity and pts_collar is not None and len(pts_collar) >= 12:
         # Rim collar plane normal defines the opening's insertion axis (works for tilted holders/slots!)
@@ -273,15 +282,75 @@ def fit_surface_or_slot_frame(
             cavity_depth_m=round(depth_m, 4) if depth_m is not None else None,
         )
 
-    # Fit dominant top/visible surface plane
-    z_p75 = float(np.percentile(p_tgt[:, 2], 75))
-    z_p95 = float(np.percentile(p_tgt[:, 2], 95))
-    z_span = max(0.005, z_p95 - float(np.percentile(p_tgt[:, 2], 10)))
-    # For flat or moderately tilted surfaces, use full patch so slanted ramps aren't truncated by a flat Z slice!
-    surf_pts = p_tgt if z_span <= 0.12 else p_tgt[p_tgt[:, 2] >= (z_p75 - 0.03)]
-    if surf_pts.shape[0] < 6:
-        surf_pts = p_tgt
-    center, normal, rmse = fit_plane_ransac(surf_pts, dist_thresh_m=0.005, n_iters=60)
+    # Fit dominant top/visible surface plane.
+    # Reject vertical side walls (n_z < 0.50, i.e. > 60 deg slope) when ordered depth normals are
+    # available so an obliquely viewed cube (horizontal top + vertical side L-corner) is NEVER
+    # cross-fitted into a spurious ~45 deg diagonal plane!
+    surf_pts = p_tgt
+    surf_normals = n_tgt
+    if n_tgt is not None:
+        up_mask = n_tgt[:, 2] >= 0.50
+        if int(np.count_nonzero(up_mask)) >= max(8, int(0.20 * p_tgt.shape[0])):
+            surf_pts = p_tgt[up_mask]
+            surf_normals = n_tgt[up_mask]
+
+    z_p75 = float(np.percentile(surf_pts[:, 2], 75))
+    z_p95 = float(np.percentile(surf_pts[:, 2], 95))
+    z_span = max(0.005, z_p95 - float(np.percentile(surf_pts[:, 2], 10)))
+    # For flat or moderately tilted surfaces, use full upward patch so slanted ramps aren't truncated
+    if z_span > 0.12:
+        hi_mask = surf_pts[:, 2] >= (z_p75 - 0.03)
+        if int(np.count_nonzero(hi_mask)) >= 6:
+            surf_pts = surf_pts[hi_mask]
+            if surf_normals is not None:
+                surf_normals = surf_normals[hi_mask]
+
+    xy_span = (
+        max(float(np.ptp(surf_pts[:, 0])), float(np.ptp(surf_pts[:, 1])))
+        if surf_pts.shape[0] >= 3
+        else 0.05
+    )
+    ransac_thresh = 0.0025 if xy_span < 0.065 else 0.005
+    center, normal, rmse = fit_plane_ransac(surf_pts, dist_thresh_m=ransac_thresh, n_iters=60)
+    tilt_deg = math.degrees(math.acos(float(np.clip(normal[2], -1.0, 1.0))))
+
+    # Cross-face / L-corner guard: verify a tilted plane actually agrees with local depth normals
+    # and is not spanning a horizontal top cap plus beveled/vertical side wall on a small block.
+    if tilt_deg >= 8.0 and surf_pts.shape[0] >= 8:
+        refit_pts: np.ndarray | None = None
+        if surf_normals is not None:
+            inl_mask = np.abs((surf_pts - center) @ normal) <= max(ransac_thresh, 0.004)
+            aligned_ratio = (
+                float(np.mean(np.abs(surf_normals[inl_mask] @ normal) >= 0.88))
+                if int(np.count_nonzero(inl_mask)) >= 5
+                else 1.0
+            )
+            horiz_mask = surf_normals[:, 2] >= 0.94
+            horiz_ratio = float(np.mean(horiz_mask))
+            if aligned_ratio < 0.50 or (horiz_ratio >= 0.35 and tilt_deg >= 15.0):
+                if int(np.count_nonzero(horiz_mask)) >= 6:
+                    refit_pts = surf_pts[horiz_mask]
+                else:
+                    cap_mask = surf_pts[:, 2] >= (float(np.percentile(surf_pts[:, 2], 95)) - 0.005)
+                    if int(np.count_nonzero(cap_mask)) >= 6:
+                        refit_pts = surf_pts[cap_mask]
+        elif tilt_deg >= 15.0 and surf_pts.shape[0] >= 12:
+            # Pure point-cloud fallback when normals are absent: if >= 42% of points form a crisp
+            # horizontal top cap (tilt < 8 deg, rmse <= 2.5 mm), prefer the true top face over an L-cut.
+            cap_mask = surf_pts[:, 2] >= (float(np.percentile(surf_pts[:, 2], 95)) - 0.004)
+            if int(np.count_nonzero(cap_mask)) >= max(8, int(0.42 * surf_pts.shape[0])):
+                c_cap, n_cap, rmse_cap = fit_plane_ransac(surf_pts[cap_mask], dist_thresh_m=0.002, n_iters=40)
+                tilt_cap = math.degrees(math.acos(float(np.clip(n_cap[2], -1.0, 1.0))))
+                if tilt_cap < 8.0 and rmse_cap <= 0.0025:
+                    surf_pts = surf_pts[cap_mask]
+                    center, normal, rmse, tilt_deg = c_cap, n_cap, rmse_cap, tilt_cap
+
+        if refit_pts is not None and refit_pts.shape[0] >= 5:
+            c_ref, n_ref, rmse_ref = fit_plane_ransac(refit_pts, dist_thresh_m=0.0025, n_iters=50)
+            surf_pts = refit_pts
+            center, normal, rmse = c_ref, n_ref, rmse_ref
+            tilt_deg = math.degrees(math.acos(float(np.clip(normal[2], -1.0, 1.0))))
+
     # Use PCA principal tangent along the fitted plane
     centered = surf_pts - center
     proj = centered - np.outer(centered @ normal, normal)
@@ -293,7 +362,6 @@ def fit_surface_or_slot_frame(
         except Exception:
             x_hint = None
     rot = _orthonormal_frame_from_z(normal, x_hint=x_hint)
-    tilt_deg = math.degrees(math.acos(float(np.clip(normal[2], -1.0, 1.0))))
     # Re-center using median on the plane for robustness against sparse corners
     med_pt = np.median(surf_pts, axis=0)
     center_med = med_pt + float(np.dot(center - med_pt, normal)) * normal
@@ -495,10 +563,30 @@ def _extract_view_obj_and_env(
                 cavity_bottom_z = max(0.0, float(np.percentile(pts_obj[:, 2], 15)))
                 pts_collar = c_pts
 
-    # Surrounding obstacle point cloud: exclude dilated target mask + desk plane (handled analytically)
+    # Surrounding obstacle point cloud: exclude dilated target mask + capture-time self-EE gripper/wrist
+    # silhouette (dilated in 2D image space to also strip D405 stereo flying-pixel skirts around fingers)
     exc_r = max(2, int(round(4 / stride)))
     kern_e = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * exc_r + 1, 2 * exc_r + 1))
     mask_exc = cv2.dilate(mask_ds.astype(np.uint8), kern_e) > 0
+    ee = arm_state.ee_pose
+    p_ee_cap = np.array([float(ee.x), float(ee.y), float(ee.z)], dtype=np.float64)
+    if float(np.linalg.norm(p_ee_cap)) > 0.05:
+        r_ee_cap = _rpy_to_rotmat(float(ee.roll), float(ee.pitch), float(ee.yaw))
+        p_in_ee_hw = np.einsum("hwj,jk->hwk", pts_hw3 - p_ee_cap[None, None, :], r_ee_cap)
+        self_ee_hw = (
+            valid_hw
+            & (p_in_ee_hw[..., 0] >= -0.24)
+            & (p_in_ee_hw[..., 0] <= 0.025)
+            & (np.abs(p_in_ee_hw[..., 1]) <= 0.105)
+            & (p_in_ee_hw[..., 2] >= -0.050)
+            & (p_in_ee_hw[..., 2] <= 0.135)
+        )
+        if np.any(self_ee_hw):
+            self_r = max(2, int(round(3 / stride)))
+            kern_s = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * self_r + 1, 2 * self_r + 1))
+            self_ee_hw = cv2.dilate(self_ee_hw.astype(np.uint8), kern_s) > 0
+            mask_exc = mask_exc | self_ee_hw
+
     env_mask = (~mask_exc) & valid_hw
     env_raw = pts_hw3[env_mask]
     if env_raw.shape[0] > 0:
@@ -543,6 +631,7 @@ def build_scene_3d_from_rgbd(
     surface_frame = fit_surface_or_slot_frame(
         pts_obj_ds,
         pts_collar,
+        normals_target=n_obj_ds,
         is_cavity=is_cavity,
         cavity_bottom_z_m=cavity_bottom_z,
     )
@@ -649,6 +738,7 @@ def fuse_multiview_scene_3d(
     surface_frame = fit_surface_or_slot_frame(
         pts_obj_ds,
         pts_collar,
+        normals_target=n_obj_ds,
         is_cavity=any_cavity,
         cavity_bottom_z_m=cav_bot_m,
     )

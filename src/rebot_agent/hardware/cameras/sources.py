@@ -178,6 +178,21 @@ def open_usb_capture(
     return cap
 
 
+def _drain_stale_usb_frames(cap: Any, *, max_grabs: int = 4) -> None:
+    """Drain queued V4L2 kernel ring-buffer frames without blocking past one fresh hardware vsync."""
+    if cap is None or not hasattr(cap, "grab"):
+        return
+    for _ in range(max(1, int(max_grabs))):
+        t0 = time.monotonic()
+        ok = cap.grab()
+        dt = time.monotonic() - t0
+        if not ok:
+            break
+        # Once grab() waits >= 12 ms for V4L2 vsync, the stale kernel queue is empty
+        if dt >= 0.012:
+            break
+
+
 def list_usb_video_devices() -> list[dict[str, Any]]:
     """Enumerate available Linux `/dev/video*` devices without opening active streams."""
     devices: list[dict[str, Any]] = []
@@ -754,12 +769,30 @@ class UsbCameraSource(CameraSource):
             self._cap_right = cap_r
         return True, ""
 
-    def _read_once_cap_locked(self, *, allow_fallback: bool) -> tuple[bool, np.ndarray | None, np.ndarray | None, dict[str, Any], str]:
+    def _read_once_cap_locked(
+        self,
+        *,
+        allow_fallback: bool,
+        flush_stale: bool = False,
+    ) -> tuple[bool, np.ndarray | None, np.ndarray | None, dict[str, Any], str]:
         mode = self._usb_mode()
         ldev = self._left_device()
+        was_left_open = self._cap_left is not None and self._cap_left.isOpened()
+        was_right_open = self._cap_right is not None and self._cap_right.isOpened()
         opened, err = self._ensure_open_cap_locked()
         if not opened:
             return False, None, None, {}, err
+        if flush_stale:
+            if self._cap_left is not None:
+                if was_left_open:
+                    _drain_stale_usb_frames(self._cap_left, max_grabs=4)
+                elif isinstance(self._cap_left, cv2.VideoCapture):
+                    _drain_stale_usb_frames(self._cap_left, max_grabs=2)
+            if self._cap_right is not None:
+                if was_right_open:
+                    _drain_stale_usb_frames(self._cap_right, max_grabs=4)
+                elif isinstance(self._cap_right, cv2.VideoCapture):
+                    _drain_stale_usb_frames(self._cap_right, max_grabs=2)
         if mode == "usb_mono" and self._cap_left is not None:
             ok, frame = self._cap_left.read()
             if ok and frame is not None and frame.size > 0:
@@ -901,8 +934,20 @@ class UsbCameraSource(CameraSource):
         while not self._stop_evt.is_set():
             now = time.monotonic()
             with self._lock:
-                if (now - self._last_consumer_at) > self._idle_timeout_sec:
-                    self._grab_thread = None
+                is_idle = (now - self._last_consumer_at) > self._idle_timeout_sec
+            if is_idle:
+                # Release V4L2 device cleanly on idle exit so stale frames never linger in kernel buffers
+                exited_idle = False
+                with self._cap_lock:
+                    with self._lock:
+                        if (time.monotonic() - self._last_consumer_at) > self._idle_timeout_sec:
+                            self._release_cap_locked()
+                            self._grab_thread = None
+                            exited_idle = True
+                if exited_idle:
+                    with self._frame_cond:
+                        self._latest_packet = None
+                        self._frame_cond.notify_all()
                     return
             t0 = time.monotonic()
             with self._cap_lock:
@@ -938,7 +983,7 @@ class UsbCameraSource(CameraSource):
         if alive:
             with self._frame_lock:
                 pkt = self._latest_packet
-                if pkt is not None and (now - pkt.timestamp_monotonic) <= 1.5:
+                if pkt is not None and (now - pkt.timestamp_monotonic) <= 0.5:
                     return RgbFramePacket(
                         rgb_bgr=pkt.rgb_bgr.copy(),
                         right_bgr=pkt.right_bgr.copy() if pkt.right_bgr is not None else None,
@@ -954,7 +999,10 @@ class UsbCameraSource(CameraSource):
                 self._last_consumer_at = now
                 if now < self._fail_cooldown_until:
                     return None
-            ok, left, right, meta, err = self._read_once_cap_locked(allow_fallback=True)
+            ok, left, right, meta, err = self._read_once_cap_locked(
+                allow_fallback=True,
+                flush_stale=True,
+            )
             if ok and left is not None:
                 pkt = self._publish_packet(left, right, meta, time.monotonic())
                 self._start_grabber()
@@ -973,6 +1021,28 @@ class UsbCameraSource(CameraSource):
                 cooldown = 6.0 if ("专用节点" in err or "元数据节点" in err or "未找到" in err) else 2.5
                 self._fail_cooldown_until = time.monotonic() + cooldown
             return None
+
+    def capture_jpeg(
+        self,
+        *,
+        view: str = "primary",
+        max_width: int = 640,
+        jpeg_quality: int = 80,
+        timeout_s: float = 0.35,
+    ) -> tuple[bytes, int, int, dict[str, Any]]:
+        """Capture a guaranteed post-call fresh JPEG frame (advances 1 live tick when grabber is running)."""
+        with self._lock:
+            alive = self._grab_thread is not None and self._grab_thread.is_alive()
+        if alive:
+            with self._frame_lock:
+                cur_seq = self._seq
+            self.wait_latest_rgb(last_seq=cur_seq, timeout_s=min(0.15, max(0.05, float(timeout_s))))
+        return super().capture_jpeg(
+            view=view,
+            max_width=max_width,
+            jpeg_quality=jpeg_quality,
+            timeout_s=timeout_s,
+        )
 
     def wait_latest_rgb(self, *, last_seq: int = -1, timeout_s: float = 0.05) -> RgbFramePacket | None:
         with self._lock:

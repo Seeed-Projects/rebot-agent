@@ -60,7 +60,9 @@ status: active
   - `s4_grasp`: `manipulation.grasp_object(target_query="红色木块", target_pose_base={"$ref": "obj.grasp_pose_base"}, post_action="hold", on_failure="abort")`
   - `s5_place`: `manipulation.place_object(target_query="白色盒子", target_pose_base={"$ref": "box.place_top_pose_base"}, placement_mode="on_top", object_height_m={"$ref": "obj.height_m"}, grasp_offset_from_bottom_m={"$ref": "obj.grasp_offset_from_bottom_m"}, post_action="home", on_failure="abort")`
 - **双 RGB-D（拓扑 5）**：保持 `home` 避让位用 `vision_localize_rgbd(camera_id="global")` 定位，提交 `grasp_object(camera_id="auto")` → `place_object(camera_id="global")`，抓取悬停位会自动重投影至腕部 D405 执行亚毫米精修（`dual_rgbd_refined=true`）。
-- **免冗余复拍**：`grasp_object` 与 `place_object` 均内置独立 `holding_object` / `gripper_empty` 传感器后置核验，且 `place_object` 默认回 `home` 并轻闭空爪；除非用户要求复查画面或步骤失败，否则无需额外回 `look_desk` 拍照（有全局相机时可直接 `camera_capture(camera="global")` 零动臂确认）。
+- **放后复核与零冗余折返**：`grasp_object` 与 `place_object` 均内置独立 `holding_object` / `gripper_empty` 传感器后置核验。
+  - **有全局相机**：传 `place_object(..., post_action="home")` 先把机械臂退回待机位避让视野，再直接 `camera_capture(camera="global")` 零动臂确认结果，确认无误即收尾，**不要再起臂 `look_desk`**。
+  - **仅腕部相机**：若需要视觉确认叠放效果，直接传 `place_object(..., post_action="look_desk")`（或 `"retract"`）停在上方先用腕部拍图确认，确认无误后再一次性 `arm_control(action="home", rest_gripper=true)` 折叠收尾；**严禁先 `post_action="home"` 折叠回去、又弹起 `look_desk` 拍照、再二次回 `home`**。
 
 ### 2. 细长物体横抓 → 垂直插孔 / 竖直立放（如离心管插管架、立放笔/瓶）
 需要把横躺物体竖直插孔或立放时，**严禁**用 `placement_mode="inside"` 平拍到孔口，必须执行高空 90° 翻腕重定向：
