@@ -1,6 +1,26 @@
 """Pluggable voice interaction subsystem (VAD, WakeWord/openWakeWord, ReSpeaker DoA, STT, TTS, streaming & barge-in)."""
 
+from rebot_agent.voice.audio_focus import (
+    AudioFocusBackend,
+    AudioFocusManager,
+    FocusLease,
+    MprisAudioFocusBackend,
+    PipeWireFallbackFocusBackend,
+)
+from rebot_agent.voice.ipdnet2_doa import (
+    BUNDLED_DOA_MODEL_PATH,
+    BUNDLED_VOICE_ASSETS_DIR,
+    DEFAULT_67MM_MIC_POS,
+    IPDnet2DoaStep,
+    IPDnet2ONNXDoaEngine,
+    ReSpeaker6ChProcessor,
+    SpeechGatedLinearAGC,
+    StreamingDelayAndSum,
+    StreamingMVDRBeamformer,
+    resolve_doa_model_path,
+)
 from rebot_agent.voice.livekit_kws import (
+    BUNDLED_LIVEKIT_KWS_ASSETS_DIR,
     LIVEKIT_KWS_FRAME_BYTES,
     LIVEKIT_KWS_FRAME_SAMPLES,
     LiveKitKwsWakeWordProvider,
@@ -15,6 +35,7 @@ from rebot_agent.voice.respeaker_doa import (
     ReSpeakerDevice,
     ReSpeakerDoaReader,
     ReSpeakerDoaReading,
+    configure_respeaker_6ch_mode,
     find_respeaker,
 )
 from rebot_agent.voice.sherpa_kws import (
@@ -46,13 +67,25 @@ from rebot_agent.voice.wakeword import (
 )
 
 __all__ = [
+    "AudioFocusBackend",
+    "AudioFocusManager",
+    "BUNDLED_DOA_MODEL_PATH",
+    "BUNDLED_LIVEKIT_KWS_ASSETS_DIR",
+    "BUNDLED_VOICE_ASSETS_DIR",
+    "DEFAULT_67MM_MIC_POS",
     "DEFAULT_VID",
+    "FocusLease",
+    "IPDnet2DoaStep",
+    "IPDnet2ONNXDoaEngine",
     "LIVEKIT_KWS_FRAME_BYTES",
     "LIVEKIT_KWS_FRAME_SAMPLES",
     "LiveKitKwsWakeWordProvider",
+    "MprisAudioFocusBackend",
     "OWW_BUILTIN_MODELS",
     "OpenWakeWordProvider",
     "PARAMETERS",
+    "PipeWireFallbackFocusBackend",
+    "ReSpeaker6ChProcessor",
     "ReSpeakerDevice",
     "ReSpeakerDoaReader",
     "ReSpeakerDoaReading",
@@ -63,7 +96,11 @@ __all__ = [
     "SILERO_VAD_VERSION",
     "SherpaKwsWakeWordProvider",
     "SileroVadProvider",
+    "SpeechGatedLinearAGC",
+    "StreamingDelayAndSum",
+    "StreamingMVDRBeamformer",
     "compile_sherpa_keywords",
+    "configure_respeaker_6ch_mode",
     "delete_custom_wakeword_model",
     "delete_livekit_kws_model",
     "download_openwakeword_models",
@@ -74,6 +111,7 @@ __all__ = [
     "is_sherpa_onnx_installed",
     "list_livekit_kws_models",
     "list_openwakeword_models",
+    "resolve_doa_model_path",
     "resolve_livekit_models_dir",
     "resolve_sherpa_kws_model_dir",
     "resolve_silero_model_path",

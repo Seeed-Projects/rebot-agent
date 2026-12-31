@@ -33,8 +33,15 @@ _CTRL_RECIPIENT_DEVICE = 0x00
 # name -> (resid, cmdid, length, access, data_type)
 PARAMETERS: dict[str, tuple[int, int, int, str, str]] = {
     "VERSION": (48, 0, 3, "ro", "uint8"),
+    "AEC_ASROUTONOFF": (33, 35, 1, "rw", "int32"),
     "AEC_AZIMUTH_VALUES": (33, 75, 16, "ro", "radians"),
     "DOA_VALUE": (20, 18, 4, "ro", "uint16"),
+    "AUDIO_MGR_OP_L": (35, 15, 2, "rw", "uint8"),
+    "AUDIO_MGR_OP_R": (35, 19, 2, "rw", "uint8"),
+    "AUDIO_MGR_OP_CH3": (35, 28, 2, "rw", "uint8"),
+    "AUDIO_MGR_OP_CH4": (35, 29, 2, "rw", "uint8"),
+    "AUDIO_MGR_OP_CH5": (35, 30, 2, "rw", "uint8"),
+    "AUDIO_MGR_OP_CH6": (35, 31, 2, "rw", "uint8"),
     "REBOOT": (48, 7, 1, "wo", "uint8"),
 }
 
@@ -146,22 +153,62 @@ class ReSpeakerDevice:
             raise KeyError(f"Unknown ReSpeaker parameter: {name}")
         resid, raw_cmdid, data_len, _access, data_type = PARAMETERS[name]
         cmdid = 0x80 | raw_cmdid
-        length = data_len + 1  # 1 byte for status
+        length = (data_len * 4 + 1) if data_type == "int32" else (data_len + 1)  # +1 byte for status
 
-        response = self.dev.ctrl_transfer(
-            _CTRL_IN | _CTRL_TYPE_VENDOR | _CTRL_RECIPIENT_DEVICE,
-            0,
-            cmdid,
-            resid,
-            length,
-            self.timeout_ms,
-        )
+        response = None
+        for _ in range(25):
+            response = self.dev.ctrl_transfer(
+                _CTRL_IN | _CTRL_TYPE_VENDOR | _CTRL_RECIPIENT_DEVICE,
+                0,
+                cmdid,
+                resid,
+                length,
+                self.timeout_ms,
+            )
+            if len(response) > 0 and int(response[0]) == 64:  # SERVICER_COMMAND_RETRY
+                time.sleep(0.005)
+                continue
+            break
 
+        assert response is not None
         if data_type == "radians":
             byte_data = response.tobytes() if hasattr(response, "tobytes") else bytes(response)
             num_values = (length - 1) // 4
             return struct.unpack("<" + "f" * num_values, byte_data[1:length])
+        if data_type == "int32":
+            byte_data = response.tobytes() if hasattr(response, "tobytes") else bytes(response)
+            return struct.unpack("<" + "i" * data_len, byte_data[1:length])
         return response.tolist() if hasattr(response, "tolist") else list(response)
+
+    def configure_6ch_aec_residuals(self) -> dict[str, Any]:
+        """Configure XVF3800 USB routing for 6ch full-duplex IPDnet2 + KWS + STT.
+
+        - AEC_ASROUTONOFF = 0  (category 7 outputs 4-mic linear AEC residuals, not 4 ASR beams)
+        - CH1 (OP_L)   = (8, 0) processed speech beam (NS + AEC + AES + AGC)
+        - CH2 (OP_R)   = (5, 0) aligned far-end speaker reference (MUX_FAR_END_SYSDELAY)
+        - CH3..CH6     = (7, 0..3) 4-mic linear AEC residuals
+        """
+        self.write("AEC_ASROUTONOFF", [0])
+        self.write("AUDIO_MGR_OP_L", [8, 0])
+        self.write("AUDIO_MGR_OP_R", [5, 0])
+        self.write("AUDIO_MGR_OP_CH3", [7, 0])
+        self.write("AUDIO_MGR_OP_CH4", [7, 1])
+        self.write("AUDIO_MGR_OP_CH5", [7, 2])
+        self.write("AUDIO_MGR_OP_CH6", [7, 3])
+        time.sleep(0.05)
+        asrout = int(self.read("AEC_ASROUTONOFF")[0])
+        op_l = tuple(int(v) for v in self.read("AUDIO_MGR_OP_L")[1:3])
+        op_r = tuple(int(v) for v in self.read("AUDIO_MGR_OP_R")[1:3])
+        ch3_6 = [
+            tuple(int(v) for v in self.read(f"AUDIO_MGR_OP_CH{i}")[1:3])
+            for i in (3, 4, 5, 6)
+        ]
+        return {
+            "aec_asroutonoff": asrout,
+            "audio_mgr_op_l": op_l,
+            "audio_mgr_op_r": op_r,
+            "ch3_to_ch6_mux": ch3_6,
+        }
 
     def read_version(self) -> str:
         return _parse_version_response(self.read("VERSION"))
@@ -211,6 +258,25 @@ def find_respeaker(
         return None
     devices.sort(key=lambda device: getattr(device, "idProduct", 0))
     return ReSpeakerDevice(devices[0], timeout_ms=timeout_ms)
+
+
+def configure_respeaker_6ch_mode(
+    *,
+    vid: int = DEFAULT_VID,
+    pid: int | None = None,
+    timeout_ms: int = DEFAULT_TIMEOUT_MS,
+) -> dict[str, Any]:
+    """Find ReSpeaker XVF3800 over USB and configure its 6ch AEC-residual register routing."""
+    dev = find_respeaker(vid=vid, pid=pid, timeout_ms=timeout_ms)
+    if dev is None:
+        return {"ok": False, "error": f"未检测到 ReSpeaker XVF3800 USB 设备 (VID=0x{vid:04x})。"}
+    try:
+        state = dev.configure_6ch_aec_residuals()
+        return {"ok": True, **state}
+    except Exception as exc:
+        return {"ok": False, "error": _format_usb_error(exc, vid=vid, pid=pid)}
+    finally:
+        dev.close()
 
 
 class ReSpeakerDoaReader:

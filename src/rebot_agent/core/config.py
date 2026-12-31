@@ -256,6 +256,18 @@ class VoiceConfig(BaseModel):
     livekit_kws_model_thresholds: dict[str, float] = Field(default_factory=dict)
     livekit_kws_num_threads: int = Field(default=1, ge=1, le=8)
     doa_enabled: bool = True
+    doa_provider: str = "respeaker_usb"  # respeaker_usb | ipdnet2_onnx (auto-enabled in audio_input_channel='6ch')
+    doa_onnx_model_path: str = ""
+    doa_mse_threshold: float | None = Field(default=None, ge=0.02, le=0.95)
+    doa_flip_sign: bool = False
+    doa_onnx_num_threads: int = Field(default=2, ge=1, le=8)
+    doa_barge_in_enabled: bool = True
+    doa_barge_in_frames: int = Field(default=3, ge=1, le=10)
+    doa_barge_in_window_frames: int = Field(default=5, ge=1, le=12)
+    doa_barge_in_mse_threshold: float = Field(default=0.18, ge=0.02, le=0.50)
+    doa_barge_in_max_spread_deg: float = Field(default=35.0, ge=5.0, le=180.0)
+    doa_barge_in_min_kws_rms: float = Field(default=80.0, ge=0.0, le=5000.0)
+    doa_barge_in_grace_sec: float = Field(default=0.40, ge=0.0, le=3.0)
     doa_usb_vid: int = 0x2886
     doa_usb_pid: int | None = None
     doa_poll_interval_sec: float = Field(default=0.25, ge=0.05, le=5.0)
@@ -268,6 +280,7 @@ class VoiceConfig(BaseModel):
     tts_model: str = "tts-1"
     tts_voice: str = "zh-CN-XiaoxiaoNeural"
     barge_in_enabled: bool = True
+    barge_in_mode: str = "speech"  # speech (360-deg DOA/VAD speech barge-in) | wake_word (wake-word-only barge-in during TTS)
     soft_stop_keywords: list[str] = Field(
         default_factory=lambda: ["停", "停止", "别动", "停下", "stop", "cancel"]
     )
@@ -277,12 +290,19 @@ class VoiceConfig(BaseModel):
     stt_api_key_ref: str = "VOICE_STT_API_KEY"
     tts_api_key_ref: str = "VOICE_TTS_API_KEY"
     audio_input_device: str = "auto"
-    audio_input_channel: str = "mono"  # mono | left | right | dual (stereo: left=AGC, right=linear, dual=right->KWS+left->VAD/STT)
+    audio_input_channel: str = "mono"  # mono | left | right | dual | 6ch (6ch: CH3..6->IPDnet2 DOA + D&S->KWS + MVDR+PEM->VAD/STT)
+    audio_6ch_speech_source: str = "mvdr_pem"  # mvdr_pem (S9c: MVDR+PEM+linear AGC+retro 4ch) | mvdr | ds (legacy D&S+tanh) | ch1 (XVF3800 8,0)
+    audio_6ch_speech_gain: float = Field(default=4.5, ge=0.5, le=12.0)
+    audio_6ch_speech_hpf_hz: float = Field(default=90.0, ge=0.0, le=400.0)
+    audio_6ch_pem_floor: float = Field(default=0.28, ge=0.05, le=1.0)
+    audio_6ch_retro_preroll_ms: int = Field(default=450, ge=0, le=1000)
     audio_output_device: str = "auto"
     hardware_playback_enabled: bool = True
     playback_volume_percent: int = Field(default=100, ge=0, le=100)
     task_step_announce_enabled: bool = True
     task_result_announce_enabled: bool = True
+    save_stt_audio_enabled: bool = False
+    save_stt_audio_dir: str = "data/stt_recordings"
 
     @field_validator("vad_silence_sec", mode="before")
     @classmethod

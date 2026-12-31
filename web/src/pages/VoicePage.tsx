@@ -1215,17 +1215,20 @@ export const VoicePage: React.FC<VoicePageProps> = ({ liveHwStatus, onOpenHardwa
                             <button type="button" onClick={() => toggleLiveKitModel(m.id)} title={m.filename}>
                               {m.label}
                               <span className="ml-1 text-[9px] opacity-75">
-                                ({(m.size_bytes / 1024 / 1024).toFixed(1)}M{m.is_int8 ? " INT8" : ""})
+                                ({(m.size_bytes / 1024 / 1024).toFixed(1)}M{m.is_int8 ? " INT8" : ""}
+                                {m.bundled ? " 内置" : ""})
                               </span>
                             </button>
-                            <button
-                              type="button"
-                              title="删除模型"
-                              onClick={() => void handleDeleteLiveKitModel(m.filename)}
-                              className="text-slate-400 hover:text-rose-400"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
+                            {!m.bundled && (
+                              <button
+                                type="button"
+                                title="删除模型"
+                                onClick={() => void handleDeleteLiveKitModel(m.filename)}
+                                className="text-slate-400 hover:text-rose-400"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            )}
                           </div>
                         );
                       })}
