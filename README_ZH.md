@@ -261,6 +261,7 @@ vibe_rebot/
 - [远端技能服务器协议规范 (Skill Hub Protocol)](./docs/skill_registry_protocol.md)
 - [模型 Provider 开发指南](./docs/model_provider_guide.md)
 - [真实机械臂接入与安全验证指南](./docs/real_hardware_integration.md)
+- [摄像头拓扑组合、能力边界与 3D 测高原理指南](./docs/camera_topologies.md)
 - [已知限制与后续演进计划](./docs/limitations_and_roadmap.md)
 
 

@@ -16,6 +16,7 @@
 | [docs/api.md](./docs/api.md) | FastAPI REST API 与 WebSocket (`/ws/events`, `/ws/audio`) 完整接口文档 |
 | [docs/skill_sdk_guide.md](./docs/skill_sdk_guide.md) | 第三方技能插件开发、AST 安全审计、`.zip` 热安装与发布指南 |
 | [docs/real_hardware_integration.md](./docs/real_hardware_integration.md) | Seeed reBot Arm B601-DM/RS 实机接入与 Layer-1 物理安全核验清单 |
+| [docs/camera_topologies.md](./docs/camera_topologies.md) | **摄像头拓扑组合与 3D 测高原理指南**：9 种摄像头组合全景对比表、任务能力矩阵、四大 3D 定位/测高原理与选型建议 |
 
 > 如需开发或修改机械臂 Skill / Tool，请优先阅读项目内置 Agent Skill：[.agents/skills/develop-rebot-skill/SKILL.md](./.agents/skills/develop-rebot-skill/SKILL.md)。
 
