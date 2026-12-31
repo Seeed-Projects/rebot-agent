@@ -301,6 +301,8 @@ class VoiceConfig(BaseModel):
     playback_volume_percent: int = Field(default=100, ge=0, le=100)
     task_step_announce_enabled: bool = True
     task_result_announce_enabled: bool = True
+    save_stt_audio_enabled: bool = False
+    save_stt_audio_dir: str = "data/stt_recordings"
 
     @field_validator("vad_silence_sec", mode="before")
     @classmethod

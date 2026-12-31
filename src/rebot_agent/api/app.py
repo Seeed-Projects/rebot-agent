@@ -182,6 +182,8 @@ class VoiceConfigUpdateBody(BaseModel):
     playback_volume_percent: int | None = Field(default=None, ge=0, le=100)
     task_step_announce_enabled: bool | None = None
     task_result_announce_enabled: bool | None = None
+    save_stt_audio_enabled: bool | None = None
+    save_stt_audio_dir: str | None = None
 
 
 class WakeWordDownloadBody(BaseModel):

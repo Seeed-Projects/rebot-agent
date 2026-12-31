@@ -210,6 +210,8 @@ voice:
   barge_in_mode: "speech" # speech (360° DOA/VAD语音打断) | wake_word (仅唤醒词打断播报)
   task_step_announce_enabled: true
   task_result_announce_enabled: true
+  save_stt_audio_enabled: false
+  save_stt_audio_dir: "data/stt_recordings"
   soft_stop_keywords: ["停", "停止", "别动", "停下", "stop", "cancel"]
   language: "zh-CN"
   remote_stt_base_url: ""

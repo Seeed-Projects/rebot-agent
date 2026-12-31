@@ -816,9 +816,9 @@ async def test_wake_word_only_barge_in_mode_ignores_speech_and_allows_kws_interr
         assert hw._wake_count == 1
 
         # 2. During playback: strong non-wake speech (amp=3000 -> active DOA + VAD, below KWS 4260)
-        #    MUST NOT interrupt playback in `wake_word` mode!
+        #    MUST NOT interrupt playback in `wake_word` mode! (Sleep > cooldown_sec=0.2 before step 3)
         reader.feed_data(_tone6(3000, 1600) * 5)
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.25)
         assert barge_interrupted is False
         assert hw._doa_barge_in_count == 0
         assert hw._wake_count == 1
@@ -901,6 +901,112 @@ def test_6ch_doa_holds_last_speech_angle_in_silence_and_smooths_wraparound() -> 
     assert r4.adjusted_doa_deg == r2.adjusted_doa_deg  # still held, did NOT jump to 45!
 
 
+@pytest.mark.asyncio
+async def test_save_stt_audio_persists_wav_and_manifest_per_session(monkeypatch, tmp_path: Path) -> None:
+    """When `save_stt_audio_enabled=True`, every utterance dispatched to STT (including empty STT)
+    is saved as an exact 16kHz WAV file alongside a `manifest.jsonl` metadata log under a session dir.
+    """
+    import json
+    import wave
+
+    reader = asyncio.StreamReader()
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdout = reader
+            self.stderr = asyncio.StreamReader()
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def fake_exec(*_cmd, **_kwargs):
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    transcripts = iter(["你好测试", ""])
+    done_second = asyncio.Event()
+    received_wavs: list[bytes] = []
+
+    async def fake_transcribe(wav_bytes: bytes):
+        received_wavs.append(wav_bytes)
+        txt = next(transcripts)
+        if len(received_wavs) == 2:
+            done_second.set()
+        return SimpleNamespace(text=txt)
+
+    async def fake_turn(_runtime, *, stt_result, **kwargs):
+        kwargs["on_reply"](stt_result.text, "收到")
+        return {"woken": True, "transcript": stt_result.text, "reply": "收到", "tts_chunks": []}
+
+    out_root = tmp_path / "stt_recs"
+    cfg = VoiceConfig(
+        vad_provider="energy_vad",
+        vad_rms_threshold=450.0,
+        vad_silence_sec=0.3,
+        wake_word_enabled=False,
+        audio_input_channel="mono",
+        doa_enabled=False,
+        hardware_playback_enabled=False,
+        save_stt_audio_enabled=True,
+        save_stt_audio_dir=str(out_root),
+    )
+    pipeline = SimpleNamespace(
+        config=cfg,
+        transcribe=fake_transcribe,
+        process_voice_turn=fake_turn,
+    )
+
+    hw = HardwareAudioController(Mock())
+    hw._listening = True
+    loop_task = asyncio.create_task(
+        hw._listen_loop(Mock(), pipeline, "", "", "demo_sess", input_channel="mono")
+    )
+
+    def _mono(amp: int, n_frames: int) -> bytes:
+        return np.full((FRAME_BYTES // 2) * n_frames, amp, dtype=np.int16).tobytes()
+
+    try:
+        reader.feed_data(_mono(2200, 12) + _mono(0, 14) + _mono(1800, 10) + _mono(0, 14))
+        await asyncio.wait_for(done_second.wait(), timeout=3.0)
+        await asyncio.sleep(0.1)
+
+        assert hw._stt_saved_count == 2
+        session_dir = Path(hw._stt_recording_dir)
+        assert session_dir.is_dir()
+        assert session_dir.parent == out_root
+        assert session_dir.name.endswith("_demo_sess")
+
+        wav_files = sorted(session_dir.glob("*.wav"))
+        assert len(wav_files) == 2
+        assert wav_files[0].read_bytes() == received_wavs[0]
+        assert wav_files[1].read_bytes() == received_wavs[1]
+        with wave.open(str(wav_files[0]), "rb") as wf:
+            assert wf.getframerate() == SAMPLE_RATE
+            assert wf.getnchannels() == 1
+            assert wf.getsampwidth() == 2
+
+        manifest_lines = [
+            json.loads(line)
+            for line in (session_dir / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(manifest_lines) == 2
+        assert manifest_lines[0]["file"] == wav_files[0].name
+        assert manifest_lines[0]["transcript"] == "你好测试"
+        assert manifest_lines[1]["file"] == wav_files[1].name
+        assert manifest_lines[1]["transcript"] == ""
+    finally:
+        loop_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop_task
+
+
 def test_mvdr_pem_beamformer_preserves_target_and_nulls_directional_interferer() -> None:
     """Verify StreamingMVDRBeamformer (S9c core) keeps ~0dB unity gain on target direction,
     deeply suppresses directional interference after R_nn warmup, and supports stateless rebeamform_block.
@@ -932,9 +1038,11 @@ def test_mvdr_pem_beamformer_preserves_target_and_nulls_directional_interferer()
     n4 = _plane_wave(noise_src, 135.0)
     t4 = _plane_wave(target_src, 0.0)
 
+    # Warm up R_nn on pure 135-deg directional interferer
     for off in range(0, 16000, 480):
         bf.process(n4[off : off + 480], steer_deg=0.0, update_noise=True)
 
+    # Evaluate target unity pass-through and interferer attenuation
     y_t = np.concatenate([bf.process(t4[off : off + 480], steer_deg=0.0, update_noise=False) for off in range(0, 14400, 480)])
     y_n = np.concatenate([bf.process(n4[16000 + off : 16000 + off + 480], steer_deg=0.0, update_noise=False) for off in range(0, 14400, 480)])
 
@@ -943,12 +1051,15 @@ def test_mvdr_pem_beamformer_preserves_target_and_nulls_directional_interferer()
     assert abs(t_gain_db) < 1.0
     assert n_atten_db < -12.0
 
+    # Stateless rebeamform_block must match target length and suppress the interferer too
     y_re = bf.rebeamform_block(t4[:7200] + n4[16000:23200], steer_deg=0.0)
     assert y_re.shape == (7200,)
+    # Compare SNR of rebeamformed signal vs raw CH3 (mic 0)
     in_corr = float(np.corrcoef(target_src[1000:6500], (t4 + n4[16000:32000])[1000:6500, 0])[0, 1])
     out_corr = float(np.corrcoef(target_src[1000:6500], y_re[1000:6500])[0, 1])
     assert out_corr > in_corr + 0.15
 
+    # SpeechGatedLinearAGC freezes gain during silence and stays strictly linear below knee
     agc = SpeechGatedLinearAGC(target_rms=0.13, init_gain=4.5, max_gain=9.0, knee=0.72)
     quiet_motor = rng.normal(0.0, 0.008, 480).astype(np.float32)
     for _ in range(20):
@@ -956,7 +1067,7 @@ def test_mvdr_pem_beamformer_preserves_target_and_nulls_directional_interferer()
     assert agc.gain == pytest.approx(4.5)
     small_sig = np.full(480, 0.05, dtype=np.float32)
     out_lin = agc.apply_fixed(small_sig, gain=4.0)
-    assert np.allclose(out_lin, 0.20, atol=1e-5)
+    assert np.allclose(out_lin, 0.20, atol=1e-5)  # strictly linear below knee=0.72
 
 
 def test_6ch_processor_default_mvdr_pem_and_rebeamform_preroll() -> None:
@@ -987,5 +1098,115 @@ def test_6ch_processor_default_mvdr_pem_and_rebeamform_preroll() -> None:
     re_rms = float(np.sqrt(np.mean(np.frombuffer(re, dtype=np.int16).astype(np.float32) ** 2)))
     assert re_rms > kws_rms * 2.5
 
+    # `ch1` mode returns empty bytes for rebeamform_preroll
     proc_ch1 = ReSpeaker6ChProcessor(_FakeDoaEngine(active_rms_thresh=0.05), speech_source="ch1")
     assert proc_ch1.rebeamform_preroll(raw, steer_deg=0.0) == b""
+
+
+@pytest.mark.asyncio
+async def test_6ch_retro_preroll_and_companion_6ch_wav_persistence(monkeypatch, tmp_path: Path) -> None:
+    """In 6ch mode, verify retroactive pre-roll re-beamforming is invoked once DOA locks and that
+    `save_stt_audio_enabled=True` persists both the mono STT WAV and companion raw `*_6ch.wav`.
+    """
+    import json
+    import wave
+
+    reader = asyncio.StreamReader()
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdout = reader
+            self.stderr = asyncio.StreamReader()
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def fake_exec(*_cmd, **_kwargs):
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    eng = _FakeDoaEngine(active_rms_thresh=0.04, raw_azi_deg=90.0)
+    proc = ReSpeaker6ChProcessor(eng, speech_source="mvdr_pem", speech_gain=4.5, speech_hpf_hz=90.0)
+    rebeam_calls: list[tuple[int, float | None]] = []
+    orig_rebeam = proc.rebeamform_preroll
+
+    def spy_rebeam(raw_6ch: bytes, steer_deg: float | None = None) -> bytes:
+        rebeam_calls.append((len(raw_6ch), steer_deg))
+        return orig_rebeam(raw_6ch, steer_deg)
+
+    proc.rebeamform_preroll = spy_rebeam  # type: ignore[method-assign]
+
+    done = asyncio.Event()
+
+    async def fake_transcribe(_wav_bytes: bytes):
+        done.set()
+        return SimpleNamespace(text="把方块放到笔筒里")
+
+    async def fake_turn(_runtime, *, stt_result, **kwargs):
+        kwargs["on_reply"](stt_result.text, "好的")
+        return {"woken": True, "transcript": stt_result.text, "reply": "好的", "tts_chunks": []}
+
+    out_root = tmp_path / "stt_6ch_recs"
+    cfg = VoiceConfig(
+        vad_provider="energy_vad",
+        vad_rms_threshold=450.0,
+        vad_silence_sec=0.3,
+        wake_word_enabled=False,
+        audio_input_channel="6ch",
+        audio_6ch_speech_source="mvdr_pem",
+        audio_6ch_retro_preroll_ms=450,
+        doa_enabled=True,
+        hardware_playback_enabled=False,
+        save_stt_audio_enabled=True,
+        save_stt_audio_dir=str(out_root),
+    )
+    pipeline = SimpleNamespace(config=cfg, transcribe=fake_transcribe, process_voice_turn=fake_turn)
+    hw = HardwareAudioController(Mock(), processor_6ch_factory=lambda _c: proc)
+    hw._listening = True
+    loop_task = asyncio.create_task(
+        hw._listen_loop(Mock(), pipeline, "", "", "sess_6ch_s9c", input_channel="6ch")
+    )
+
+    def _chunk_6ch(amp: int, n_frames: int) -> bytes:
+        n_samp = (FRAME_BYTES // 2) * n_frames
+        arr = np.zeros((n_samp, 6), dtype=np.int16)
+        if amp > 0:
+            t = np.arange(n_samp, dtype=np.float32) / SAMPLE_RATE
+            sig = (np.sin(2.0 * np.pi * 650.0 * t) * amp).astype(np.int16)
+            arr[:, 2:6] = sig[:, None]
+        return arr.tobytes()
+
+    try:
+        # 10 frames silence warmup + 16 frames speech (~480ms, triggers DOA + VAD) + 14 frames silence
+        reader.feed_data(_chunk_6ch(0, 10) + _chunk_6ch(2500, 16) + _chunk_6ch(0, 14))
+        await asyncio.wait_for(done.wait(), timeout=3.0)
+        await asyncio.sleep(0.15)
+
+        assert len(rebeam_calls) >= 1
+        assert rebeam_calls[0][1] == pytest.approx(90.0)
+
+        session_dir = Path(hw._stt_recording_dir)
+        manifest = [
+            json.loads(line)
+            for line in (session_dir / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(manifest) == 1
+        assert manifest[0]["speech_source"] == "mvdr_pem"
+        assert "file_6ch" in manifest[0]
+        raw6_wav = session_dir / manifest[0]["file_6ch"]
+        assert raw6_wav.is_file()
+        with wave.open(str(raw6_wav), "rb") as wf:
+            assert wf.getnchannels() == 6
+            assert wf.getframerate() == SAMPLE_RATE
+            assert wf.getsampwidth() == 2
+    finally:
+        loop_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop_task

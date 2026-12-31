@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import io
+import json
 import logging
 import math
 import os
@@ -17,6 +18,8 @@ import time
 import wave
 from collections import deque
 from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rebot_agent.core.stop_keywords import classify_stop_intent
@@ -622,6 +625,8 @@ class HardwareAudioController:
         self._last_wake_at: float | None = None
         self._last_wake_doa_deg: int | None = None
         self._last_wake_reply: str = ""
+        self._stt_recording_dir: str = ""
+        self._stt_saved_count: int = 0
         self._keep_awake_for_teaching: bool = False
         self._wake_reply_cache: dict[tuple[str, str, str, str, str], tuple[bytes, str]] = {}
         self._wake_reply_lock: asyncio.Lock | None = None
@@ -806,6 +811,8 @@ class HardwareAudioController:
                 "last_wake_reply": self._last_wake_reply,
             },
             "audio_focus": self._audio_focus.status_snapshot(),
+            "stt_recording_dir": self._stt_recording_dir,
+            "stt_saved_count": self._stt_saved_count,
             "updated_at": self._updated_at,
         }
 
@@ -1151,10 +1158,34 @@ class HardwareAudioController:
         announce_queue: asyncio.Queue[tuple[str, str, str | None, str]] = asyncio.Queue(maxsize=32)
         playback_lock = asyncio.Lock()
         fg_turn_lock = asyncio.Lock()
+        stt_save_lock = asyncio.Lock()
         latest_step_by_task: dict[str, str] = {}
         finished_tasks: set[str] = set()
         suppressed_cancel_tasks: set[str] = set()
         reported_in_turn_tasks: set[str] = set()
+        safe_sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(session_id or "session")).strip("_") or "session"
+        session_started_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stt_save_seq = 0
+        self._stt_recording_dir = ""
+        self._stt_saved_count = 0
+
+        def _resolve_stt_session_dir(cfg_obj: Any) -> Path | None:
+            if not bool(getattr(cfg_obj, "save_stt_audio_enabled", False)):
+                return None
+            raw_dir = str(getattr(cfg_obj, "save_stt_audio_dir", "data/stt_recordings") or "data/stt_recordings").strip()
+            base_dir = Path(raw_dir)
+            if not base_dir.is_absolute():
+                base_dir = Path.cwd() / base_dir
+            return base_dir / f"{session_started_stamp}_{safe_sid}"
+
+        def _write_stt_wav_sync(path: Path, data: bytes) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+        def _append_stt_manifest_sync(manifest_path: Path, record: dict[str, Any]) -> None:
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            with manifest_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
         voice_initiated_tasks: set[str] = set()
         voice_initiated_jobs: set[str] = set()
         stt_tasks: set[asyncio.Task[None]] = set()
@@ -1664,9 +1695,11 @@ class HardwareAudioController:
             wake_word: str | None,
             doa_read_task: asyncio.Task[ReSpeakerDoaReading] | None,
             active_live_stt: LiveSttSession | None,
+            raw_6ch_pcm: bytes = b"",
+            save_index: int = 0,
         ) -> None:
             """Layer-0 concurrent STT + post-listening DoA update + zero-LLM stop bypass + Layer-1 dispatch."""
-            nonlocal active_fg_task, active_stop_task
+            nonlocal active_fg_task, active_stop_task, stt_save_seq
 
             def _extract_doa(reading: ReSpeakerDoaReading | None) -> int | None:
                 if reading is not None and reading.available and reading.adjusted_doa_deg is not None:
@@ -1674,7 +1707,52 @@ class HardwareAudioController:
                 return None
 
             wav_bytes = pcm_to_wav_bytes(pcm)
+            pcm_rms_val = pcm16_rms(pcm)
+            duration_ms = int(round(len(pcm) / float(SAMPLE_RATE * SAMPLE_WIDTH) * 1000.0))
+            used_live_stt = active_live_stt is not None
+            saved_wav_path: Path | None = None
+            saved_6ch_path: Path | None = None
+            saved_index = save_index
+            saved_wake_count = self._wake_count
+            saved_ts_iso = datetime.now().isoformat(timespec="milliseconds")
+            cfg_now = voice_pipeline.config
+            rec_dir = _resolve_stt_session_dir(cfg_now)
+            if rec_dir is not None:
+                if saved_index <= 0:
+                    stt_save_seq += 1
+                    saved_index = stt_save_seq
+                hms = datetime.now().strftime("%H%M%S")
+                fname = f"{saved_index:04d}_w{saved_wake_count:02d}_{hms}_{duration_ms}ms.wav"
+                saved_wav_path = rec_dir / fname
+                try:
+                    async with stt_save_lock:
+                        await asyncio.to_thread(_write_stt_wav_sync, saved_wav_path, wav_bytes)
+                        if ch_mode == "6ch" and raw_6ch_pcm:
+                            fname_6ch = fname.replace(".wav", "_6ch.wav")
+                            saved_6ch_path = rec_dir / fname_6ch
+                            wav_6ch_bytes = pcm_to_wav_bytes(
+                                raw_6ch_pcm, rate=SAMPLE_RATE, channels=USB_6CH_CHANNELS
+                            )
+                            await asyncio.to_thread(_write_stt_wav_sync, saved_6ch_path, wav_6ch_bytes)
+                    self._stt_recording_dir = str(rec_dir)
+                    self._stt_saved_count += 1
+                    logger.info(
+                        "Saved STT audio #%d: %s (%dms, rms=%.1f%s)",
+                        saved_index,
+                        saved_wav_path,
+                        duration_ms,
+                        pcm_rms_val,
+                        f", raw6ch={saved_6ch_path.name}" if saved_6ch_path is not None else "",
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to save STT audio to %s: %s", saved_wav_path, exc)
+                    saved_wav_path = None
+                    saved_6ch_path = None
+
             stt_res = None
+            stt_text_for_manifest = ""
+            stt_err_for_manifest = ""
+            manifest_doa: int | None = None
             try:
                 if active_live_stt is not None:
                     try:
@@ -1696,20 +1774,27 @@ class HardwareAudioController:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        self._set_state(idle_listen_state(), error=str(exc) or type(exc).__name__)
+                        stt_err_for_manifest = str(exc) or type(exc).__name__
+                        self._set_state(idle_listen_state(), error=stt_err_for_manifest)
                         return
 
                 text = (stt_res.text or "").strip() if stt_res is not None else ""
+                stt_text_for_manifest = text
                 if stt_res is not None and not text:
                     logger.info(
                         "STT returned empty transcript (pcm_bytes=%d, rms=%.1f); returning silently to %s.",
                         len(pcm),
-                        pcm16_rms(pcm),
+                        pcm_rms_val,
                         idle_listen_state(),
                     )
                     if doa_read_task is not None and not doa_read_task.done():
                         with contextlib.suppress(TimeoutError, Exception):
-                            await asyncio.wait_for(asyncio.shield(doa_read_task), timeout=0.5)
+                            manifest_doa = _extract_doa(
+                                await asyncio.wait_for(asyncio.shield(doa_read_task), timeout=0.5)
+                            )
+                    elif doa_read_task is not None and doa_read_task.done() and not doa_read_task.cancelled():
+                        with contextlib.suppress(Exception):
+                            manifest_doa = _extract_doa(doa_read_task.result())
                     if not has_active_turn() or len(stt_tasks) <= 1:
                         self._set_state(idle_listen_state())
                     return
@@ -1739,6 +1824,7 @@ class HardwareAudioController:
                     if doa_read_task is not None and doa_read_task.done() and not doa_read_task.cancelled():
                         with contextlib.suppress(Exception):
                             stop_doa = _extract_doa(doa_read_task.result())
+                    manifest_doa = stop_doa
                     active_stop_task = asyncio.create_task(
                         _execute_voice_turn(
                             wav_bytes=wav_bytes,
@@ -1759,6 +1845,7 @@ class HardwareAudioController:
                         raise
                     except Exception as exc:
                         logger.debug("Post-listening DoA read failed or timed out: %s", exc)
+                manifest_doa = turn_doa
 
                 # Normal utterance -> serialize fast Layer-1 foreground turns without dropping back-to-back speech,
                 # while Layer-0 stop commands always cancel & bypass fg_turn_lock immediately.
@@ -1778,6 +1865,34 @@ class HardwareAudioController:
                     stt_tasks.add(prev_fg)
                     prev_fg.add_done_callback(stt_tasks.discard)
             finally:
+                if saved_wav_path is not None:
+                    rec_meta = {
+                        "index": saved_index,
+                        "wake_count": saved_wake_count,
+                        "timestamp": saved_ts_iso,
+                        "file": saved_wav_path.name,
+                        **({"file_6ch": saved_6ch_path.name} if saved_6ch_path is not None else {}),
+                        "duration_ms": duration_ms,
+                        "pcm_bytes": len(pcm),
+                        "rms": round(pcm_rms_val, 1),
+                        "channel_mode": ch_mode,
+                        "speech_source": (
+                            str(getattr(voice_pipeline.config, "audio_6ch_speech_source", "mvdr_pem") or "mvdr_pem")
+                            if ch_mode == "6ch"
+                            else ch_mode
+                        ),
+                        "doa_deg": manifest_doa,
+                        "wake_word": wake_word or "",
+                        "used_live_stt": used_live_stt,
+                        "transcript": stt_text_for_manifest,
+                        "error": stt_err_for_manifest,
+                    }
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(
+                            _append_stt_manifest_sync,
+                            saved_wav_path.parent / "manifest.jsonl",
+                            rec_meta,
+                        )
                 if doa_read_task is not None and not doa_read_task.done():
                     doa_read_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -2573,6 +2688,8 @@ class HardwareAudioController:
                             item_wake_word = self._last_wake_word if use_oww else None
                             turn_live_stt = live_stt
                             live_stt = None
+                            stt_save_seq += 1
+                            utt_save_idx = stt_save_seq
                             stt_t = asyncio.create_task(
                                 _handle_captured_utterance(
                                     utterance_pcm,
@@ -2580,6 +2697,8 @@ class HardwareAudioController:
                                     item_wake_word,
                                     doa_read_task,
                                     turn_live_stt,
+                                    utterance_6ch_pcm,
+                                    utt_save_idx,
                                 ),
                                 name="respeaker-utterance-stt",
                             )
