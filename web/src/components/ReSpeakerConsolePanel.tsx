@@ -46,6 +46,7 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
   const [doaReading, setDoaReading] = useState<ReSpeakerDoaReading | null>(null);
   const [readingDoa, setReadingDoa] = useState(false);
   const [savingDevices, setSavingDevices] = useState(false);
+  const [togglingSaveAudio, setTogglingSaveAudio] = useState(false);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   const historyPane = useRef<HTMLOListElement>(null);
@@ -100,7 +101,11 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
         // ignore transient poll error
       }
     }, intervalMs);
-    return () => clearInterval(timer);
+    const saveSttAudioEnabled = Boolean(cfg.save_stt_audio_enabled ?? false);
+  const sttSavedCount = Number(hwStatus?.stt_saved_count ?? 0);
+  const sttRecordingDir = hwStatus?.stt_recording_dir || String(cfg.save_stt_audio_dir || "data/stt_recordings");
+
+  return () => clearInterval(timer);
   }, [hwStatus?.listening, updateHardwareStatus]);
 
   useEffect(() => {
@@ -116,6 +121,7 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
         audio_input_device: String(cfg.audio_input_device || "auto"),
         audio_input_channel: String(cfg.audio_input_channel || "mono"),
         audio_output_device: String(cfg.audio_output_device || "auto"),
+        save_stt_audio_enabled: Boolean(cfg.save_stt_audio_enabled ?? false),
       });
       setCfg(res.config);
       setNotice({ kind: "ok", text: "麦克风与扬声器设备选择已保存并持久化。" });
@@ -124,6 +130,28 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
       setNotice({ kind: "err", text: `保存音频设备失败：${String(err)}` });
     } finally {
       setSavingDevices(false);
+    }
+  };
+
+  const toggleSaveSttAudio = async () => {
+    const next = !Boolean(cfg.save_stt_audio_enabled ?? false);
+    setTogglingSaveAudio(true);
+    setNotice(null);
+    try {
+      const res = await api.updateVoiceConfig({ save_stt_audio_enabled: next });
+      setCfg(res.config);
+      const dirHint = String(res.config.save_stt_audio_dir || "data/stt_recordings");
+      setNotice({
+        kind: "ok",
+        text: next
+          ? `已开启 STT 录音保存（6ch 模式下同时保存原始 6ch WAV 到 ${dirHint}，实时生效）。`
+          : "已关闭 STT 录音保存（不再落盘音频文件，实时生效）。",
+      });
+      onRefreshGlobal?.();
+    } catch (err) {
+      setNotice({ kind: "err", text: `切换录音保存开关失败：${String(err)}` });
+    } finally {
+      setTogglingSaveAudio(false);
     }
   };
 
@@ -139,10 +167,14 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
           audio_input_device: String(cfg.audio_input_device || "auto"),
           audio_input_channel: String(cfg.audio_input_channel || "mono"),
           audio_output_device: String(cfg.audio_output_device || "auto"),
+          save_stt_audio_enabled: Boolean(cfg.save_stt_audio_enabled ?? false),
         });
         const r = await api.startVoiceHardware("respeaker_live");
         updateHardwareStatus(r.hardware);
-        setNotice({ kind: "ok", text: "ReSpeaker 实时语音监听已开启！现在可以直接对着麦克风说话。" });
+        const recHint = Boolean(cfg.save_stt_audio_enabled ?? false)
+          ? "（已开启录音保存）"
+          : "（未开启录音保存）";
+        setNotice({ kind: "ok", text: `ReSpeaker 实时语音监听已开启${recHint}！现在可以直接对着麦克风说话。` });
       }
       onRefreshGlobal?.();
     } catch (err) {
@@ -209,6 +241,10 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
           ? cfg.wake_word_models.map(String)
           : ["hey_jarvis"];
 
+  const saveSttAudioEnabled = Boolean(cfg.save_stt_audio_enabled ?? false);
+  const sttSavedCount = Number(hwStatus?.stt_saved_count ?? 0);
+  const sttRecordingDir = hwStatus?.stt_recording_dir || String(cfg.save_stt_audio_dir || "data/stt_recordings");
+
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 text-xs space-y-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -245,6 +281,32 @@ export const ReSpeakerConsolePanel: React.FC<Props> = ({
             className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-slate-200 hover:bg-slate-700"
           >
             <RefreshCw className="h-3.5 w-3.5" /> 刷新设备
+          </button>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={saveSttAudioEnabled}
+            disabled={togglingSaveAudio}
+            onClick={() => void toggleSaveSttAudio()}
+            title={
+              saveSttAudioEnabled
+                ? `点击关闭 STT 录音保存（当前目录：${sttRecordingDir}）`
+                : `点击开启 STT 录音保存（保存目录：${sttRecordingDir}，6ch 模式下含原始 6ch WAV）`
+            }
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+              saveSttAudioEnabled
+                ? "border-rose-500/50 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                : "border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700"
+            }`}
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                saveSttAudioEnabled ? "bg-rose-400 animate-pulse" : "bg-slate-500"
+              }`}
+            />
+            {saveSttAudioEnabled
+              ? `保存录音: 开${sttSavedCount > 0 ? ` (${sttSavedCount}条)` : ""}`
+              : "保存录音: 关"}
           </button>
           <button
             type="button"
