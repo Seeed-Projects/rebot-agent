@@ -1080,7 +1080,10 @@ export const api = {
       { method: "POST" }
     ),
   updateRouting: (routing: Record<string, string[]>) =>
-    request("/api/v1/models/routing", { method: "PUT", body: JSON.stringify({ routing }) }),
+    request<{ ok: boolean; routing: Record<string, string[]> }>("/api/v1/models/routing", {
+      method: "PUT",
+      body: JSON.stringify({ routing }),
+    }),
   setNetworkMode: (online: boolean) =>
     request("/api/v1/models/network-mode", { method: "POST", body: JSON.stringify({ online }) }),
 

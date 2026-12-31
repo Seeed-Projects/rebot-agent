@@ -29,7 +29,11 @@ from rebot_agent.skills.sdk import HardwareResource, SafetyLevel, SideEffectLeve
 if TYPE_CHECKING:
     from rebot_agent.robot_runtime.runtime import RobotRuntime
 
-from rebot_agent.robot_runtime.services.captures import _save_snapshot_jpeg, resolve_captures_dir
+from rebot_agent.robot_runtime.services.captures import (
+    _save_snapshot_jpeg,
+    record_capture_metadata,
+    resolve_captures_dir,
+)
 
 
 class CameraCaptureInput(BaseModel):
@@ -167,14 +171,22 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
             )
 
         b64_data = base64.b64encode(jpeg_bytes).decode("ascii")
-        saved_path: str | None = None
-        filename: str | None = None
-        preview_url: str | None = None
-        if params.save_snapshot:
-            captures_dir = resolve_captures_dir(rt)
-            path_obj, filename = await asyncio.to_thread(_save_snapshot_jpeg, captures_dir, jpeg_bytes)
-            saved_path = str(path_obj)
-            preview_url = f"/api/v1/hardware/camera/captures/{filename}"
+        arm_ee_pose_dict: dict[str, Any] | None = None
+        if rt.robot.is_online():
+            try:
+                arm_st = await asyncio.to_thread(rt.robot.read_arm_state)
+                arm_ee_pose_dict = {
+                    "x": round(float(arm_st.ee_pose.x), 5),
+                    "y": round(float(arm_st.ee_pose.y), 5),
+                    "z": round(float(arm_st.ee_pose.z), 5),
+                    "roll": round(float(arm_st.ee_pose.roll), 5),
+                    "pitch": round(float(arm_st.ee_pose.pitch), 5),
+                    "yaw": round(float(arm_st.ee_pose.yaw), 5),
+                    "frame_id": str(arm_st.ee_pose.frame_id or "base_link"),
+                    "unit": str(arm_st.ee_pose.unit or "m"),
+                }
+            except Exception:
+                arm_ee_pose_dict = None
 
         used_device = meta.get("device")
         if used_device is None and cam_cfg.source_type.value.startswith("usb"):
@@ -189,6 +201,28 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
         modality_used = str(
             meta.get("modality") or (selected_src.modality if selected_src else "rgb")
         )
+
+        saved_path: str | None = None
+        filename: str | None = None
+        preview_url: str | None = None
+        captured_wall = round(time.time(), 3)
+        if params.save_snapshot:
+            captures_dir = resolve_captures_dir(rt)
+            path_obj, filename = await asyncio.to_thread(_save_snapshot_jpeg, captures_dir, jpeg_bytes)
+            saved_path = str(path_obj)
+            preview_url = f"/api/v1/hardware/camera/captures/{filename}"
+            record_capture_metadata(
+                path_obj,
+                {
+                    "camera_id": cam_id_used,
+                    "mount_mode": mount_used,
+                    "modality": modality_used,
+                    "width": int(width),
+                    "height": int(height),
+                    "captured_at": captured_wall,
+                    "arm_ee_pose": arm_ee_pose_dict,
+                },
+            )
         media_list = [
             ToolMediaAttachment(
                 mime_type="image/jpeg",
@@ -237,11 +271,12 @@ def register(rt: RobotRuntime, registry: ToolRegistry) -> None:
             "mime_type": "image/jpeg",
             "bytes_size": len(jpeg_bytes),
             "live": bool(meta.get("live", True)),
-            "captured_at": round(time.time(), 3),
+            "captured_at": captured_wall,
             "saved_path": saved_path,
             "filename": filename,
             "preview_url": preview_url,
             "depth_preview_url": depth_preview_url,
+            "arm_ee_pose": arm_ee_pose_dict,
             "has_mcp_image": True,
         }
         if "charuco_valid" in meta:

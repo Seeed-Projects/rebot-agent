@@ -121,18 +121,18 @@ async def check(mock):
                 for skill in rt.skill_manager.get_catalog():
                     if set(skill.required_tools) & {removed, canonical}:
                         assert not skill.available and skill.unavailable_reason, skill
-                if canonical == "manipulation.grasp_wrist_rgb":
-                    assert "grasp_wrist_rgb(target_query=物体描述" not in build_tool_usage_guide(rows)
-                    assert canonical in rt.skill_manager.load_skill("grasp-wrist-rgb").unavailable_reason
-                if canonical == "manipulation.grasp_rgbd":
-                    assert "grasp_rgbd(target_query=物体描述" not in build_tool_usage_guide(rows)
-                    assert canonical in rt.skill_manager.load_skill("grasp-rgbd").unavailable_reason
+                if canonical == "manipulation.grasp_object":
+                    assert "grasp_object(target_query=物体描述" not in build_tool_usage_guide(rows)
+                    assert canonical in rt.skill_manager.load_skill("pick-and-place").unavailable_reason
+                if canonical == "manipulation.place_object":
+                    assert "place_object(" not in build_tool_usage_guide(rows)
+                    assert canonical in rt.skill_manager.load_skill("pick-and-place").unavailable_reason
             assert names == expected, (args, names, expected)
     finally:
         await rt.stop()
 
-if not removed or args[0] == "simulation" or removed not in ("grasp_wrist_rgb", "grasp_rgbd", "place_rgbd"):
+if not removed or args[0] == "simulation" or removed != "grasp_object":
     asyncio.run(check(True))
-if not removed or args in (["builtin", "grasp_wrist_rgb"], ["builtin", "grasp_rgbd"], ["builtin", "place_rgbd"]):
+if not removed or args in (["builtin", "grasp_object"], ["builtin", "place_object"]):
     asyncio.run(check(False))
 """

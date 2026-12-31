@@ -336,7 +336,8 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
     assert hw_tools >= {
         "wait_for",
         "landmark_manage",
-        "grasp_wrist_rgb",
+        "grasp_object",
+        "place_object",
         "arm_control",
         "gripper_control",
         "play_emotion",
@@ -356,15 +357,16 @@ def test_agent_runtime_init_with_hardware_b601_dm_config(tmp_path: Path) -> None
         "skill_manage",
         "memory_manage",
     }
-    assert rt.tool_registry.get("grasp_wrist_rgb").spec.canonical_id == "manipulation.grasp_wrist_rgb"
-    assert {"locate_object", "pick_object", "place_object", "desk_greeting", "track_target"}.isdisjoint(hw_tools)
-    # All builtin skills are hardware-unified (no simulation-only pick-and-place / tidy-desk skills)
+    assert rt.tool_registry.get("grasp_object").spec.canonical_id == "manipulation.grasp_object"
+    assert rt.tool_registry.get("place_object").spec.canonical_id == "manipulation.place_object"
+    assert {"locate_object", "pick_object", "desk_greeting", "track_target"}.isdisjoint(hw_tools)
+    # All builtin skills are hardware-unified (no simulation-only tidy-desk skill)
     hw_catalog = {s.name: s for s in rt.skill_manager.get_catalog()}
     assert "未注册所需工具" not in hw_catalog["b601-emotion"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["voice-control-demo"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["desk-inspection"].unavailable_reason
     assert "未注册所需工具" not in hw_catalog["visual-tracking"].unavailable_reason
-    assert "pick-and-place" not in hw_catalog
+    assert "未注册所需工具" not in hw_catalog["pick-and-place"].unavailable_reason
     assert "tidy-desk" not in hw_catalog
 
     # Hot-toggling a peripheral via HardwareProfileManager syncs cleanly to ReBotB601Adapter

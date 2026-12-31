@@ -43,6 +43,8 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ embedded = false, active
   const [providers, setProviders] = useState<ModelProviderItem[]>([]);
   const [presets, setPresets] = useState<LlmVendorPreset[]>(FALLBACK_PRESETS);
   const [routing, setRouting] = useState<Record<string, string[]>>({});
+  const [routingDraft, setRoutingDraft] = useState<Record<string, string>>({});
+  const [savingRouting, setSavingRouting] = useState(false);
   const [online, setOnline] = useState(true);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -68,11 +70,20 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ embedded = false, active
   const activePreset =
     presets.find((p) => p.vendor_id === vendorId) || presets[0] || FALLBACK_PRESETS[0];
 
+  const syncRoutingState = (next: Record<string, string[]>) => {
+    setRouting(next);
+    const draft: Record<string, string> = {};
+    for (const [k, list] of Object.entries(next)) {
+      draft[k] = (list || []).join(", ");
+    }
+    setRoutingDraft(draft);
+  };
+
   const load = async () => {
     try {
       const data = await api.getModels();
       setProviders(data.providers);
-      setRouting(data.routing);
+      syncRoutingState(data.routing);
       setOnline(data.network_online);
       if (data.presets && data.presets.length > 0) {
         setPresets(data.presets);
@@ -240,7 +251,31 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ embedded = false, active
   const promotePrimaryForCap = (cap: string, pid: string) => {
     if (!pid) return;
     const rest = (routing[cap] || []).filter((x) => x !== pid);
-    setRouting({ ...routing, [cap]: [pid, ...rest] });
+    const nextChain = [pid, ...rest];
+    setRouting((prev) => ({ ...prev, [cap]: nextChain }));
+    setRoutingDraft((prev) => ({ ...prev, [cap]: nextChain.join(", ") }));
+  };
+
+  const saveRouting = async () => {
+    setSavingRouting(true);
+    setNotice(null);
+    try {
+      const payload: Record<string, string[]> = { ...routing };
+      for (const [capId, raw] of Object.entries(routingDraft)) {
+        payload[capId] = raw
+          .split(",")
+          .map((x) => x.trim())
+          .filter(Boolean);
+      }
+      const res = await api.updateRouting(payload);
+      syncRoutingState(res.routing || payload);
+      setNotice({ kind: "ok", text: "任务路由优先级链已保存并持久化！" });
+      await load();
+    } catch (err) {
+      setNotice({ kind: "err", text: `保存路由策略失败：${String(err)}` });
+    } finally {
+      setSavingRouting(false);
+    }
   };
 
   const isPydanticAiActive = activeHarness === "pydantic_ai";
@@ -665,17 +700,19 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ embedded = false, active
                     )}
                   </div>
                   <input
-                    value={chain.join(", ")}
+                    value={routingDraft[cap.id] ?? chain.join(", ")}
                     placeholder="按逗号分隔填写 provider_id 降级顺序"
-                    onChange={(e) =>
-                      setRouting({
-                        ...routing,
-                        [cap.id]: e.target.value
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setRoutingDraft((prev) => ({ ...prev, [cap.id]: raw }));
+                      setRouting((prev) => ({
+                        ...prev,
+                        [cap.id]: raw
                           .split(",")
                           .map((x) => x.trim())
                           .filter(Boolean),
-                      })
-                    }
+                      }));
+                    }}
                     className="w-full rounded border border-slate-800 bg-slate-950 px-2.5 py-1 font-mono text-[11px]"
                   />
                 </div>
@@ -683,14 +720,12 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ embedded = false, active
             })}
           </div>
           <button
-            onClick={async () => {
-              await api.updateRouting(routing);
-              setNotice({ kind: "ok", text: "任务路由优先级链已保存并持久化！" });
-              await load();
-            }}
-            className="rounded-lg bg-slate-800 px-3.5 py-1.5 font-medium text-slate-100 hover:bg-slate-700"
+            type="button"
+            disabled={savingRouting}
+            onClick={() => void saveRouting()}
+            className="rounded-lg bg-slate-800 px-3.5 py-1.5 font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-50"
           >
-            保存路由策略
+            {savingRouting ? "保存中..." : "保存路由策略"}
           </button>
         </div>
       </div>

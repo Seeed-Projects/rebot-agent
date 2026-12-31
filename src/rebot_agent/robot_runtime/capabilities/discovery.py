@@ -78,7 +78,7 @@ class CapabilityLoader:
         """Hot-register newly enabled builtin providers and toggle dynamic enablement at runtime.
 
         Called after runtime topology preset switches or camera modality changes so tools whose
-        `provider.enabled(ctx)` predicate flips (e.g. `grasp_rgbd`, `place_rgbd`, `grasp_wrist_rgb`)
+        `provider.enabled(ctx)` predicate flips (e.g. `grasp_object`)
         become immediately callable without restarting the server. Never overrides manual user
         toggles on unrelated tools.
         """

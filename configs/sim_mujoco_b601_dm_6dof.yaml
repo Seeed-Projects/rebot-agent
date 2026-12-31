@@ -1,0 +1,116 @@
+# Seeed Studio reBot Arm B601-DM 复杂 6-DoF 抓取与耦合放置 MuJoCo 仿真配置（默认 T5 双 RGB-D）
+#
+# 包含场景：45° 斜拍全局 RGB-D + 腕部 RGB-D、货架遮挡木块（斜抓）、高杯（侧抓保持竖直）、
+# 25° 斜面（align_surface 贴合放置）、25° 倾斜笔筒 + 细管（insert_along_axis 轴向插入）。
+#
+# 使用方式（双终端）：
+#   终端 1（启动 MuJoCo 复杂 6-DoF 场景 + 仿真相机监控页 :8765）：
+#     uv run --extra sim rebot-agent sim-mujoco --config configs/sim_mujoco_b601_dm_6dof.yaml
+#     （或直接指定场景：uv run --extra sim rebot-agent sim-mujoco --scene assets/mujoco/b601_dm_complex_6dof.xml）
+#   终端 2（启动完整 rebot-agent 框架 + Web 控制台 :8000，默认启用 T5 双 RGB-D 与 6-DoF 引擎）：
+#     uv run rebot-agent serve --config configs/sim_mujoco_b601_dm_6dof.yaml
+extends: "configs/sim_mujoco_b601_dm.yaml"
+calibration_file: "configs/calibrations/sim_b601_dm_6dof.yaml"
+
+system:
+  name: "rebot-agent-mujoco-b601-dm-6dof"
+  mode: "simulation"
+  target_platform: "pc_mujoco_b601_dm"
+
+hardware:
+  transport:
+    mujoco_xml_path: "assets/mujoco/b601_dm_complex_6dof.xml"
+  peripherals:
+    - peripheral_id: "arm"
+      kind: "arm"
+      label: "6-DOF 机械臂本体 (MuJoCo B601-DM)"
+      installed: true
+      safety_critical: true
+      capabilities: ["arm", "arm_motion"]
+      sensor_id: "arm_controller"
+      driver: "mujoco_b601_dm"
+    - peripheral_id: "gripper"
+      kind: "gripper"
+      label: "并行夹爪 (MuJoCo 物理接触)"
+      installed: true
+      safety_critical: false
+      capabilities: ["gripper"]
+      driver: "mujoco_gripper"
+    - peripheral_id: "camera"
+      kind: "camera"
+      label: "腕部 RGB-D 深度摄像头 (MuJoCo)"
+      installed: true
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "wrist_camera", "depth_camera"]
+      sensor_id: "rgbd_camera"
+      driver: "mujoco_rgbd"
+      auto_probe: false
+      metadata:
+        mount: "wrist"
+        camera_name: "wrist_rgb"
+        width: 640
+        height: 480
+        fps: 30
+        min_depth_m: 0.06
+        max_depth_m: 0.60
+    - peripheral_id: "desk_rgbd_camera"
+      kind: "camera"
+      label: "全局固定 RGB-D 深度摄像头 (MuJoCo 45°斜拍)"
+      installed: true
+      safety_critical: false
+      capabilities: ["camera", "rgb_camera", "fixed_camera", "depth_camera"]
+      sensor_id: "desk_rgbd_camera"
+      driver: "mujoco_rgbd"
+      auto_probe: false
+      metadata:
+        mount: "fixed"
+        camera_name: "overhead_rgb"
+        width: 640
+        height: 480
+        fps: 30
+        min_depth_m: 0.15
+        max_depth_m: 2.00
+    - peripheral_id: "mic_array"
+      kind: "mic_array"
+      label: "ReSpeaker 麦阵 (DoA)"
+      installed: false
+      safety_critical: false
+      capabilities: ["mic_array", "mic_array_doa"]
+      driver: "respeaker_xvf3800"
+      auto_probe: false
+    - peripheral_id: "obstacle_sensor"
+      kind: "obstacle_sensor"
+      label: "近场避障传感器"
+      installed: false
+      safety_critical: false
+      capabilities: ["obstacle_sensor"]
+      sensor_id: "obstacle_sensor"
+      driver: "tof_obstacle"
+    - peripheral_id: "force_sensor"
+      kind: "force_sensor"
+      label: "末端六维力矩传感器"
+      installed: false
+      safety_critical: false
+      capabilities: ["force_sensor"]
+      driver: "optional_ft_sensor"
+
+grasp:
+  enabled: true
+  backend: "calibrated_rgb"
+  preferred_strategy: "auto"
+  strategy_priority:
+    - "rgbd"
+    - "rgb"
+  rgbd:
+    enabled: true
+    backend: "rgbd_3d"
+    place_backend: "rgbd_place_3d"
+    camera_peripheral_id: "desk_rgbd_camera"
+    mount_mode: "auto"
+    preferred_mount: "auto"
+    dual_rgbd_wrist_refine: true
+    require_calibration: true
+    refine_at_approach: true
+    floor_z_m: 0.008
+    enable_6dof: true
+    multiview_scan_enabled: true

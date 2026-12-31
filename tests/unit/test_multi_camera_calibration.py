@@ -250,13 +250,13 @@ async def test_topology_preset_hot_registers_grasp_tools_and_isolates_by_config_
     await agent_rt.start()
     app = create_app(agent_rt)
     try:
-        # Startup with pure RGB config: grasp_rgbd & place_rgbd are NOT registered yet
-        assert agent_rt.tool_registry.get("grasp_rgbd") is None
-        assert agent_rt.tool_registry.get("place_rgbd") is None
-        assert agent_rt.tool_registry.get("grasp_wrist_rgb") is not None
+        # Startup with pure RGB config: unified grasp_object & place_object are registered, RGB-D is disabled
+        assert agent_rt.tool_registry.get("grasp_object") is not None
+        assert agent_rt.tool_registry.get("place_object") is not None
+        assert agent_rt.config.grasp.rgbd.enabled is False
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            # Hot-switch to Topology 1 (Wrist RGB-D + Global RGB) -> grasp_rgbd/place_rgbd hot-activate!
+            # Hot-switch to Topology 1 (Wrist RGB-D + Global RGB) -> RGB-D mode & depth localization hot-activate!
             r_preset = await client.post(
                 "/api/v1/hardware/cameras/apply-preset",
                 json={"preset_id": "wrist_rgbd_plus_global_rgb"},
@@ -264,9 +264,10 @@ async def test_topology_preset_hot_registers_grasp_tools_and_isolates_by_config_
             assert r_preset.status_code == 200
             body = r_preset.json()
             assert body["camera_topology"]["topology_id"] == "wrist_rgbd_plus_global_rgb"
-            assert set(body["provider_sync"]["activated"]) >= {"grasp_rgbd", "place_rgbd"}
-            assert agent_rt.tool_registry.get("grasp_rgbd") is not None
-            assert agent_rt.tool_registry.get("place_rgbd") is not None
+            assert agent_rt.config.grasp.rgbd.enabled is True
+            assert agent_rt.tool_registry.get("grasp_object") is not None
+            assert agent_rt.tool_registry.get("place_object") is not None
+            assert agent_rt.tool_registry.get("vision_localize_rgbd") is not None
 
             # Configure wrist RGB-D serial/depth-range and global RGB device/resolution independently
             r_wrist = await client.put(
@@ -301,31 +302,34 @@ async def test_topology_preset_hot_registers_grasp_tools_and_isolates_by_config_
             # Updating global camera MUST NOT clobber wrist serial or legacy primary camera
             assert agent_rt.calibration.camera.config.depth_serial == "SN-WRIST-405"
 
-            # Switching back to wrist_rgb_only dynamically disables grasp_rgbd / place_rgbd
-            r_rgb_only = await client.post(
+            # Switching to no_camera dynamically disables grasp_object while keeping place_object for zones/landmarks
+            r_no_cam = await client.post(
                 "/api/v1/hardware/cameras/apply-preset",
-                json={"preset_id": "wrist_rgb_only"},
+                json={"preset_id": "no_camera"},
             )
-            assert r_rgb_only.status_code == 200
-            assert set(r_rgb_only.json()["provider_sync"]["disabled"]) >= {"grasp_rgbd", "place_rgbd"}
+            assert r_no_cam.status_code == 200
+            assert "grasp_object" in r_no_cam.json()["provider_sync"]["disabled"]
+            assert agent_rt.config.grasp.rgbd.enabled is False
 
-            # Switch back to wrist_rgbd_plus_global_rgb -> re-enables cleanly before restart test
+            # Switch back to wrist_rgbd_plus_global_rgb -> re-enables grasp_object & RGB-D cleanly before restart test
             r_re = await client.post(
                 "/api/v1/hardware/cameras/apply-preset",
                 json={"preset_id": "wrist_rgbd_plus_global_rgb"},
             )
             assert r_re.status_code == 200
-            assert set(r_re.json()["provider_sync"]["enabled"]) >= {"grasp_rgbd", "place_rgbd"}
+            assert "grasp_object" in r_re.json()["provider_sync"]["enabled"]
+            assert agent_rt.config.grasp.rgbd.enabled is True
     finally:
         await agent_rt.stop()
 
-    # Restart with SAME config_name -> restores topology, per-camera settings, and grasp_rgbd!
+    # Restart with SAME config_name -> restores topology, per-camera settings, and RGB-D grasp mode!
     cfg_same = _pure_wrist_rgb_config(tmp_path, config_name="rebot-agent-pure-rgb")
     rt_same = RobotRuntime(cfg_same, root_dir=ROOT, motion_step_delay_sec=0.0)
     await rt_same.start()
     try:
-        assert rt_same.tool_registry.get("grasp_rgbd") is not None
-        assert rt_same.tool_registry.get("place_rgbd") is not None
+        assert rt_same.config.grasp.rgbd.enabled is True
+        assert rt_same.tool_registry.get("grasp_object") is not None
+        assert rt_same.tool_registry.get("place_object") is not None
         snap = rt_same.hardware_profile.refresh_world_snapshot()
         assert snap.camera_topology.topology_id == "wrist_rgbd_plus_global_rgb"
         periphs = {p.peripheral_id: p for p in rt_same.hardware_profile.list_peripheral_configs()}
@@ -340,7 +344,7 @@ async def test_topology_preset_hot_registers_grasp_tools_and_isolates_by_config_
     rt_other = RobotRuntime(cfg_other, root_dir=ROOT, motion_step_delay_sec=0.0)
     await rt_other.start()
     try:
-        assert rt_other.tool_registry.get("grasp_rgbd") is None
+        assert rt_other.config.grasp.rgbd.enabled is False
         snap_other = rt_other.hardware_profile.refresh_world_snapshot()
         assert snap_other.camera_topology.topology_id == "wrist_rgb_only"
     finally:

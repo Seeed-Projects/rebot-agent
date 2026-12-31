@@ -97,14 +97,14 @@ CAMERA_TOPOLOGY_PRESETS: list[dict[str, Any]] = [
     {
         "preset_id": "wrist_rgb_plus_global_rgb",
         "label": "3. 腕部 RGB + 全局 RGB",
-        "description": "双普通 USB RGB：全局巡检与标定桌面平面定位 + 腕部免标定抓起/跟拍 + 通用放置到桌面区/地标/桌面空位。",
+        "description": "双普通 USB RGB：全局+腕部均标定后支持双视角 3D 三角测高与顶面叠放（vision_triangulate_rgb + grasp_object + place_object）、全景巡检与跟拍。",
         "wrist": {"installed": True, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
         "global": {"installed": True, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
     },
     {
         "preset_id": "wrist_rgb_only",
         "label": "4. 仅腕部 RGB（无全局）",
-        "description": "最精简方案：摆姿巡检、人脸/物体跟拍、腕部免标定抓起、放置到已知区域/示教地标与拖动示教。",
+        "description": "最精简方案：完成腕部 eye_in_hand 标定后支持单腕部多视角主动三角测高、3D 抓放叠放、人脸/物体跟拍与拖动示教。",
         "wrist": {"installed": True, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
         "global": {"installed": False, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
     },
@@ -117,10 +117,24 @@ CAMERA_TOPOLOGY_PRESETS: list[dict[str, Any]] = [
     },
     {
         "preset_id": "wrist_rgbd_only",
-        "label": "仅腕部 RGB-D（如单 D405）",
+        "label": "6. 仅腕部 RGB-D（如单 D405）",
         "description": "单腕部深度相机：空爪俯视定位双目标后执行 3D 抓放与悬停近距精修，同时支持跟拍与示教。",
         "wrist": {"installed": True, "modality": "rgbd", "driver_hw": "realsense_d405", "driver_sim": "mujoco_rgbd"},
         "global": {"installed": False, "modality": "rgbd", "driver_hw": "realsense", "driver_sim": "mujoco_rgbd"},
+    },
+    {
+        "preset_id": "global_rgbd_only",
+        "label": "7. 仅全局固定 RGB-D（如单 D435i/Orbbec）",
+        "description": "单全局固定深度相机：机械臂保持避让位即可无遮挡完成全景巡检与精准 3D 抓放、叠放、插孔。",
+        "wrist": {"installed": False, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
+        "global": {"installed": True, "modality": "rgbd", "driver_hw": "realsense", "driver_sim": "mujoco_rgbd"},
+    },
+    {
+        "preset_id": "no_camera",
+        "label": "8. 无摄像头（纯示教/地标/语音动作）",
+        "description": "不启用任何视觉摄像头，专注拖动示教、空间地标、情绪表达与语音动作控制。",
+        "wrist": {"installed": False, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
+        "global": {"installed": False, "modality": "rgb", "driver_hw": "usb_mono", "driver_sim": "mujoco_camera"},
     },
 ]
 
@@ -325,6 +339,10 @@ class HardwareProfileManager:
                 grasp.rgbd.camera_peripheral_id = str(rgbd_ov["camera_peripheral_id"])
             if "dual_rgbd_wrist_refine" in rgbd_ov and rgbd_ov["dual_rgbd_wrist_refine"] is not None:
                 grasp.rgbd.dual_rgbd_wrist_refine = bool(rgbd_ov["dual_rgbd_wrist_refine"])
+            if "min_depth_m" in rgbd_ov and rgbd_ov["min_depth_m"] is not None:
+                grasp.rgbd.min_depth_m = float(rgbd_ov["min_depth_m"])
+            if "max_depth_m" in rgbd_ov and rgbd_ov["max_depth_m"] is not None:
+                grasp.rgbd.max_depth_m = float(rgbd_ov["max_depth_m"])
 
     def _sync_grasp_overrides_from_cameras(self) -> dict[str, Any]:
         """Align `config.grasp` enablement with installed camera topology and store for persistence."""
@@ -371,18 +389,32 @@ class HardwareProfileManager:
         )
         pref_mount = "auto" if both_depth else ("eye_to_hand" if global_depth else ("eye_in_hand" if wrist_depth else "auto"))
 
+        depth_mins = [
+            float((p.metadata or {}).get("min_depth_m", 0.06 if p in wrist_depth else 0.15))
+            for p in (*wrist_depth, *global_depth)
+        ]
+        depth_maxs = [
+            float((p.metadata or {}).get("max_depth_m", 0.60 if p in wrist_depth else 2.00))
+            for p in (*wrist_depth, *global_depth)
+        ]
+
         # Preserve overall grasp.enabled if already enabled, or enable when switching to a depth topology
         grasp_enabled = bool(self._config.grasp.enabled or has_depth)
+        rgbd_ov: dict[str, Any] = {
+            "enabled": bool(has_depth and grasp_enabled),
+            "mount_mode": "auto",
+            "preferred_mount": pref_mount,
+            "camera_peripheral_id": rgbd_cam_id,
+            "dual_rgbd_wrist_refine": both_depth,
+        }
+        if depth_mins:
+            rgbd_ov["min_depth_m"] = min(depth_mins)
+        if depth_maxs:
+            rgbd_ov["max_depth_m"] = max(depth_maxs)
         overrides: dict[str, Any] = {
             "enabled": grasp_enabled,
             "wrist_rgb_enabled": bool(has_wrist) if grasp_enabled else False,
-            "rgbd": {
-                "enabled": bool(has_depth and grasp_enabled),
-                "mount_mode": "auto",
-                "preferred_mount": pref_mount,
-                "camera_peripheral_id": rgbd_cam_id,
-                "dual_rgbd_wrist_refine": both_depth,
-            },
+            "rgbd": rgbd_ov,
         }
         with self._lock:
             self._grasp_overrides = overrides
@@ -1047,11 +1079,16 @@ class HardwareProfileManager:
             "inspect": (online_global or online_wrist).camera_id if (online_global or online_wrist) else None,
             "detect": (online_global or online_wrist).camera_id if (online_global or online_wrist) else None,
             "track": online_wrist.camera_id if online_wrist else None,
-            "grasp_wrist_rgb": online_wrist.camera_id if online_wrist else None,
-            "localize_3d": primary_depth.camera_id if primary_depth else None,
-            "grasp_rgbd": primary_depth.camera_id if primary_depth else None,
-            "grasp_rgbd_refine": refine_depth.camera_id if refine_depth else None,
+            "grasp_rgb": online_wrist.camera_id if online_wrist else None,
+            "localize_rgbd": primary_depth.camera_id if primary_depth else None,
+            "grasp_depth": primary_depth.camera_id if primary_depth else None,
+            "grasp_depth_refine": refine_depth.camera_id if refine_depth else None,
             "localize_plane": (cal_global_any or cal_wrist_any).camera_id if (cal_global_any or cal_wrist_any) else None,
+            "triangulate_rgb": (
+                cal_global_any.camera_id
+                if (cal_global_any is not None and cal_wrist_any is not None)
+                else (cal_wrist_any.camera_id if cal_wrist_any is not None else None)
+            ),
         }
 
         has_arm_grip = "arm" in available_caps and "gripper" in available_caps
@@ -1086,17 +1123,23 @@ class HardwareProfileManager:
                 reason="眼在手上跟拍需要腕部摄像头（仅全局固定相机不可用于 IBVS 跟拍）。",
             )
 
-        # 3. Calibration-free wrist RGB single-object grasp
-        if online_wrist is not None and has_arm_grip:
+        # 3. Calibrated wrist RGB multi-view / active-stereo single-object grasp
+        if cal_wrist_any is not None and has_arm_grip:
             tasks["grasp_single_rgb"] = TaskCapabilityStatus(
                 status="available",
-                reason="腕部摄像头在线，支持免标定单目视觉抓取并保持夹持。",
+                reason="腕部 RGB 摄像头已完成 eye_in_hand 手眼标定，支持多视角主动双目测距抓取并保持夹持。",
+                preferred_camera_id=cal_wrist_any.camera_id,
+            )
+        elif online_wrist is not None and has_arm_grip:
+            tasks["grasp_single_rgb"] = TaskCapabilityStatus(
+                status="needs_calibration",
+                reason="腕部摄像头在线，但尚未完成 eye_in_hand 手眼标定，需标定后方可启用腕部 RGB 几何抓取。",
                 preferred_camera_id=online_wrist.camera_id,
             )
         else:
             tasks["grasp_single_rgb"] = TaskCapabilityStatus(
                 status="unsupported",
-                reason="腕部免标定单目抓取需要腕部摄像头与夹爪。",
+                reason="腕部 RGB 几何抓取需要腕部摄像头与夹爪。",
             )
 
         # 4. Metric RGB-D 3D localization & 3D pick-and-place
@@ -1121,16 +1164,105 @@ class HardwareProfileManager:
                 preferred_camera_id=any_depth.camera_id,
             )
         else:
+            if cal_global_any is not None and cal_wrist_any is not None and has_arm_grip:
+                p3d_reason = (
+                    "当前无 RGB-D 深度相机，不支持基于点云的 RGB-D 精密插孔（vision_localize_rgbd 与 insert_vertical 不可用）；"
+                    "但全局与腕部双 RGB 均已标定，可通过 rgb_3d_triangulation（vision_triangulate_rgb + grasp_object + place_object）"
+                    "双视角测量未知物体高度并完成 3D 顶面叠放。"
+                )
+            elif cal_wrist_any is not None and has_arm_grip:
+                p3d_reason = (
+                    "当前无 RGB-D 深度相机，不支持基于点云的 RGB-D 精密插孔（vision_localize_rgbd 与 insert_vertical 不可用）；"
+                    "但腕部 RGB 已完成 eye_in_hand 标定，可通过 rgb_3d_triangulation（单腕部多视角拍照 + vision_triangulate_rgb）"
+                    "测量目标高度并配合 grasp_object + place_object 完成 3D 顶面叠放。"
+                )
+            else:
+                p3d_reason = "当前无已标定深度相机，且尚未完成腕部 RGB 手眼标定，不支持测量未知物体高度的 3D 顶面叠放或精密插孔。"
             tasks["pick_and_place_3d"] = TaskCapabilityStatus(
                 status="unsupported",
-                reason="当前无深度相机，不支持测量未知物体高度的 3D 顶面叠放或精密插孔。",
+                reason=p3d_reason,
+            )
+
+        # 4.2 Complex 6-DoF oblique/side grasping & tilted/coaxial placement (strictly RGB-D calibrated topologies!)
+        if primary_depth is not None and has_arm_grip:
+            if refine_depth is not None:
+                r6d_txt = (
+                    f"双 RGB-D 6-DoF 顶配就绪（推荐标杆）：全局深度（{primary_depth.camera_id}）全局避障与放点法向感知 + "
+                    f"腕部深度（{refine_depth.camera_id}）局部精修，完整支持斜抓/侧抓、斜面贴合与斜插孔。"
+                )
+            elif topo_id == "wrist_rgbd_plus_global_rgb":
+                r6d_txt = (
+                    f"腕部 RGB-D（{primary_depth.camera_id}）+ 全局 RGB 6-DoF 高性价比组合就绪："
+                    "全局全景避障引导 + 腕部近距 6-DoF 斜抓/侧抓与可选多视角补点融合。"
+                )
+            else:
+                r6d_txt = (
+                    f"已标定深度相机（{primary_depth.camera_id}, {primary_depth.mount_mode}）支持 6-DoF 斜抓/侧抓、"
+                    "斜面放置（align_surface）、斜插孔（insert_along_axis）与避障侧放（side_place）。"
+                )
+            tasks["grasp_place_6dof"] = TaskCapabilityStatus(
+                status="available",
+                reason=r6d_txt,
+                preferred_camera_id=primary_depth.camera_id,
+                refine_camera_id=refine_depth.camera_id if refine_depth else None,
+            )
+        elif any_depth is not None:
+            tasks["grasp_place_6dof"] = TaskCapabilityStatus(
+                status="needs_calibration",
+                reason=f"深度相机（{any_depth.camera_id}）在线，完成 {any_depth.mount_mode} 手眼标定后即可启用复杂 6-DoF 斜抓斜放。",
+                preferred_camera_id=any_depth.camera_id,
+            )
+        else:
+            tasks["grasp_place_6dof"] = TaskCapabilityStatus(
+                status="unsupported",
+                reason=(
+                    "复杂 6-DoF 斜抓/侧抓与斜面/斜孔放置需要稠密 3D 点云防撞与法向估计，仅支持已标定 RGB-D 拓扑"
+                    "（推荐双 RGB-D 或腕部 RGB-D + 全局 RGB）；当前无深度相机，请使用常规垂直抓放或示教地标。"
+                ),
+            )
+
+        # 4.5 Calibrated RGB multi-view 3D triangulation & top-surface stacking (dual-RGB or wrist-only multi-pose)
+        if cal_global_any is not None and cal_wrist_any is not None and has_arm_grip:
+            tasks["rgb_3d_triangulation"] = TaskCapabilityStatus(
+                status="available",
+                reason=(
+                    f"全局相机（{cal_global_any.camera_id}/eye_to_hand）与腕部相机（{cal_wrist_any.camera_id}/eye_in_hand）"
+                    "均已完成手眼标定，支持调用 vision_triangulate_rgb 双视角（或多视角）三角测量未知物体 3D 顶面高度，"
+                    "并配合 grasp_object 与 place_object 完成桌面物体 3D 顶面叠放（若有已标定深度相机仍优先用 pick_and_place_3d）。"
+                ),
+                preferred_camera_id=cal_global_any.camera_id,
+                refine_camera_id=cal_wrist_any.camera_id,
+            )
+        elif cal_wrist_any is not None and has_arm_grip:
+            tasks["rgb_3d_triangulation"] = TaskCapabilityStatus(
+                status="available",
+                reason=(
+                    f"腕部相机（{cal_wrist_any.camera_id}/eye_in_hand）已完成手眼标定，支持单腕部多视角主动三角测高："
+                    "在 2 个以上不同机械臂位姿（平移/环绕 8–15cm）各调用 camera_capture(camera='wrist')，"
+                    "再传 views 给 vision_triangulate_rgb 求解 3D 顶面高度并配合 grasp_object + place_object 完成叠放。"
+                ),
+                preferred_camera_id=cal_wrist_any.camera_id,
+            )
+        elif online_wrist is not None and has_arm_grip:
+            tasks["rgb_3d_triangulation"] = TaskCapabilityStatus(
+                status="needs_calibration",
+                reason=(
+                    f"腕部相机（{online_wrist.camera_id}）在线，但尚未完成 eye_in_hand 手眼标定；"
+                    "完成腕部标定（或全局 eye_to_hand + 腕部 eye_in_hand 双标定）后方可启用 vision_triangulate_rgb 三角测高叠放。"
+                ),
+                preferred_camera_id=online_wrist.camera_id,
+            )
+        else:
+            tasks["rgb_3d_triangulation"] = TaskCapabilityStatus(
+                status="unsupported",
+                reason="RGB 多视角三角测高需要可移动的已标定腕部相机（仅固定全局相机基线为零无法测高，仅支持已知桌面高度的平面投影）。",
             )
 
         # 5. Depth-free placement to desk zone / landmark
         if has_arm_grip:
             tasks["place_zone_or_landmark"] = TaskCapabilityStatus(
                 status="available",
-                reason="支持使用 place_at_target 将夹持物体放到预定义桌面分区、示教地标或桌面平面坐标。",
+                reason="支持使用 place_object 将夹持物体放到预定义桌面分区、示教地标或桌面平面坐标。",
             )
         else:
             tasks["place_zone_or_landmark"] = TaskCapabilityStatus(

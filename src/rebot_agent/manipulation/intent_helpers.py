@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-GraspChannel = Literal["wrist_rgb", "rgbd"]
+GraspChannel = Literal["rgb", "rgbd"]
 
 _GRASP_TRIAL = re.compile(r"(?:只)?(?:试运行|仅推理|只推理|不动作|不要动机械臂|dry[ _-]?run)", re.I)
 
@@ -26,10 +26,8 @@ _EXPLICIT_WRIST_RGB_RE = re.compile(
 )
 
 _CHANNEL_ALIASES: dict[GraspChannel, frozenset[str]] = {
-    "wrist_rgb": frozenset(
-        {"wrist_rgb", "grasp_wrist_rgb", "grasp-wrist-rgb", "manipulation.grasp_wrist_rgb"}
-    ),
-    "rgbd": frozenset({"rgbd", "grasp_rgbd", "grasp-rgbd", "manipulation.grasp_rgbd"}),
+    "rgb": frozenset({"rgb", "wrist_rgb", "calibrated_rgb", "grasp_object"}),
+    "rgbd": frozenset({"rgbd", "depth", "rgbd_3d", "grasp_object"}),
 }
 
 
@@ -38,7 +36,7 @@ def detect_explicit_grasp_channel(text: str) -> GraspChannel | None:
     if _EXPLICIT_RGBD_RE.search(text):
         return "rgbd"
     if _EXPLICIT_WRIST_RGB_RE.search(text):
-        return "wrist_rgb"
+        return "rgb"
     return None
 
 

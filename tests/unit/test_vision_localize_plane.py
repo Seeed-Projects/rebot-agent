@@ -199,12 +199,9 @@ async def test_vision_localize_plane_tool_in_dual_rgb_topology(tmp_path: Path):
         assert mid_reached["pitch"] == pytest.approx(1.5708, abs=1e-3)
         assert mid_reached["yaw"] == pytest.approx(-0.07, abs=1e-3)
 
-        # Verify optimized builtin skills all load cleanly and guide global-camera direct aiming
+        # Verify unified builtin skills all load cleanly and guide global-camera direct aiming
         for slug in (
-            "pick-and-place-rgbd",
-            "grasp-rgbd",
-            "pick-and-place-rgb",
-            "grasp-wrist-rgb",
+            "pick-and-place",
             "desk-inspection",
         ):
             sk = rt.skill_manager.load_skill(slug)
@@ -213,3 +210,44 @@ async def test_vision_localize_plane_tool_in_dual_rgb_topology(tmp_path: Path):
             assert "recommended_wrist_inspect_pose" in sk.body
     finally:
         await rt.stop()
+
+
+def test_save_snapshot_and_label_map_concurrent_pruning_no_toctou(tmp_path: Path):
+    """Concurrent parallel calls (e.g. parallel `vision_localize_plane` / `camera_capture`)
+    must never fail with `FileNotFoundError` when auto-pruning oldest snapshots beyond
+    `MAX_SAVED_CAPTURES`.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rebot_agent.robot_runtime.services.captures import (
+        MAX_SAVED_CAPTURES,
+        _save_label_map_png,
+        _save_snapshot_jpeg,
+    )
+
+    cap_dir = tmp_path / "captures"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+
+    # Pre-populate directory right at MAX_SAVED_CAPTURES so every concurrent save triggers pruning
+    for i in range(MAX_SAVED_CAPTURES):
+        (cap_dir / f"cam_20260101_0000{i:02d}_aaaaaa.jpg").write_bytes(b"old-jpg")
+        (cap_dir / f"seg_mask_20260101_0000{i:02d}_aaaaaa.png").write_bytes(b"old-png")
+
+    def _worker_jpg(idx: int) -> str:
+        path, fname = _save_snapshot_jpeg(cap_dir, f"jpg-{idx}".encode())
+        assert path.name == fname
+        return fname
+
+    def _worker_png(idx: int) -> str:
+        path, fname = _save_label_map_png(cap_dir, f"png-{idx}".encode())
+        assert path.name == fname
+        return fname
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        jpg_results = list(pool.map(_worker_jpg, range(60)))
+        png_results = list(pool.map(_worker_png, range(60)))
+
+    assert len(jpg_results) == 60
+    assert len(png_results) == 60
+    assert len(list(cap_dir.glob("cam_*.jpg"))) <= MAX_SAVED_CAPTURES
+    assert len(list(cap_dir.glob("seg_mask_*.png"))) <= MAX_SAVED_CAPTURES

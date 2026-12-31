@@ -286,7 +286,7 @@
                     <geom name="wrist_camera_pcb_visual" class="visual" type="box" pos="-0.1230 0 0.1070" quat="0.46592 0 0.88483 0" size="0.016 0.016 0.0008" material="camera_pcb_mat"/>
                     <geom name="wrist_camera_barrel_visual" class="visual" type="cylinder" pos="-0.1160 0 0.1022" quat="0.46592 0 0.88483 0" size="0.0075 0.007" material="hardware_black_mat"/>
                     <geom name="wrist_camera_lens_visual" class="visual" type="cylinder" pos="-0.1098 0 0.0979" quat="0.46592 0 0.88483 0" size="0.0055 0.0012" material="camera_lens_mat"/>
-                    <!-- Optical center just ahead of M12 glass; exact 34.46° downward tilt (Student6D WristCameraProjector) & 60° HFOV @ 4:3 -->
+                    <!-- Optical center just ahead of M12 glass; exact 34.46° downward tilt & 60° HFOV @ 4:3 -->
                     <camera name="wrist_rgb" mode="fixed" pos="-0.107 0 0.096" xyaxes="0 -1 0 0.56583 0 0.82452" fovy="47"/>
 
                     <site name="tcp" group="4" pos="0 0 0" size="0.006" rgba="0.95 0.30 0.20 0.45"/>

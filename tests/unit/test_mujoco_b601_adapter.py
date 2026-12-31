@@ -73,11 +73,11 @@ def test_sim_mujoco_b601_dm_config_loads_and_unifies_tools(tmp_path: Path) -> No
     assert rt.calibration.camera.config.source_type == StereoCameraSourceType.MUJOCO_WRIST
 
     all_tools = {s.name for s in rt.tool_registry.list_specs(enabled_only=False)}
-    assert {"arm_control", "gripper_control", "camera_capture", "vision_inspect", "vision_detect", "grasp_wrist_rgb"}.issubset(all_tools)
-    assert {"locate_object", "pick_object", "place_object"}.isdisjoint(all_tools)
+    assert {"arm_control", "gripper_control", "camera_capture", "vision_inspect", "vision_detect", "grasp_object", "place_object"}.issubset(all_tools)
+    assert {"locate_object", "pick_object"}.isdisjoint(all_tools)
     catalog_names = {c.name for c in rt.skill_manager.get_catalog()}
-    assert {"pick-and-place", "tidy-desk"}.isdisjoint(catalog_names)
-    assert {"grasp-wrist-rgb", "desk-inspection", "b601-emotion", "visual-tracking"}.issubset(catalog_names)
+    assert {"tidy-desk"}.isdisjoint(catalog_names)
+    assert {"pick-and-place", "desk-inspection", "b601-emotion", "visual-tracking"}.issubset(catalog_names)
 
 
 @pytest.mark.asyncio
@@ -490,7 +490,7 @@ async def test_mujoco_profile_isolation_and_honest_ground_truth_gating(tmp_path:
     """Verify MuJoCo keeps wrist_camera isolated from real-hardware overrides and gates ground-truth poses.
 
     1. A pre-existing real-hardware `hardware_profile_custom.yaml` lacking `wrist_camera` MUST NOT
-       overwrite `configs/sim_mujoco_b601_dm.yaml`'s `wrist_camera` capability or hide `grasp_wrist_rgb`.
+       overwrite `configs/sim_mujoco_b601_dm.yaml`'s `wrist_camera` capability or hide `grasp_object`.
     2. Updating MuJoCo peripherals persists to `hardware_profile_mujoco_b601_dm_custom.yaml` without
        touching `hardware_profile_custom.yaml`.
     3. Default `expose_ground_truth_objects: false` prevents `capture_camera_objects()` / `vision_inspect`
@@ -543,17 +543,17 @@ async def test_mujoco_profile_isolation_and_honest_ground_truth_gating(tmp_path:
     rt = RobotRuntime(config=cfg, root_dir=REPO_ROOT)
     assert isinstance(rt.robot, MujocoB601Adapter)
 
-    # 1. Stale real-hardware profile did NOT wipe MuJoCo's wrist_camera; grasp_wrist_rgb stays eligible!
+    # 1. Stale real-hardware profile did NOT wipe MuJoCo's wrist_camera; grasp_object stays eligible!
     snap = rt.hardware_profile.snapshot()
     assert "wrist_camera" in snap.installed_capabilities
-    grasp_skill = rt.skills.get("manipulation.grasp_wrist_rgb")
+    grasp_skill = rt.skills.get("manipulation.grasp_object")
     assert grasp_skill is not None
     # Simulate online sensor state so availability evaluates installed+online capabilities
     rt.robot._online = True
     snap_online = rt.hardware_profile.snapshot()
     assert "wrist_camera" in snap_online.available_capabilities
     ev = rt.hardware_profile.evaluate_requirements(grasp_skill.manifest().required_hardware)
-    assert ev.satisfied is True, f"grasp_wrist_rgb unexpectedly blocked: {ev.reasons}"
+    assert ev.satisfied is True, f"grasp_object unexpectedly blocked: {ev.reasons}"
 
     # 2. Persisting MuJoCo peripheral change writes adapter-scoped file and leaves real custom file untouched
     rt.hardware_profile.set_peripheral_installed("desk_rgbd_camera", True)
@@ -640,11 +640,19 @@ async def test_mujoco_scene_charuco_board_and_simulation_calibration(tmp_path: P
 
     server = MujocoSimHttpServer(engine, host="127.0.0.1", port=0)
     sim_url = server.start_background()
-    cfg = load_config("configs/sim_mujoco_b601_dm_wrist_rgbd.yaml", root_dir=REPO_ROOT)
+    cfg = load_config("configs/sim_mujoco_b601_dm.yaml", root_dir=REPO_ROOT)
     cfg.system.data_dir = str(tmp_path / "data")
     cfg.system.sqlite_path = str(tmp_path / "data" / "mj_calib.db")
     cfg.skills.installed_dir = str(tmp_path / "data" / "installed")
     cfg.hardware.transport["sim_server_url"] = sim_url
+    cfg.hardware.transport["default_camera_source"] = "mujoco_wrist_rgbd"
+    cfg.grasp.rgbd.enabled = True
+    cfg.grasp.rgbd.camera_peripheral_id = "camera"
+    cfg.grasp.rgbd.mount_mode = "eye_in_hand"
+    for p in cfg.hardware.peripherals:
+        if p.peripheral_id == "camera":
+            p.driver = "mujoco_rgbd"
+            p.capabilities = ["camera", "rgb_camera", "depth_camera", "wrist_camera"]
 
     rt = RobotRuntime(config=cfg, root_dir=REPO_ROOT)
     try:

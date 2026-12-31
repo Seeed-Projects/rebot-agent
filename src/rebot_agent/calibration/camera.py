@@ -605,11 +605,20 @@ class StereoCameraManager:
         *,
         allow_fallback: bool,
         fallback_tag: str | None = None,
+        flush_stale: bool = False,
     ) -> tuple[bool, np.ndarray | None, np.ndarray | None, dict[str, Any], str, str | None]:
         """Perform a single V4L2 read while holding `_cap_lock` (never holds `_lock` during `cap.read()`)."""
+        from rebot_agent.hardware.cameras.sources import _drain_stale_usb_frames
+
         if cfg.source_type == StereoCameraSourceType.USB_MONO:
+            was_open = self._cap_left is not None and self._cap_left.isOpened()
             opened, open_err = self._ensure_usb_open_cap_locked(cfg)
             if opened and self._cap_left is not None:
+                if flush_stale:
+                    if was_open:
+                        _drain_stale_usb_frames(self._cap_left, max_grabs=4)
+                    elif isinstance(self._cap_left, cv2.VideoCapture):
+                        _drain_stale_usb_frames(self._cap_left, max_grabs=2)
                 ok, frame = self._cap_left.read()
                 if ok and frame is not None and frame.size > 0:
                     ts = time.monotonic()
@@ -671,8 +680,14 @@ class StereoCameraManager:
             return False, None, None, {}, err, fallback_tag
 
         if cfg.source_type == StereoCameraSourceType.USB_SBS:
+            was_open = self._cap_left is not None and self._cap_left.isOpened()
             opened, open_err = self._ensure_usb_open_cap_locked(cfg)
             if opened and self._cap_left is not None:
+                if flush_stale:
+                    if was_open:
+                        _drain_stale_usb_frames(self._cap_left, max_grabs=4)
+                    elif isinstance(self._cap_left, cv2.VideoCapture):
+                        _drain_stale_usb_frames(self._cap_left, max_grabs=2)
                 ok, frame = self._cap_left.read()
                 if ok and frame is not None and frame.shape[1] >= 4:
                     ts = time.monotonic()
@@ -705,8 +720,19 @@ class StereoCameraManager:
             return False, None, None, {}, err, None
 
         if cfg.source_type == StereoCameraSourceType.USB_DUAL:
+            was_l_open = self._cap_left is not None and self._cap_left.isOpened()
+            was_r_open = self._cap_right is not None and self._cap_right.isOpened()
             opened, open_err = self._ensure_usb_open_cap_locked(cfg)
             if opened and self._cap_left is not None and self._cap_right is not None:
+                if flush_stale:
+                    if was_l_open:
+                        _drain_stale_usb_frames(self._cap_left, max_grabs=4)
+                    elif isinstance(self._cap_left, cv2.VideoCapture):
+                        _drain_stale_usb_frames(self._cap_left, max_grabs=2)
+                    if was_r_open:
+                        _drain_stale_usb_frames(self._cap_right, max_grabs=4)
+                    elif isinstance(self._cap_right, cv2.VideoCapture):
+                        _drain_stale_usb_frames(self._cap_right, max_grabs=2)
                 ok_l, left = self._cap_left.read()
                 ok_r, right = self._cap_right.read()
                 if ok_l and ok_r and left is not None and right is not None:
@@ -796,8 +822,22 @@ class StereoCameraManager:
             with self._lock:
                 if self._usb_config_gen != config_gen:
                     return
-                if (now - self._last_usb_consumer_at) > self._usb_idle_timeout_sec:
-                    self._usb_grab_thread = None
+                is_idle = (now - self._last_usb_consumer_at) > self._usb_idle_timeout_sec
+            if is_idle:
+                # Release V4L2 device cleanly on idle exit so stale buffered frames never leak on next read
+                exited_idle = False
+                with self._cap_lock:
+                    with self._lock:
+                        if self._usb_config_gen != config_gen:
+                            return
+                        if (time.monotonic() - self._last_usb_consumer_at) > self._usb_idle_timeout_sec:
+                            self._release_captures_cap_locked()
+                            self._usb_grab_thread = None
+                            exited_idle = True
+                if exited_idle:
+                    with self._usb_frame_cond:
+                        self._latest_usb_packet = None
+                        self._usb_frame_cond.notify_all()
                     return
 
             t0 = time.monotonic()
@@ -924,7 +964,7 @@ class StereoCameraManager:
                     if (
                         pkt is not None
                         and pkt.config_gen == gen
-                        and (now - pkt.timestamp_monotonic) <= 1.5
+                        and (now - pkt.timestamp_monotonic) <= 0.5
                     ):
                         return self._packet_to_tuple(pkt)
 
@@ -961,7 +1001,7 @@ class StereoCameraManager:
                     )
 
                 ok, left, right, meta, err, fb_tag = self._read_usb_once_cap_locked(
-                    cfg, allow_fallback=True
+                    cfg, allow_fallback=True, flush_stale=True
                 )
                 if ok and left is not None:
                     ts = time.monotonic()
@@ -1359,7 +1399,21 @@ class StereoCameraManager:
                 finally:
                     cap.release()
         else:
-            left, right, meta = self.capture_frames()
+            with self._lock:
+                usb_alive = (
+                    self._usb_grab_thread is not None
+                    and self._usb_grab_thread.is_alive()
+                    and not self._capture_frames_is_overridden()
+                )
+                cur_seq = self._usb_seq
+            if usb_alive:
+                fresh_pkt = self.wait_latest_frame(last_seq=cur_seq, timeout=0.15)
+                if fresh_pkt is not None:
+                    left, right, meta = fresh_pkt
+                else:
+                    left, right, meta = self.capture_frames()
+            else:
+                left, right, meta = self.capture_frames()
 
         if not meta.get("live"):
             return b"", 0, 0, meta

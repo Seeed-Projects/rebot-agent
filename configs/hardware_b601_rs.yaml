@@ -1,4 +1,5 @@
-# Seeed Studio reBot Arm B601-RS (灵足时代电机 48V SocketCAN / MotorBridge) 硬件配置模板
+# Seeed Studio reBot Arm B601-RS (灵足时代电机 48V SocketCAN / MotorBridge) 实机统一配置
+# 启动后可在 Web 控制台「设备硬件」动态选择摄像头拓扑并自动持久化至 data/hardware_profile_custom.yaml。
 # 警告：启用真实运动前必须完成 Layer-1 硬件安全核验并将 verified 置为 true，否则框架拒绝下发真机运动指令。
 extends: "configs/default.yaml"
 

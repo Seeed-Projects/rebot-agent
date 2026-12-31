@@ -175,7 +175,7 @@ This outputs `<skill_id>-<version>.zip` and its SHA-256 checksum.
 
 ## 5. Overriding a Built-In Skill with a Custom Plugin
 
-To override an existing built-in skill (such as `emotion.play`, `vision.inspect`, or `manipulation.grasp_wrist_rgb`) without editing framework core code:
+To override an existing built-in skill (such as `emotion.play`, `vision.inspect`, or `manipulation.grasp_object`) without editing framework core code:
 1. Set matching `skill_id` and `implementation_mode` (`hybrid` or `hardware`) in `skill.yaml`.
 2. Keep input/output schemas compatible with callers & `PostConditionVerifier` (do NOT forge sensor truth; let `ObservationAdapter` sample post-action sensors).
 3. Upload with `allow_override=true`. Uninstalling later automatically restores the original built-in skill.

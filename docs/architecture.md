@@ -179,7 +179,7 @@ flowchart TB
 
 ## 能力发现与生命周期
 
-`RobotRuntime` 先建立安全监督、硬件适配器、共享服务、执行器和注册表，再通过 `CapabilityLoader` 统一按目录名扫描 `tools/builtin/` 下受信任的 Provider（已彻底移除独立 simulation-only Tool/Skill，所有生产能力在实机与 MuJoCo 仿真间完全一致）。启用条件先于冲突检查生效；多抓取能力按传感器范式对称独立注册（腕部单目 RGB 使用 `manipulation.grasp_wrist_rgb` / `grasp_wrist_rgb`，RGB-D 深度抓取使用 `manipulation.grasp_rgbd` / `grasp_rgbd`）。双相机（如腕部单目 + 桌面固定 RGB-D）并存时，由 `HardwareProfileManager` 按安装位/模态/标定自动门控，并由 `SkillManager` 与 `ContextBuilder` 按 `grasp.strategy_priority` 标注默认首选与自动降级。
+`RobotRuntime` 先建立安全监督、硬件适配器、共享服务、执行器和注册表，再通过 `CapabilityLoader` 统一按目录名扫描 `tools/builtin/` 下受信任的 Provider（已彻底移除独立 simulation-only Tool/Skill，所有生产能力在实机与 MuJoCo 仿真间完全一致）。启用条件先于冲突检查生效；感知原语按几何原理分离（`vision_localize_rgbd` / `vision_triangulate_rgb` / `vision_localize_plane`），执行动作按任务统一为 `manipulation.grasp_object`（`grasp_object`）与 `manipulation.place_object`（`place_object`），由 `HardwareProfileManager` 按安装位/模态/标定自动门控，并在工具内部按 `camera_topology` 与 `grasp.strategy_priority` 自动路由与降级。
 
 重复 ID 或名称会阻止启动。依赖缺失或成环时跳过受影响的 Provider 并记录原因，其他能力仍可使用。关闭时先停止任务，再按注册顺序的逆序释放 Provider 资源。状态快照、任务取消、安全停机和计划提交由运行时服务与执行器持有，公开工具可以单独移除。
 

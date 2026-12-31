@@ -7,7 +7,7 @@ Covers:
 4. `localize_target_in_rgbd` via BOTH natural-language `target_query` (VLM/rendered/HSV) AND explicit `bbox_norm`/`point_norm`.
 5. Complete Agent end-to-end instruction: "请把红色木块夹起来放到白色盒子上"
    - Verified in wrist `eye_in_hand` mode (RealSense D405 profile) AND global `eye_to_hand` mode
-   - `skills/builtin/grasp-wrist-rgb` is disabled and NEVER called
+   - `grasp_object` routes strictly to RGB-D (`wrist_rgb_enabled=False`) without RGB fallback
    - Physical wooden block moves to rest on top of the white box with independent `holding_object` & `gripper_empty` verification
 6. Dry-run zero motion, E-STOP safety block, uncalibrated block, and empty-grasp abort before place.
 7. MuJoCo HTTP `/api/sim/camera/rgbd` depth decoding & `MujocoDepthCameraAdapter`.
@@ -43,7 +43,7 @@ def _build_wrist_rgbd_config(
     allow_nominal: bool = True,
     hardware_mode: bool = False,
 ) -> AppConfig:
-    cfg = load_config("configs/hardware_b601_dm_wrist_d405.yaml", root_dir=ROOT)
+    cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=ROOT)
     cfg.system.data_dir = str(tmp_path / "data")
     cfg.system.sqlite_path = str(tmp_path / "data" / "runtime.db")
     cfg.skills.installed_dir = str(tmp_path / "data" / "installed")
@@ -52,6 +52,10 @@ def _build_wrist_rgbd_config(
     cfg.calibration.hand_eye_mode = mount_mode
     cfg.calibration.allow_nominal_extrinsics = allow_nominal
     cfg.vision.fastsam_auto_download = False
+    cfg.grasp.wrist_rgb_enabled = False
+    cfg.grasp.preferred_strategy = "rgbd"
+    cfg.grasp.strategy_priority = ["rgbd"]
+    cfg.grasp.rgbd.enabled = True
     cfg.grasp.rgbd.mount_mode = mount_mode  # type: ignore[assignment]
     cfg.grasp.rgbd.min_depth_m = 0.06
     cfg.grasp.rgbd.max_depth_m = 1.50
@@ -63,6 +67,7 @@ def _build_wrist_rgbd_config(
             elif p.peripheral_id == "desk_rgbd_camera":
                 p.installed = True
                 p.driver = "mock_rgbd" if not hardware_mode else "realsense"
+                p.capabilities = ["camera", "rgb_camera", "depth_camera", "fixed_camera"]
                 p.metadata["mount"] = "fixed"
         cfg.calibration.nominal_hand_eye_matrix_4x4 = MockDepthCameraAdapter.DEFAULT_T_BASE_CAM.tolist()
     else:
@@ -72,6 +77,7 @@ def _build_wrist_rgbd_config(
             if p.peripheral_id == "camera":
                 p.installed = True
                 p.driver = "mock_rgbd" if not hardware_mode else "realsense_d405"
+                p.capabilities = ["camera", "rgb_camera", "depth_camera", "wrist_camera"]
 
     if not hardware_mode:
         cfg.system.mode = "simulation"
@@ -121,22 +127,17 @@ def test_se3_calibration_transform_eye_in_hand_and_eye_to_hand():
     assert p_base_eth[2] == pytest.approx(0.02, abs=1e-4)
 
 
-def test_wrist_d405_and_mujoco_rgbd_config_templates_disable_grasp_wrist_rgb():
-    hw_cfg = load_config("configs/hardware_b601_dm_wrist_d405.yaml", root_dir=ROOT)
-    assert hw_cfg.grasp.is_wrist_rgb_enabled() is False
-    assert hw_cfg.grasp.is_rgbd_enabled() is True
-    assert hw_cfg.grasp.rgbd.mount_mode == "eye_in_hand"
-    assert hw_cfg.grasp.rgbd.camera_peripheral_id == "camera"
+def test_unified_b601_dm_and_mujoco_configs_support_dynamic_rgbd_preset():
+    hw_cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=ROOT)
     assert hw_cfg.calibration.hand_eye_mode == "eye_in_hand"
     assert hw_cfg.calibration.allow_nominal_extrinsics is False
-    cam = next(p for p in hw_cfg.hardware.peripherals if p.peripheral_id == "camera")
-    assert cam.driver == "realsense_d405"
-    assert {"camera", "rgb_camera", "depth_camera", "wrist_camera"}.issubset(cam.capabilities)
+    assert hw_cfg.calibration.nominal_hand_eye_matrix_4x4 is not None
+    assert hw_cfg.grasp.rgbd.floor_z_m == pytest.approx(0.005)
+    assert hw_cfg.grasp.strategy_priority == ["rgbd", "rgb"]
 
-    sim_cfg = load_config("configs/sim_mujoco_b601_dm_wrist_rgbd.yaml", root_dir=ROOT)
-    assert sim_cfg.grasp.is_wrist_rgb_enabled() is False
-    assert sim_cfg.grasp.is_rgbd_enabled() is True
+    sim_cfg = load_config("configs/sim_mujoco_b601_dm.yaml", root_dir=ROOT)
     assert sim_cfg.calibration.allow_nominal_extrinsics is True
+    assert sim_cfg.grasp.rgbd.floor_z_m == pytest.approx(0.008)
 
 
 def test_rgbd_3d_localization_via_query_and_explicit_bbox_or_point():
@@ -219,7 +220,7 @@ def test_rgbd_3d_localization_via_query_and_explicit_bbox_or_point():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mount_mode", ["eye_in_hand", "eye_to_hand"])
-async def test_agent_end_to_end_pick_block_and_place_on_box_without_grasp_wrist_rgb(
+async def test_agent_end_to_end_pick_block_and_place_on_box_in_rgbd_mode(
     tmp_path: Path, mount_mode: str
 ):
     cfg = _build_wrist_rgbd_config(tmp_path, mount_mode=mount_mode, allow_nominal=True, hardware_mode=False)
@@ -265,13 +266,11 @@ async def test_agent_end_to_end_pick_block_and_place_on_box_without_grasp_wrist_
 
         rt.robot.look_desk = _mock_look_desk  # type: ignore[method-assign]
 
-        # Assert `grasp-wrist-rgb` tool is NOT registered & skill is unavailable!
-        assert rt.skills.get("manipulation.grasp_wrist_rgb") is None
-        assert rt.tool_registry.get("grasp_wrist_rgb") is None
-        assert rt.skills.get("manipulation.grasp_rgbd") is not None
-        assert rt.skills.get("manipulation.place_rgbd") is not None
-        assert rt.tool_registry.get("vision_localize_3d") is not None
-        pnp_skill = rt.skill_manager.load_skill("pick-and-place-rgbd")
+        # Assert unified Plan B tools & pick-and-place skill are active in RGB-D mode
+        assert rt.skills.get("manipulation.grasp_object") is not None
+        assert rt.skills.get("manipulation.place_object") is not None
+        assert rt.tool_registry.get("vision_localize_rgbd") is not None
+        pnp_skill = rt.skill_manager.load_skill("pick-and-place")
         assert pnp_skill is not None and pnp_skill.available
 
         # 1. Dry-run first -> ZERO physical motion!
@@ -305,8 +304,8 @@ async def test_agent_end_to_end_pick_block_and_place_on_box_without_grasp_wrist_
         assert abs(ee_end.x - rt.robot._home_pose[0]) < 0.01 and abs(ee_end.z - rt.robot._home_pose[2]) < 0.01
         assert math.hypot(blk.x - box.x, blk.y - box.y) < 0.02
         assert blk.z >= 0.035  # Resting on top of 3.2cm white box!
-        # Confirm grasp_wrist_rgb was never registered or invoked
-        assert rt.skills.get("manipulation.grasp_wrist_rgb") is None
+        # Confirm RGB-D mode stayed active without wrist-RGB fallback
+        assert rt.config.grasp.wrist_rgb_enabled is False
     finally:
         await app.stop()
 
@@ -319,10 +318,10 @@ async def test_uncalibrated_and_estop_and_multi_camera_calibration_isolation(tmp
     await rt.start()
     try:
         assert not rt.world.calibration.valid
-        loc_res = await rt.call_tool("vision_localize_3d", {"target_query": "红色木块"})
+        loc_res = await rt.call_tool("vision_localize_rgbd", {"target_query": "红色木块"})
         assert not loc_res.ok and loc_res.error_code in ("CALIBRATION_INVALID", "HARDWARE_UNAVAILABLE")
 
-        grasp_res = await rt.call_tool("grasp_rgbd", {"target_query": "红色木块"}, wait=True)
+        grasp_res = await rt.call_tool("grasp_object", {"target_query": "红色木块", "mode": "rgbd"}, wait=True)
         assert not grasp_res.ok
         assert rt.robot.motion_dispatch_count == 0
 
@@ -348,10 +347,10 @@ async def test_uncalibrated_and_estop_and_multi_camera_calibration_isolation(tmp
         assert c_wrist.version == "cal-wrist-v1" and c_wrist.hand_eye_mode == "eye_in_hand"
         assert c_desk.version == "cal-desk-v1" and c_desk.hand_eye_mode == "eye_to_hand"
 
-        # 3. E-STOP blocks place_rgbd fail-closed!
+        # 3. E-STOP blocks place_object fail-closed!
         rt.safety.trigger_estop("test", "estop_test")
         place_res = await rt.call_tool(
-            "place_rgbd",
+            "place_object",
             {"target_pose_base": {"x": 0.25, "y": -0.08, "z": 0.032}, "dry_run": False},
             wait=True,
         )
@@ -362,7 +361,7 @@ async def test_uncalibrated_and_estop_and_multi_camera_calibration_isolation(tmp
 
 
 def test_mujoco_rgbd_http_bridge_decodes_metric_depth_and_extrinsics():
-    cfg = load_config("configs/sim_mujoco_b601_dm_wrist_rgbd.yaml", root_dir=ROOT)
+    cfg = load_config("configs/sim_mujoco_b601_dm.yaml", root_dir=ROOT)
     adapter = MujocoB601Adapter(cfg, root_dir=ROOT)
 
     # Encode synthetic 320x240 RGB JPEG + 0.1mm 16-bit depth PNG matching `/api/sim/camera/rgbd`
@@ -416,8 +415,8 @@ def test_mujoco_rgbd_http_bridge_decodes_metric_depth_and_extrinsics():
 
 def test_stale_legacy_usb_hardware_profile_does_not_hide_realsense_d405(tmp_path: Path):
     """Regression test: a pre-existing legacy `data/hardware_profile_custom.yaml` from a USB-RGB setup
-    MUST NOT overwrite `configs/hardware_b601_dm_wrist_d405.yaml`'s `realsense_d405` / `depth_camera` /
-    `wrist_camera` capabilities, and config-scoped custom profiles MUST NOT cross-contaminate across configs.
+    MUST NOT overwrite a wrist-D405 profile's `realsense_d405` / `depth_camera` / `wrist_camera`
+    capabilities, and config-scoped custom profiles MUST NOT cross-contaminate across configs.
     """
     import yaml
 
@@ -459,11 +458,16 @@ def test_stale_legacy_usb_hardware_profile_does_not_hide_realsense_d405(tmp_path
         encoding="utf-8",
     )
 
-    cfg = load_config("configs/hardware_b601_dm_wrist_d405.yaml", root_dir=ROOT)
+    cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=ROOT)
+    cfg.system.name = "rebot-agent-b601-dm-wrist-d405"
     cfg.system.data_dir = str(data_dir)
     cfg.system.sqlite_path = str(data_dir / "rt.db")
     cfg.skills.installed_dir = str(data_dir / "installed")
     cfg.vision.fastsam_auto_download = False
+    for p in cfg.hardware.peripherals:
+        if p.peripheral_id == "camera":
+            p.driver = "realsense_d405"
+            p.capabilities = ["camera", "rgb_camera", "depth_camera", "wrist_camera"]
 
     rt = RobotRuntime(config=cfg, root_dir=ROOT)
     snap = rt.hardware_profile.snapshot()
@@ -512,7 +516,7 @@ async def test_b601_multi_angle_poses_aim_at_20cm_board_and_factory_intrinsics_h
     from rebot_agent.calibration.solvers import solve_monocular_intrinsics
 
     # 1. Verify B601-DM pose generation aims downward at 20cm & 25cm board (NOT horizontally forward!)
-    hw_cfg = load_config("configs/hardware_b601_dm_wrist_d405.yaml", root_dir=ROOT)
+    hw_cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=ROOT)
     poses_20 = generate_multi_angle_poses(
         hw_cfg, num_samples=12, hand_eye_mode=HandEyeMode.EYE_IN_HAND, board_center_x_m=0.20
     )
@@ -697,7 +701,7 @@ def test_tcp_offset_preserves_wrist_hand_eye_and_b601_fk_ik_symmetry(tmp_path: P
     )
 
     # 2. Stateless FK + symmetrical zero-offset & TCP compensation on ReBotB601Adapter (real DM URDF)
-    cfg = load_config("configs/hardware_b601_dm_wrist_d405.yaml", root_dir=ROOT)
+    cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=ROOT)
     cfg.system.data_dir = str(tmp_path / "data")
     cfg.hardware.layer1_safety_record.verified = True
     adapter = ReBotB601Adapter(cfg, root_dir=ROOT)
@@ -748,7 +752,7 @@ async def test_universal_joint_zero_offset_hand_eye_calibration_and_tcp_persiste
     from rebot_agent.calibration.service import generate_multi_angle_poses
     from rebot_agent.hardware.rebot_b601 import ReBotB601Adapter
 
-    hw_cfg = load_config("configs/hardware_b601_dm_wrist_d405.yaml", root_dir=ROOT)
+    hw_cfg = load_config("configs/hardware_b601_dm.yaml", root_dir=ROOT)
     b601 = ReBotB601Adapter(hw_cfg, root_dir=ROOT)
     if b601.forward_kinematics([0.0] * 6) is None:
         pytest.skip("Pinocchio URDF not available in environment")
@@ -876,7 +880,7 @@ async def test_universal_joint_zero_offset_hand_eye_calibration_and_tcp_persiste
         await rt2.stop()
 
 
-def test_place_rgbd_shortest_yaw_and_safe_transit_lift_guardrails():
+def test_place_object_shortest_yaw_and_safe_transit_lift_guardrails():
     """Verify latency optimizations preserve general-object reliability:
     1. Square `on_top` target picks shortest 90-deg equivalent yaw (-72.3 deg -> +17.7 deg near +4.5 deg).
     2. Elongated rectangular target (or `inside` container) strictly preserves 180-deg long-axis alignment.
@@ -1347,8 +1351,8 @@ def test_b601_kinematics_multiseed_strict_6dof_vertical_insertion():
     assert ok_bad is False
 
 
-def test_place_rgbd_intent_parses_vertical_insertion_and_upright():
-    from rebot_agent.tools.builtin.place_rgbd.intent import _parse_pick_and_place
+def test_place_object_intent_parses_vertical_insertion_and_upright():
+    from rebot_agent.tools.builtin.place_object.intent import _parse_pick_and_place
 
     p_ins = _parse_pick_and_place("把蓝盖离心管垂直插入橙色管架孔里")
     assert p_ins is not None

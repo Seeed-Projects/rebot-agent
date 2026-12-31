@@ -1,5 +1,7 @@
-# Seeed Studio reBot Arm B601-DM (达妙电机 24V USB-to-CAN) 实机配置模板
+# Seeed Studio reBot Arm B601-DM (达妙电机 24V USB-to-CAN) 实机统一配置
 # 底层驱动子仓库：third_party/reBotArm_control_py（rebotarm_dm.yaml + ReBot_Arm_DM.urdf）
+# 摄像头拓扑（仅腕部 RGB / 全局+腕部双 RGB / 腕部 D405 / 全局深度 / 双深度 / 无摄像头）无需修改本文件：
+# 启动后直接在 Web 控制台「设备硬件」页面动态切换并自动持久化至 data/hardware_profile_custom.yaml。
 # 警告：启用真实运动前必须先运行 scripts/b601_dm_bringup_check.py 完成只读检查与 Layer-1 安全核验，
 # 确认无误后再将 layer1_safety_record.verified 置为 true，否则框架强制拒绝下发真机运动指令。
 extends: "configs/default.yaml"
@@ -91,7 +93,7 @@ hardware:
     velocity_threshold_rad_s: 0.035
     hold_duration_sec: 0.15
     confirm_timeout_sec: 2.5
-  # 适配实际 PC + B601-DM 外设组合：机械臂 + 夹爪 + USB 摄像头 + ReSpeaker 麦阵（无独立避障雷达）
+  # 默认出厂外设槽位（启动后可在 Web 控制台「设备硬件」一键切换任意摄像头拓扑并热持久化）
   peripherals:
     - peripheral_id: "arm"
       kind: "arm"
@@ -110,26 +112,32 @@ hardware:
       driver: "b601_gripper"
     - peripheral_id: "camera"
       kind: "camera"
-      label: "腕部 USB RGB 摄像头"
+      label: "腕部摄像头"
       installed: true
       safety_critical: false
       capabilities: ["camera", "rgb_camera", "wrist_camera"]
       sensor_id: "rgbd_camera"
-      driver: "usb_camera"
+      driver: "usb_mono"
       auto_probe: true
       metadata:
         mount: "wrist"
+        width: 640
+        height: 480
+        fps: 30
     - peripheral_id: "desk_rgbd_camera"
       kind: "camera"
-      label: "桌面固定 RGB-D 摄像头"
+      label: "全局固定摄像头"
       installed: false
       safety_critical: false
-      capabilities: ["camera", "rgb_camera", "depth_camera", "fixed_camera"]
+      capabilities: ["camera", "rgb_camera", "fixed_camera"]
       sensor_id: "desk_rgbd_camera"
-      driver: "rgbd_camera"
+      driver: "usb_mono"
       auto_probe: false
       metadata:
         mount: "fixed"
+        width: 640
+        height: 480
+        fps: 30
     - peripheral_id: "mic_array"
       kind: "mic_array"
       label: "ReSpeaker 麦阵 (DoA)"
@@ -154,22 +162,35 @@ hardware:
       capabilities: ["force_sensor"]
       driver: "optional_ft_sensor"
 
-# PC + B601-DM 腕部 RGB 闭环抓取
+calibration:
+  hand_eye_mode: "eye_in_hand"
+  camera_frame: "camera_color_optical_frame"
+  valid: false
+  allow_nominal_extrinsics: false
+  # B601-DM 腕部支架参考名义外参 (end_link -> camera_color_optical_frame，仅 allow_nominal_extrinsics=true 时启用)
+  nominal_hand_eye_matrix_4x4:
+    - [0.0000, -0.5446, 0.8387, -0.103]
+    - [-1.0000, 0.0000, 0.0000, 0.000]
+    - [0.0000, -0.8387, -0.5446, 0.111]
+    - [0.0000, 0.0000, 0.0000, 1.000]
+
+# 抓取策略默认配置（当在 Web「设备硬件」切换为 RGB-D 拓扑时，grasp_object / place_object 自动热路由至 RGB-D 深度后端）
 grasp:
   enabled: true
-  backend: student6d
-  inference_backend: onnx
-  tracker_backend: onnx
-  tracker_variant: fastsam
-  # 优先读取本机缓存。可提前用 scripts/sync_vision_models.py 下载并校验。
-  auto_download: false
-  # 留空从 B601-DM 的关节、夹爪、URDF 和工作区配置生成名义参数。
-  # 可选实测文件须与本机匹配，指定后若无法读取会拒绝执行。
-  profile_path: ""
-  z_cal_file: ""
-  # 仅限抓取闭环的工具最低点（base_link，米）。0 表示基座零平面，无额外余量。
-  # 删除此项或设为 null 可恢复沿用工作区 z_min。观察位转移仍至少保留 40 mm。
-  floor_z_m: 0.0
+  backend: "calibrated_rgb"
+  preferred_strategy: "auto"
+  strategy_priority:
+    - "rgbd"
+    - "rgb"
+  rgbd:
+    enabled: false
+    backend: "rgbd_3d"
+    place_backend: "rgbd_place_3d"
+    mount_mode: "auto"
+    preferred_mount: "auto"
+    require_calibration: true
+    refine_at_approach: true
+    floor_z_m: 0.005
 
 safety:
   # 分关节碰撞力矩保护阈值（Nm），可通过配置文件按电机等级调整：

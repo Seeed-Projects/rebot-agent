@@ -482,3 +482,166 @@ def test_usb_background_grabber_shares_frames_without_stealing(
         assert fake_cap.released is True
 
 
+def test_usb_camera_source_releases_cap_on_idle_and_flushes_stale_v4l2_buffer(monkeypatch):
+    """Regression for sub_f56bdfb7d1: USB grabber idle exit must release V4L2 cap so stale frames never leak."""
+    import numpy as np
+
+    import rebot_agent.hardware.cameras.sources as src_mod
+
+    state = {"scene_val": 10, "opens": 0}
+    caps: list[object] = []
+
+    class _StaleBufferedFakeCap:
+        def __init__(self, initial_val: int) -> None:
+            self.released = False
+            # Simulate V4L2 driver queuing frames while open
+            self.buffered_val = initial_val
+            self.stale_queue: list[int] = []
+            self.grabs = 0
+
+        def isOpened(self) -> bool:
+            return not self.released
+
+        def grab(self) -> bool:
+            self.grabs += 1
+            if self.stale_queue:
+                self.stale_queue.pop(0)
+                return True  # Instantaneous (< 1 ms) pop from stale kernel ring buffer
+            time.sleep(0.016)  # Fresh hardware vsync
+            return True
+
+        def read(self):
+            if self.stale_queue:
+                val = self.stale_queue.pop(0)
+                return True, np.full((240, 320, 3), val, dtype=np.uint8)
+            return True, np.full((240, 320, 3), state["scene_val"], dtype=np.uint8)
+
+        def get(self, _prop: int) -> float:
+            return 30.0
+
+        def release(self) -> None:
+            self.released = True
+
+    def _fake_open(*_a, **_kw):
+        state["opens"] += 1
+        cap = _StaleBufferedFakeCap(state["scene_val"])
+        caps.append(cap)
+        return cap
+
+    orig_exists = Path.exists
+    monkeypatch.setattr(src_mod, "open_usb_capture", _fake_open)
+    monkeypatch.setattr(src_mod, "is_v4l2_metadata_node", lambda _d: False)
+    monkeypatch.setattr(src_mod, "is_depth_camera_v4l2_node", lambda _d: (False, "USB Camera"))
+    monkeypatch.setattr(Path, "exists", lambda self: str(self) == "/dev/video2" or orig_exists(self))
+
+    desc = src_mod.CameraDescriptor(
+        camera_id="desk_rgbd_camera",
+        mount_mode="eye_to_hand",
+        modality="rgb",
+        driver="usb_mono",
+        device_index=2,
+        width=320,
+        height=240,
+        fps=30,
+    )
+    cam = src_mod.UsbCameraSource(desc)
+    cam._idle_timeout_sec = 0.08
+    try:
+        # 1. Initial capture before robot moves -> scene_val=10
+        pkt1 = cam.read_rgb()
+        assert pkt1 is not None
+        assert int(pkt1.rgb_bgr[0, 0, 0]) == 10
+        assert state["opens"] == 1
+
+        # 2. Robot executes 38s pick-and-place while camera is idle; scene changes to 200
+        state["scene_val"] = 200
+        time.sleep(0.18)
+
+        # Idle exit MUST have released the old VideoCapture and cleared stale packet!
+        assert caps[0].released is True
+        assert cam._latest_packet is None
+
+        # 3. Post-place verification capture MUST re-open cleanly and return fresh scene_val=200!
+        pkt2 = cam.read_rgb()
+        assert pkt2 is not None
+        assert state["opens"] == 2
+        assert int(pkt2.rgb_bgr[0, 0, 0]) == 200
+
+        # 4. Also verify explicit stale-buffer draining if an already-open cap has queued stale frames
+        cam._stop_evt.set()
+        if cam._grab_thread is not None:
+            cam._grab_thread.join(timeout=1.0)
+        cam._grab_thread = None
+        caps[-1].stale_queue = [10, 10]
+        state["scene_val"] = 220
+        pkt3 = cam.read_rgb()
+        assert pkt3 is not None
+        assert caps[-1].grabs >= 2
+        assert int(pkt3.rgb_bgr[0, 0, 0]) == 220
+    finally:
+        cam.close()
+
+
+def test_stereo_camera_manager_releases_usb_cap_on_idle_and_returns_fresh_frame(monkeypatch):
+    """Mirror regression for StereoCameraManager legacy single-USB path."""
+    import numpy as np
+
+    import rebot_agent.calibration.camera as cam_mod
+    from rebot_agent.calibration.models import CameraStreamConfig, StereoCameraSourceType
+    from rebot_agent.hardware.mock_robot import MockRobotAdapter
+
+    cfg = load_config("configs/default.yaml", root_dir=REPO_ROOT)
+    robot = MockRobotAdapter(cfg, motion_step_delay_sec=0.001)
+    state = {"val": 15, "opens": 0}
+    caps: list[object] = []
+
+    class _FakeIdleCap:
+        def __init__(self) -> None:
+            self.released = False
+
+        def isOpened(self) -> bool:
+            return not self.released
+
+        def read(self):
+            return True, np.full((240, 320, 3), state["val"], dtype=np.uint8)
+
+        def get(self, _prop: int) -> float:
+            return 30.0
+
+        def release(self) -> None:
+            self.released = True
+
+    def _fake_open(*_a, **_kw):
+        state["opens"] += 1
+        c = _FakeIdleCap()
+        caps.append(c)
+        return c
+
+    monkeypatch.setattr(cam_mod, "_is_v4l2_metadata_node", lambda _dev: False)
+    monkeypatch.setattr(cam_mod, "_open_usb_capture", _fake_open)
+
+    mgr = cam_mod.StereoCameraManager(
+        robot,
+        CameraStreamConfig(source_type=StereoCameraSourceType.USB_MONO, left_device=2, width=320, height=240, fps=30),
+    )
+    mgr._usb_idle_timeout_sec = 0.08
+    try:
+        f1, _, m1 = mgr.capture_frames()
+        assert m1["live"] is True
+        assert int(f1[0, 0, 0]) == 15
+        assert state["opens"] == 1
+
+        state["val"] = 210
+        time.sleep(0.18)
+        assert caps[0].released is True
+        assert mgr._latest_usb_packet is None
+
+        f2, _, m2 = mgr.capture_frames()
+        assert m2["live"] is True
+        assert state["opens"] == 2
+        assert int(f2[0, 0, 0]) == 210
+    finally:
+        mgr.close()
+
+
+

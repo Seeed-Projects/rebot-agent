@@ -148,7 +148,7 @@ stateDiagram-v2
 - **`SafetyLevel`**：`read_only` | `low_risk` | `medium_risk` | `high_risk`
 - **`SideEffectLevel`**：`none` | `reversible` | `physical_state_change`（**禁止自动盲目重试**） | `critical`
 - **`HardwareResource`**：`arm_motion` | `gripper` | `rgbd_camera` | `audio_out`
-- **`SkillErrorCode`**：`OK`, `INVALID_PARAMS`, `PRECONDITION_FAILED`, `RESOURCE_BUSY`, `SAFETY_BLOCKED`, `SAFETY_PREEMPTED`, `CALIBRATION_INVALID`, `CANCELLED`, `TIMEOUT`, `OBJECT_NOT_FOUND`, `POSTCONDITION_FAILED`, `GRASP_EMPTY`, `HARDWARE_ERROR`, `INTERNAL_ERROR`
+- **`SkillErrorCode`**：`OK`, `INVALID_PARAMS`, `PRECONDITION_FAILED`, `RESOURCE_BUSY`, `SAFETY_BLOCKED`, `SAFETY_PREEMPTED`, `CALIBRATION_INVALID`, `CANCELLED`, `TIMEOUT`, `OBJECT_NOT_FOUND`, `IK_UNREACHABLE`, `POSTCONDITION_FAILED`, `GRASP_EMPTY`, `HARDWARE_ERROR`, `INTERNAL_ERROR`
 - **`SkillManifest`**：`skill_id`, `name`, `description`, `version`, `category`, `input_schema`, `output_schema`, `preconditions`, `expected_postconditions`, `required_resources`, `safety_level`, `side_effect_level`, `timeout_sec`, `cancellable`, `concurrent_allowed`, `requires_confirmation`, `transport`, `enabled`, `implementation_mode` (`"mock"|"hardware"|"hybrid"`), `origin` (`"builtin"|"uploaded"|"remote"|"local_dir"`), `author`, `tags`, `trigger_keywords`, `removable`, `overrides_builtin`
 - **`SkillResult`**：`ok`, `error_code`, `message`, `output: dict`, `started_at`, `finished_at`, `first_motion_at`, `metadata`
 - **`SkillContext` (dataclass)**：`world`, `robot`, `safety`, `observation`, `event_bus`, `cancel_event: threading.Event`, `metrics`, `task_id`, `step_id`, `step_outputs: dict[str, dict]`

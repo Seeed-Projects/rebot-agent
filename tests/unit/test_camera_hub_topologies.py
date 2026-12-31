@@ -84,17 +84,47 @@ def _make_topology_config(
     return cfg
 
 
-def test_all_new_topology_yaml_configs_load_cleanly():
+@pytest.mark.asyncio
+async def test_unified_base_configs_and_all_dynamic_topology_presets(tmp_path: Path):
     for rel in (
-        "configs/hardware_b601_dm_wrist_d405_global_rgb.yaml",
-        "configs/hardware_b601_dm_dual_rgb.yaml",
-        "configs/hardware_b601_dm_dual_rgbd.yaml",
-        "configs/sim_mujoco_b601_dm_dual_cameras.yaml",
+        "configs/default.yaml",
+        "configs/hardware_b601_dm.yaml",
+        "configs/hardware_b601_rs.yaml",
+        "configs/sim_mujoco_b601_dm.yaml",
     ):
         cfg = load_config(rel, root_dir=ROOT)
-        assert cfg.system.name
-        cams = [p for p in cfg.hardware.peripherals if p.kind == "camera" and p.installed]
-        assert len(cams) == 2, rel
+        assert cfg.system.name, rel
+
+    # Verify a single unified config can dynamically switch across ALL presets via HardwareProfileService
+    cfg = _make_topology_config(tmp_path, wrist=(True, False), global_cam=(False, False), enable_rgbd=False)
+    rt = RobotRuntime(cfg, root_dir=ROOT)
+    await rt.start()
+    try:
+        for pid in (
+            "wrist_rgbd_plus_global_rgb",
+            "wrist_rgb_plus_global_rgbd",
+            "wrist_rgb_plus_global_rgb",
+            "wrist_rgb_only",
+            "dual_rgbd",
+            "wrist_rgbd_only",
+            "global_rgbd_only",
+            "no_camera",
+        ):
+            snap = rt.hardware_profile.apply_camera_topology_preset(pid)
+            assert snap.camera_topology is not None
+            assert snap.camera_topology.topology_id == pid
+            if pid == "wrist_rgbd_only":
+                assert rt.config.grasp.rgbd.enabled is True
+                assert rt.config.grasp.rgbd.min_depth_m == pytest.approx(0.06)
+            elif pid == "global_rgbd_only":
+                assert rt.config.grasp.rgbd.enabled is True
+                assert rt.config.grasp.rgbd.preferred_mount == "eye_to_hand"
+                assert rt.config.grasp.wrist_rgb_enabled is False
+            elif pid == "no_camera":
+                assert rt.config.grasp.rgbd.enabled is False
+                assert rt.config.grasp.wrist_rgb_enabled is False
+    finally:
+        await rt.stop()
 
 
 @pytest.mark.asyncio
@@ -125,8 +155,8 @@ async def test_topology1_wrist_rgbd_plus_global_rgb_anti_spoofing_and_routing(tm
         assert "depth_camera_calibrated" not in snap2.available_capabilities
         assert "wrist_depth_calibrated" not in snap2.available_capabilities
 
-        # vision_localize_3d MUST be rejected because depth camera is uncalibrated
-        res_loc = await rt.call_tool("vision_localize_3d", {"target_query": "红色木块"})
+        # vision_localize_rgbd MUST be rejected because depth camera is uncalibrated
+        res_loc = await rt.call_tool("vision_localize_rgbd", {"target_query": "红色木块"})
         assert not res_loc.ok
         assert res_loc.error_code == "CALIBRATION_INVALID"
 
@@ -143,11 +173,11 @@ async def test_topology1_wrist_rgbd_plus_global_rgb_anti_spoofing_and_routing(tm
         assert snap3.camera_topology.task_capabilities["pick_and_place_3d"].status == "available"
         assert snap3.camera_topology.task_capabilities["pick_and_place_3d"].preferred_camera_id == "camera"
 
-        # Routing: inspect defaults to global RGB; track & grasp_wrist_rgb lock wrist; localize_3d locks wrist depth
+        # Routing: inspect defaults to global RGB; track & grasp_rgb lock wrist; localize_rgbd locks wrist depth
         assert rt.cameras.resolve_camera("auto", purpose="inspect").camera_id == "desk_rgbd_camera"
         assert rt.cameras.resolve_camera("auto", purpose="track").camera_id == "camera"
-        assert rt.cameras.resolve_camera("auto", purpose="grasp_wrist_rgb").camera_id == "camera"
-        assert rt.cameras.resolve_camera("auto", purpose="localize_3d", world=rt.world).camera_id == "camera"
+        assert rt.cameras.resolve_camera("auto", purpose="grasp_rgb").camera_id == "camera"
+        assert rt.cameras.resolve_camera("auto", purpose="localize_rgbd", world=rt.world).camera_id == "camera"
     finally:
         await rt.stop()
 
@@ -201,22 +231,21 @@ async def test_topology3_dual_rgb_and_topology4_wrist_only_and_presets(tmp_path:
         snap = rt.hardware_profile.refresh_world_snapshot()
         assert snap.camera_topology.topology_id == "wrist_rgb_plus_global_rgb"
         assert snap.camera_topology.task_capabilities["pick_and_place_3d"].status == "unsupported"
+        assert snap.camera_topology.task_capabilities["rgb_3d_triangulation"].status == "needs_calibration"
         assert snap.camera_topology.task_capabilities["place_zone_or_landmark"].status == "available"
         assert snap.camera_topology.task_capabilities["global_overview"].status == "available"
 
-        # Depth tools are automatically hidden from MCP; pure-RGB pick-and-place skill is available
+        # Depth localization tool is automatically hidden from MCP; unified grasp/place tools & pick-and-place skill are available
         specs = rt.tool_registry.list_specs(
             enabled_only=True, mcp_only=True, visibility_policy="hide_not_installed"
         )
         names = {s.name for s in specs}
-        assert "grasp_rgbd" not in names
-        assert "place_rgbd" not in names
-        assert "vision_localize_3d" not in names
-        assert "place_at_target" in names
-        assert "grasp_wrist_rgb" in names
+        assert "vision_localize_rgbd" not in names
+        assert "place_object" in names
+        assert "grasp_object" in names
 
-        rgb_skill = rt.skill_manager.load_skill("pick-and-place-rgb")
-        assert rgb_skill is not None and rgb_skill.available
+        pnp_skill = rt.skill_manager.load_skill("pick-and-place")
+        assert pnp_skill is not None and pnp_skill.available
 
         # Both RGB cameras capture concurrently with distinct camera_ids
         cap_global = await rt.call_tool("camera_capture", {"camera": "global", "save_snapshot": False})
@@ -247,9 +276,9 @@ async def test_global_only_camera_blocks_wrist_tracking_and_optical_moves(tmp_pa
     rt = RobotRuntime(cfg, root_dir=ROOT)
     await rt.start()
     try:
-        # Track / grasp_wrist_rgb MUST NEVER fall back to global camera!
+        # Track / grasp_rgb MUST NEVER fall back to global camera!
         assert rt.cameras.resolve_camera("auto", purpose="track") is None
-        assert rt.cameras.resolve_camera("auto", purpose="grasp_wrist_rgb") is None
+        assert rt.cameras.resolve_camera("auto", purpose="grasp_rgb") is None
 
         # track_visual_target is hidden when no wrist camera is installed
         specs = rt.tool_registry.list_specs(

@@ -111,6 +111,45 @@ class GuardedRgbdGraspIO:
             return None
         return getattr(getattr(cfg, "workspace", None), "safe_workspace_bounds", None)
 
+    def keep_out_zones(self) -> list[Any]:
+        cfg = getattr(self.ctx.world, "_config", None)
+        if cfg is None:
+            return []
+        return list(getattr(getattr(cfg, "workspace", None), "keep_out_zones", None) or [])
+
+    def has_wrist_camera_mounted(self) -> bool:
+        try:
+            hp = self.ctx.world.snapshot().hardware_profile
+            if hp is not None:
+                return "wrist_camera" in (hp.installed_capabilities or [])
+        except Exception:
+            pass
+        cfg = getattr(self.ctx.world, "_config", None)
+        if cfg is not None:
+            for p in getattr(getattr(cfg, "hardware", None), "peripherals", None) or []:
+                if getattr(p, "installed", False) and getattr(p, "kind", "") == "camera":
+                    caps = set(getattr(p, "capabilities", None) or [])
+                    mount = str((getattr(p, "metadata", None) or {}).get("mount") or "").lower()
+                    if "wrist_camera" in caps or mount in ("wrist", "eye_in_hand", "hand"):
+                        return True
+        return self.mount_mode == "eye_in_hand"
+
+    def read_held_object_frame(self) -> dict[str, Any] | None:
+        fn = getattr(self.ctx.world, "get_held_object_frame", None)
+        if callable(fn):
+            return fn()
+        return None
+
+    def record_held_object_frame(self, frame_dict: dict[str, Any] | None) -> None:
+        fn = getattr(self.ctx.world, "set_held_object_frame", None)
+        if callable(fn):
+            fn(frame_dict)
+
+    def clear_held_object_frame(self) -> None:
+        fn = getattr(self.ctx.world, "clear_held_object_frame", None)
+        if callable(fn):
+            fn()
+
     def read_telemetry(self) -> ArmTelemetrySnapshot:
         arm = self.ctx.robot.read_arm_state()
         grip = self.ctx.robot.read_gripper_feedback()
@@ -160,6 +199,129 @@ class GuardedRgbdGraspIO:
             return True
         return bool(fn(target_pose, require_orientation=require_orientation))
 
+    def solve_pose_ik(
+        self,
+        target_pose: Pose3D,
+        *,
+        q_seed: list[float] | None = None,
+        require_orientation: bool = False,
+    ) -> tuple[bool, list[float], float]:
+        fn = getattr(self.ctx.robot, "solve_pose_ik", None)
+        if callable(fn):
+            return fn(target_pose, q_seed=q_seed, require_orientation=require_orientation)
+        ok = self.check_pose_reachable(target_pose, require_orientation=require_orientation)
+        q = list(q_seed) if q_seed is not None else list(self.read_arm_state().joint_positions_rad)
+        return ok, q, (0.8 if ok else 0.0)
+
+    def move_cartesian_corridor(
+        self,
+        waypoints: list[Pose3D],
+        *,
+        speed_scale: float,
+        estimated_payload_kg: float = 0.0,
+        requires_calibration_check: bool = True,
+        require_orientation: bool = True,
+        max_joint_jump_rad: float = 0.70,
+    ) -> MotionReply:
+        """Execute a Cartesian SE(3) corridor smoothly via continuous streamed joints when supported.
+
+        Pre-solves sequential warm-started 6-DoF IK along the corridor to reject discontinuities
+        before moving, streams intermediate waypoints without stop-and-go pauses, and finishes
+        at the exact target pose through `SafetySupervisor.execute_guarded_motion()`.
+        """
+        if not waypoints:
+            return True, "OK", "Empty corridor", None
+        if len(waypoints) == 1:
+            return self.move_to_pose(
+                waypoints[0],
+                speed_scale=speed_scale,
+                estimated_payload_kg=estimated_payload_kg,
+                requires_calibration_check=requires_calibration_check,
+                require_orientation=require_orientation,
+            )
+
+        # Try smooth continuous joint streaming when adapter provides real kinematics & streaming
+        has_kin = getattr(self.ctx.robot, "_kin", None) is not None
+        has_stream = callable(getattr(self.ctx.robot, "stream_joint_target", None))
+        if has_kin and has_stream and not self.dry_run:
+            q_cur = list(self.read_arm_state().joint_positions_rad)
+            q_path: list[list[float]] = []
+            valid_stream = True
+            for wp in waypoints:
+                ok_ik, q_next, _qual = self.solve_pose_ik(
+                    wp, q_seed=q_cur, require_orientation=require_orientation
+                )
+                if not ok_ik or len(q_next) != len(q_cur):
+                    valid_stream = False
+                    break
+                jump = max(abs(a - b) for a, b in zip(q_next, q_cur, strict=False))
+                if jump > float(max_joint_jump_rad):
+                    valid_stream = False
+                    break
+                q_path.append(q_next)
+                q_cur = q_next
+
+            if valid_stream and len(q_path) >= 2:
+                first_ts: float | None = None
+                # Stream intermediate points smoothly through SafetySupervisor with light pacing
+                for idx, (wp, q_tgt) in enumerate(zip(waypoints[:-1], q_path[:-1], strict=False)):
+                    if self.ctx.cancel_event.is_set():
+                        return False, "CANCELLED", "Cancelled", first_ts
+                    cmd = MotionCommand(
+                        command_type=MotionCommandType.MOVE_JOINTS,
+                        target_pose=wp,
+                        target_joints_rad=[float(v) for v in q_tgt],
+                        speed_scale=speed_scale,
+                        estimated_payload_kg=estimated_payload_kg,
+                        requires_calibration_check=requires_calibration_check,
+                        metadata={
+                            "source": self.source_tag,
+                            "require_orientation": require_orientation,
+                            "allow_grasp_floor_z": self.source_tag in ("rgbd_grasp", "rgbd_place", "calibrated_rgb_grasp"),
+                            "corridor_step": idx + 1,
+                        },
+                    )
+                    ok_s, code_s, msg_s, f_ts = self._dispatch(
+                        cmd,
+                        lambda spd, q=q_tgt: self.ctx.robot.stream_joint_target(
+                            q, speed_scale=spd, cancel_event=self.ctx.cancel_event
+                        ),
+                    )
+                    first_ts = first_ts or f_ts
+                    if not ok_s:
+                        return False, code_s, msg_s, first_ts
+                    # Brief dwell proportional to joint delta so physical motion stays smooth without stopping
+                    q_prev = self.read_arm_state().joint_positions_rad
+                    d_max = max(abs(a - b) for a, b in zip(q_tgt, q_prev, strict=False))
+                    dwell = min(0.18, max(0.03, d_max / max(0.4, 1.4 * float(speed_scale))))
+                    if self.ctx.cancel_event.wait(dwell):
+                        return False, "CANCELLED", "Cancelled", first_ts
+
+                # Finish with exact final pose move to settle cleanly at target
+                ok_f, code_f, msg_f, f_ts = self.move_to_pose(
+                    waypoints[-1],
+                    speed_scale=speed_scale,
+                    estimated_payload_kg=estimated_payload_kg,
+                    requires_calibration_check=requires_calibration_check,
+                    require_orientation=require_orientation,
+                )
+                return ok_f, code_f, msg_f, first_ts or f_ts
+
+        # Standard sequential waypoint fallback (MockRobotAdapter / test stubs)
+        first_ts = None
+        for wp in waypoints:
+            ok, code, msg, f_ts = self.move_to_pose(
+                wp,
+                speed_scale=speed_scale,
+                estimated_payload_kg=estimated_payload_kg,
+                requires_calibration_check=requires_calibration_check,
+                require_orientation=require_orientation,
+            )
+            first_ts = first_ts or f_ts
+            if not ok:
+                return False, code, msg, first_ts
+        return True, "OK", "Corridor completed", first_ts
+
     def move_to_pose(
         self,
         target_pose: Pose3D,
@@ -178,7 +340,7 @@ class GuardedRgbdGraspIO:
             metadata={
                 "source": self.source_tag,
                 "require_orientation": require_orientation,
-                "allow_grasp_floor_z": self.source_tag in ("rgbd_grasp", "rgbd_place"),
+                "allow_grasp_floor_z": self.source_tag in ("rgbd_grasp", "rgbd_place", "calibrated_rgb_grasp"),
             },
         )
 
@@ -234,6 +396,18 @@ class GuardedRgbdGraspIO:
         target_object_id: str | None = None,
     ) -> MotionReply:
         torque = self.max_torque_nm if max_torque_nm is None else max_torque_nm
+        # Empty-gripper opening (pre_open / release) needs enough torque to overcome B601 linkage
+        # friction (~0.35-0.45 Nm) even when caller requested gentle `soft` (0.40 Nm) closing force.
+        if float(open_ratio) >= 0.45 and max_torque_nm is None and torque is not None and float(torque) < 1.0:
+            cfg_ref = getattr(self.ctx.world, "_config", None)
+            safe_cap = float(
+                getattr(
+                    getattr(getattr(cfg_ref, "hardware", None), "arm_limits", None),
+                    "gripper_max_torque_nm",
+                    2.0,
+                )
+            )
+            torque = min(safe_cap, max(float(torque), 1.0))
         cmd = MotionCommand(
             command_type=MotionCommandType.SET_GRIPPER,
             gripper_open_ratio=float(open_ratio),

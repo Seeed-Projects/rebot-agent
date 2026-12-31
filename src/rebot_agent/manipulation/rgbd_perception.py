@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 from typing import Any
 
 import cv2
@@ -23,6 +24,11 @@ from pydantic import BaseModel, Field
 
 from rebot_agent.hardware.cameras.base import RgbdFramePacket, colorize_depth_m
 from rebot_agent.manipulation.models import GraspTarget
+from rebot_agent.manipulation.scene_3d import (
+    compute_top_down_fingertip_grasp_z,
+    estimate_tabletop_desk_z_bias,
+    recover_resting_bottom_z,
+)
 from rebot_agent.vision.detectors import match_coco_classes
 from rebot_agent.world.models import ArmState, CalibrationTransform, Pose3D
 
@@ -48,6 +54,10 @@ class LocalizedObject3D(BaseModel):
     directed_axis: bool = False
     is_cavity: bool = False
     cavity_bottom_z_m: float | None = None
+    object_frame_base_4x4: list[list[float]] | None = None
+    surface_frame_3d: dict[str, Any] | None = None
+    grasp_candidates_6d: list[dict[str, Any]] = Field(default_factory=list)
+    symmetry: str = "axial_180"
     depth_stats: dict[str, Any] = Field(default_factory=dict)
     camera_frame: str = "camera_color_optical_frame"
     calibration_version: str = ""
@@ -107,9 +117,34 @@ def _match_rendered_object_bbox(frame: RgbdFramePacket, query: str) -> tuple[lis
     return best[1], best[2]
 
 
+_PAREN_NEGATION_RE = re.compile(
+    r"[（(][^）)]*(?:避开|不要|不是|除了|除外|远离|勿|排除|不含|avoid|without|except|excluding|\bnot\b)[^）)]*[）)]",
+    flags=re.IGNORECASE,
+)
+_INLINE_NEGATION_RE = re.compile(
+    r"(?:避开|不要|不是|除了|远离|勿碰|勿选|排除|不含)[^,，;；。.）)\n]*"
+    r"|\b(?:avoid|avoiding|without|except|excluding|not)\b[^,;.)\n]*",
+    flags=re.IGNORECASE,
+)
+_SPATIAL_LANDMARK_PREFIX_RE = re.compile(
+    r"[^,，;；。.]*?(?:旁边|附近|周围|边上|对面)的?",
+)
+
+
+def _sanitize_color_query(query: str) -> str:
+    """Strip negation/avoidance and spatial-landmark clauses before matching HSV color keywords."""
+    q = (query or "").strip().lower()
+    if not q:
+        return ""
+    q = _PAREN_NEGATION_RE.sub(" ", q)
+    q = _INLINE_NEGATION_RE.sub(" ", q)
+    q = _SPATIAL_LANDMARK_PREFIX_RE.sub(" ", q)
+    return q.strip()
+
+
 def _color_hsv_mask(rgb_bgr: np.ndarray, query: str) -> np.ndarray | None:
     """Deterministic HSV color-region cue for clean tabletop blocks/boxes when no VLM is configured."""
-    q = (query or "").strip().lower()
+    q = _sanitize_color_query(query)
     if not q:
         return None
     hsv = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2HSV)
@@ -428,19 +463,17 @@ def _compute_localized_object_from_mask(
 
     center_x = float(np.median(pts_top[:, 0]))
     center_y = float(np.median(pts_top[:, 1]))
-    bottom_z = max(0.0, float(np.percentile(pts_obj[:, 2], 5)))
-    # Objects resting on the desk have physical bottom at z=0 when only top surface is visible
-    if bottom_z > 0.008 and (top_z - bottom_z) < 0.012:
-        bottom_z = 0.0
-    height_m = max(0.012, top_z - bottom_z)
+    raw_bottom_z = max(0.0, float(np.percentile(pts_obj[:, 2], 5)))
+    bottom_z = raw_bottom_z
 
     # Detect recessed cavities / rack holes (e.g. FastSAM masking ONLY the dark pit inside a tube-rack
-    # socket at z~2cm while the surrounding rack rim sits at z~8cm!):
-    # Check an enclosing collar ring immediately outside `mask`. An enclosed hole has its MEDIAN collar
-    # height significantly higher than the masked interior (`rim_med > top_z + 1.5cm`), whereas a solid
-    # block next to a taller neighbor still has desk (z~0) across most of its collar so never triggers!
+    # socket at z~2cm while the surrounding rack rim sits at z~8cm!) and sample the surrounding
+    # support surface height `support_z_m` so cylinders/tubes resting on a desk or shelf recover
+    # their full diameter instead of only their visible upper half-arc!
     is_cavity = False
     cavity_bottom_z_m: float | None = None
+    support_z_m: float | None = None
+    inner_u8: np.ndarray | None = None
     place_top_z = top_z
     mask_u8 = mask.astype(np.uint8)
     mask_ys, mask_xs = np.where(mask)
@@ -480,6 +513,72 @@ def _compute_localized_object_from_mask(
                 is_cavity = True
                 cavity_bottom_z_m = round(max(0.0, float(np.percentile(pts_obj[:, 2], 15))), 4)
                 place_top_z = rim_p80_z
+        # Sample an outer support-surface ring strictly outside the full object footprint
+        # (for bbox_interior, exclude the entire bbox_norm so we never sample the tube's own sides!)
+        if not is_cavity:
+            if bbox_norm is not None and "bbox_interior" in method:
+                inner_u8 = np.zeros((h, w), dtype=np.uint8)
+                bx1 = max(0, min(w - 1, int(round(float(bbox_norm[0]) * w))))
+                by1 = max(0, min(h - 1, int(round(float(bbox_norm[1]) * h))))
+                bx2 = max(bx1 + 1, min(w, int(round(float(bbox_norm[2]) * w))))
+                by2 = max(by1 + 1, min(h, int(round(float(bbox_norm[3]) * h))))
+                inner_u8[by1:by2, bx1:bx2] = 1
+            else:
+                inner_r = max(3, min(10, int(round(0.18 * span_px))))
+                inner_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * inner_r + 1, 2 * inner_r + 1))
+                inner_u8 = (cv2.dilate(mask_u8, inner_k) > 0).astype(np.uint8)
+            outer_r = max(10, min(28, int(round(0.45 * span_px)) + 6))
+            outer_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * outer_r + 1, 2 * outer_r + 1))
+            outer_ring = (
+                (cv2.dilate(inner_u8, outer_k) > 0)
+                & (inner_u8 == 0)
+                & np.isfinite(depth)
+                & (depth >= float(min_depth_m))
+                & (depth <= float(max_depth_m))
+            )
+            if int(np.count_nonzero(outer_ring)) >= 16:
+                s_ys, s_xs = np.where(outer_ring)
+                s_ds = depth[s_ys, s_xs].astype(np.float64)
+                if s_ds.size > 1500:
+                    s_stride = max(1, s_ds.size // 1500)
+                    s_ys, s_xs, s_ds = s_ys[::s_stride], s_xs[::s_stride], s_ds[::s_stride]
+                s_pts_cam = np.stack(
+                    [
+                        (s_xs.astype(np.float64) - cx) * s_ds / fx,
+                        (s_ys.astype(np.float64) - cy) * s_ds / fy,
+                        s_ds,
+                    ],
+                    axis=-1,
+                )
+                s_pts_base = calibration.camera_points_to_base(s_pts_cam, ee_pose=arm_state.ee_pose)
+                support_z_m = max(0.0, float(np.percentile(s_pts_base[:, 2], 15)))
+
+    # Detect minor uniform positive tabletop depth zero-bias (e.g. D405 reading +5..15 mm on dark desk)
+    # by cross-checking the object's outer support ring against the broader visible tabletop plane.
+    desk_z_bias_m = 0.0
+    if not is_cavity and support_z_m is not None and inner_u8 is not None and 0.002 < support_z_m <= 0.016:
+        bg_stride = max(2, min(4, min(h, w) // 80))
+        d_sub = depth[::bg_stride, ::bg_stride]
+        exc_sub = inner_u8[::bg_stride, ::bg_stride] > 0
+        bg_valid = (~exc_sub) & np.isfinite(d_sub) & (d_sub >= float(min_depth_m)) & (d_sub <= float(max_depth_m))
+        if int(np.count_nonzero(bg_valid)) >= 40:
+            by_s, bx_s = np.where(bg_valid)
+            bg_ys = (by_s * bg_stride).astype(np.float64)
+            bg_xs = (bx_s * bg_stride).astype(np.float64)
+            bg_ds = d_sub[by_s, bx_s].astype(np.float64)
+            if bg_ds.size > 2500:
+                step_bg = max(1, bg_ds.size // 2500)
+                bg_ys, bg_xs, bg_ds = bg_ys[::step_bg], bg_xs[::step_bg], bg_ds[::step_bg]
+            bg_pts_cam = np.stack(
+                [(bg_xs - cx) * bg_ds / fx, (bg_ys - cy) * bg_ds / fy, bg_ds],
+                axis=-1,
+            )
+            bg_pts_base = calibration.camera_points_to_base(bg_pts_cam, ee_pose=arm_state.ee_pose)
+            desk_z_bias_m = estimate_tabletop_desk_z_bias(
+                bg_pts_base[:, 2],
+                support_z_m=support_z_m,
+                is_cavity=is_cavity,
+            )
 
     # Compute minimal oriented bounding rectangle in base_link XY plane (mm precision via cv2.minAreaRect)
     xy_mm = (pts_top[:, :2] * 1000.0).astype(np.float32)
@@ -513,6 +612,23 @@ def _compute_localized_object_from_mask(
         width_along_jaw = min(dim_x, dim_y)
         length_m = max(dim_x, dim_y)
 
+    # Recover full resting height for self-occluded blocks & cylinders without pulling slender
+    # bridging objects (e.g. a pen resting across a 4 cm open box rim) down to the floor below.
+    # Note: `bbox_interior` intentionally crops to the central 60% of `bbox_norm`, so un-scale
+    # its minor footprint width before testing the slender-object aspect/thickness ceiling.
+    eff_footprint_w = (width_along_jaw / 0.60) if "bbox_interior" in method else width_along_jaw
+    eff_footprint_l = (length_m / 0.60) if "bbox_interior" in method else length_m
+    bottom_z = recover_resting_bottom_z(
+        top_z_m=top_z,
+        raw_bottom_z_m=raw_bottom_z,
+        support_z_m=support_z_m,
+        length_m=eff_footprint_l,
+        width_m=eff_footprint_w,
+        is_cavity=is_cavity,
+        flat_span_thresh_m=0.012,
+    )
+    height_m = max(0.012, top_z - bottom_z)
+
     # Orient the object's principal long axis (+Z_end under top-down pitch=+pi/2) toward
     # `top_end_point_norm` when provided (e.g. centrifuge tube blue cap -> faces UP when stood vertical!).
     directed_axis = False
@@ -542,10 +658,17 @@ def _compute_localized_object_from_mask(
     grasp_y = center_y + shift_m * math.sin(yaw_rad)
     upright_lower_overhang_m = max(0.010, (0.5 + axis_ratio) * length_m)
 
-    # Compute safe top-down grasp Z (upper-mid body, safely above floor_z_m)
-    grasp_depth_from_top = min(0.018, 0.45 * height_m)
-    z_grasp = max(float(floor_z_m), top_z - grasp_depth_from_top)
-    grasp_offset_from_bottom = max(0.005, z_grasp - bottom_z)
+    # Compute safe top-down fingertip grasp Z (`end_link` is the distal fingertip in ReBot_Arm_DM.urdf;
+    # gripping pad spans 6.5 cm upward, so wrap close to bottom_z while clearing desk floor & tall tops).
+    z_grasp = compute_top_down_fingertip_grasp_z(
+        top_z_m=top_z,
+        bottom_z_m=bottom_z,
+        floor_z_m=floor_z_m,
+        desk_z_bias_m=desk_z_bias_m,
+    )
+    eff_bottom_z = max(0.0, bottom_z - desk_z_bias_m)
+    eff_place_top_z = max(eff_bottom_z + 0.005, place_top_z - desk_z_bias_m) if not is_cavity else place_top_z
+    grasp_offset_from_bottom = max(0.005, z_grasp - eff_bottom_z)
 
     # B601 end_link top-down convention: pitch = +pi/2 (+X_end straight down along -Z_base)
     top_down_pitch = math.pi / 2.0
@@ -564,7 +687,7 @@ def _compute_localized_object_from_mask(
     place_top_pose = Pose3D(
         x=round(center_x, 5),
         y=round(center_y, 5),
-        z=round(place_top_z, 5),
+        z=round(eff_place_top_z, 5),
         roll=0.0,
         pitch=round(top_down_pitch, 6),
         yaw=round(yaw_rad, 6),
@@ -604,12 +727,12 @@ def _compute_localized_object_from_mask(
             round(0.5 * (bbox_norm[0] + bbox_norm[2]), 4),
             round(0.5 * (bbox_norm[1] + bbox_norm[3]), 4),
         ],
-        centroid_base_m=[round(center_x, 4), round(center_y, 4), round(bottom_z + 0.5 * height_m, 4)],
+        centroid_base_m=[round(center_x, 4), round(center_y, 4), round(eff_bottom_z + 0.5 * height_m, 4)],
         grasp_pose_base=grasp_pose_dict,
         place_top_pose_base=place_top_dict,
         dimensions_m=[round(length_m, 4), round(width_along_jaw, 4), round(height_m, 4)],
-        top_surface_z_m=round(place_top_z, 4),
-        bottom_z_m=round(bottom_z, 4),
+        top_surface_z_m=round(eff_place_top_z, 4),
+        bottom_z_m=round(eff_bottom_z, 4),
         height_m=round(height_m, 4),
         length_m=round(length_m, 4),
         yaw_rad=round(yaw_rad, 4),
@@ -625,6 +748,7 @@ def _compute_localized_object_from_mask(
             "max_m": round(float(np.max(ds)), 4),
             "valid_points": valid_px,
             "valid_ratio": round(valid_px / float(total_mask_px), 3),
+            "desk_z_bias_m": round(desk_z_bias_m, 4),
         },
         camera_frame=frame.camera_frame,
         calibration_version=calibration.version,
@@ -918,8 +1042,10 @@ def draw_localized_rgbd_preview(
     *,
     min_depth_m: float = 0.06,
     max_depth_m: float = 1.50,
+    arm_state: ArmState | None = None,
+    calibration: CalibrationTransform | None = None,
 ) -> np.ndarray:
-    """Render side-by-side annotated RGB + Turbo depth diagnostic visualization."""
+    """Render side-by-side annotated RGB + Turbo depth diagnostic visualization (with optional 6-DoF axes)."""
     rgb = frame.rgb_bgr.copy()
     h, w = rgb.shape[:2]
     if mask is not None and mask.shape[:2] == (h, w):
@@ -932,8 +1058,64 @@ def draw_localized_rgbd_preview(
         p2 = (int(round(x2 * w)), int(round(y2 * h)))
         cv2.rectangle(rgb, p1, p2, (56, 220, 120), 2)
         cx, cy, cz = localized.centroid_base_m
-        txt = f"{localized.label or 'target'} ({cx*100:.1f}, {cy*100:.1f}, {cz*100:.1f})cm"
-        cv2.putText(rgb, txt, (p1[0], max(18, p1[1] - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (56, 220, 120), 1, cv2.LINE_AA)
+        tilt_tag = ""
+        if localized.surface_frame_3d and localized.surface_frame_3d.get("is_tilted"):
+            tilt_tag = f" tilt={localized.surface_frame_3d.get('tilt_deg', 0):.0f}deg"
+        txt = f"{localized.label or 'target'} ({cx*100:.1f}, {cy*100:.1f}, {cz*100:.1f})cm{tilt_tag}"
+        cv2.putText(rgb, txt, (p1[0], max(18, p1[1] - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (56, 220, 120), 1, cv2.LINE_AA)
+
+    # Optional 6-DoF grasp triad & surface-normal projection overlay when calibration is available
+    if arm_state is not None and calibration is not None and calibration.valid:
+        def _proj(pt_b: list[float] | np.ndarray) -> tuple[int, int] | None:
+            uv = project_base_point_to_camera_uv(
+                pt_b,
+                arm_state=arm_state,
+                calibration=calibration,
+                intrinsics_k=frame.intrinsics_k,
+                width=w,
+                height=h,
+                dist_coeffs=frame.dist_coeffs,
+                margin_norm=0.0,
+            )
+            if uv is None:
+                return None
+            return (int(round(uv[0] * w)), int(round(uv[1] * h)))
+
+        # Draw top 6-DoF grasp candidate triad (+X approach=red, +Y jaw=green, +Z camera=blue)
+        if localized.grasp_candidates_6d:
+            from rebot_agent.world.models import _rpy_to_rotmat
+
+            c0 = localized.grasp_candidates_6d[0]
+            pb = c0.get("pose_base") or {}
+            if all(k in pb for k in ("x", "y", "z")):
+                origin_b = np.array([float(pb["x"]), float(pb["y"]), float(pb["z"])], dtype=np.float64)
+                rot_b = _rpy_to_rotmat(float(pb.get("roll", 0.0)), float(pb.get("pitch", 0.0)), float(pb.get("yaw", 0.0)))
+                o_px = _proj(origin_b)
+                if o_px is not None:
+                    for col_idx, bgr in ((0, (40, 40, 240)), (1, (40, 230, 80)), (2, (240, 140, 40))):
+                        tip_px = _proj(origin_b + 0.045 * rot_b[:, col_idx])
+                        if tip_px is not None:
+                            cv2.arrowedLine(rgb, o_px, tip_px, bgr, 2, tipLength=0.25)
+                    p_deg = float(c0.get("pitch_deg", 90.0))
+                    strat = str(c0.get("strategy", ""))
+                    cv2.putText(
+                        rgb,
+                        f"6D:{strat} p={p_deg:.0f}deg",
+                        (max(6, o_px[0] - 40), min(h - 8, o_px[1] + 18)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.42,
+                        (255, 220, 40),
+                        1,
+                        cv2.LINE_AA,
+                    )
+        elif localized.surface_frame_3d and localized.surface_frame_3d.get("normal_base"):
+            sf = localized.surface_frame_3d
+            sc = np.asarray(sf.get("center_base_m", localized.centroid_base_m), dtype=np.float64)
+            sn = np.asarray(sf["normal_base"], dtype=np.float64)
+            o_px = _proj(sc)
+            t_px = _proj(sc + 0.055 * sn)
+            if o_px is not None and t_px is not None:
+                cv2.arrowedLine(rgb, o_px, t_px, (255, 210, 40), 2, tipLength=0.25)
 
     depth_vis = colorize_depth_m(frame.depth_m, min_depth_m=min_depth_m, max_depth_m=max_depth_m, annotate_center=True)
     if depth_vis.shape[:2] != (h, w):

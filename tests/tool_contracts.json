@@ -67,8 +67,8 @@
       true,
       "b1356a2e164d7ae3b93667315fab17e4962e1dab1183ab51dd790c242e1cc71b"
     ],
-    "manipulation.place_at_target": [
-      "place_at_target",
+    "manipulation.place_object": [
+      "place_object",
       "async_job",
       "medium_risk",
       "physical_state_change",
@@ -77,7 +77,7 @@
         "gripper"
       ],
       true,
-      "a9b8a5946075a1ec0c54f1a99219908b771cd9ae731f8f2be00a0411902c983f"
+      "7e38d56e3e45a070bb1d5ae039d561abdb97cc3b0ab3aa41131e2973b07cf499"
     ],
     "runtime.memory_manage": [
       "memory_manage",
@@ -144,7 +144,7 @@
         "arm"
       ],
       true,
-      "d069fd85c9ababb615c5833be38610c33d5efb959aebda6d12885f7dc18e9f8f"
+      "a22303e67a2048b740f38716dbd3fdf0fbc982ef3a9b28428d1edb64779cfa0c"
     ],
     "tracking.nanotrack": [
       "track_visual_target",
@@ -204,18 +204,6 @@
       true,
       "26743e15776dc5cc33735a5defdf00568368a9ced36a7971dc23698af835a2ea"
     ],
-    "runtime.vision_localize_3d": [
-      "vision_localize_3d",
-      "request_response",
-      "read_only",
-      "none",
-      [
-        "depth_camera",
-        "depth_camera_calibrated"
-      ],
-      true,
-      "d2539f750f12176e9ce83033cbfc028998099e892ff73c3a602dea67031cb80c"
-    ],
     "runtime.vision_localize_plane": [
       "vision_localize_plane",
       "request_response",
@@ -228,6 +216,18 @@
       true,
       "2db74439edba87b06fce58eba69bf2107625632dcf53f46c11ef9fe6992a70e2"
     ],
+    "runtime.vision_localize_rgbd": [
+      "vision_localize_rgbd",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "depth_camera",
+        "depth_camera_calibrated"
+      ],
+      true,
+      "ac3ff0820903df241d426d0dc759736d3f7c808fe17b8915fa1b3fe2449dd3c3"
+    ],
     "runtime.vision_segment": [
       "vision_segment",
       "request_response",
@@ -238,6 +238,18 @@
       ],
       true,
       "a48f5d0f9359d5375bb093203d1b2a915cc92b57fb3c768291d90e9d6f5f1d13"
+    ],
+    "runtime.vision_triangulate_rgb": [
+      "vision_triangulate_rgb",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "rgb_camera",
+        "eye_in_hand_calibrated"
+      ],
+      true,
+      "626927a68a0e1b99665648006178e6f52ba94bd5f01bf5d39a7bf32ab8a6f6a4"
     ],
     "timing.wait": [
       "wait_for",
@@ -317,23 +329,21 @@
       true,
       "b1356a2e164d7ae3b93667315fab17e4962e1dab1183ab51dd790c242e1cc71b"
     ],
-    "manipulation.grasp_wrist_rgb": [
-      "grasp_wrist_rgb",
+    "manipulation.grasp_object": [
+      "grasp_object",
       "async_job",
       "medium_risk",
       "physical_state_change",
       [
         "arm",
         "gripper",
-        "wrist_camera",
-        "rgb_camera",
-        "wrist_rgb_camera"
+        "camera"
       ],
       true,
-      "d47a47604b08052bb4dd5633067c611c285e63aef11e25a0992bab83c5cd98bf"
+      "7d267e9936e36b0d9aed8aa289459f9e4a3b3500b0399d094169f52cbde8b0a2"
     ],
-    "manipulation.place_at_target": [
-      "place_at_target",
+    "manipulation.place_object": [
+      "place_object",
       "async_job",
       "medium_risk",
       "physical_state_change",
@@ -342,7 +352,7 @@
         "gripper"
       ],
       true,
-      "a9b8a5946075a1ec0c54f1a99219908b771cd9ae731f8f2be00a0411902c983f"
+      "7e38d56e3e45a070bb1d5ae039d561abdb97cc3b0ab3aa41131e2973b07cf499"
     ],
     "runtime.memory_manage": [
       "memory_manage",
@@ -409,7 +419,7 @@
         "arm"
       ],
       true,
-      "d069fd85c9ababb615c5833be38610c33d5efb959aebda6d12885f7dc18e9f8f"
+      "a22303e67a2048b740f38716dbd3fdf0fbc982ef3a9b28428d1edb64779cfa0c"
     ],
     "tracking.nanotrack": [
       "track_visual_target",
@@ -469,18 +479,6 @@
       true,
       "26743e15776dc5cc33735a5defdf00568368a9ced36a7971dc23698af835a2ea"
     ],
-    "runtime.vision_localize_3d": [
-      "vision_localize_3d",
-      "request_response",
-      "read_only",
-      "none",
-      [
-        "depth_camera",
-        "depth_camera_calibrated"
-      ],
-      true,
-      "d2539f750f12176e9ce83033cbfc028998099e892ff73c3a602dea67031cb80c"
-    ],
     "runtime.vision_localize_plane": [
       "vision_localize_plane",
       "request_response",
@@ -493,6 +491,18 @@
       true,
       "2db74439edba87b06fce58eba69bf2107625632dcf53f46c11ef9fe6992a70e2"
     ],
+    "runtime.vision_localize_rgbd": [
+      "vision_localize_rgbd",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "depth_camera",
+        "depth_camera_calibrated"
+      ],
+      true,
+      "ac3ff0820903df241d426d0dc759736d3f7c808fe17b8915fa1b3fe2449dd3c3"
+    ],
     "runtime.vision_segment": [
       "vision_segment",
       "request_response",
@@ -503,6 +513,18 @@
       ],
       true,
       "a48f5d0f9359d5375bb093203d1b2a915cc92b57fb3c768291d90e9d6f5f1d13"
+    ],
+    "runtime.vision_triangulate_rgb": [
+      "vision_triangulate_rgb",
+      "request_response",
+      "read_only",
+      "none",
+      [
+        "rgb_camera",
+        "eye_in_hand_calibrated"
+      ],
+      true,
+      "626927a68a0e1b99665648006178e6f52ba94bd5f01bf5d39a7bf32ab8a6f6a4"
     ],
     "timing.wait": [
       "wait_for",

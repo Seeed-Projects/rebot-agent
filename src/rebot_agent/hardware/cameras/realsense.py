@@ -5,7 +5,7 @@ Key D405 hardware handling:
 - Uses `rs.align(rs.stream.color)` so color & depth frames are pixel-exact aligned across D405 and D435/D455.
 - Applies optional spatial/temporal/hole-filling post-processing filters on depth before alignment.
 - Runs a single daemon background grabber thread with Condition broadcast so calibration,
-  `camera_capture`, `vision_detect`, `vision_localize_3d`, `grasp_rgbd`, `place_rgbd`, and Web MJPEG
+  `camera_capture`, `vision_detect`, `vision_localize_rgbd`, `grasp_object`, `place_object`, and Web MJPEG
   never contend on USB or open `/dev/video*` simultaneously.
 - Lazy-imports `pyrealsense2` so deployments without RealSense hardware/SDK stay zero-dependency.
 """

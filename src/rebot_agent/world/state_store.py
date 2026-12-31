@@ -72,6 +72,8 @@ class WorldStateStore:
         self._utterance_doas: deque[UtteranceDoaRecord] = deque(maxlen=50)
         self._latest_doa: UtteranceDoaRecord | None = None
         self._hardware_profile: HardwareStatusSnapshot | None = None
+        # Cached 6-DoF grasp-to-object relative transform (geometry helper only; NEVER replaces physical gripper truth!)
+        self._held_object_frame: dict[str, Any] | None = None
 
     @property
     def calibration(self) -> CalibrationTransform:
@@ -280,6 +282,24 @@ class WorldStateStore:
     def update_gripper_feedback(self, feedback: GripperFeedback) -> None:
         with self._lock:
             self._gripper_feedback = feedback.model_copy(deep=True)
+            if not feedback.is_holding_detected:
+                self._held_object_frame = None
+
+    def set_held_object_frame(self, frame_dict: dict[str, Any] | None) -> None:
+        """Cache SE(3) held-object geometry from the most recent grasp (never substitutes for GripperFeedback)."""
+        with self._lock:
+            self._held_object_frame = dict(frame_dict) if frame_dict is not None else None
+
+    def get_held_object_frame(self) -> dict[str, Any] | None:
+        """Return cached held-object 6-DoF frame only while gripper telemetry still reports holding."""
+        with self._lock:
+            if not self._gripper_feedback.is_holding_detected or self._held_object_frame is None:
+                return None
+            return dict(self._held_object_frame)
+
+    def clear_held_object_frame(self) -> None:
+        with self._lock:
+            self._held_object_frame = None
 
     def update_obstacles(self, obstacles: list[ObstacleInfo]) -> None:
         with self._lock:

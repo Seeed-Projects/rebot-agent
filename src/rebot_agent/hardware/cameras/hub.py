@@ -39,23 +39,23 @@ CameraPurpose = Literal[
     "segment",
     "track",
     "aim_camera",
-    "grasp_wrist_rgb",
+    "grasp_rgb",
     "teach_anchor",
-    "localize_3d",
-    "grasp_rgbd",
-    "place_rgbd",
+    "localize_rgbd",
+    "grasp_depth",
+    "place_depth",
     "localize_plane",
     "calibration",
 ]
 
 WRIST_ONLY_PURPOSES: frozenset[str] = frozenset(
-    {"track", "aim_camera", "grasp_wrist_rgb", "teach_anchor"}
+    {"track", "aim_camera", "grasp_rgb", "teach_anchor"}
 )
 GLOBAL_FIRST_PURPOSES: frozenset[str] = frozenset(
     {"inspect", "detect", "segment", "localize_plane"}
 )
 DEPTH_PURPOSES: frozenset[str] = frozenset(
-    {"localize_3d", "grasp_rgbd", "place_rgbd"}
+    {"localize_rgbd", "grasp_depth", "place_depth"}
 )
 
 _WRIST_ALIASES = frozenset({"wrist", "eye_in_hand", "hand", "wrist_camera"})
@@ -457,7 +457,7 @@ class MultiCameraManager:
         """
         primary = self.resolve_camera(
             camera,
-            purpose="grasp_rgbd",
+            purpose="grasp_depth",
             require_depth=True,
             require_calibrated=require_calibrated,
             world=world,
@@ -476,7 +476,7 @@ class MultiCameraManager:
         # Look for a distinct calibrated wrist depth camera for close-range hover refinement
         wrist_refine = self.resolve_camera(
             "wrist",
-            purpose="grasp_rgbd",
+            purpose="grasp_depth",
             require_depth=True,
             require_calibrated=require_calibrated,
             world=world,

@@ -186,11 +186,11 @@ async def test_dual_rgbd_global_coarse_plus_wrist_hover_refine_converges(tmp_pat
         )
         snap = rt.hardware_profile.refresh_world_snapshot()
         assert snap.camera_topology.topology_id == "dual_rgbd"
-        assert snap.camera_topology.routing_defaults["grasp_rgbd"] == "desk_rgbd_camera"
-        assert snap.camera_topology.routing_defaults["grasp_rgbd_refine"] == "camera"
+        assert snap.camera_topology.routing_defaults["grasp_depth"] == "desk_rgbd_camera"
+        assert snap.camera_topology.routing_defaults["grasp_depth_refine"] == "camera"
 
-        # Execute grasp_rgbd with camera_id="auto" -> global coarse (+12mm/-8mm error) -> wrist hover refine!
-        res = await rt.call_tool("grasp_rgbd", {"target_query": "红色木块"}, wait=True)
+        # Execute grasp_object with camera_id="auto" -> global coarse (+12mm/-8mm error) -> wrist hover refine!
+        res = await rt.call_tool("grasp_object", {"target_query": "红色木块"}, wait=True)
         assert res.ok, res.message
         assert res.data["coarse_camera_id"] == "desk_rgbd_camera"
         assert res.data["refine_camera_id"] == "camera"
@@ -207,7 +207,7 @@ async def test_dual_rgbd_global_coarse_plus_wrist_hover_refine_converges(tmp_pat
         rt.robot.inject_object_shift("red_block", 0.34, 0.02, 0.02)
         rt.observation.observe_gripper()
         res_dir = await rt.call_tool(
-            "grasp_rgbd",
+            "grasp_object",
             {
                 "target_query": "红色木块",
                 "target_pose_base": {

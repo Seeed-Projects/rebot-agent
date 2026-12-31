@@ -2490,6 +2490,28 @@ class ReBotB601Adapter(RobotAdapter):
         ok, _q, _err, _msg = self._solve_pose_ik(pose, require_orientation=require_orientation)
         return ok
 
+    def solve_pose_ik(
+        self,
+        pose: Pose3D,
+        *,
+        q_seed: list[float] | None = None,
+        require_orientation: bool = False,
+    ) -> tuple[bool, list[float], float]:
+        from rebot_agent.hardware.kinematics import joint_limit_margin_score
+
+        _ = q_seed  # _solve_pose_ik uses live arm state seed
+        ok, q_sol, _err, _msg = self._solve_pose_ik(pose, require_orientation=require_orientation)
+        if not ok:
+            return False, [], 0.0
+        limits = self._config.hardware.arm_limits
+        margin = joint_limit_margin_score(
+            q_sol, joint_min=limits.joint_min_rad, joint_max=limits.joint_max_rad
+        )
+        q_ref = list(q_seed) if q_seed is not None else list(self.read_arm_state().joint_positions_rad)
+        delta = math.sqrt(sum((a - b) ** 2 for a, b in zip(q_sol, q_ref, strict=False)))
+        quality = max(0.0, min(1.0, 0.65 * margin + 0.35 * math.exp(-0.35 * delta)))
+        return True, q_sol, quality
+
     def move_pose(
         self,
         pose: Pose3D,

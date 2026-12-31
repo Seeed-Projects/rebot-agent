@@ -8,7 +8,7 @@
 
 - **Ollama（PC / 边缘）**：`base_url: http://127.0.0.1:11434/v1`，`is_local: true`
 - **vLLM / llama.cpp server**：`base_url: http://127.0.0.1:8001/v1`，`is_local: true`
-- **RK3588 RKLLM Server**：`base_url: http://127.0.0.1:8080/v1`，`is_local: true`（见 `configs/rk3588_edge.yaml`）
+- **RK3588 RKLLM Server**：`base_url: http://127.0.0.1:8080/v1`，`is_local: true`
 - **OpenAI / DeepSeek / 通义千问 DashScope**：填写对应 `base_url`、`model_name` 与 `api_key_ref`（在 `.env` 或 Web 后台录入加密存储），`is_local: false`
 
 ## 2. 路由能力标签（`ModelCapability`）

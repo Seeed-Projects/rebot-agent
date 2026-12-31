@@ -518,7 +518,7 @@ class MujocoB601Adapter(RobotAdapter):
         """Whether MuJoCo may expose simulator ground-truth object poses / held hints.
 
         Defaults to False so MuJoCo honestly matches a real monocular-wrist B601-DM and
-        forces perception/grasping through rendered camera frames (grasp_wrist_rgb / VLM).
+        forces perception/grasping through rendered camera frames (grasp_object / VLM).
         """
         return bool(self._transport().get("expose_ground_truth_objects", False))
 
@@ -819,12 +819,13 @@ class MujocoB601Adapter(RobotAdapter):
         self,
         pose: Pose3D,
         *,
+        q_seed: list[float] | None = None,
         require_orientation: bool = False,
     ) -> tuple[bool, list[float], float, str]:
         if self._kin is None:
             return False, [], float("inf"), "B601 kinematics URDF not initialized for move_pose IK"
         with self._lock:
-            q_seed_raw = list(self._q)
+            q_seed_raw = list(q_seed) if q_seed is not None else list(self._q)
             dq = list(self._joint_zero_offsets_rad)
             tcp_off = list(self._tcp_offset_xyz_rpy)
         q_seed_kin = [q_seed_raw[i] + dq[i] for i in range(len(q_seed_raw))]
@@ -868,6 +869,29 @@ class MujocoB601Adapter(RobotAdapter):
     ) -> bool:
         ok, _q, _err, _msg = self._solve_pose_ik(pose, require_orientation=require_orientation)
         return ok
+
+    def solve_pose_ik(
+        self,
+        pose: Pose3D,
+        *,
+        q_seed: list[float] | None = None,
+        require_orientation: bool = False,
+    ) -> tuple[bool, list[float], float]:
+        from rebot_agent.hardware.kinematics import joint_limit_margin_score
+
+        ok, q_sol, _err, _msg = self._solve_pose_ik(
+            pose, q_seed=q_seed, require_orientation=require_orientation
+        )
+        if not ok:
+            return False, [], 0.0
+        limits = self._config.hardware.arm_limits
+        margin = joint_limit_margin_score(
+            q_sol, joint_min=limits.joint_min_rad, joint_max=limits.joint_max_rad
+        )
+        q_ref = list(q_seed) if q_seed is not None else list(self._q)
+        delta = math.sqrt(sum((a - b) ** 2 for a, b in zip(q_sol, q_ref, strict=False)))
+        quality = max(0.0, min(1.0, 0.65 * margin + 0.35 * math.exp(-0.35 * delta)))
+        return True, q_sol, quality
 
     def move_pose(
         self,

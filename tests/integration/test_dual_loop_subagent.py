@@ -525,27 +525,30 @@ def test_subagent_rest_api_and_dual_loop_config_persistence(tmp_path: Path) -> N
             json={
                 "dual_loop_enabled": True,
                 "foreground_model": "deepseek-flash",
-                "foreground_max_steps": 5,
-                "foreground_timeout_sec": 25.0,
-                "subagent_default_max_steps": 18,
-                "subagent_default_timeout_sec": 90.0,
+                "foreground_max_steps": 30,
+                "foreground_timeout_sec": 240.0,
+                "subagent_default_max_steps": 180,
+                "subagent_default_timeout_sec": 3000.0,
             },
         )
         assert r_upd.status_code == 200
         cfg = r_upd.json()["config"]
         assert cfg["foreground_model"] == "deepseek-flash"
-        assert cfg["foreground_max_steps"] == 5
-        assert cfg["subagent_default_max_steps"] == 18
+        assert cfg["foreground_max_steps"] == 30
+        assert cfg["foreground_timeout_sec"] == 240.0
+        assert cfg["subagent_default_max_steps"] == 180
+        assert cfg["subagent_default_timeout_sec"] == 3000.0
 
-    # Restart -> persisted dual-loop config loads cleanly
+    # Restart -> persisted dual-loop config loads cleanly (including expanded complex-task limits)
     rt2 = _make_runtime(tmp_path)
     app2 = create_app(runtime=rt2, root_dir=REPO_ROOT)
     with TestClient(app2) as client2:
         cfg2 = client2.get("/api/v1/agent/config").json()["config"]
         assert cfg2["foreground_model"] == "deepseek-flash"
-        assert cfg2["foreground_max_steps"] == 5
-        assert cfg2["subagent_default_max_steps"] == 18
-        assert cfg2["subagent_default_timeout_sec"] == 90.0
+        assert cfg2["foreground_max_steps"] == 30
+        assert cfg2["foreground_timeout_sec"] == 240.0
+        assert cfg2["subagent_default_max_steps"] == 180
+        assert cfg2["subagent_default_timeout_sec"] == 3000.0
 
 
 @pytest.mark.asyncio
@@ -855,8 +858,8 @@ async def test_tracking_control_adjust_subagent_timeout_does_not_soft_stop_activ
 def test_match_tool_call_entry_handles_out_of_order_parallel_and_fallbacks() -> None:
     """Regression for sub_02bac4cddb: out-of-order parallel tool_result matching."""
     entries: list[dict[str, Any]] = [
-        {"id": "call_00", "name": "vision_localize_3d", "result": None},
-        {"id": "call_01", "name": "vision_localize_3d", "result": None},
+        {"id": "call_00", "name": "vision_localize_rgbd", "result": None},
+        {"id": "call_01", "name": "vision_localize_rgbd", "result": None},
         {"id": "call_02", "name": "camera_capture", "result": None},
     ]
     kw = {
@@ -866,7 +869,7 @@ def test_match_tool_call_entry_handles_out_of_order_parallel_and_fallbacks() -> 
     }
 
     # call_00 finishes BEFORE call_01 & call_02 (exact sub_02bac4cddb failure mode)
-    m0 = match_tool_call_entry(entries, tool_call_id="call_00", tool_name="vision_localize_3d", **kw)
+    m0 = match_tool_call_entry(entries, tool_call_id="call_00", tool_name="vision_localize_rgbd", **kw)
     assert m0 is entries[0]
     m0["result"] = {"target": "green"}
 
@@ -879,13 +882,13 @@ def test_match_tool_call_entry_handles_out_of_order_parallel_and_fallbacks() -> 
     assert m2 is entries[2]
     m2["result"] = {"camera": "wrist"}
 
-    m1 = match_tool_call_entry(entries, tool_call_id="call_01", tool_name="vision_localize_3d", **kw)
+    m1 = match_tool_call_entry(entries, tool_call_id="call_01", tool_name="vision_localize_rgbd", **kw)
     assert m1 is entries[1]
     m1["result"] = {"target": "yellow"}
 
     # Reused hardcoded tool_call_id on a later turn picks the new pending entry, not the old one
-    entries.append({"id": "call_00", "name": "vision_localize_3d", "result": None})
-    m0_next = match_tool_call_entry(entries, tool_call_id="call_00", tool_name="vision_localize_3d", **kw)
+    entries.append({"id": "call_00", "name": "vision_localize_rgbd", "result": None})
+    m0_next = match_tool_call_entry(entries, tool_call_id="call_00", tool_name="vision_localize_rgbd", **kw)
     assert m0_next is entries[3]
     m0_next["result"] = {"target": "green_recheck"}
 
@@ -925,13 +928,13 @@ async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gate
             mcp_token: str,
             **kwargs: Any,
         ) -> AsyncIterator[AgentStreamEvent]:
-            # Emit two parallel calls: call_00 (vision_localize_3d green) & call_01 (skill_manage load)
+            # Emit two parallel calls: call_00 (vision_localize_rgbd green) & call_01 (skill_manage load)
             yield AgentStreamEvent(
                 event_type="tool_call",
                 harness_id=self.harness_id,
                 session_id=session_id,
                 tool_call_id="call_00_green",
-                tool_name="vision_localize_3d",
+                tool_name="vision_localize_rgbd",
                 tool_args={"target_query": "绿色木块", "camera_id": "wrist"},
             )
             yield AgentStreamEvent(
@@ -940,7 +943,7 @@ async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gate
                 session_id=session_id,
                 tool_call_id="call_01_skill",
                 tool_name="skill_manage",
-                tool_args={"action": "load", "skill_name": "pick-and-place-rgbd"},
+                tool_args={"action": "load", "skill_name": "pick-and-place"},
             )
             # call_00 finishes FIRST (this previously overwrote call_01 and orphaned call_00!)
             yield AgentStreamEvent(
@@ -948,7 +951,7 @@ async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gate
                 harness_id=self.harness_id,
                 session_id=session_id,
                 tool_call_id="call_00_green",
-                tool_name="vision_localize_3d",
+                tool_name="vision_localize_rgbd",
                 tool_result={
                     "ok": True,
                     "status": "success",
@@ -966,8 +969,8 @@ async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gate
                 tool_result={
                     "ok": True,
                     "status": "success",
-                    "message": "Loaded skill 'pick-and-place-rgbd'.",
-                    "data": {"name": "pick-and-place-rgbd"},
+                    "message": "Loaded skill 'pick-and-place'.",
+                    "data": {"name": "pick-and-place"},
                 },
             )
             yield AgentStreamEvent(
@@ -1012,8 +1015,8 @@ async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gate
         assert st1.tool_call_id == "call_01_skill"
         assert st1.status == "success"
         assert st1.finished_at is not None and st1.duration_ms is not None
-        assert st1.result is not None and st1.result["data"]["name"] == "pick-and-place-rgbd"
-        assert "pick-and-place-rgbd" in rt.agent_gateway._loaded_skills_by_session["sess_sub_par"]
+        assert st1.result is not None and st1.result["data"]["name"] == "pick-and-place"
+        assert "pick-and-place" in rt.agent_gateway._loaded_skills_by_session["sess_sub_par"]
 
         # 2. Verify AgentGateway (single-loop mode) also preserves both parallel results accurately
         rt.agent_gateway._config.dual_loop_enabled = False
@@ -1026,7 +1029,90 @@ async def test_parallel_tool_results_out_of_order_preserved_in_subagent_and_gate
         assert turn.tool_calls[0]["tool_call_id"] == "call_00_green"
         assert turn.tool_calls[0]["result"]["data"]["label"] == "绿色木块"
         assert turn.tool_calls[1]["tool_call_id"] == "call_01_skill"
-        assert turn.tool_calls[1]["result"]["data"]["name"] == "pick-and-place-rgbd"
-        assert "pick-and-place-rgbd" in rt.agent_gateway._loaded_skills_by_session["sess_gw_par"]
+        assert turn.tool_calls[1]["result"]["data"]["name"] == "pick-and-place"
+        assert "pick-and-place" in rt.agent_gateway._loaded_skills_by_session["sess_gw_par"]
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_subagent_error_after_partial_text_marks_failed_and_closes_running_step(
+    tmp_path: Path,
+) -> None:
+    """Regression for sub_8386e045e4 & sub_b5093fdc7f:
+    When a Subagent streams narration text (`reply_parts` non-empty) and then aborts with an
+    adapter `error` event while a tool step is still running, SubagentManager MUST mark the job
+    FAILED (never SUCCEEDED), preserve `job.error`, include the error in `final_summary`, and
+    close any orphaned `running` step as `failed`.
+    """
+
+    class _ErrorAfterTextAdapter(AgentAdapter):
+        harness_id = "err_after_text"
+        display_name = "Error After Partial Text"
+        description = "Streams narration text, starts a tool call, then emits an adapter error."
+
+        async def health_check(self, profile: HarnessProfileConfig) -> HarnessHealth:
+            return HarnessHealth(harness_id=self.harness_id, available=True, ready=True)
+
+        async def stream_turn(
+            self,
+            *,
+            session_id: str,
+            context: AgentContextBundle,
+            profile: HarnessProfileConfig,
+            mcp_url: str,
+            mcp_token: str,
+            **kwargs: Any,
+        ) -> AsyncIterator[AgentStreamEvent]:
+            yield AgentStreamEvent(
+                event_type="text_delta",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                text="先尝试抓取蓝色圆棒。",
+            )
+            yield AgentStreamEvent(
+                event_type="tool_call",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                tool_call_id="call_grasp_2",
+                tool_name="grasp_object",
+                tool_args={"target_query": "蓝色圆棒"},
+            )
+            yield AgentStreamEvent(
+                event_type="error",
+                harness_id=self.harness_id,
+                session_id=session_id,
+                text="Pydantic AI 执行失败：Tool 'grasp_object' failed unexpectedly",
+                metadata={"error": "Tool 'grasp_object' failed unexpectedly"},
+            )
+
+        async def interrupt(self, session_id: str) -> None:
+            return None
+
+    rt = _make_runtime(tmp_path)
+    await rt.start()
+    try:
+        adapter = _ErrorAfterTextAdapter()
+        rt.agent_gateway.registry.register(adapter)
+        rt.agent_gateway._config.active_harness = adapter.harness_id
+        rt.agent_gateway._config.harnesses[adapter.harness_id] = HarnessProfileConfig(
+            enabled=True, timeout_sec=30.0
+        )
+
+        disp = await rt.agent_gateway.subagents.dispatch(
+            goal="把蓝色圆棒取出来",
+            parent_session_id="sess_err_after_txt",
+            channel="web",
+        )
+        job = await rt.agent_gateway.subagents.wait_for_job(disp["job_id"], timeout=3.0)
+        assert job is not None
+        assert job.state == SubagentState.FAILED
+        assert job.current_phase == "执行失败"
+        assert "failed unexpectedly" in job.error
+        assert "先尝试抓取蓝色圆棒" in job.final_summary
+        assert "[执行中断]" in job.final_summary
+        assert len(job.steps) == 1
+        assert job.steps[0].status == "failed"
+        assert job.steps[0].finished_at is not None
     finally:
         await rt.stop()
