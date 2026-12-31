@@ -767,12 +767,15 @@ export interface LiveKitKwsModelItem {
   path: string;
   size_bytes: number;
   is_int8: boolean;
+  bundled?: boolean;
 }
 
 export interface LiveKitKwsCatalog {
   installed: boolean;
   models_ready: boolean;
   models_dir: string;
+  bundled_dir?: string;
+  using_bundled?: boolean;
   models: LiveKitKwsModelItem[];
   total_size_bytes: number;
 }

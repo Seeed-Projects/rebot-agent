@@ -36,6 +36,7 @@ LIVEKIT_KWS_FRAME_BYTES = LIVEKIT_KWS_FRAME_SAMPLES * 2  # 2560 bytes (int16)
 LIVEKIT_KWS_WARMUP_FRAMES = 25  # 2.0 s silence warmup matching livekit-wakeword training
 LIVEKIT_KWS_CLIP_TAIL_PAD_SAMPLES = int(LIVEKIT_KWS_SAMPLE_RATE * 0.4)  # 400 ms trailing pad
 MAX_LIVEKIT_MODEL_BYTES = 80 * 1024 * 1024
+BUNDLED_LIVEKIT_KWS_ASSETS_DIR = Path(__file__).resolve().parent / "assets" / "livekit_kws"
 
 # onnxruntime >= 1.27 on arm64 runs batch-1 convs through KleidiAI kernels that return wrong scores
 _DISABLE_KLEIDIAI_KEY = "mlas.disable_kleidiai"
@@ -124,39 +125,61 @@ def resolve_livekit_models_dir(
     default_models_dir: Path | None = None,
     root_dir: Path | None = None,
 ) -> Path:
-    base_root = root_dir or Path.cwd()
-    raw = str(models_dir or "").strip()
+    """Resolve the writable LiveKit KWS models directory (supporting `~`, `$ENV`, and `REBOT_LIVEKIT_KWS_MODELS_DIR`)."""
+    base_root = Path(root_dir) if root_dir is not None else Path.cwd()
+    raw = str(models_dir or "").strip() or os.environ.get("REBOT_LIVEKIT_KWS_MODELS_DIR", "").strip()
     if raw:
-        p = Path(raw)
+        p = Path(os.path.expandvars(raw)).expanduser()
         return p if p.is_absolute() else (base_root / p)
     if default_models_dir is not None:
-        return default_models_dir
+        return Path(default_models_dir)
     return base_root / "data" / "models" / "livekit_kws"
 
 
-def list_livekit_kws_models(models_dir: Path) -> dict[str, Any]:
-    """Enumerate installed LiveKit v2 streaming `.onnx` wake-word models in `models_dir`."""
-    models: list[dict[str, Any]] = []
-    if models_dir.is_dir():
-        for item in sorted(models_dir.glob("*.onnx")):
-            if not item.is_file():
-                continue
-            cid = canonical_model_id(item.name)
-            models.append(
-                {
-                    "id": cid,
-                    "label": friendly_model_label(cid),
-                    "filename": item.name,
-                    "path": str(item),
-                    "size_bytes": item.stat().st_size,
-                    "is_int8": ".int8." in item.name.lower(),
-                }
-            )
+def _scan_livekit_dir(target_dir: Path, *, bundled: bool) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if not target_dir.is_dir():
+        return items
+    for item in sorted(target_dir.glob("*.onnx")):
+        if not item.is_file():
+            continue
+        cid = canonical_model_id(item.name)
+        items.append(
+            {
+                "id": cid,
+                "label": friendly_model_label(cid),
+                "filename": item.name,
+                "path": str(item),
+                "size_bytes": item.stat().st_size,
+                "is_int8": ".int8." in item.name.lower(),
+                "bundled": bundled,
+            }
+        )
+    return items
+
+
+def list_livekit_kws_models(
+    models_dir: Path,
+    *,
+    include_bundled_fallback: bool = True,
+) -> dict[str, Any]:
+    """Enumerate installed LiveKit v2 streaming `.onnx` wake-word models.
+
+    Uses `models_dir` when it contains user/runtime `.onnx` files; otherwise falls back to the
+    package-bundled MOSS INT8 models in `src/rebot_agent/voice/assets/livekit_kws/`.
+    """
+    models = _scan_livekit_dir(models_dir, bundled=False)
+    using_bundled = False
+    if not models and include_bundled_fallback and BUNDLED_LIVEKIT_KWS_ASSETS_DIR.is_dir():
+        models = _scan_livekit_dir(BUNDLED_LIVEKIT_KWS_ASSETS_DIR, bundled=True)
+        using_bundled = len(models) > 0
     total_size = sum(int(m["size_bytes"]) for m in models)
     return {
         "installed": is_onnxruntime_installed(),
         "models_ready": len(models) > 0,
         "models_dir": str(models_dir),
+        "bundled_dir": str(BUNDLED_LIVEKIT_KWS_ASSETS_DIR),
+        "using_bundled": using_bundled,
         "models": models,
         "total_size_bytes": total_size,
     }
@@ -213,41 +236,53 @@ def resolve_livekit_model_paths(
     models_dir: Path,
     *,
     root_dir: Path | None = None,
+    include_bundled_fallback: bool = True,
 ) -> list[tuple[str, Path]]:
-    """Resolve configured model specs (or auto-discover all `*.onnx` in `models_dir` if empty)."""
+    """Resolve configured model specs (or auto-discover all `*.onnx` in `models_dir` or bundled assets)."""
     cleaned = [s.strip() for s in (specs or []) if s and s.strip()]
     if not cleaned:
-        if not models_dir.is_dir():
-            return []
-        discovered: list[tuple[str, Path]] = []
-        seen_ids: set[str] = set()
-        # Prefer `.int8.onnx` over fp32 if both exist for the same wake word
-        all_files = sorted(
-            models_dir.glob("*.onnx"),
-            key=lambda p: (0 if ".int8." in p.name.lower() else 1, p.name),
-        )
-        for path in all_files:
-            if not path.is_file():
+        search_dirs = [models_dir]
+        if include_bundled_fallback and BUNDLED_LIVEKIT_KWS_ASSETS_DIR.is_dir():
+            search_dirs.append(BUNDLED_LIVEKIT_KWS_ASSETS_DIR)
+        for scan_dir in search_dirs:
+            if not scan_dir.is_dir():
                 continue
-            cid = canonical_model_id(path.name)
-            if cid in seen_ids:
-                continue
-            seen_ids.add(cid)
-            discovered.append((cid, path.resolve()))
-        return discovered
+            discovered: list[tuple[str, Path]] = []
+            seen_ids: set[str] = set()
+            # Prefer `.int8.onnx` over fp32 if both exist for the same wake word
+            all_files = sorted(
+                scan_dir.glob("*.onnx"),
+                key=lambda p: (0 if ".int8." in p.name.lower() else 1, p.name),
+            )
+            for path in all_files:
+                if not path.is_file():
+                    continue
+                cid = canonical_model_id(path.name)
+                if cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                discovered.append((cid, path.resolve()))
+            if discovered:
+                return discovered
+        return []
 
     resolved: list[tuple[str, Path]] = []
     seen_paths: set[Path] = set()
     for spec in cleaned:
-        p = Path(spec)
+        p = Path(os.path.expandvars(spec)).expanduser()
         candidates: list[Path] = [p]
         if not p.is_absolute():
-            candidates.append(models_dir / spec)
+            candidates.append(models_dir / p)
             if not spec.lower().endswith(".onnx"):
                 candidates.append(models_dir / f"{spec}.int8.onnx")
                 candidates.append(models_dir / f"{spec}.onnx")
             if root_dir is not None:
-                candidates.append(root_dir / spec)
+                candidates.append(root_dir / p)
+            if include_bundled_fallback and BUNDLED_LIVEKIT_KWS_ASSETS_DIR.is_dir():
+                candidates.append(BUNDLED_LIVEKIT_KWS_ASSETS_DIR / p)
+                if not spec.lower().endswith(".onnx"):
+                    candidates.append(BUNDLED_LIVEKIT_KWS_ASSETS_DIR / f"{spec}.int8.onnx")
+                    candidates.append(BUNDLED_LIVEKIT_KWS_ASSETS_DIR / f"{spec}.onnx")
 
         matched: Path | None = None
         for cand in candidates:
@@ -256,7 +291,7 @@ def resolve_livekit_model_paths(
                 break
         if matched is None:
             raise FileNotFoundError(
-                f"未找到 LiveKit 唤醒词模型 '{spec}'（搜索目录：{models_dir}）。"
+                f"未找到 LiveKit 唤醒词模型 '{spec}'（搜索目录：{models_dir} / {BUNDLED_LIVEKIT_KWS_ASSETS_DIR}）。"
             )
         if matched not in seen_paths:
             seen_paths.add(matched)

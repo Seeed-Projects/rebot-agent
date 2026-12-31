@@ -13,6 +13,7 @@ import pytest
 from rebot_agent.core.config import VoiceConfig
 from rebot_agent.voice.audio_io import FRAME_BYTES, HardwareAudioController, pcm_to_wav_bytes
 from rebot_agent.voice.livekit_kws import (
+    BUNDLED_LIVEKIT_KWS_ASSETS_DIR,
     LIVEKIT_KWS_FRAME_SAMPLES,
     LiveKitKwsWakeWordProvider,
     canonical_model_id,
@@ -20,6 +21,7 @@ from rebot_agent.voice.livekit_kws import (
     friendly_model_label,
     list_livekit_kws_models,
     resolve_livekit_model_paths,
+    resolve_livekit_models_dir,
 )
 
 
@@ -221,17 +223,44 @@ async def test_hardware_audio_dual_channel_splits_right_to_kws_and_left_to_vad_s
             await loop_task
 
 
-def test_real_moss_livekit_int8_models_load_and_infer_if_present() -> None:
-    """Smoke test real MOSS INT8 LiveKit ONNX models when installed in data/models/livekit_kws."""
-    models_dir = Path(__file__).resolve().parents[2] / "data" / "models" / "livekit_kws"
-    if not models_dir.is_dir() or not list(models_dir.glob("*.onnx")):
-        pytest.skip("Real MOSS LiveKit INT8 models not installed in data/models/livekit_kws")
+def test_real_moss_livekit_int8_models_load_and_infer_if_present(tmp_path: Path) -> None:
+    """Verify package-bundled MOSS INT8 LiveKit ONNX models load & infer from an empty isolated dir."""
+    assert BUNDLED_LIVEKIT_KWS_ASSETS_DIR.is_dir()
+    empty_models_dir = tmp_path / "empty_livekit_kws"
 
-    provider = LiveKitKwsWakeWordProvider(models_dir=models_dir, threshold=0.30)
+    cat = list_livekit_kws_models(empty_models_dir)
+    assert cat["models_ready"] is True
+    assert cat["using_bundled"] is True
+    assert {m["id"] for m in cat["models"]} == {"hello_moss", "hey_moss", "hi_moss", "ni_hao_moss"}
+    assert all(m["bundled"] is True for m in cat["models"])
+
+    provider = LiveKitKwsWakeWordProvider(models_dir=empty_models_dir, threshold=0.30)
     provider.ensure_loaded()
-    assert len(provider.loaded_models) >= 1
+    assert set(provider.loaded_models) == {"hello_moss", "hey_moss", "hi_moss", "ni_hao_moss"}
 
     # Silence should produce near-zero scores and never trigger
     silence_match = provider.detect_audio_chunk(bytes(LIVEKIT_KWS_FRAME_SAMPLES * 2))
     assert silence_match.detected is False
     assert all(0.0 <= sc < 0.2 for sc in silence_match.scores.values())
+
+
+def test_livekit_models_dir_env_expansion_and_user_override_priority(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify REBOT_LIVEKIT_KWS_MODELS_DIR expansion and user override priority over bundled assets."""
+    custom_dir = tmp_path / "custom_kws"
+    custom_dir.mkdir()
+    monkeypatch.setenv("CUSTOM_KWS_ROOT", str(tmp_path))
+    monkeypatch.setenv("REBOT_LIVEKIT_KWS_MODELS_DIR", "$CUSTOM_KWS_ROOT/custom_kws")
+    assert resolve_livekit_models_dir(root_dir=tmp_path) == custom_dir
+
+    # When user puts a custom model in models_dir, auto-discovery and named lookup prefer user dir
+    user_hello = custom_dir / "hello_moss.int8.onnx"
+    user_hello.write_bytes(b"custom-hello")
+    by_id = dict(resolve_livekit_model_paths([], custom_dir))
+    assert by_id == {"hello_moss": user_hello.resolve()}
+
+    # Named lookup for a non-overridden bundled model still finds the bundled MOSS model
+    named = dict(resolve_livekit_model_paths(["hello_moss", "ni_hao_moss"], custom_dir))
+    assert named["hello_moss"] == user_hello.resolve()
+    assert named["ni_hao_moss"] == (BUNDLED_LIVEKIT_KWS_ASSETS_DIR / "ni_hao_moss.int8.onnx").resolve()

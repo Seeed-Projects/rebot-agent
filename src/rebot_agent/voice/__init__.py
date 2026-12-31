@@ -20,6 +20,7 @@ from rebot_agent.voice.ipdnet2_doa import (
     resolve_doa_model_path,
 )
 from rebot_agent.voice.livekit_kws import (
+    BUNDLED_LIVEKIT_KWS_ASSETS_DIR,
     LIVEKIT_KWS_FRAME_BYTES,
     LIVEKIT_KWS_FRAME_SAMPLES,
     LiveKitKwsWakeWordProvider,
@@ -69,6 +70,7 @@ __all__ = [
     "AudioFocusBackend",
     "AudioFocusManager",
     "BUNDLED_DOA_MODEL_PATH",
+    "BUNDLED_LIVEKIT_KWS_ASSETS_DIR",
     "BUNDLED_VOICE_ASSETS_DIR",
     "DEFAULT_67MM_MIC_POS",
     "DEFAULT_VID",

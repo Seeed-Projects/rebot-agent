@@ -185,8 +185,8 @@ voice:
   sherpa_kws_score: 1.8
   sherpa_kws_threshold: 0.22
   sherpa_kws_use_int8: true
-  livekit_kws_models: [] # 留空则自动加载 livekit_kws 目录下的全部 .onnx 模型（优先 .int8.onnx）
-  livekit_kws_models_dir: ""
+  livekit_kws_models: [] # 留空则自动加载全部 .onnx 模型（优先 data/models/livekit_kws/，默认内置 MOSS INT8）
+  livekit_kws_models_dir: "" # 可用自定义目录或 REBOT_LIVEKIT_KWS_MODELS_DIR 覆盖
   livekit_kws_threshold: 0.30
   livekit_kws_model_thresholds: {}
   livekit_kws_num_threads: 1
